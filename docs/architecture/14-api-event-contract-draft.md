@@ -180,13 +180,25 @@ Envelope đề xuất:
 |---|---|---|---|
 | `ReserveInventory` | `orderId`, `reservationId`, `storeId`, `items[{sku,quantity}]` | `RESERVED` hoặc `REJECTED`, `reservationId` | Timeout/network: truy vấn reservation bằng cùng key; không tạo reservation mới |
 | `GetReservation` | `orderId`, `reservationId` hoặc `idempotencyKey` | `RESERVED`, `RELEASED`, `REJECTED`, `NOT_FOUND` đã xác minh | `UNKNOWN` nếu chưa thể xác minh |
-| `ReleaseReservation` | `orderId`, `reservationId`, `reason` | `RELEASED` hoặc xác nhận đã release trước đó | Retry cùng `release:{orderId}:v1`; không cộng tồn kho hai lần |
+| `ReleaseReservation` | `orderId`, `reservationId`, `reason` | `RELEASED` hoặc xác nhận đã release trước đó | Retry cùng `inventory:release:{orderId}:{reservationId}:v1`; không cộng tồn kho hai lần |
+| `CancelInventoryOrder` | `orderId`, `reason` | `CANCELLATION_RECORDED` và trạng thái Reservation riêng | Khóa `inventory:cancel:{orderId}:v1`; ghi dấu hủy kể cả chưa có Reservation, chặn Reserve muộn |
 | `CapturePayment` | `orderId`, `paymentId`, `amount`, `currency` | `SUCCEEDED` hoặc `FAILED` đã xác minh | Timeout/không rõ: `UNKNOWN`; không gửi capture với key mới |
 | `GetPayment` | `orderId`, `paymentId` hoặc `captureIdempotencyKey` | Trạng thái capture đã lưu | `UNKNOWN` nếu kết quả chưa thể xác minh |
 | `RefundPayment` | `orderId`, `paymentId`, `refundId`, `amount`, `reason` | `REFUNDED` hoặc `FAILED` đã xác minh | `UNKNOWN`: tra cứu refund; không tạo refund mới với key khác |
 | `ExpireOrder` | `orderId`, `expireAt`, `claimToken` | Claim thành công hoặc bị từ chối vì trạng thái hiện tại | Dùng conditional update theo DB clock; chỉ worker claim thành công mới được tiếp tục |
 | `ReconcilePayment` | `orderId`, `paymentId`, `operationType` (`CAPTURE`/`REFUND`) | Kết quả đã xác minh | Tiếp tục đối soát; sau ngưỡng, chuyển hàng đợi xử lý thủ công theo chính sách |
 | `NotifyOrderStatus` | `orderId`, `eventId`, `recipientRef`, `templateKey` | Ghi nhận đã xử lý/gửi theo khả năng provider | Retry với cùng `eventId`; không thay đổi trạng thái Order |
+
+#### Quy ước Inventory đồng bộ với #28 và #29
+
+- Reserve dùng `storeId` và `items[{sku,quantity}]`; SKU được phân giải trong đúng cửa hàng. productId là UUID nội bộ, không thay thế SKU trong command.
+- Order Service sinh reservationId một lần trước Reserve và giữ nguyên qua retry. Inventory lưu nguyên ID; không sinh ID khác khi nhận lại cùng lệnh.
+- Khóa Reserve là `reserve:{orderId}:v1`; khóa Release là `inventory:release:{orderId}:{reservationId}:v1` theo D-02 và issue #29. Không dùng khóa Release cũ `release:{orderId}:v1`.
+- Release nhận đúng Order/Reservation, không nhận số lượng trả hàng từ client. REJECTED không chuyển sang RELEASED; không tồn tại trả NOT_FOUND, không báo giải phóng thành công hoặc trả tồn.
+- Cancel theo Order ghi dấu hủy và giải phóng nếu đã có Reservation RESERVED; chưa có thì chỉ chặn Reserve muộn. CANCELLATION_RECORDED là kết quả lệnh, không phải trạng thái Reservation. Không gọi Cancel chỉ vì payment UNKNOWN.
+- Hash chứa operation và payload nghiệp vụ: Reserve gồm hai ID/store/items đã gộp/sắp SKU; Release gồm hai ID/reason; Cancel gồm Order ID/reason. Cùng khóa khác hash bị từ chối.
+- Replay trả snapshot kết quả ban đầu, tra cứu Reservation trả resource hiện tại. Sau Release, replay Reserve không giữ thêm hàng và vẫn trả kết quả Reserve gốc; GET Reservation trả RELEASED.
+- Contract HTTP chi tiết nằm trong `docs/architecture/14-inventory-api-contract.md` trên nhánh Inventory #28. Phần Release/Cancel/GET operation được đặc tả cho #29, chưa phải endpoint đã triển khai ở #28. RabbitMQ consumer và điều phối xuyên service thuộc giai đoạn sau.
 
 ### 3.3. Quy tắc xử lý `UNKNOWN`
 
