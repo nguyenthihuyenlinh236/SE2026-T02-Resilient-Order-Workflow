@@ -510,7 +510,7 @@ Payment `UNKNOWN`, hoặc có chênh lệch cần xác minh giữa Order, Reserv
    - `PENDING`: đánh giá điều kiện xác nhận UC-03.
    - `EXPIRING` hoặc `EXPIRED`: chuyển UC-11.
    - `COMPENSATING`: xác minh capture trước khi quyết định refund.
-5. Nếu Capture FAILED đã xác minh, áp dụng DT-PAYMENT; giữ PENDING nếu đủ điều kiện thử lại, chỉ claim bù trừ khi đủ căn cứ. Nếu Refund FAILED bền vững, chuyển can thiệp D-05.3.
+5. Nếu Capture FAILED đã xác minh, áp dụng DT-PAYMENT; giữ PENDING nếu đủ điều kiện thử lại, chỉ claim bù trừ khi đủ căn cứ. Nếu đối soát Refund, xử lý theo D-05 và D-14.
 6. Nếu đã chạm giới hạn số lượt hoặc thời gian theo D-04 mà vẫn UNKNOWN, đặt Saga `RECONCILIATION_REQUIRED`, cảnh báo và đưa vào phạm vi D-14 và tiếp tục truy vấn nền mỗi 5 phút.
 7. Khi chưa xác minh được Payment, không chuyển Payment thành `FAILED`, không release, không refund, không chốt `EXPIRED` và không gia hạn `expireAt`.
 
@@ -532,6 +532,7 @@ Kết quả Payment được xác minh hoặc Saga chuyển `RECONCILIATION_REQU
 | Kịch bản | Order | Saga | Payment | Reservation |
 |---|---|---|---|---|
 | UC-07-A thành công, Order PENDING | PENDING → PENDING, chuyển UC-03 | RECONCILING → đang chạy | UNKNOWN → SUCCEEDED | RESERVED → RESERVED |
+| UC-07-B FAILED có thể thử lại, còn hạn | PENDING → PENDING | tiếp tục chờ | Attempt hiện hành → FAILED đã xác minh không thu | RESERVED → RESERVED |
 | UC-07-B FAILED, claim thắng | PENDING → COMPENSATING | RECONCILING → đang chạy | UNKNOWN → FAILED | RESERVED → RESERVED |
 | UC-07-C cạn lịch | PENDING/EXPIRING → không đổi | RECONCILING → RECONCILIATION_REQUIRED | UNKNOWN → UNKNOWN | trạng thái đã xác minh → không đổi |
 | UC-07-D Payment Service lỗi | — → không đổi | RECONCILING → RECONCILING | UNKNOWN → UNKNOWN | — → — |
@@ -634,15 +635,15 @@ Client có `orderId` hoặc `statusUrl`. Trigger là `GET /api/v1/orders/{orderI
 ### 12.4. Luồng thay thế và ngoại lệ
 
 - **UC-09-A — Order không tồn tại:** trả `404 Not Found`.
-- **UC-09-B — Order PENDING:** hiển thị đang xử lý.
-- **UC-09-C — Payment UNKNOWN:** hiển thị đang xác minh thanh toán; không báo thất bại chỉ vì timeout.
+- **UC-09-B — Order PENDING:** hiển thị đang xử lý; nếu hiện hành FAILED và đủ điều kiện DT-PAYMENT, cung cấp khả năng thử lại cho khách đủ quyền. Cách truyền thông tin thuộc API Contract.
+- **UC-09-C — Payment UNKNOWN hoặc IN_PROGRESS:** hiển thị đang xác minh hoặc xử lý; không mở chức năng thử lại.
 - **UC-09-D — Order EXPIRING:** hiển thị đang xử lý hết hạn, chưa thông báo đã hết hạn cho đến khi trạng thái `EXPIRED` được commit.
 - **UC-09-E — COMPENSATING/COMPENSATION_FAILED:** hiển thị đang xử lý sự cố; không báo bù trừ hoàn tất khi chưa xác minh.
 - **UC-09-F — Order FAILED:** trả thông điệp thất bại theo NFR-12.
 - **UC-09-G — Order EXPIRED:** trả trạng thái hết hạn.
 - **UC-09-H — Order CONFIRMED:** trả trạng thái xác nhận chỉ khi đã lưu bền vững.
 
-Cơ chế xác thực/quyền truy cập chưa được định nghĩa trong D-07; không giả định API đã có phân quyền nếu chưa được Người 2 xác nhận.
+Quyền thanh toán áp dụng D-11; cơ chế xác thực và quyền truy cập API tra cứu cần đặc tả trong API Contract.
 
 ### 12.5. Hậu điều kiện
 

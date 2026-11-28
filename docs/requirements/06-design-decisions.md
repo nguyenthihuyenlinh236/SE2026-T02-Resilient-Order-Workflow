@@ -189,7 +189,7 @@ EC-03, EC-05 cho thấy timeout có thể xảy ra dù payment đã được x�
 
 Khi chưa xác minh được kết quả của Capture đã gửi, bắt đầu đối soát; áp dụng cùng nguyên tắc cho Refund chưa rõ hoặc thao tác `IN_PROGRESS`:
 
-1. Lưu payment ở `UNKNOWN`, giữ nguyên khóa idempotency của capture.
+1. Lưu kết quả chưa rõ hoặc IN_PROGRESS cho đúng Attempt/Refund, giữ nguyên khóa thao tác đã gửi.
 2. Bắt đầu lịch đối soát bền vững; lưu `unknownSince`, số lần query và thời điểm query kế tiếp.
 3. Đối soát chỉ **truy vấn**, không gửi lại capture bằng khóa mới.
 
@@ -203,7 +203,7 @@ Query timeout cũng tính là một lần. Lịch tính theo UTC, lưu bền v�
 
 **D-04.1. Kết quả đối soát.**
 
-- Xác minh được `SUCCEEDED`: lưu kết quả và xử lý theo D-01 (xem D-04.3).
+- Xác minh được `SUCCEEDED`: lưu kết quả; Capture theo D-01/D-04.3, Refund dùng làm bằng chứng hoàn tất theo D-05.
 - Xác minh được `FAILED`: áp dụng BR-04 cho thất bại của Capture và D-05.3 cho Refund.
 - Hết cửa sổ 10 phút hoặc chạm giới hạn 30 lượt mà kết quả vẫn chưa xác định: Saga chuyển `RECONCILIATION_REQUIRED`, phát cảnh báo.
 
@@ -217,7 +217,7 @@ Query timeout cũng tính là một lần. Lịch tính theo UTC, lưu bền v�
 **D-04.3. Quan hệ với TTL.** Nếu Order còn `PENDING` và đã quá `expireAt` trong lúc payment `UNKNOWN`, Order giữ `PENDING` (không claim). Sau khi xác minh:
 
 - `SUCCEEDED` khi `now() >= expireAt`: Order Service không `CONFIRMED` (D-01.1); TTL Worker claim như thường; tiền được hoàn theo D-05 (D-01.4).
-- `FAILED`: chỉ cạnh tranh giữa các nhánh đủ điều kiện; Capture FAILED đơn lẻ chưa xác định chính sách thất bại của Order (BR-04).
+- `FAILED`: chỉ cạnh tranh giữa các nhánh đủ điều kiện; nếu đã xác minh không thu tiền và đủ điều kiện thử lại thì giữ PENDING khi còn hạn; các trường hợp khác theo DT-PAYMENT.
 
 #### Tác động
 
@@ -450,7 +450,7 @@ Create Order tiếp nhận bất đồng bộ. Saga tự khởi tạo Attempt đ
 
 Mỗi Attempt có định danh riêng, khóa ổn định và kết quả cuối lưu bền vững. Retry kỹ thuật dùng định danh cũ; một Attempt FAILED không bị ghi đè thành Attempt mới. Hai yêu cầu tạo Attempt cạnh tranh phải được phân xử nguyên tử, đồng thời dịch vụ thu tiền bảo đảm tối đa một lần thu thành công cho toàn Order. Payment tự xác minh điều kiện và số dư từ nguồn đáng tin cậy; dữ liệu amount, currency hoặc số dư tự khai báo không là căn cứ thu tiền. Refund toàn phần liên kết đúng Capture thành công.
 
-Chỉ cho phép Attempt mới nếu Order PENDING còn hạn, giữ hàng đã xác minh và được bảo vệ, chưa có Capture thành công, và kết quả trước đã xác minh không thu tiền với lỗi được phép thử lại. Không đủ số dư là ví dụ. UNKNOWN hoặc IN_PROGRESS chặn Attempt mới; tiếp tục đối soát hoặc retry kỹ thuật cùng khóa nếu đủ điều kiện. Xem DT-PAYMENT.
+Attempt đầu theo D-11. Chỉ cho phép Attempt tiếp theo nếu Order PENDING còn hạn, giữ hàng đã xác minh và được bảo vệ, chưa có Capture thành công, và kết quả trước đã xác minh không thu tiền với lỗi được phép thử lại. Không đủ số dư là ví dụ. UNKNOWN hoặc IN_PROGRESS chặn Attempt mới; tiếp tục đối soát hoặc retry kỹ thuật cùng khóa nếu đủ điều kiện. Xem DT-PAYMENT.
 
 ### D-13 – Inventory Commit
 

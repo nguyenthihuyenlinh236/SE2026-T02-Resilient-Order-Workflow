@@ -69,7 +69,7 @@ Mọi so sánh thời gian dùng một nguồn duy nhất là đồng hồ cơ s
 1. Chạy ít nhất 1.000 lượt kiểm thử cạnh tranh; **mỗi lượt sử dụng một Order mới**. Trong mỗi lượt, ba nhánh xác nhận, hết hạn và thất bại cùng tranh chấp chuyển trạng thái từ `PENDING`; chỉ một conditional update thành công.
 2. Trong dữ liệu kiểm thử, không có Order vừa `CONFIRMED` vừa `EXPIRED`.
 3. Không có chuyển trạng thái từ `EXPIRING` hoặc `EXPIRED` trở lại `CONFIRMED`.
-4. Nhánh xác nhận chỉ thành công khi reservation đã xác minh `RESERVED`, payment đã xác minh `SUCCEEDED` (không phải `UNKNOWN`), Order còn `PENDING` và `now() < expireAt` theo DB clock trong cùng câu lệnh cập nhật (D-01.1). Trường hợp payment hoàn tất trước `expireAt` nhưng chỉ được xác minh sau `expireAt` xử lý theo D-01.4.
+4. Nhánh xác nhận chỉ thành công khi hàng đã được giữ và bảo vệ theo phương án D-13, Capture đã xác minh `SUCCEEDED`, Order còn `PENDING` và `now() < expireAt` theo DB clock trong cùng câu lệnh cập nhật (D-01.1). Trường hợp payment hoàn tất trước `expireAt` nhưng chỉ được xác minh sau `expireAt` xử lý theo D-01.4.
 5. Nhánh hết hạn chỉ claim khi `currentTime >= expireAt`, payment không ở `UNKNOWN`, và conditional update từ `PENDING` sang `EXPIRING` thành công.
 6. Nhánh thất bại chỉ claim khi điều kiện thất bại nghiệp vụ đã được xác minh và conditional update từ `PENDING` sang `COMPENSATING` thành công.
 7. Kiểm tra log và dữ liệu lưu trữ để xác nhận mọi quyết định so sánh thời gian sử dụng DB clock UTC.
@@ -220,7 +220,7 @@ Khi có nhiều yêu cầu đồng thời trên sản phẩm tồn kho thấp v�
 1. Trong toàn bộ kịch bản kiểm thử, số lần giữ hàng vượt tồn khả dụng bằng 0.
 2. Số Order tạo ra nhiều giao dịch thu tiền do retry hoặc message duplicate bằng 0.
 3. Số Order vừa `CONFIRMED` vừa `EXPIRED` bằng 0.
-4. Reservation mồ côi là reservation `RESERVED` mà Order tương ứng đã `FAILED` hoặc `EXPIRED`, hoặc không có Order tương ứng. Sau khi kết thúc chèn lỗi và quá thời gian retry nền tối đa (đề xuất 5 phút), số reservation mồ côi bằng 0. Reservation của Order đang `EXPIRING`, `COMPENSATING` hoặc chờ đối soát `UNKNOWN` (D-04.2, Q-03) không tính là mồ côi.
+4. Reservation mồ côi là reservation `RESERVED` mà Order tương ứng đã `FAILED` hoặc `EXPIRED`, hoặc không có Order tương ứng. Sau khi kết thúc chèn lỗi và quá thời gian quan sát của kịch bản (đề xuất 5 phút cho demo), số reservation mồ côi bằng 0. Reservation có nghĩa vụ được theo dõi, như Order đang `EXPIRING`, `COMPENSATING`, chờ Commit sau CONFIRMED hoặc chờ đối soát `UNKNOWN` (D-04.2, Q-03) không tính là mồ côi.
 5. Thực hiện kịch bản có nhiều yêu cầu đặt mua đồng thời cùng một sản phẩm với tồn khả dụng thấp; kiểm tra tổng số lượng được giữ không vượt số lượng khả dụng.
 6. Chèn các lỗi hỗ trợ trong D-08 và kiểm tra lại cả bốn bất biến trên.
 7. Lưu số người dùng đồng thời, thời gian chạy, dữ liệu tồn kho ban đầu, số yêu cầu, lỗi được chèn và kết quả truy vấn kiểm chứng.
@@ -284,7 +284,7 @@ Tài liệu và quy trình phân tích phải giúp nhóm đánh giá ảnh hư�
 5. Nhóm thực hiện bài tập Change Request mẫu, ghi nhận thời gian đánh giá thực tế, các điểm còn thiếu thông tin và cách phối hợp xử lý.
 6. Khi có thay đổi trạng thái, API hoặc event contract, ma trận truy vết chỉ ra được các tài liệu và kiểm thử cần xem xét.
 
-**Truy vết:** FR-01 đến FR-15; BR-01 đến BR-18; EC-01 đến EC-11; D-01 đến D-10; Q-05.
+**Truy vết:** FR-01 đến FR-17; BR-01 đến BR-22; EC-01 đến EC-11; D-01 đến D-14; Q-05.
 
 ### NFR-12 – Dễ sử dụng cho người dùng lần đầu
 
@@ -406,7 +406,7 @@ Không mặc định các con số trong một kịch bản hoặc bài tập l�
 6. **Kiểm thử tải:** thống nhất môi trường, công cụ, mô hình tải, thời lượng chạy, cách tính lỗi và dữ liệu bằng chứng.
 7. **Quy trình Change Request – Q-05:** thống nhất các mốc tiếp nhận, đánh giá ảnh hưởng, phản hồi và thực hiện thay đổi; xác định trách nhiệm của từng thành viên.
 8. **Tính sẵn sàng – Q-13:** hỏi giảng viên xem có yêu cầu mục tiêu uptime hoặc MTTR hay không; hiện tại Reliability trong tài liệu này tập trung vào tính đúng và khả năng phục hồi, chưa có mục tiêu uptime/MTTR được quy định.
-9. **Can thiệp thủ công – Q-02:** xác nhận người chịu trách nhiệm, quy trình xử lý và cách ghi nhận kết quả khi payment vẫn chưa xác định sau giới hạn đối soát.
+9. **Can thiệp thủ công – Q-02:** D-14 đã chốt phạm vi demo; thiết kế cần chỉ rõ quyền hạn, nguồn bằng chứng và quy trình chuyển cấp, gồm Refund FAILED bền vững.
 10. **Reservation mồ côi:** Q-03 đã chốt giữ Reservation khi Capture UNKNOWN. Kiểm tra không có Reservation mồ côi sau nhánh kết thúc; thời gian quan sát trong thử tải cần thống nhất theo Q-06.
 
 ## 8. Bằng chứng kiểm chứng cho các bất biến bổ sung
@@ -418,3 +418,7 @@ Không mặc định các con số trong một kịch bản hoặc bài tập l�
 | NFR-05, NFR-07 | UNKNOWN và IN_PROGRESS tại hạn | UNKNOWN chặn claim; IN_PROGRESS cho phép claim nhưng cả hai chặn bù trừ không an toàn và chốt. |
 | NFR-06 | Crash trước commit Inbox/Task và sau commit trước ACK | Redelivery an toàn; đúng một Task theo eventId và payload hợp lệ; xung đột được cách ly. |
 | NFR-10 | Replay sau cleanup hoặc restore | Còn dữ liệu chống trùng trong cửa sổ cam kết; không xóa hồ sơ có nghĩa vụ chưa xử lý, kể cả Refund muộn. Ngoài cửa sổ đã duyệt cần quy trình replay an toàn. |
+| NFR-02, NFR-03, NFR-09a · FR-05/06/16 | Hai yêu cầu Attempt mới đồng thời, retry sau khi phiên hết hạn, hoặc yêu cầu khi Attempt cũ chưa rõ | Tối đa một Attempt mới được cấp cho hai yêu cầu đủ điều kiện cạnh tranh; tối đa một lần thu thành công cho Order. Retry đã cấp quyền dùng khóa cũ. Yêu cầu mới thiếu quyền hoặc gặp UNKNOWN/IN_PROGRESS bị chặn. |
+| NFR-02, NFR-04 · FR-17 | Crash khi Commit chưa rõ; Release/Cancel đến muộn | Lượng hàng cam kết hoặc phải bảo vệ không trở về khả dụng; Saga chưa COMPLETED khi chưa xác minh Commit. |
+| NFR-05, NFR-08 · FR-14 | Refund FAILED bền vững và chuyển cấp | Tra được dữ liệu liên quan, Audit Log có nguồn bằng chứng và kết quả; không đổi khóa hoặc chốt nghĩa vụ chưa giải quyết. |
+| NFR-04, NFR-06 · FR-10 | Mô phỏng Notification nội bộ bị lỗi và RabbitMQ gián đoạn | Outbox hoặc Task tiếp tục sau phục hồi, giữ eventId và chống trùng; Order không đổi. |
