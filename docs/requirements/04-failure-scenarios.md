@@ -3,7 +3,7 @@
 | ID | Tình huống | Rủi ro | Xử lý dự kiến |
 |---|---|---|---|
 | EC-01 | Hết hàng | Không thể tiếp tục đơn | Từ chối reservation, không thanh toán, thông báo thất bại. |
-| EC-02 | Payment thất bại sau khi giữ hàng | Hàng bị giữ không cần thiết | Chỉ giải phóng khi Order đã đủ căn cứ và claim nhánh bù trừ (BR-04, Q-10). |
+| EC-02 | Payment thất bại sau khi giữ hàng | Hàng bị giữ không cần thiết | Nếu đã xác minh không thu tiền, lỗi được phép thử lại và còn TTL, giữ PENDING và Reservation. Chỉ giải phóng khi nhánh bù trừ đủ điều kiện đã claim. |
 | EC-03 | Gateway lỗi/timeout | Không rõ tiền đã thu chưa | Tra cứu giao dịch; không tạo payment mới bằng khóa khác. |
 | EC-04 | Inventory timeout | Không rõ reservation đã được tạo chưa | Truy vấn bằng định danh ổn định; cần Cancel guard nếu đã gửi Reserve chưa rõ kết quả. |
 | EC-05 | Payment timeout | Có thể thu trùng hoặc giải phóng quá sớm | Đánh dấu chưa rõ kết quả, xác minh trước khi chốt. |
@@ -24,16 +24,17 @@
 ## EC-02 – Payment Failed
 1. Inventory giữ hàng.
 2. Payment xác nhận thất bại.
-3. Chỉ khi đủ căn cứ theo BR-04, Order claim `COMPENSATING`. Kết quả một lần thử thất bại không tự xác định trạng thái Order (Q-10).
-4. Inventory giải phóng đúng reservation.
-5. Khi bù trừ thành công, đơn chuyển `FAILED` và phát sự kiện.
+3. Với lỗi không đủ số dư đã xác minh và còn TTL, giữ PENDING và Reservation, không đổi expireAt; khách đủ quyền có thể yêu cầu Attempt mới. Nếu lỗi không thể tiếp tục, chỉ claim COMPENSATING khi đủ điều kiện BR-04 và DT-PAYMENT.
+4. Chỉ trong nhánh bù trừ đã claim, Inventory giải phóng đúng reservation khi an toàn.
+5. Khi bù trừ nhánh thất bại hoàn tất, đơn chuyển FAILED và ghi OrderFailed.
 
 ## EC-03/EC-05 – Payment timeout hoặc kết quả chưa rõ
 1. Ghi giao dịch với khóa idempotency ổn định.
 2. Nếu timeout, trạng thái có thể là `UNKNOWN`.
 3. Truy vấn trạng thái giao dịch.
 4. Chỉ tiếp tục hoặc compensation sau khi có kết quả đủ tin cậy.
-5. Nếu kết quả vẫn chưa rõ, giữ trạng thái chờ đối soát; không mặc định thất bại.
+5. Nếu kết quả vẫn UNKNOWN hoặc IN_PROGRESS, chặn Attempt mới và giữ trạng thái chờ đối soát; không mặc định thất bại.
+6. Nếu hai yêu cầu mới cùng đến sau một lỗi được thử lại, kiểm tra chỉ một yêu cầu được cấp Attempt; đối chiếu số Capture thành công của Order không vượt một.
 
 ## EC-04 – Inventory timeout
 Sau timeout, GET 404 không chặn Reserve đến muộn. Kiểm thử cả hai thứ tự: Reserve trước Cancel thì giải phóng và lưu guard; Cancel trước Reserve thì Reserve không giữ hàng. Cả hai phải cung cấp bằng chứng bền vững trước khi Saga chốt theo BR-14.
@@ -48,7 +49,7 @@ Publisher có thể phát lại sự kiện. Consumer phải chống xử lý tr
 Retry bằng cùng khóa cho lỗi tạm thời; đối soát UNKNOWN hoặc IN_PROGRESS. Refund FAILED đã xác minh và lưu bền vững phải tạo dấu vết can thiệp, giữ nghĩa vụ chưa hoàn tất, không tự retry hoặc sinh khóa v2. Nhánh hết hạn giữ Order EXPIRING, nhánh lỗi phục hồi từ COMPENSATION_FAILED về COMPENSATING trước FAILED.
 
 ## EC-10 – Notification Service down
-Không đảo ngược trạng thái Order chỉ vì gửi thông báo thất bại. Crash trước commit Inbox/Task phải cho phép redelivery; crash sau commit nhưng trước ACK phải nhận lại mà không tạo Task thứ hai. Crash sau ACK phục hồi từ Task đã lưu. Retry độc lập với Order.
+Không đảo ngược trạng thái Order chỉ vì gửi thông báo thất bại. Crash trước commit Inbox/Task phải cho phép redelivery; crash sau commit nhưng trước ACK phải nhận lại mà không tạo Task thứ hai. Crash sau ACK phục hồi từ Task đã lưu; mô phỏng Notification down và xác minh Task được xử lý lại khi dịch vụ trở lại. Retry độc lập với Order.
 
 ## EC-11 – TTL Expired
 
@@ -69,3 +70,22 @@ Không đảo ngược trạng thái Order chỉ vì gửi thông báo thất b�
 | Refund chưa xác định hoặc FAILED bền vững | Giữ EXPIRING; đối soát kết quả chưa rõ hoặc chuyển can thiệp đối với FAILED. |
 | Capture thành công được phát hiện sau EXPIRED | Order giữ EXPIRED; Saga mở lại chỉ để Refund, không lặp OrderExpired. |
 | Hai worker cạnh tranh hoặc worker hết lease | Chỉ claim hợp lệ được ghi kết quả; worker tiếp quản đọc lại đủ bằng chứng và tiếp tục từ trạng thái lưu. |
+
+## Kịch bản tổng hợp EC-02, EC-05, EC-10 và EC-11
+
+Dữ liệu minh họa kiểm thử: Order 300.000 đồng, TTL 15 phút, tồn ban đầu 10 sản phẩm, đặt 3 sản phẩm. Các giá trị này không là cấu hình bắt buộc. Khách đã đăng nhập, có quyền và đồng ý thanh toán khi đặt hàng.
+
+| Thời gian | Sự kiện | Kết quả cần kiểm tra |
+|---|---|---|
+| 20:00 | Tạo Order, Reserve thành công | PENDING, khả dụng 7; Saga tự kích hoạt ATT-1 |
+| 20:03 | ATT-1 thất bại do thiếu số dư, xác minh không thu | PENDING, khả dụng 7; khách có thể chủ động thử lại, expireAt vẫn 20:15 |
+| 20:10 | Khách đủ quyền tạo ATT-2; tiền đã thu nhưng mất phản hồi | PENDING, ATT-2 UNKNOWN; khả dụng 7 |
+| 20:12 | Khách yêu cầu thanh toán lại | Không tạo ATT-3; tiếp tục đối soát ATT-2 |
+| 20:15 | Hết TTL, ATT-2 vẫn UNKNOWN | Không claim; PENDING, khả dụng 7 |
+| 20:17 | Xác minh ATT-2 SUCCEEDED | Claim EXPIRING; không CONFIRMED |
+| 20:18 | Refund toàn phần gắn ATT-2 và xử lý tồn kho đã xác minh | EXPIRED, khả dụng 10; một OrderExpired |
+| 20:19 | Notification Service bị tắt | EXPIRED không đổi; event hoặc Task đã lưu được xử lý khi dịch vụ phục hồi |
+
+### Kịch bản thành công với Inventory Commit
+
+Dùng cùng số lượng và giá minh họa. Sau Reserve, khả dụng còn 7. ATT-1 đã cấp quyền và được xác minh thu đúng 300.000 đồng khi còn hạn. Confirm thành công chỉ tại DB clock trước expireAt. Kết quả cần quan sát là Order CONFIRMED, Reservation COMMITTED, khả dụng vẫn 7, một Capture thành công, một OrderConfirmed và Saga COMPLETED chỉ sau khi đã xác minh Commit. Thử phát lại Commit và gửi Release/Cancel muộn: không đổi khả dụng. Thứ tự Commit/Confirm, guard bảo vệ phần giữ và điểm phát OrderConfirmed được phân tích ở Phase 2 theo D-13.
