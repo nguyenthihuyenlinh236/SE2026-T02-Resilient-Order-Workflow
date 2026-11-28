@@ -13,6 +13,7 @@ Tài liệu tập trung vào cách các thành phần phối hợp để xử l�
 | [11-sequence-diagrams.md](11-sequence-diagrams.md) | Biểu đồ tuần tự mô tả tương tác giữa các service và các nhánh lỗi |
 | [12-acceptance-criteria.md](12-acceptance-criteria.md) | Acceptance Criteria theo Given–When–Then, liên kết với Use Case và yêu cầu |
 | [phase2-content-preservation-report.md](phase2-content-preservation-report.md) | Đối chiếu toàn bộ section quan trọng của BASE và cách xử lý P2-F01–P2-F07 |
+| [phase2-legacy-id-traceability.md](phase2-legacy-id-traceability.md) | Migration mapping từng mã INV, SW, SM, P, R, V, O và N từ BASE sang thiết kế mới |
 
 ## Thiết kế phục hồi Saga
 
@@ -146,6 +147,6 @@ R01 đã tách hai loại query. R02 đã có đường tiến triển với tom
 
 ## Tích hợp PR
 
-Tìm PR theo head BA trên trang web GitHub không thấy kết quả. Thao tác tạo PR BA qua GitHub API bị từ chối 403; chưa có URL PR. Nhánh Phase 2 tích hợp local head #40 và BA đã duyệt. Chỉ review diff từ merge base làm việc `f82b472ace3167f59a0f54506eda211214e7b21e` tới HEAD Phase 2. Khi BA vào dev, fetch lại, xác minh nội dung BA, tích hợp dev vào nhánh #40 và áp các commit Phase 2 theo thứ tự trên nhánh local đi từ head #40 mới nhất. Kiểm tra diff so với dev chỉ còn Architecture, xử lý thay đổi của tác giả #40 nếu có, rồi xin phép trước khi cập nhật nhánh remote. Cách này áp dụng được cả khi BA được squash merge, không đổi base PR và không rewrite commit upstream.
+BA đã merge vào `dev` qua PR #47, merge commit `e7bf07fb65da33734a3ef6477735eaa1447dc040`; nội dung BA dùng trong Phase 2 khớp BA HEAD `869ef9755ccdb1282822c9922c264ab4d01edeb1`. Branch Phase 2 giữ BASE làm việc `f82b472ace3167f59a0f54506eda211214e7b21e` để independent review incremental. PR #40 và branch `docs/22-saga-state-recovery` không bị chỉnh sửa; Phase 2 không rewrite lịch sử của chúng.
 
 Phase 3 chốt contract gate, closure, Attempt, Commit/hoàn tác, identity và cách Frontend lấy trạng thái. Phase 4 chốt locking/ledger, unique cấp nghĩa vụ, journal, evidence, transaction/schema và retention. Phase 5 chốt broker confirms/returns, Inbox/Task/quarantine và cách kiểm chứng phục hồi.

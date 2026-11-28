@@ -69,16 +69,19 @@ Nguồn đối chiếu: BASE `f82b472ace3167f59a0f54506eda211214e7b21e`; quyết
 | 17 | 7 – reconciliation/open decisions | Retry §6 + I22-01..08 | Giữ + sửa | Chốt phần Phase 2; ghi dependency API/DB còn mở |
 | 17 | 8 – verification/handoff | Evidence §8, dependency §9, verification §12 | Giữ + bổ sung | Evidence bundle, fault injection và bàn giao Phase 3/4 |
 
-## Xử lý independent review P2-F01 đến P2-F07
+## Corrective review – đối chiếu đầy đủ 10 finding
 
-| Finding | Cách xử lý trong bản sửa | Vị trí kiểm chứng |
-|---|---|---|
-| P2-F01 – Confirm/Commit ordering | Chọn và biện minh Reserve→Capture→Commit→Confirm; định nghĩa undo-commit cho cửa sổ TTL | 10 §Quyết định Confirm, §Hoàn tác; 09 T-01; SD-09 |
-| P2-F02 – Multiple Payment Attempts | Một obligation, nhiều Attempt tuần tự, authorization, current pointer và unique successful debit | 09 §5.1; 10 §Payment Attempt/§7; AC-04.1/10.2 |
-| P2-F03 – Durable intent/fencing | Tách intent, dispatch right, destination gate và closure; generation không thay idempotency | 17 §Durable Intent/Gate/Closure, §4–5; SD-08 |
-| P2-F04 – DB clock/TTL race | Clock lấy sau đủ khóa; tại hạn chỉ TTL có quyền; test lock wait | 17 §Phân xử; 09 §9–10; AC-03.2 |
-| P2-F05 – Reconciliation/late effects | UNKNOWN không FAILED, query đúng operation, closure/tombstone và late-refund obligation | 10 §8/operation table; 09 S-11; SD-04/05/11 |
-| P2-F06 – Authorization/Hybrid Payment | Session boundary, owner/consent/pricing trusted snapshot, service identity và recovery authority | 10 §Hybrid Payment; AC-12.1 |
-| P2-F07 – Traceability/testability | Mỗi SD có contract; AC có fixture/DoD/evidence; full BASE preservation map | 11 §14–15; 12 §1; báo cáo này |
+| Finding | Đoạn sai tại HEAD `6f6fc67` | Nội dung đã sửa | File/dòng mới | Commit | Bằng chứng |
+|---|---|---|---|---|---|
+| P2-F01 – Gate và Transaction Boundary | 17:65 nói giữ lock qua Gate nhưng 17:184–202 đặt mọi HTTP ngoài tx | Chốt destination local tx/lock → Order Gate tx ngắn → effect/journal commit; ngoại lệ I/O, timeout/rollback/pool/lock, no token reuse | 17:63–69, 196–216; 10:68; SD-01/13 | `68ddd31` | AC-13.3 |
+| P2-F02 – Closure, Takeover và Generation | Closure/tombstone chưa scope đủ; takeover bị diễn giải như đóng quyền tiến | Scope obligation+operation+attempt+command; duplicate/lost response/old closure; no-effect ≠ FAILED retryable; takeover còn/hết hạn, UNKNOWN/IN_PROGRESS, stable key | 17:71–77, 128–165; SD-08 | `68ddd31` | AC-09.3, AC-13.4 |
+| P2-F03 – State Machine | S-13 đưa Refund final FAILED vào RECONCILIATION_REQUIRED | S-13→COMPENSATION_FAILED với reason/manual flag; thêm S-14..16 và Order↔Saga mapping | 09:108–111, 178–189 | `28cbbf1` | AC-07.4, AC-09.4 |
+| P2-F04 – Recovery Worker | `recover()` luôn tăng generation/đổi token | Tách initial claim, expired takeover, continue và renewal; 0 row phải dừng; stale evidence intake độc lập | 17:128–165 | `68ddd31` | AC-09.3/09.4, AC-11.6 |
+| P2-F05 – Sequence Diagrams | Mermaid chưa thể hiện local tx/lock/Gate và thiếu các interleaving | Sửa trực tiếp SD-01/08/09/12; thêm SD-13 Gate timeout, SD-14 Create replay, SD-15 Release recovery | 11:8–37, 147–194, 232–326 | `28cbbf1` | AC-08.4, AC-13.3–13.5 |
+| P2-F06 – Acceptance Criteria | Chỉ thêm DoD/fixture, thiếu ngưỡng BA và subcase | Khôi phục 1.000 race, replay ≥10, recovery ≤30s/takeover ≤45s, TTL/scan/lease, D-03/04/06; thêm Gate/closure/manual/log/orphan/COMMITTED | 12:106–112, 250–258, 274–288, 330–412 | `28cbbf1` | AC-03.2, 08.4, 09.3/09.4, 11.5/11.6, 13.1–13.5 |
+| P2-F07 – Traceability | Báo cáo section không map từng legacy ID | Lập migration mapping từng INV-01..10, SW-01..14, SM-01..26, P/R/V/O/N và AC/lý do | `phase2-legacy-id-traceability.md`:1–104 | `28cbbf1` | Đối chiếu BASE và bảng SM→AC 09:302–311 |
+| NEW-01 – SM identity | SM-03/06/10/17/19 bị tái sử dụng khác nghĩa; thiếu SM-21..26 | Khôi phục nghĩa cốt lõi SM-01..26; kịch bản mới dùng SM-27..32 | 09:260–295 | `28cbbf1` | Legacy mapping §State-machine cases |
+| NEW-02 – Requirement ID không tồn tại | 09:270 dùng BA-ORD/BA-NOT không có trong BA | Thay bằng FR/BR/EC/UC/D/NFR/ADR-SYNC thật; rà không còn BA-ORD/BA-NOT | 09:298–300 | `28cbbf1` | `rg` requirement IDs + BA HEAD |
+| NEW-03 – Workflow recovery | Flow reconciliation luôn quay về Reserve | Rẽ theo Reserve/Capture/Commit/Refund/Release evidence; đọc lại branch/TTL/claim/guard | 10:29–66 | `68ddd31` | Mermaid flow + AC-09.1/09.3 |
 
-Không finding nào được tự đánh dấu approved. Bảng trên chỉ chứng minh vị trí đã xử lý để independent reviewer kiểm lại.
+Không finding nào được tự đánh dấu approved. Bảng ghi vị trí và bằng chứng để independent reviewer re-review.
