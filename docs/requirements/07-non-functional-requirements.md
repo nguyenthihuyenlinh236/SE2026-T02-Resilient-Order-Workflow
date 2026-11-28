@@ -4,7 +4,7 @@
 
 Tài liệu xác định các yêu cầu phi chức năng (Non-Functional Requirements – NFR) cho APP-08 – Resilient Order Workflow. Trọng tâm là Reliability, tính nhất quán của trạng thái Order, khả năng phục hồi Saga, chống xử lý trùng, độ bền dữ liệu và khả năng kiểm chứng khi xảy ra lỗi tích hợp.
 
-Trong tài liệu này, Reliability tập trung vào **tính đúng của xử lý nghiệp vụ và khả năng phục hồi sau lỗi**. Mục tiêu tính sẵn sàng như uptime hoặc MTTR chưa được đề bài quy định; cần làm rõ với giảng viên theo câu hỏi Q-06 tại Mục 7.
+Trong tài liệu này, Reliability tập trung vào **tính đúng của xử lý nghiệp vụ và khả năng phục hồi sau lỗi**. Mục tiêu tính sẵn sàng như uptime hoặc MTTR chưa được đề bài quy định; cần làm rõ với giảng viên theo câu hỏi Q-13 tại Mục 7.
 
 Phạm vi áp dụng gồm:
 
@@ -69,7 +69,7 @@ Mọi so sánh thời gian dùng một nguồn duy nhất là đồng hồ cơ s
 1. Chạy ít nhất 1.000 lượt kiểm thử cạnh tranh; **mỗi lượt sử dụng một Order mới**. Trong mỗi lượt, ba nhánh xác nhận, hết hạn và thất bại cùng tranh chấp chuyển trạng thái từ `PENDING`; chỉ một conditional update thành công.
 2. Trong dữ liệu kiểm thử, không có Order vừa `CONFIRMED` vừa `EXPIRED`.
 3. Không có chuyển trạng thái từ `EXPIRING` hoặc `EXPIRED` trở lại `CONFIRMED`.
-4. Nhánh xác nhận chỉ thành công khi reservation đã xác minh `RESERVED`, payment đã xác minh `SUCCEEDED` (không phải `UNKNOWN`), Order còn `PENDING` và `now() < expireAt` theo DB clock trong cùng câu lệnh cập nhật (D-01.1). Trường hợp payment hoàn tất trước `expireAt` nhưng chỉ được xác minh sau `expireAt` xử lý theo D-01.4 (chờ Q-01).
+4. Nhánh xác nhận chỉ thành công khi reservation đã xác minh `RESERVED`, payment đã xác minh `SUCCEEDED` (không phải `UNKNOWN`), Order còn `PENDING` và `now() < expireAt` theo DB clock trong cùng câu lệnh cập nhật (D-01.1). Trường hợp payment hoàn tất trước `expireAt` nhưng chỉ được xác minh sau `expireAt` xử lý theo D-01.4.
 5. Nhánh hết hạn chỉ claim khi `currentTime >= expireAt`, payment không ở `UNKNOWN`, và conditional update từ `PENDING` sang `EXPIRING` thành công.
 6. Nhánh thất bại chỉ claim khi điều kiện thất bại nghiệp vụ đã được xác minh và conditional update từ `PENDING` sang `COMPENSATING` thành công.
 7. Kiểm tra log và dữ liệu lưu trữ để xác nhận mọi quyết định so sánh thời gian sử dụng DB clock UTC.
@@ -121,7 +121,7 @@ Kiểm thử phục hồi phải bao phủ các điểm crash được định n
 6. Theo ngưỡng đề xuất, không mất dữ liệu đã commit (RPO = 0).
 7. Theo ngưỡng đề xuất:
    - Sau khi restart service, Publisher hoặc TTL Worker, Saga, Outbox và TTL Worker tiếp tục xử lý trong không quá 30 giây.
-   - Khi worker đang giữ claim bị crash tại `AFTER_CLAIM_BEFORE_RELEASE`, TTL Worker khác tiếp quản và tiếp tục xử lý trong không quá 45 giây, gồm lease 30 giây, chu kỳ quét 5 giây và khoảng dự phòng.
+   - Khi worker đang giữ claim bị crash tại `AFTER_CLAIM_BEFORE_RELEASE`, mục tiêu demo là TTL Worker khác tiếp quản và tiếp tục xử lý trong không quá 45 giây, gồm lease 30 giây, chu kỳ quét 5 giây và khoảng dự phòng.
 8. Bằng chứng kiểm thử gồm trạng thái trước crash, điểm crash, dữ liệu sau restart, log phục hồi và kết quả tác dụng phụ.
 
 **Truy vết:** FR-12, FR-13, FR-14, FR-15; BR-08, BR-10, BR-12, BR-13; EC-06, EC-08, EC-09, EC-11; D-02, D-03, D-06, D-08.2.
@@ -138,7 +138,7 @@ Khi một lệnh thanh toán hoặc reservation timeout, hệ thống phải ph�
 
 1. Khi payment trả `UNKNOWN`, hệ thống không tự giải phóng reservation hoặc hoàn tiền chỉ dựa trên timeout.
 2. Payment được truy vấn lại bằng định danh giao dịch và khóa idempotency ổn định.
-3. Lịch đối soát theo D-04 được cấu hình và kiểm thử: mỗi 5 giây trong 60 giây đầu, sau đó mỗi 30 giây đến mốc 10 phút, tổng tối đa 30 lần truy vấn trong 10 phút.
+3. Lịch đối soát theo D-04 được cấu hình và kiểm thử: lịch demo theo D-04, tối đa 30 lượt trong 10 phút.
 4. Nếu vẫn không xác định được kết quả sau giới hạn đối soát, hệ thống chuyển sang trạng thái cần đối soát thủ công, lưu nguyên nhân và phát cảnh báo. Cách can thiệp thủ công: xem Q-02 trong `06-design-decisions.md`.
 5. Khi Inventory timeout, hệ thống truy vấn reservation bằng định danh ổn định trước khi quyết định gửi lại lệnh hoặc bù trừ.
 6. Khi trạng thái payment được xác định, Saga tiếp tục theo kết quả thực tế; không mặc định thất bại chỉ vì hết thời gian chờ.
@@ -172,13 +172,13 @@ Trạng thái Order và bản ghi Outbox tương ứng phải được ghi trong
 
 **Yêu cầu**
 
-Hệ thống tự động phát hiện Order quá hạn, claim nhánh hết hạn an toàn, giải phóng reservation khi cần và hoàn tiền khi tiền đã thu nhưng Order không thể xác nhận. TTL mặc định là 15 phút, chu kỳ quét là 5 giây và lease claim là 30 giây theo D-06.
+Hệ thống tự động phát hiện Order quá hạn, claim nhánh hết hạn an toàn, giải phóng reservation khi cần và hoàn tiền khi tiền đã thu nhưng Order không thể xác nhận. Giá trị TTL, chu kỳ quét và lease cấu hình được theo D-06.
 
 **Tiêu chí kiểm chứng**
 
 1. `expireAt = createdAt + TTL`; TTL mặc định bằng 15 phút và không tự gia hạn khi retry tạo đơn.
 2. TTL Worker quét theo chu kỳ 5 giây và tìm lại các Order quá hạn chưa xử lý sau khi khởi động lại.
-3. Trong luồng bình thường, không tính trường hợp worker đang giữ claim bị crash, Order quá hạn có payment không ở `UNKNOWN` được claim trong không quá 10 giây, tương đương hai chu kỳ quét 5 giây.
+3. Mục tiêu demo: trong luồng bình thường, không tính trường hợp worker đang giữ claim bị crash, Order quá hạn có payment không ở `UNKNOWN` được claim trong không quá 10 giây, tương đương hai chu kỳ quét 5 giây.
 4. Claim sử dụng cập nhật có điều kiện và lease 30 giây theo D-06; tiến trình khác không được cùng claim thành công trên một Order.
 5. Nếu payment là `UNKNOWN`, không claim nhánh hết hạn và không giải phóng reservation hoặc hoàn tiền dựa trên giả định.
 6. Nếu có reservation, chỉ chuyển sang trạng thái kết thúc hết hạn sau khi Inventory xác nhận giải phóng thành công.
@@ -284,7 +284,7 @@ Tài liệu và quy trình phân tích phải giúp nhóm đánh giá ảnh hư�
 5. Nhóm thực hiện bài tập Change Request mẫu, ghi nhận thời gian đánh giá thực tế, các điểm còn thiếu thông tin và cách phối hợp xử lý.
 6. Khi có thay đổi trạng thái, API hoặc event contract, ma trận truy vết chỉ ra được các tài liệu và kiểm thử cần xem xét.
 
-**Truy vết:** FR-01 đến FR-15; BR-01 đến BR-13; EC-01 đến EC-11; D-01 đến D-08; Q-05.
+**Truy vết:** FR-01 đến FR-15; BR-01 đến BR-18; EC-01 đến EC-11; D-01 đến D-10; Q-05.
 
 ### NFR-12 – Dễ sử dụng cho người dùng lần đầu
 
@@ -333,8 +333,8 @@ Các tham số cần cấu hình hoặc điều khiển gồm TTL, chu kỳ qué
 
 **Tiêu chí kiểm chứng**
 
-1. TTL mặc định bằng 15 phút; chu kỳ quét TTL bằng 5 giây; lease claim bằng 30 giây theo D-06.
-2. Lịch đối soát payment tuân theo D-04: 12 lần truy vấn mỗi 5 giây trong 60 giây đầu, sau đó tối đa 18 lần mỗi 30 giây đến mốc 10 phút; tổng tối đa 30 lần truy vấn trong 10 phút.
+1. Cấu hình demo tham chiếu TTL 15 phút, chu kỳ quét 5 giây, lease 30 giây theo D-06; thay đổi được cho các môi trường và kịch bản.
+2. Lịch đối soát payment tuân theo D-04: giá trị tham chiếu demo theo D-04; kiểm thử số lượt, giới hạn thời gian và lịch tiếp tục sau restart.
 3. Retry/backoff sử dụng giá trị đề xuất tại D-03 (chờ xác nhận); tham số kiểm thử có thể được điều khiển mà không phải sửa logic nghiệp vụ.
 4. Fault injection mặc định tắt; chỉ bật trong profile kiểm thử được phép sử dụng.
 5. Kiểm thử bao phủ các chế độ lỗi và điểm crash quy định trong D-08, bao gồm `BEFORE_COMMIT`, `AFTER_COMMIT_BEFORE_RESPONSE`, `AFTER_PUBLISH_BEFORE_MARK` và `AFTER_CLAIM_BEFORE_RELEASE`.
@@ -401,10 +401,20 @@ Không mặc định các con số trong một kịch bản hoặc bài tập l�
 1. **Các ngưỡng đề xuất:** xác nhận hoặc điều chỉnh các ngưỡng tại Mục 4, gồm thời gian xử lý TTL, thời gian phục hồi, độ trễ Outbox, latency API, tỷ lệ lỗi, số lượt kiểm thử cạnh tranh, số lần gửi lại và thời gian chờ xác định reservation mồ côi.
 2. **Phạm vi lưu giữ – Q-04:** xác nhận các loại dữ liệu, mục đích lưu, căn cứ, mốc tính thời hạn, cách xử lý dữ liệu hết hạn và thời gian lưu khóa chống trùng.
 3. **Retry và đối soát:** xác nhận retry/backoff theo D-03 và lịch đối soát theo D-04; các giá trị đề xuất chờ Người 2 và Người 3 review.
-4. **Nguồn thời gian:** xác nhận dùng DB clock UTC theo D-01, A-15 và Q-01, bao gồm cách xử lý trường hợp payment hoàn tất trước `expireAt` nhưng chỉ được xác minh sau `expireAt`.
+4. **Nguồn thời gian:** DB clock đã được chốt theo D-01 và Q-01. Kiểm thử mốc bằng expireAt và xác minh Capture sau hạn.
 5. **Trạng thái hiển thị:** xác nhận bảng ánh xạ thông điệp khách hàng và việc API có trả trường `displayMessage` bên cạnh `status` hay không; tiêu chí không tuyên bố thành công hoặc thất bại khi payment `UNKNOWN` vẫn là Must.
 6. **Kiểm thử tải:** thống nhất môi trường, công cụ, mô hình tải, thời lượng chạy, cách tính lỗi và dữ liệu bằng chứng.
 7. **Quy trình Change Request – Q-05:** thống nhất các mốc tiếp nhận, đánh giá ảnh hưởng, phản hồi và thực hiện thay đổi; xác định trách nhiệm của từng thành viên.
-8. **Tính sẵn sàng – Q-06:** hỏi giảng viên xem có yêu cầu mục tiêu uptime hoặc MTTR hay không; hiện tại Reliability trong tài liệu này tập trung vào tính đúng và khả năng phục hồi, chưa có mục tiêu uptime/MTTR được quy định.
+8. **Tính sẵn sàng – Q-13:** hỏi giảng viên xem có yêu cầu mục tiêu uptime hoặc MTTR hay không; hiện tại Reliability trong tài liệu này tập trung vào tính đúng và khả năng phục hồi, chưa có mục tiêu uptime/MTTR được quy định.
 9. **Can thiệp thủ công – Q-02:** xác nhận người chịu trách nhiệm, quy trình xử lý và cách ghi nhận kết quả khi payment vẫn chưa xác định sau giới hạn đối soát.
-10. **Reservation mồ côi – Q-03:** xác nhận cách phân loại reservation chờ đối soát `UNKNOWN` và ngưỡng thời gian retry nền dùng để xác định hệ thống đã ổn định.
+10. **Reservation mồ côi:** Q-03 đã chốt giữ Reservation khi Capture UNKNOWN. Kiểm tra không có Reservation mồ côi sau nhánh kết thúc; thời gian quan sát trong thử tải cần thống nhất theo Q-06.
+
+## 8. Bằng chứng kiểm chứng cho các bất biến bổ sung
+
+| NFR | Kích thích | Kết quả phải quan sát |
+|---|---|---|
+| NFR-02, NFR-07 | Capture trước hạn, xác minh tại hoặc sau expireAt | Không CONFIRMED; các nhánh phân xử bằng DB clock. |
+| NFR-04, NFR-07 | Worker cũ trả kết quả sau khi worker mới lấy claim | Worker cũ không ghi đè trạng thái hoặc chốt event. |
+| NFR-05, NFR-07 | UNKNOWN và IN_PROGRESS tại hạn | UNKNOWN chặn claim; IN_PROGRESS cho phép claim nhưng cả hai chặn bù trừ không an toàn và chốt. |
+| NFR-06 | Crash trước commit Inbox/Task và sau commit trước ACK | Redelivery an toàn; đúng một Task theo eventId và payload hợp lệ; xung đột được cách ly. |
+| NFR-10 | Replay sau cleanup hoặc restore | Còn dữ liệu chống trùng trong cửa sổ cam kết; không xóa hồ sơ có nghĩa vụ chưa xử lý, kể cả Refund muộn. Ngoài cửa sổ đã duyệt cần quy trình replay an toàn. |
