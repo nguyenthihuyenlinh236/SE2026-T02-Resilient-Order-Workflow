@@ -102,6 +102,26 @@ Trạng thái GitHub của từng issue chưa xác minh do 403. Nếu issue hi�
 
 **RP.** Mở luồng Attempt lần sau, TTL worker, Refund/compensation hoàn chỉnh và recovery theo ma trận crash khi journal/closure đã sẵn. Thêm Operator, Runbook, fault injection, contract/concurrency tests và observability. Phụ thuộc: saga state + durable dispatch → closure và replay → failure/race tests → Runbook và nghiệm thu phục hồi. HP-1 kiểm an toàn tối thiểu, khi RP hoàn tất mới có thể đánh giá toàn bộ khả năng phục hồi.
 
+### Sơ đồ phụ thuộc giữa các milestone
+
+```mermaid
+flowchart LR
+    C["Chốt identity và contract tối thiểu"] --> A["Auth, Create và GET"]
+    C --> P["Payment Attempt, ledger và closure"]
+    C --> I["Reserve, Commit và hoàn tác"]
+    A --> S["Saga tích hợp và Confirm"]
+    P --> S
+    I --> S
+    S --> H1["HP-1 Backend"]
+    H1 --> UI["Frontend"]
+    H1 --> MQ["Publisher, RabbitMQ và Notification"]
+    UI --> H2["HP-2 Full Happy Path"]
+    MQ --> H2
+    H1 --> R["RP: TTL, đối soát và bù trừ đầy đủ"]
+    MQ --> R
+    R --> T["Race, fault injection và Runbook"]
+```
+
 ## Independent Review
 
 Đây là phân tích phản ví dụ trên thiết kế. Mỗi AC chỉ ra bằng chứng cần thu khi hiện thực.

@@ -1,6 +1,6 @@
 # 11. Sequence Diagrams
 
-Các diagram là thiết kế. TX chỉ áp dụng trong service sở hữu dữ liệu; HTTP sau commit intent. Gate và closure theo [17](17-saga-persistence-and-recovery.md). Chỉ principal đã xác thực và đủ quyền được yêu cầu Attempt mới. Xem [Acceptance Criteria](12-acceptance-criteria.md).
+Các diagram là thiết kế. TX chỉ áp dụng trong service sở hữu dữ liệu. HTTP sau commit intent. Gate và closure theo [17](17-saga-persistence-and-recovery.md). Chỉ principal đã xác thực và đủ quyền được yêu cầu Attempt mới. Xem [Acceptance Criteria](12-acceptance-criteria.md).
 
 ## SD-01 · Happy Path
 
@@ -20,7 +20,7 @@ sequenceDiagram
     I-->>O: RESERVED
     O->>O: TX lưu evidence và cấp ATT-1
     O->>P: Capture với key ATT-1
-    P->>O: Gate quyền dispatch đúng Attempt
+    P->>O: Gate quyền dispatch đúng Attempt khi giữ khóa Payment
     P->>P: TX lock nghĩa vụ, debit và snapshot
     P-->>O: SUCCEEDED
     O->>O: TX lưu evidence và cấp Commit intent
@@ -28,7 +28,7 @@ sequenceDiagram
     I->>O: Gate quyền Commit
     I->>I: TX COMMITTED và journal
     I-->>O: Bằng chứng Commit
-    O->>O: TX kiểm clock, Confirm và Outbox; Saga đủ nghĩa vụ
+    O->>O: TX kiểm clock, Confirm và Outbox. Saga đủ nghĩa vụ
     O-->>U: GET trả CONFIRMED
 ```
 
@@ -61,7 +61,7 @@ sequenceDiagram
     P-->>O: Thiếu số dư đã xác minh
     O-->>U: PENDING, có thể thử lại, TTL giữ nguyên
     U->>O: Yêu cầu thử lại và request key
-    O->>O: TX kiểm session, owner, clock và khóa Order; cấp ATT-2
+    O->>O: TX kiểm session, owner, clock và khóa Order. cấp ATT-2
     O->>P: Capture ATT-2 qua gate
     P->>P: TX khóa nghĩa vụ và debit một lần
     P-->>O: SUCCEEDED
@@ -81,7 +81,7 @@ sequenceDiagram
     P--xO: Mất phản hồi
     O->>O: Lưu UNKNOWN và lịch query
     U->>O: Xin Attempt mới
-    O-->>U: Đang xác minh; chặn yêu cầu
+    O-->>U: Đang xác minh. chặn yêu cầu
     O->>P: Query ATT-1 theo key cũ
     Note over O,I: Giữ hàng và không claim hết hạn khi UNKNOWN
 ```
@@ -95,8 +95,8 @@ sequenceDiagram
     participant P as Payment
     O->>P: Query ATT-1 sau hạn
     P-->>O: SUCCEEDED đã lưu
-    O->>O: TX lưu chứng cứ; claim EXPIRING, không Confirm
-    O->>I: Query/đóng intent Commit; Release hoặc hoàn tác nếu đủ guard
+    O->>O: TX lưu chứng cứ. claim EXPIRING, không Confirm
+    O->>I: Query/đóng intent Commit. Release hoặc hoàn tác nếu đủ guard
     I-->>O: Chứng cứ tồn kho và guard
     O->>P: Refund toàn phần, khóa ổn định
     P->>P: TX khóa nghĩa vụ, credit và snapshot
@@ -151,12 +151,12 @@ sequenceDiagram
     A->>O: TX cấp quyền gửi rồi bị treo
     B->>O: TX takeover, tăng generation và đóng quyền tiến
     B->>P: Closure cùng Attempt
-    P->>P: TX khóa nghĩa vụ; tombstone hoặc trả kết quả nếu Capture thắng trước
+    P->>P: TX khóa nghĩa vụ. tombstone hoặc trả kết quả nếu Capture thắng trước
     A->>P: Dispatch cũ đến muộn
     P->>O: Gate kiểm generation, lease, branch và clock
     O-->>P: Từ chối quyền mới
     P-->>B: Chứng cứ closure hoặc snapshot
-    B->>O: TX lưu evidence; chốt chỉ khi mọi nghĩa vụ xong
+    B->>O: TX lưu evidence. chốt chỉ khi mọi nghĩa vụ xong
 ```
 
 ## SD-09 · Commit cạnh tranh TTL và Release/Cancel
@@ -229,6 +229,6 @@ sequenceDiagram
     Q->>N: Deliver hoặc redeliver
     N->>N: TX Inbox và Task hoặc quarantine
     N-->>Q: ACK sau commit
-    N->>N: Phục hồi Task sau crash; cùng hash không thêm Task
+    N->>N: Phục hồi Task sau crash. cùng hash không thêm Task
     Note over O,N: Lỗi gửi thông báo không đổi Order
 ```
