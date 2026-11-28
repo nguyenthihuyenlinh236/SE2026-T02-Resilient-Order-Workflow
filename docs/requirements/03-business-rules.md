@@ -14,7 +14,7 @@
 | BR-10 | Không bỏ quên Saga | Saga chờ, bù trừ hoặc bù trừ lỗi phải được theo dõi và khôi phục. |
 | BR-11 | Không tái sử dụng khóa với payload khác | Cùng khóa nhưng payload khác phải bị từ chối/báo xung đột. |
 | BR-12 | Phân biệt trạng thái nghiệp vụ và phát sự kiện | Trạng thái Order, Outbox và Notification là các trạng thái khác nhau. |
-| BR-13 | Tự động hủy đơn quá hạn và giải phóng tồn kho | Khi `currentTime >= expireAt`, hệ thống xem xét hết hạn nếu Order chưa kết thúc. Chỉ claim nhánh hết hạn khi payment không ở trạng thái `UNKNOWN`. Nếu có reservation, phải giải phóng reservation; nếu đã thu tiền nhưng không thể xác nhận đơn, phải hoàn tiền theo chính sách. Chỉ chốt `EXPIRED` khi các điều kiện kết thúc và bù trừ bắt buộc đã được xác minh. |
+| BR-13 | Tự động hủy đơn quá hạn và giải phóng tồn kho | Khi DB clock tại thời điểm phân xử đã đến hoặc vượt `expireAt`, hệ thống xem xét hết hạn nếu Order chưa kết thúc. Chỉ claim nhánh hết hạn khi payment không ở trạng thái `UNKNOWN`. Sau khi qua guard BR-13.3, chỉ giải phóng hàng được phép trả và hoàn tiền cho Capture đã xác minh khi nhánh yêu cầu. Chỉ chốt `EXPIRED` khi các điều kiện kết thúc và bù trừ bắt buộc đã được xác minh. |
 
 ## Chi tiết BR-13 – Order Expiration / TTL
 
@@ -30,7 +30,7 @@
 
 Đơn được xem xét hết hạn khi:
 
-- `currentTime >= expireAt`.
+- DB clock tại thời điểm phân xử đã đến hoặc vượt `expireAt`.
 - Order vẫn ở trạng thái `PENDING`.
 - Capture `UNKNOWN` chặn claim; Capture `IN_PROGRESS` cho phép claim nhưng phải tiếp tục đối soát và chặn bù trừ không an toàn.
 - Không có tiến trình khác đã claim nhánh hết hạn thành công.
@@ -64,7 +64,7 @@ Nếu compensation chưa hoàn tất, giữ Order `EXPIRING`, ghi lỗi tại Sa
 - Dùng conditional update hoặc cơ chế tương đương để ngăn Order vừa `CONFIRMED` vừa `EXPIRED`.
 - Chỉ một nhánh được phép claim chuyển trạng thái từ `PENDING`: xác nhận đơn (`CONFIRMED`), bắt đầu hết hạn (`EXPIRING`) hoặc bắt đầu bù trừ lỗi (`COMPENSATING`).
 - Nhánh xác nhận chỉ được cập nhật `PENDING -> CONFIRMED` khi reservation đã được xác minh giữ thành công và hàng được bảo vệ theo D-13, payment được xác minh `SUCCEEDED`, DB clock tại phép cập nhật nhỏ hơn `expireAt`, và cập nhật có điều kiện thành công.
-- Nhánh hết hạn chỉ được cập nhật `PENDING -> EXPIRING` khi `currentTime >= expireAt`, payment không còn `UNKNOWN`, và cập nhật có điều kiện thành công.
+- Nhánh hết hạn chỉ được cập nhật `PENDING -> EXPIRING` khi DB clock tại thời điểm phân xử đã đến hoặc vượt `expireAt`, payment không còn `UNKNOWN`, và cập nhật có điều kiện thành công.
 - Nếu nhánh xác nhận thắng, tiến trình hết hạn không được chuyển đơn sang `EXPIRING` hoặc `EXPIRED`.
 - Nếu nhánh hết hạn thắng, không được chuyển đơn từ `EXPIRING` hoặc `EXPIRED` trở lại `CONFIRMED`.
 - Payment đến muộn sau khi đơn đã hết hạn không làm đơn được xác nhận trở lại. Nếu tiền đã thu, hệ thống phải đối soát và hoàn tiền theo chính sách.

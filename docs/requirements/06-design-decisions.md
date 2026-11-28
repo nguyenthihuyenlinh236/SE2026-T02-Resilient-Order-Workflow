@@ -521,13 +521,13 @@ TTL, lease, chu kỳ quét, retry, backoff, polling và retention phải cấu h
 
 | Attempt hoặc điều kiện | Order và quyền | Hành động | Tồn kho và Refund |
 |---|---|---|---|
-| NOT_STARTED | PENDING còn TTL, Reserve đã xác minh, đã xác thực/kiểm quyền và có đồng ý ban đầu | Saga tự tạo Attempt đầu | Giữ Reservation; chưa Refund |
+| NOT_STARTED | PENDING còn TTL, Reserve đã xác minh và hàng được bảo vệ, đã xác thực/kiểm quyền và có đồng ý ban đầu | Saga tự tạo Attempt đầu | Giữ Reservation; chưa Refund |
 | Yêu cầu mới thiếu đăng nhập hoặc quyền | Bất kể TTL | Từ chối tạo Attempt | Không thay đổi nghĩa vụ; recovery đã cấp quyền vẫn hoạt động |
-| IN_PROGRESS | PENDING còn TTL hoặc đến hạn | Chặn Attempt mới; đối soát hoặc retry kỹ thuật hợp lệ cùng khóa. Đến hạn có thể claim EXPIRING | Giữ hàng khi nghĩa vụ còn chưa rõ; chưa Refund, chưa chốt |
-| UNKNOWN | PENDING bất kể TTL; hoặc EXPIRING đã claim | Chặn Attempt mới và claim hết hạn mới; đối soát/cảnh báo | Giữ hàng; không Refund dựa trên giả định, chưa chốt |
-| FAILED đã xác minh không thu, lỗi được phép thử lại | PENDING còn TTL | Giữ PENDING; chỉ yêu cầu chủ động đủ quyền mới được tranh quyền tạo Attempt | Giữ hàng; không Refund, không gia hạn |
+| IN_PROGRESS | PENDING còn TTL hoặc đến hạn | Chặn Attempt mới; đối soát hoặc retry kỹ thuật hợp lệ cùng khóa. Đến hạn có thể claim EXPIRING | Giữ hàng khi nghĩa vụ còn chưa rõ; chưa Release, Cancel, Refund hoặc chốt |
+| UNKNOWN | PENDING bất kể TTL; hoặc EXPIRING đã claim | Chặn Attempt mới và claim hết hạn mới; đối soát/cảnh báo | Giữ hàng; chưa Release, Cancel, Refund hoặc chốt |
+| FAILED đã xác minh không thu, lỗi được phép thử lại | PENDING còn TTL, Reservation đã xác minh và được bảo vệ | Giữ PENDING; chỉ yêu cầu chủ động đủ quyền mới được tranh quyền tạo Attempt | Giữ hàng; không Refund, không gia hạn |
 | FAILED đã xác minh không thu, lỗi không thể tiếp tục | PENDING | Claim nhánh đủ điều kiện theo D-01/D-06; không tạo Attempt | Xử lý tồn kho khi an toàn; không Refund khoản chưa thu |
-| NOT_STARTED hoặc FAILED có thể thử lại | Đến hạn | Không tạo Attempt, xử lý TTL theo D-06 | Giải phóng có bằng chứng an toàn; không Refund khoản chưa thu |
+| NOT_STARTED hoặc FAILED có thể thử lại | PENDING và đến hạn, đã xác minh không còn nghĩa vụ Capture chưa rõ | Không tạo Attempt, xử lý TTL theo D-06 | Giải phóng có bằng chứng an toàn; không Refund khoản chưa thu |
 | SUCCEEDED đã xác minh | PENDING còn TTL và đủ guard | Đánh giá Confirm/Commit theo D-01 và D-13; chặn Attempt mới | Bảo vệ hàng cho Order; chưa Refund nếu đang đi nhánh thành công |
 | SUCCEEDED đã xác minh | PENDING và đến hạn | Không Confirm; claim EXPIRING khi đủ guard, rồi xử lý theo UC-06 | Refund toàn phần đúng Capture sau khi nhánh hết hạn giành quyền; xử lý tồn kho theo guard |
 | SUCCEEDED đã xác minh | CONFIRMED, kể cả sau hạn | Giữ CONFIRMED, phục hồi Commit nếu còn nghĩa vụ | TTL không cấp quyền Refund, Release hoặc Cancel |

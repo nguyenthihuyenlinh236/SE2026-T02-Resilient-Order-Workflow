@@ -508,7 +508,7 @@ Payment `UNKNOWN`, hoặc có chênh lệch cần xác minh giữa Order, Reserv
    - `COMPENSATING`: xác minh capture trước khi quyết định refund.
 5. Nếu Capture FAILED đã xác minh, áp dụng DT-PAYMENT; giữ PENDING nếu đủ điều kiện thử lại, chỉ claim bù trừ khi đủ căn cứ. Nếu đối soát Refund, xử lý theo D-05 và D-14.
 6. Nếu đã chạm giới hạn số lượt hoặc thời gian theo D-04 mà vẫn UNKNOWN, đặt Saga `RECONCILIATION_REQUIRED`, cảnh báo và đưa vào phạm vi D-14 và tiếp tục truy vấn nền mỗi 5 phút.
-7. Khi chưa xác minh được Payment, không chuyển Payment thành `FAILED`, không release, không refund, không chốt `EXPIRED` và không gia hạn `expireAt`.
+7. Khi chưa xác minh được Capture, không chuyển Attempt thành `FAILED`, không Release, Cancel hoặc Refund, không chốt `EXPIRED` và không gia hạn `expireAt`.
 
 ### 10.4. Luồng thay thế và ngoại lệ
 
@@ -752,7 +752,7 @@ Capture được xác minh `SUCCEEDED` sau khi Order đã vào `EXPIRING` hoặc
 1. Nhận kết quả capture thành công đến muộn.
 2. Đọc trạng thái Order, Payment và Reservation.
 3. Nếu Order còn PENDING, áp dụng DT-PAYMENT. Khi đến hạn, chỉ xử lý Refund sau khi nhánh hết hạn claim hợp lệ. Nếu nhánh khác thắng, theo nhánh đó.
-4. Với EXPIRING, tiếp tục UC-06 để xử lý Refund và tồn kho có guard trước khi chốt. Không Confirm.
+4. Với EXPIRING, chuyển xử lý Refund và tồn kho cho UC-06 và kết thúc nhánh này. Không Confirm. Các bước tiếp theo chỉ áp dụng cho EXPIRED.
 5. Với EXPIRED, giữ nguyên Order và tồn kho. Chỉ mở lại Saga theo D-05.4 cho Refund muộn chưa hoàn tất, hoặc tiếp tục Saga đã mở.
 6. Xác minh Capture SUCCEEDED thuộc đúng Order và nghĩa vụ Refund chưa hoàn tất; dùng khóa ổn định cho Refund toàn phần. Không tạo thêm terminal event.
 7. Xác minh refund; nếu chưa rõ hoặc thất bại, ghi trạng thái Refund riêng và xử lý theo D-04, D-05.3 và D-14; không chuyển Order sang nhánh thất bại.
@@ -760,7 +760,7 @@ Capture được xác minh `SUCCEEDED` sau khi Order đã vào `EXPIRING` hoặc
 
 ### 14.4. Luồng thay thế và ngoại lệ
 
-- **UC-11-A — Capture thành công khi Order EXPIRING:** giữ Order `EXPIRING`; không xác nhận lại. Xác minh release/refund và tiếp tục xử lý.
+- **UC-11-A — Capture thành công khi Order EXPIRING:** giữ Order `EXPIRING` và thực hiện UC-06 với đầy đủ guard.
 - **UC-11-B — Capture thành công sau EXPIRED:** giữ Order `EXPIRED`; refund khoản tiền đã thu và xác minh kết quả.
 - **UC-11-C — Refund timeout:** Capture giữ SUCCEEDED. Đối soát theo D-04; retry cùng khóa chỉ đối với lỗi tạm thời đủ điều kiện.
 - **UC-11-D — Refund FAILED bền vững:** Order giữ EXPIRED, Saga ghi lỗi và yêu cầu can thiệp có audit, không tự retry hoặc đổi khóa.
