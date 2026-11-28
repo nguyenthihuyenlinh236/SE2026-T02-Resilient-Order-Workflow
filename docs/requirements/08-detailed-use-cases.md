@@ -33,7 +33,7 @@ Quy tắc chung:
 2. Nhánh thất bại phải claim `PENDING → COMPENSATING` trước khi kết thúc `FAILED`, kể cả trường hợp không cần release hoặc refund.
 3. `RECONCILING` nghĩa là đang tự động đối soát theo lịch D-04. `RECONCILIATION_REQUIRED` chỉ dùng khi lịch đối soát đã cạn; tiến trình tiếp tục truy vấn nền mỗi 5 phút và cần theo dõi thủ công.
 4. Bù trừ lỗi dùng `COMPENSATION_FAILED` theo D-03.2; Refund chưa rõ phải đối soát, Refund FAILED bền vững cần can thiệp theo D-05.3.
-5. Mọi thời điểm được so sánh theo đồng hồ cơ sở dữ liệu UTC. Điều kiện `now() < expireAt` phải được kiểm tra trong cùng câu lệnh conditional update xác nhận đơn theo D-01.1.
+5. Điều kiện TTL dùng DB clock UTC tại thời điểm phân xử thực tế. Kiểm tra thời hạn như một phần của conditional update xác nhận theo D-01.1; Phase 2/4 xác định cách lấy thời điểm an toàn.
 6. Khi Order chuyển trạng thái kết thúc và cần phát domain event, cập nhật Order và ghi Outbox trong cùng transaction.
 7. Timeout không chứng minh rằng một lệnh chưa được thực hiện. Các lệnh retry phải sử dụng cùng khóa idempotency theo D-02.
 8. `UNKNOWN` không phải trạng thái Order và không đồng nghĩa với Payment `FAILED`.
@@ -115,15 +115,15 @@ flowchart LR
 
 | ID | Tên | Kết quả chính |
 |---|---|---|
-| UC-01 | Place Order | Tiếp nhận và lưu đơn |
+| UC-01 | FR-01, FR-02, FR-11, FR-14, FR-16 | BR-11, BR-19, BR-20 | EC-06, EC-07 | D-02, D-06, D-07, D-11, D-12 | NFR-03, NFR-04, NFR-07 |
 | UC-02 | Reserve Inventory | Đặt trước tồn kho |
 | UC-03 | Process Payment | Xử lý thanh toán |
 | UC-04 | Compensate Failed Order | Bù trừ nhánh thất bại |
 | UC-05 | Notify Order Result | Phát Outbox và gửi thông báo |
 | UC-06 | Expire Order / TTL Cleanup | Xử lý hết hạn |
-| UC-07 | Reconcile Payment UNKNOWN | Đối soát thanh toán |
+| UC-07 | FR-05, FR-11, FR-14, FR-16 | BR-07, BR-10, BR-19, BR-20 | EC-03, EC-05 | D-04, D-05, D-11, D-12 | NFR-05, NFR-08 |
 | UC-08 | Recover after Crash | Khôi phục tiến trình |
-| UC-09 | Query Order Status | Tra cứu trạng thái |
+| UC-09 | FR-14, FR-16 | BR-09, BR-12, BR-19, BR-20 | EC-06 | D-07, D-11, D-12 | NFR-08, NFR-09b, NFR-12 |
 | UC-10 | Handle Duplicate Request or Message | Xử lý yêu cầu/message trùng |
 | UC-11 | Handle Late Payment after Expiry | Xử lý thanh toán đến muộn |
 
@@ -163,18 +163,18 @@ Khách chọn phương thức, đăng nhập và đồng ý thanh toán khi đ�
 
 ### 4.5. Hậu điều kiện
 
-Thành công tạo đúng một Order `PENDING`, Saga và Outbox record được lưu bền vững. Validation lỗi hoặc xung đột khóa không tạo đơn mới.
+Thành công tạo đúng một Order `PENDING`, Saga và kết quả idempotency được lưu bền vững. Validation lỗi hoặc xung đột khóa không tạo đơn mới.
 
 ### 4.6. Trạng thái trước → sau
 
 | Kịch bản | Order | Saga | Payment | Reservation |
 |---|---|---|---|---|
-| Thành công | chưa có → PENDING | chưa có → đang chạy | chưa có giao dịch → chưa có giao dịch | chưa xác minh → chưa xác minh |
+| Thành công | chưa có → PENDING | chưa có → đang chạy | NOT_STARTED → NOT_STARTED | chưa xác minh → chưa xác minh |
 | UC-01-A | — → — | — → — | — → — | — → — |
 | UC-01-B | — → — | — → — | — → — | — → — |
 | UC-01-C | PENDING → PENDING | đang chạy → đang chạy | — → — | — → — |
 | UC-01-D | PENDING → PENDING | đang chạy → đang chạy | — → — | — → — |
-| UC-01-E | chưa có → chưa có | chưa có → chưa có | chưa có giao dịch → chưa có giao dịch | chưa xác minh → chưa xác minh |
+| UC-01-E | chưa có → chưa có | chưa có → chưa có | NOT_STARTED → NOT_STARTED | chưa xác minh → chưa xác minh |
 | UC-01-F | PENDING → PENDING | đang chạy → đang chạy | — → — | — → — |
 
 ### 4.7. Sự kiện
@@ -203,7 +203,7 @@ Order `PENDING`, Saga đang chạy. Trigger là Saga bắt đầu bước đặt
 
 ### 5.3. Luồng chính
 
-1. Order Service kiểm tra Order còn `PENDING` theo D-01.5.
+1. Order Service phân xử quyền Reserve khi Order còn PENDING và còn hạn, theo D-01.5.
 2. Gửi lệnh reserve bằng khóa idempotency trên.
 3. Inventory Service kiểm tra và cập nhật tồn kho nguyên tử theo BR-02.
 4. Nếu đủ hàng, ghi Reservation `RESERVED`.
@@ -225,13 +225,13 @@ Reservation được xác minh là `RESERVED`, `REJECTED` hoặc còn chưa xác
 
 | Kịch bản | Order | Saga | Payment | Reservation |
 |---|---|---|---|---|
-| Thành công | PENDING → PENDING | đang chạy → đang chạy | chưa có giao dịch → chưa có giao dịch | chưa xác minh → RESERVED |
-| UC-02-A | PENDING → COMPENSATING → FAILED | đang chạy → hoàn tất | chưa có giao dịch → chưa có giao dịch | chưa xác minh → REJECTED |
-| UC-02-B, RESERVED | PENDING → PENDING | đang chạy → đang chạy | chưa có giao dịch → chưa có giao dịch | chưa xác minh → RESERVED |
-| UC-02-B, REJECTED | PENDING → COMPENSATING → FAILED | đang chạy → hoàn tất | chưa có giao dịch → chưa có giao dịch | chưa xác minh → REJECTED |
-| UC-02-B, chưa rõ | PENDING → PENDING | đang chạy → đang chạy | chưa có giao dịch → chưa có giao dịch | chưa xác minh → chưa xác minh |
-| UC-02-C, đơn thắng | PENDING → PENDING | đang chạy → đang chạy | chưa có giao dịch → chưa có giao dịch | chưa xác minh → RESERVED |
-| UC-02-C, đơn thua | PENDING → COMPENSATING → FAILED | đang chạy → hoàn tất | chưa có giao dịch → chưa có giao dịch | chưa xác minh → REJECTED |
+| Thành công | PENDING → PENDING | đang chạy → đang chạy | NOT_STARTED → NOT_STARTED | chưa xác minh → RESERVED |
+| UC-02-A | PENDING → COMPENSATING → FAILED | đang chạy → hoàn tất | NOT_STARTED → NOT_STARTED | chưa xác minh → REJECTED |
+| UC-02-B, RESERVED | PENDING → PENDING | đang chạy → đang chạy | NOT_STARTED → NOT_STARTED | chưa xác minh → RESERVED |
+| UC-02-B, REJECTED | PENDING → COMPENSATING → FAILED | đang chạy → hoàn tất | NOT_STARTED → NOT_STARTED | chưa xác minh → REJECTED |
+| UC-02-B, chưa rõ | PENDING → PENDING | đang chạy → đang chạy | NOT_STARTED → NOT_STARTED | chưa xác minh → chưa xác minh |
+| UC-02-C, đơn thắng | PENDING → PENDING | đang chạy → đang chạy | NOT_STARTED → NOT_STARTED | chưa xác minh → RESERVED |
+| UC-02-C, đơn thua | PENDING → COMPENSATING → FAILED | đang chạy → hoàn tất | NOT_STARTED → NOT_STARTED | chưa xác minh → REJECTED |
 | UC-02-D, reserve đến muộn | trạng thái đã thắng → không đổi | trạng thái hiện tại → tiếp tục xử lý | — → — | chưa xác minh → RELEASED nếu đã RESERVED và release thành công |
 
 ### 5.7. Sự kiện
@@ -261,16 +261,12 @@ Reservation đã được xác minh giữ thành công; Order PENDING còn hạn
 
 ### 6.3. Luồng chính
 
-1. Order Service kiểm tra TTL, tình trạng giữ hàng, quyền đã cấp và Attempt hiện hành theo DT-PAYMENT. Yêu cầu cạnh tranh được phân xử nguyên tử.
-2. Gửi Capture bằng khóa ổn định của Attempt. Retry kỹ thuật dùng cùng khóa, kể cả khi phiên đăng nhập đã hết hạn.
+1. Cấp quyền Attempt theo DT-PAYMENT và D-01.5 tại thời điểm phân xử thực tế. Kiểm tra quyền, TTL, Reservation được bảo vệ và Attempt hiện hành; phân xử nguyên tử với yêu cầu cạnh tranh và chuyển nhánh. Đọc PENDING trước khi gửi riêng lẻ không đủ.
+2. Phân biệt chưa cấp quyền, đã cấp quyền nhưng chưa rõ đã gửi, đã gửi và Technical Retry. Gửi theo định danh ổn định khi đủ điều kiện; Technical Retry giữ khóa cũ và quyền đã cấp dù phiên hết hạn. Nếu đã cấp quyền hoặc gửi mà kết quả chưa rõ, giữ nghĩa vụ mở và đối soát. Worker mất claim không cấp quyền tác dụng mới hoặc ghi đè kết quả.
 3. Payment Service xác minh điều kiện, số dư, amount/currency từ nguồn tin cậy, bảo đảm tối đa một Capture thành công trên Order và lưu kết quả.
-4. Nếu Payment `SUCCEEDED`, Order Service conditional update `PENDING → CONFIRMED`. Cùng câu lệnh phải thỏa đủ bốn điều kiện D-01.1:
-   - Reservation đã xác minh giữ thành công và hàng được bảo vệ theo D-13.
-   - Payment đã xác minh `SUCCEEDED`, không phải `UNKNOWN`.
-   - Order còn `PENDING`.
-   - `now() < expireAt` theo DB UTC.
-5. Nếu update thành công, ghi `OrderConfirmed` trong Outbox cùng transaction.
-6. Nếu update trả 0 dòng, đọc lại trạng thái và xử lý theo nhánh đã thắng. Confirm/Commit có hai phương án D-13; chỉ hoàn tất Saga khi Commit và các nghĩa vụ khác đã xác minh.
+4. Khi Capture đã xác minh SUCCEEDED, tiếp tục từ kết quả đã lưu, không tạo Attempt hay Capture khác. Thực hiện các nghĩa vụ xác nhận đơn và cam kết hàng theo một phương án sẽ được chọn ở Phase 2 theo D-13.
+5. Tại bước Confirm của phương án được chọn, conditional update chỉ thành công khi Order vẫn PENDING, Capture đã xác minh, hàng được bảo vệ và DB clock tại thời điểm phân xử thực tế còn trước expireAt. Nếu không giành quyền, đọc lại và theo nhánh đã thắng.
+6. Duy trì D-09 đối với Outbox. Phase 2 phân tích thời điểm OrderConfirmed, tính bất biến của CONFIRMED và điều kiện Saga COMPLETED cho cả hai phương án. Saga chỉ hoàn tất khi Commit và các nghĩa vụ khác đã xác minh.
 
 ### 6.4. Luồng thay thế và ngoại lệ
 
@@ -292,7 +288,7 @@ Reservation đã được xác minh giữ thành công; Order PENDING còn hạn
 |---|---|---|---|---|
 | Thành công | PENDING → CONFIRMED | chỉ COMPLETED sau xác minh Commit | Attempt → SUCCEEDED | cuối luồng COMMITTED |
 | UC-03-A | PENDING nếu được thử lại và còn hạn; nếu không, theo DT-PAYMENT | tiếp tục theo nhánh | Attempt → FAILED, lưu kết quả cũ | giữ RESERVED nếu được thử lại |
-| UC-03-B | PENDING → PENDING | đang chạy → RECONCILING | chưa có giao dịch → UNKNOWN | RESERVED → RESERVED |
+| UC-03-B | PENDING → PENDING | đang chạy → RECONCILING | NOT_STARTED → UNKNOWN | RESERVED → RESERVED |
 | UC-03-C | EXPIRING/EXPIRED → không đổi | trạng thái hiện tại → xử lý UC-11 | UNKNOWN → SUCCEEDED nếu xác minh | RESERVED/RELEASED → xác minh lại |
 | UC-03-D | PENDING → EXPIRING nếu TTL claim thắng | đang chạy → tiếp tục xử lý | UNKNOWN → SUCCEEDED | RESERVED → RESERVED, sau đó release nếu cần |
 
@@ -322,18 +318,18 @@ Order đã claim nhánh thất bại `PENDING → COMPENSATING`, do đã đủ c
 ### 7.3. Luồng chính
 
 1. Đọc trạng thái Order, Saga, Reservation và Payment đã lưu.
-2. Xác minh nghĩa vụ Capture và Commit trước khi bù trừ. Nếu Commit chưa rõ, giữ nghĩa vụ mở; nếu đã Commit và cần hoàn tác, áp dụng hành động riêng theo thiết kế D-13. Nếu Reserve đã gửi mà chưa rõ, xác minh Cancel guard theo BR-14; GET 404 không đủ. Nếu Reservation `RESERVED` và không cần Cancel, gửi release bằng khóa `inventory:release:{orderId}:{reservationId}:v1`.
-3. Nếu khoản tiền đã được thu, gửi refund bằng khóa `payment:refund:{orderId}:{paymentId}:v1`.
+2. Trước Release, Cancel hoặc Refund, xác minh Capture theo D-06, kể cả lệnh đã cấp quyền nhưng chưa rõ đã gửi. Nếu Capture UNKNOWN hoặc IN_PROGRESS, dừng bù trừ và đối soát. Nếu Commit chưa rõ, giữ nghĩa vụ tồn kho mở và xử lý theo D-13 trước thao tác đổi tồn. Hoàn tác Commit nếu cần là hành động riêng có kiểm soát. Nếu Reserve có thể đến muộn, dùng Cancel guard khi đủ điều kiện; GET 404 không đủ. Nếu Reservation RESERVED được phép trả và không cần Cancel, dùng Release idempotent.
+3. Khi qua guard và Capture SUCCEEDED đã xác minh có nghĩa vụ hoàn tiền, gửi refund bằng khóa `payment:refund:{orderId}:{paymentId}:v1`.
 4. Xác minh riêng kết quả release và refund.
 5. Khi tất cả hành động bắt buộc đã hoàn tất, ghi Order `FAILED`, Saga `hoàn tất` và Outbox `OrderFailed` trong cùng transaction.
 
 ### 7.4. Luồng thay thế và ngoại lệ
 
 - **UC-04-A — Không có Reservation hoặc khoản thu:** không gọi release/refund cho tác động đã xác minh không tồn tại; cần guard nếu Reserve có thể đến muộn. Khi xác minh không còn việc bù trừ, ghi `FAILED`.
-- **UC-04-B — Release thất bại hoặc quá 5 lần gửi:** chuyển Order/Saga sang `COMPENSATION_FAILED`; khi tiếp tục bù trừ chuyển lại `COMPENSATING`, retry nền mỗi 60 giây theo D-03.2; không dùng `RECONCILING` hoặc `RECONCILIATION_REQUIRED`.
+- **UC-04-B — Release/Cancel chưa hoàn tất:** retry lỗi tạm thời đủ điều kiện cùng khóa theo D-03; ghi lỗi nhánh khi vượt ngưỡng và phục hồi về COMPENSATING trước FAILED. Nếu kết quả chưa rõ, đối soát. Nếu xác minh lỗi cuối, giữ nghĩa vụ mở và chuyển xử lý theo D-14.
 - **UC-04-C — Refund chưa hoàn tất:** Capture giữ SUCCEEDED. Retry lỗi tạm thời, đối soát UNKNOWN/IN_PROGRESS; Refund FAILED bền vững yêu cầu can thiệp có audit, không tự gửi lại hoặc đổi khóa (D-05.3).
 - **UC-04-D — Crash giữa các bước:** khi khởi động lại, xác minh tác động tại Inventory/Payment trước khi gửi lại cùng khóa.
-- **UC-04-E — Capture cần xác minh trước refund:** nếu chưa biết chắc khoản tiền đã thu, truy vấn Payment trước khi refund. Nếu capture `UNKNOWN`, không kết luận Order thất bại đã được bù trừ hoàn tất; xử lý qua UC-07.
+- **UC-04-E — Capture cần xác minh trước refund:** nếu chưa biết chắc khoản tiền đã thu, truy vấn Payment trước khi refund. Nếu Capture UNKNOWN hoặc IN_PROGRESS, chặn Release/Cancel/Refund và chốt; xử lý qua UC-07.
 
 ### 7.5. Hậu điều kiện
 
@@ -344,7 +340,7 @@ Bù trừ thành công đưa Order về `FAILED` và Saga `hoàn tất`. Bù tr�
 | Kịch bản | Order | Saga | Payment | Reservation |
 |---|---|---|---|---|
 | Bù trừ thành công | COMPENSATING → FAILED | đang chạy → hoàn tất | FAILED hoặc SUCCEEDED → kết quả capture không đổi | RESERVED → RELEASED |
-| UC-04-A không có tác động | COMPENSATING → FAILED | đang chạy → hoàn tất | chưa có giao dịch → chưa có giao dịch | REJECTED → REJECTED |
+| UC-04-A không có tác động | COMPENSATING → FAILED | đang chạy → hoàn tất | NOT_STARTED → NOT_STARTED | REJECTED → REJECTED |
 | UC-04-B release lỗi | COMPENSATING → COMPENSATION_FAILED | đang chạy → COMPENSATION_FAILED | — → — | RESERVED → chưa xác minh |
 | UC-04-C refund lỗi | COMPENSATING → COMPENSATION_FAILED | đang chạy → COMPENSATION_FAILED | SUCCEEDED (refund chưa rõ/FAILED) → SUCCEEDED (refund FAILED/chưa rõ) | RELEASED → RELEASED |
 | UC-04-D crash | COMPENSATING/COMPENSATION_FAILED → tiếp tục xử lý | trạng thái lưu → tiếp tục xử lý | trạng thái capture lưu → xác minh lại | trạng thái lưu → xác minh lại |
@@ -429,18 +425,18 @@ FR-10; BR-09, BR-12; EC-07, EC-08, EC-10; D-02, D-03; NFR-06, NFR-08, NFR-12.
 ### 9.2. Tiền điều kiện và trigger
 
 TTL Worker quét định kỳ theo D-06. Worker phải tìm cả:
-- Order `PENDING` có `expireAt <= now()`.
-- Order `EXPIRING` có `leaseUntil < now()` để tiếp tục công việc bị bỏ dở.
+- Order `PENDING` có DB clock đã đến hoặc vượt `expireAt`.
+- Order `EXPIRING` có lease đã hết theo DB clock để tiếp tục công việc bị bỏ dở.
 
 ### 9.3. Luồng chính
 
 1. TTL Worker đọc ứng viên hết hạn và các Order `EXPIRING` đã hết lease.
 2. Với Order `PENDING`, kiểm tra trạng thái Payment. Nếu Payment `UNKNOWN`, không claim hết hạn; chuyển UC-07.
-3. Nếu đủ điều kiện hết hạn, thực hiện một conditional update kiểm tra Order còn `PENDING`, `expireAt <= now()` theo DB UTC, đồng thời ghi `claimToken`, `claimedAt`, `leaseUntil`. Update này thực hiện claim và chuyển `PENDING → EXPIRING` trong cùng thao tác.
+3. Nếu đủ điều kiện hết hạn, thực hiện một conditional update kiểm tra Order còn `PENDING`, DB clock đã đến hoặc vượt `expireAt` theo DB UTC, đồng thời ghi `claimToken`, `claimedAt`, `leaseUntil`. Update này thực hiện claim và chuyển `PENDING → EXPIRING` trong cùng thao tác.
 4. Với Order `EXPIRING` hết lease, worker mới claim tiếp bằng token/lease mới. Worker cũ không được ghi kết quả hoặc chốt. Capture IN_PROGRESS cho phép claim; tiếp tục đối soát và không gửi lệnh tiến hoặc bù trừ không an toàn.
-5. Nếu Reservation đã xác minh `RESERVED`, gửi release bằng khóa `inventory:release:{orderId}:{reservationId}:v1`.
-6. Nếu Reserve đã gửi nhưng chưa xác minh, dùng Cancel guard theo BR-14. GET 404 không đủ.
-7. Nếu Payment đã được xác minh là đã thu, gửi refund bằng khóa `payment:refund:{orderId}:{paymentId}:v1`.
+5. Claim không cho phép bù trừ hoặc chốt ngay. Trước Release, Cancel hoặc Refund, xác minh Capture theo D-06, kể cả lệnh đã cấp quyền nhưng chưa rõ đã gửi. Với UNKNOWN hoặc IN_PROGRESS, giữ nhánh và đối soát, chưa gửi bù trừ.
+6. Nếu Commit chưa rõ, giữ nghĩa vụ tồn kho mở và áp dụng D-13 trước khi đổi tồn. Sau khi qua guard, Release Reservation được phép trả hoặc dùng Cancel guard nếu Reserve còn có thể đến muộn. GET 404 không đủ.
+7. Chỉ Refund toàn phần khi Capture SUCCEEDED đã xác minh, đúng nghĩa vụ trong nhánh EXPIRING và đúng khóa theo D-05.
 8. Gia hạn lease khi vẫn đang xử lý để ngăn worker khác đồng thời thực hiện cùng công việc.
 9. Chỉ chốt `EXPIRED` khi thỏa đủ các điều kiện D-06.2:
    - Order vẫn thuộc nhánh `EXPIRING` và claim hợp lệ.
@@ -451,10 +447,10 @@ TTL Worker quét định kỳ theo D-06. Worker phải tìm cả:
 
 ### 9.4. Luồng thay thế và ngoại lệ
 
-- **UC-06-A — Order đã CONFIRMED:** bỏ qua; không chuyển sang `EXPIRED`.
+- **UC-06-A — Order đã CONFIRMED:** giữ CONFIRMED, không Refund/Release/Cancel do TTL; phục hồi Commit nếu còn nghĩa vụ.
 - **UC-06-B — Nhánh thất bại đã claim:** không ghi đè `COMPENSATING`.
 - **UC-06-C — Payment UNKNOWN trước khi claim:** không claim `EXPIRING`, không release/refund; chuyển UC-07.
-- **UC-06-D — Release thất bại/quá 5 lần gửi:** Order giữ `EXPIRING`, Saga `COMPENSATION_FAILED`; retry nền mỗi 60 giây theo D-03.2.
+- **UC-06-D — Release/Cancel chưa hoàn tất:** giữ EXPIRING. Retry lỗi tạm thời đủ điều kiện cùng khóa, đối soát kết quả chưa rõ, chuyển xử lý lỗi cuối theo D-14. Ghi lỗi tại Saga.
 - **UC-06-E — Refund chưa hoàn tất:** giữ Order EXPIRING và ghi lỗi tại Saga; retry lỗi tạm thời, đối soát UNKNOWN/IN_PROGRESS, chuyển can thiệp khi Refund FAILED bền vững.
 - **UC-06-F — Worker crash sau claim:** sau khi lease hết hạn, worker khác tiếp quản; đọc lại Order, Reservation và Payment trước khi tiếp tục. Điều kiện chốt `EXPIRED` ở bước 9 vẫn phải được kiểm tra đầy đủ.
 - **UC-06-G — Payment chuyển UNKNOWN sau khi Order đã EXPIRING (D-01.3):** dừng release/refund và không chốt `EXPIRED`. Giữ Order `EXPIRING`, Saga `RECONCILING`; chuyển UC-07 để xác minh.
@@ -476,7 +472,7 @@ Order chỉ `EXPIRED` khi đủ năm điều kiện tại bước 9. Không có 
 | UC-06-E | EXPIRING → EXPIRING | đang chạy → COMPENSATION_FAILED | SUCCEEDED (refund chưa rõ/FAILED) → SUCCEEDED (refund chưa rõ/FAILED) | RELEASED → RELEASED |
 | UC-06-F | EXPIRING → EXPIRING hoặc EXPIRED sau khi đủ điều kiện | trạng thái đã lưu → tiếp tục xử lý | trạng thái đã lưu → xác minh lại | trạng thái đã lưu → xác minh lại |
 | UC-06-G | EXPIRING → EXPIRING | đang chạy → RECONCILING | UNKNOWN → UNKNOWN | RESERVED → RESERVED |
-| UC-06-H | PENDING → EXPIRING → EXPIRED | đang chạy → hoàn tất | chưa có giao dịch → chưa có giao dịch | chưa xác minh → có bằng chứng an toàn theo BR-14 |
+| UC-06-H | PENDING → EXPIRING → EXPIRED | đang chạy → hoàn tất | NOT_STARTED → NOT_STARTED | chưa xác minh → có bằng chứng an toàn theo BR-14 |
 
 ### 9.7. Sự kiện
 
@@ -507,7 +503,7 @@ Payment `UNKNOWN`, hoặc có chênh lệch cần xác minh giữa Order, Reserv
 2. Đặt Saga `RECONCILING` khi lịch tự động D-04 còn lượt truy vấn.
 3. Truy vấn Capture/Refund bằng định danh ổn định theo lịch cấu hình D-04; lưu kết quả và lịch kế tiếp.
 4. Nếu Payment `SUCCEEDED`, xử lý theo trạng thái Order:
-   - `PENDING`: đánh giá điều kiện xác nhận UC-03.
+   - `PENDING`: dùng kết quả đã xác minh để đánh giá D-01/D-13, không khởi tạo hoặc gửi lại Capture.
    - `EXPIRING` hoặc `EXPIRED`: chuyển UC-11.
    - `COMPENSATING`: xác minh capture trước khi quyết định refund.
 5. Nếu Capture FAILED đã xác minh, áp dụng DT-PAYMENT; giữ PENDING nếu đủ điều kiện thử lại, chỉ claim bù trừ khi đủ căn cứ. Nếu đối soát Refund, xử lý theo D-05 và D-14.
@@ -516,7 +512,7 @@ Payment `UNKNOWN`, hoặc có chênh lệch cần xác minh giữa Order, Reserv
 
 ### 10.4. Luồng thay thế và ngoại lệ
 
-- **UC-07-A — Payment SUCCEEDED:** ghi kết quả capture đã xác minh; xử lý theo trạng thái Order hiện tại, không tự xác nhận nếu điều kiện D-01.1 không còn đúng.
+- **UC-07-A — Payment SUCCEEDED:** ghi và tiếp tục từ Capture đã xác minh theo DT-PAYMENT, bỏ qua bước tạo Attempt và gửi Capture. Chỉ Confirm khi đủ D-01.1 và theo phương án D-13.
 - **UC-07-B — Capture FAILED:** áp dụng BR-04 và DT-PAYMENT; chỉ các nhánh đủ điều kiện được cạnh tranh. Xác nhận luôn bị chặn khi DB clock đã đến hạn.
 - **UC-07-C — Cạn lịch đối soát:** Saga `RECONCILIATION_REQUIRED`; tiếp tục truy vấn nền mỗi 5 phút, phát cảnh báo và không tự kết thúc đơn.
 - **UC-07-D — Payment Service không truy cập được:** ghi lỗi truy vấn, tiếp tục lịch retry; không suy diễn kết quả.
@@ -531,7 +527,7 @@ Kết quả Payment được xác minh hoặc Saga chuyển `RECONCILIATION_REQU
 
 | Kịch bản | Order | Saga | Payment | Reservation |
 |---|---|---|---|---|
-| UC-07-A thành công, Order PENDING | PENDING → PENDING, chuyển UC-03 | RECONCILING → đang chạy | UNKNOWN → SUCCEEDED | RESERVED → RESERVED |
+| UC-07-A thành công, Order PENDING | PENDING → xử lý kết quả đã xác minh theo DT-PAYMENT, không gửi Capture | RECONCILING → đang chạy | UNKNOWN → SUCCEEDED | RESERVED → RESERVED |
 | UC-07-B FAILED có thể thử lại, còn hạn | PENDING → PENDING | tiếp tục chờ | Attempt hiện hành → FAILED đã xác minh không thu | RESERVED → RESERVED |
 | UC-07-B FAILED, claim thắng | PENDING → COMPENSATING | RECONCILING → đang chạy | UNKNOWN → FAILED | RESERVED → RESERVED |
 | UC-07-C cạn lịch | PENDING/EXPIRING → không đổi | RECONCILING → RECONCILIATION_REQUIRED | UNKNOWN → UNKNOWN | trạng thái đã xác minh → không đổi |
@@ -572,8 +568,8 @@ Một service/worker khởi động lại sau crash hoặc phát hiện công vi
    - Lịch đối soát Payment.
    - Retry nền cho release/refund/notification.
 2. Đọc trạng thái bền vững và xác định bước cuối đã commit.
-3. Truy vấn Inventory/Payment nếu tác động trước crash chưa rõ.
-4. Tiếp tục bằng cùng khóa idempotency.
+3. Phân biệt chưa cấp quyền, đã cấp quyền nhưng chưa rõ đã gửi, đã gửi chưa lưu kết quả và kết quả đã lưu. Nếu đã cấp quyền hoặc gửi mà chưa rõ tác dụng, đối soát đích và giữ nghĩa vụ mở.
+4. Chỉ Technical Retry cùng định danh và khóa khi đủ guard; quyền tác dụng mới cần phân xử lại TTL và nhánh. Worker mất claim không cấp quyền mới hoặc ghi đè.
 5. Sau restart, service/worker phải phục hồi công việc trong tối đa 30 giây theo NFR-04.
 6. Worker khác tiếp quản công việc hết lease theo D-06 và mục tiêu demo của NFR-04. Kết quả của worker mất claim không được ghi đè.
 7. Ghi kết quả và tiếp tục đến khi hoàn tất hoặc chuyển Operator theo D-14. Giữ nghĩa vụ mở; lưu nguồn xác minh và kết quả vào Audit Log.
@@ -640,7 +636,7 @@ Client có `orderId` hoặc `statusUrl`. Trigger là `GET /api/v1/orders/{orderI
 - **UC-09-D — Order EXPIRING:** hiển thị đang xử lý hết hạn, chưa thông báo đã hết hạn cho đến khi trạng thái `EXPIRED` được commit.
 - **UC-09-E — COMPENSATING/COMPENSATION_FAILED:** hiển thị đang xử lý sự cố; không báo bù trừ hoàn tất khi chưa xác minh.
 - **UC-09-F — Order FAILED:** trả thông điệp thất bại theo NFR-12.
-- **UC-09-G — Order EXPIRED:** trả trạng thái hết hạn.
+- **UC-09-G — Order EXPIRED:** trả trạng thái hết hạn; Saga có thể đang xử lý Refund muộn theo UC-11.
 - **UC-09-H — Order CONFIRMED:** trả trạng thái xác nhận chỉ khi đã lưu bền vững.
 
 Quyền thanh toán áp dụng D-11; cơ chế xác thực và quyền truy cập API tra cứu cần đặc tả trong API Contract.
@@ -660,7 +656,7 @@ Chỉ đọc dữ liệu; không thay đổi trạng thái nghiệp vụ.
 | UC-09-D | EXPIRING → EXPIRING | đang chạy/COMPENSATION_FAILED → không đổi | trạng thái đã xác minh → không đổi | trạng thái đã xác minh → không đổi |
 | UC-09-E | COMPENSATING/COMPENSATION_FAILED → không đổi | đang chạy/COMPENSATION_FAILED → không đổi | — → — | — → — |
 | UC-09-F | FAILED → FAILED | hoàn tất → hoàn tất | — → — | — → — |
-| UC-09-G | EXPIRED → EXPIRED | hoàn tất → hoàn tất | — → — | RELEASED → RELEASED |
+| UC-09-G | EXPIRED → EXPIRED | giữ trạng thái hiện tại, có thể đang xử lý Refund muộn | — → — | RELEASED → RELEASED |
 | UC-09-H | CONFIRMED → CONFIRMED | có thể đang phục hồi Commit | SUCCEEDED → SUCCEEDED | COMMITTED hoặc RESERVED được bảo vệ |
 
 ### 12.7. Sự kiện
@@ -755,11 +751,11 @@ Capture được xác minh `SUCCEEDED` sau khi Order đã vào `EXPIRING` hoặc
 
 1. Nhận kết quả capture thành công đến muộn.
 2. Đọc trạng thái Order, Payment và Reservation.
-3. Nếu Order còn PENDING, áp dụng D-01.1. Khi đã quá hạn, chờ claim nhánh hết hạn trước khi thực hiện Refund. Nếu nhánh khác thắng, trả quyền xử lý về nhánh đó.
-4. Nếu Order `EXPIRING` hoặc `EXPIRED`, không chuyển về `CONFIRMED`.
-5. Xác minh khoản tiền đã thu. Khi đang EXPIRING, kiểm tra nghĩa vụ tồn kho theo UC-06; khi đã EXPIRED, phạm vi mở lại chỉ gồm Refund.
-6. Nếu Order EXPIRED và phát hiện khoản thu đã xác minh cần hoàn, mở lại Saga COMPLETED → COMPENSATING chỉ cho Refund. Gửi refund toàn phần bằng `payment:refund:{orderId}:{paymentId}:v1`.
-7. Xác minh refund; nếu chưa rõ hoặc thất bại, ghi trạng thái refund riêng và xử lý theo UC-04/UC-07.
+3. Nếu Order còn PENDING, áp dụng DT-PAYMENT. Khi đến hạn, chỉ xử lý Refund sau khi nhánh hết hạn claim hợp lệ. Nếu nhánh khác thắng, theo nhánh đó.
+4. Với EXPIRING, tiếp tục UC-06 để xử lý Refund và tồn kho có guard trước khi chốt. Không Confirm.
+5. Với EXPIRED, giữ nguyên Order và tồn kho. Chỉ mở lại Saga theo D-05.4 cho Refund muộn chưa hoàn tất, hoặc tiếp tục Saga đã mở.
+6. Xác minh Capture SUCCEEDED thuộc đúng Order và nghĩa vụ Refund chưa hoàn tất; dùng khóa ổn định cho Refund toàn phần. Không tạo thêm terminal event.
+7. Xác minh refund; nếu chưa rõ hoặc thất bại, ghi trạng thái Refund riêng và xử lý theo D-04, D-05.3 và D-14; không chuyển Order sang nhánh thất bại.
 8. Ghi log/cảnh báo vận hành cho khoản thanh toán đến muộn.
 
 ### 14.4. Luồng thay thế và ngoại lệ
@@ -802,15 +798,15 @@ FR-08, FR-12, FR-15; BR-07, BR-08, BR-13; EC-11; D-01, D-05, D-06; NFR-01, NFR-0
 
 | UC | FR | BR | EC | D | NFR |
 |---|---|---|---|---|---|
-| UC-01 | FR-01, FR-02, FR-11, FR-14 | BR-11 | EC-06, EC-07 | D-02, D-06, D-07 | NFR-03, NFR-04, NFR-07 |
+| UC-01 | FR-01, FR-02, FR-11, FR-14, FR-16 | BR-11, BR-19, BR-20 | EC-06, EC-07 | D-02, D-06, D-07, D-11, D-12 | NFR-03, NFR-04, NFR-07 |
 | UC-02 | FR-03, FR-04, FR-11 | BR-02, BR-05, BR-06, BR-14 | EC-01, EC-04 | D-01.5, D-02, D-03 | NFR-01, NFR-03, NFR-09a |
-| UC-03 | FR-05, FR-06, FR-09, FR-11, FR-16, FR-17 | BR-01, BR-03, BR-04, BR-06, BR-07, BR-11, BR-19–BR-21 | EC-02, EC-03, EC-05 | D-01–D-05, D-11–D-13 | NFR-01, NFR-02, NFR-03, NFR-05, NFR-06 |
+| UC-03 | FR-05, FR-06, FR-09, FR-11, FR-16, FR-17 | BR-01, BR-03, BR-04, BR-06, BR-07, BR-11, BR-19, BR-20, BR-21 | EC-02, EC-03, EC-05 | D-01–D-05, D-11, D-12, D-13 | NFR-01, NFR-02, NFR-03, NFR-05, NFR-06 |
 | UC-04 | FR-07, FR-08, FR-12 | BR-04, BR-05, BR-08, BR-10, BR-14, BR-16, BR-17 | EC-02, EC-04, EC-09 | D-02, D-03, D-05 | NFR-01, NFR-03, NFR-04, NFR-08 |
 | UC-05 | FR-10 | BR-09, BR-12, BR-18 | EC-07, EC-08, EC-10 | D-02, D-03, D-09, D-10 | NFR-06, NFR-08, NFR-12 |
 | UC-06 | FR-12, FR-13, FR-15 | BR-01, BR-07, BR-10, BR-13, BR-14, BR-17 | EC-04, EC-06, EC-11 | D-01, D-04, D-05, D-06 | NFR-02, NFR-04, NFR-07 |
-| UC-07 | FR-05, FR-11, FR-14 | BR-07, BR-10 | EC-03, EC-05 | D-04, D-05 | NFR-05, NFR-08 |
+| UC-07 | FR-05, FR-11, FR-14, FR-16 | BR-07, BR-10, BR-19, BR-20 | EC-03, EC-05 | D-04, D-05, D-11, D-12 | NFR-05, NFR-08 |
 | UC-08 | FR-13, FR-14, FR-17 | BR-08, BR-10, BR-21, BR-22 | EC-06, EC-08 | D-02, D-03, D-06, D-08, D-13, D-14 | NFR-04, NFR-13 |
-| UC-09 | FR-14 | BR-09, BR-12 | EC-06 | D-07 | NFR-08, NFR-09b, NFR-12 |
+| UC-09 | FR-14, FR-16 | BR-09, BR-12, BR-19, BR-20 | EC-06 | D-07, D-11, D-12 | NFR-08, NFR-09b, NFR-12 |
 | UC-10 | FR-06, FR-11 | BR-03, BR-08, BR-11 | EC-07, EC-08 | D-02 | NFR-03, NFR-06, NFR-10 |
 | UC-11 | FR-08, FR-12, FR-15 | BR-07, BR-08, BR-13, BR-15, BR-16, BR-17 | EC-09, EC-11 | D-01, D-05, D-06 | NFR-01, NFR-07 |
 
