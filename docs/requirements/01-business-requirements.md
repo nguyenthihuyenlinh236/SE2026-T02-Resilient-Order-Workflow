@@ -44,16 +44,18 @@ Xây dựng hệ thống mô phỏng quy trình đặt hàng trong môi trườn
 | Notification Service | Gửi thông báo từ sự kiện nghiệp vụ |
 | TTL Worker | Tìm các đơn quá hạn và kích hoạt luồng xử lý hết hạn; có thể nằm trong Order Service |
 
+Phạm vi demo bao gồm Commit Reservation và đối soát thủ công có cảnh báo, bằng chứng, Audit Log và Recovery Runbook. Giao hàng, đổi trả, quản trị kho đầy đủ, quản trị tài chính và tích hợp nhà cung cấp thông báo thật nằm ngoài phạm vi.
+
 ## 5. Luồng nghiệp vụ tổng quát
 
-1. Khách hàng gửi yêu cầu đặt hàng. Hệ thống tiếp nhận bền vững, cung cấp Order ID và thời hạn dự kiến.
-2. Hệ thống giữ hàng khi tồn kho đủ. Thanh toán giả lập chỉ được bắt đầu sau khi xác minh giữ hàng thành công. Trigger Capture và chính sách đối với lần thử thất bại đang chờ Q-10.
-3. Đơn chỉ được xác nhận khi đã giữ hàng, xác minh đã thu tiền và còn trong thời hạn tại thời điểm quyết định. Thời điểm thu tiền riêng lẻ không thay thế điều kiện này.
-4. Khi đơn không thể tiếp tục, hệ thống xác minh các nghĩa vụ liên quan, bảo vệ tồn kho và hoàn toàn bộ khoản đã thu nếu phải hủy. Đơn chỉ kết thúc sau khi hoàn tất các nghĩa vụ bắt buộc của nhánh. Kết quả thanh toán chưa rõ phải được đối soát và cảnh báo khi kéo dài.
-5. Hệ thống thông báo kết quả đã lưu bền vững. Lỗi gửi thông báo không làm thay đổi kết quả đơn.
+1. Khách chọn sản phẩm và phương thức thanh toán, đăng nhập và đồng ý thanh toán khi đặt hàng. Hệ thống tiếp nhận bất đồng bộ và cung cấp Order ID và thời hạn.
+2. Sau khi xác minh giữ hàng và kiểm tra điều kiện, hệ thống tự kích hoạt lần thanh toán đầu. Nếu xác minh không thu tiền và lỗi cho phép thử lại, giữ đơn và hàng đến hạn để khách đủ quyền chủ động thử lại. Khi kết quả chưa rõ hoặc đang xử lý, hệ thống thông báo đang xử lý và chặn lần mới.
+3. Đơn chỉ được xác nhận khi hàng được bảo vệ cho đơn, đã xác minh thu tiền và còn hạn tại thời điểm quyết định. Hàng mua thành công phải được cam kết bán. Thời điểm thu tiền riêng lẻ không thay thế điều kiện này.
+4. Khi đơn không thể tiếp tục, hệ thống xác minh các nghĩa vụ liên quan, bảo vệ tồn kho và hoàn toàn bộ khoản đã thu nếu phải hủy. Chỉ chốt FAILED hoặc EXPIRED sau khi giải quyết các nghĩa vụ bù trừ. Saga của đơn thành công vẫn phải theo dõi Commit cho đến khi xác minh hoàn tất. Kết quả thanh toán chưa rõ phải được đối soát và cảnh báo khi kéo dài.
+5. Hệ thống thông báo nội bộ hoặc giả lập từ kết quả đã lưu bền vững. Lỗi gửi thông báo không làm thay đổi kết quả đơn.
 
 ## 6. Phục hồi và hết hạn
 
 Hệ thống phục hồi công việc còn dang dở sau gián đoạn và cung cấp bằng chứng để vận hành theo dõi các nghĩa vụ tồn kho, tiền và thông báo. Hết hạn là kết quả nghiệp vụ, không đồng nghĩa xóa dữ liệu. Thời hạn được xác định khi tạo đơn và không tự gia hạn vì retry hoặc đối soát. Đơn đã kết thúc giữ nguyên kết quả kể cả khi phát hiện khoản thu muộn cần hoàn lại.
 
-[Quy tắc nghiệp vụ](03-business-rules.md) xác định điều kiện chốt từng nhánh. [Decision register](06-design-decisions.md#3-decision-register) ghi nhận các điểm còn mở, gồm đăng nhập, chính sách thử thanh toán, tồn kho sau xác nhận và kênh thông báo.
+[Quy tắc nghiệp vụ](03-business-rules.md) xác định điều kiện chốt từng nhánh. [Decision register](06-design-decisions.md#3-decision-register) ghi nhận các điểm còn mở, gồm thứ tự Confirm/Commit và các chi tiết thiết kế hoặc ngưỡng kiểm chứng.

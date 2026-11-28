@@ -6,17 +6,19 @@
 | FR-02 | Kiểm tra dữ liệu | Từ chối sản phẩm không hợp lệ, số lượng không dương hoặc dữ liệu bắt buộc thiếu. |
 | FR-03 | Giữ hàng | Chỉ giữ hàng khi đủ tồn khả dụng; lưu reservation theo đơn. |
 | FR-04 | Từ chối giữ hàng | Nếu không đủ hàng, từ chối reservation và xử lý nhánh thất bại. |
-| FR-05 | Thanh toán giả lập | Payment Service mô phỏng Capture, lưu kết quả bền vững và cho phép truy vấn lại theo định danh ổn định. Trigger Capture theo Q-10. |
-| FR-06 | Chống thanh toán trùng | Cùng một yêu cầu thanh toán không tạo nhiều giao dịch thu tiền do retry. |
+| FR-05 | Thanh toán giả lập | Payment Service mô phỏng Capture, lưu kết quả bền vững và cho phép truy vấn lại theo định danh ổn định. Hỗ trợ một nghĩa vụ với nhiều Attempt, mỗi Attempt có định danh và kết quả bền vững. Payment tự xác minh dữ liệu thanh toán; trigger hybrid theo FR-16. |
+| FR-06 | Chống thanh toán trùng | Retry kỹ thuật dùng lại định danh và khóa của Attempt. Hai yêu cầu mới cạnh tranh phải được phân xử nguyên tử; cả Order có tối đa một Capture thành công. |
 | FR-07 | Giải phóng hàng | Khi nhánh bù trừ yêu cầu, giải phóng đúng reservation. Nếu Reserve đã gửi và chưa rõ kết quả, phải xác minh Cancel guard theo BR-14. |
-| FR-08 | Hoàn tiền | Nếu tiền đã thu nhưng đơn không thể hoàn tất và chính sách yêu cầu hủy, hoàn toàn bộ khoản đã xác minh bằng một nghĩa vụ Refund logic. Refund FAILED bền vững chuyển can thiệp theo BR-16. |
-| FR-09 | Xác nhận đơn | Chỉ xác nhận khi reservation của đơn đã được xác nhận `RESERVED`, payment được xác minh `SUCCEEDED`, Order vẫn ở `PENDING` và phép cập nhật có điều kiện từ `PENDING` sang `CONFIRMED` thành công khi DB clock còn nhỏ hơn `expireAt`. Nếu nhánh hết hạn đã chuyển `PENDING` sang `EXPIRING` thành công trước, không được xác nhận lại đơn; nếu payment đã thu tiền thì đối soát và hoàn tiền theo chính sách. |
-| FR-10 | Gửi thông báo | Tiếp nhận event kết thúc vào Inbox và tạo Notification Task cùng transaction trước ACK; phát hiện duplicate và cách ly payload lỗi/xung đột; phục hồi Task từ trạng thái bền vững (D-10). |
+| FR-08 | Hoàn tiền | Nếu tiền đã thu nhưng đơn không thể hoàn tất và chính sách yêu cầu hủy, hoàn toàn bộ khoản đã xác minh bằng một nghĩa vụ Refund logic liên kết đúng Capture thành công. Refund FAILED bền vững chuyển can thiệp theo BR-16. |
+| FR-09 | Xác nhận đơn | Chỉ xác nhận khi reservation của đơn đã xác minh giữ thành công và hàng vẫn được bảo vệ theo D-13, payment được xác minh `SUCCEEDED`, Order vẫn ở `PENDING` và phép cập nhật có điều kiện từ `PENDING` sang `CONFIRMED` thành công khi DB clock còn nhỏ hơn `expireAt`. Nếu nhánh hết hạn đã chuyển `PENDING` sang `EXPIRING` thành công trước, không được xác nhận lại đơn; nếu payment đã thu tiền thì đối soát và hoàn tiền theo chính sách. |
+| FR-10 | Gửi thông báo | Thông báo nội bộ hoặc giả lập. Tiếp nhận event kết thúc vào Inbox và tạo Notification Task cùng transaction trước ACK; phát hiện duplicate và cách ly payload lỗi/xung đột; phục hồi Task từ trạng thái bền vững (D-10). |
 | FR-11 | Retry | Retry lỗi tạm thời bằng cùng khóa theo giới hạn số lần và backoff. Đối soát thao tác chưa rõ hoặc đang thực hiện theo D-04. |
 | FR-12 | Compensation | Điều phối, thực hiện và theo dõi hành động bù trừ. |
 | FR-13 | Khôi phục Saga | Tiếp tục Saga chưa hoàn tất từ dữ liệu bền vững sau restart; claim cũ không được ghi đè. Mở lại Saga của Order EXPIRED chỉ để xử lý Refund muộn. |
-| FR-14 | Theo dõi và đối soát | Lưu định danh liên quan, bằng chứng, trạng thái từng bước và lịch đối soát; cảnh báo khi vượt ngưỡng. Ghi nguyên nhân, bằng chứng và audit khi chuyển can thiệp thủ công. |
+| FR-14 | Theo dõi và đối soát | Lưu định danh liên quan, bằng chứng, trạng thái từng bước và lịch đối soát; cảnh báo khi vượt ngưỡng. Cho phép tra cứu Order/Saga và Payment/Refund/Reservation liên quan. Khi cần can thiệp, phát cảnh báo, lưu nguyên nhân, bằng chứng và kết quả trong Audit Log, xử lý theo Recovery Runbook (D-14). |
 | FR-15 | Xử lý hết hạn tự động | Order Service gán `expireAt`; TTL Worker phát hiện đơn quá hạn, xác minh trạng thái thanh toán, claim nhánh hết hạn bằng cập nhật có điều kiện từ `PENDING` sang `EXPIRING`, giải phóng reservation và hoàn tiền nếu cần, chốt `EXPIRED` khi đủ điều kiện và phát sự kiện `OrderExpired`. Không claim hết hạn khi payment còn `UNKNOWN`. |
+| FR-16 | Cấp quyền và kích hoạt thanh toán | Kiểm tra đăng nhập, quyền Order và quyền tạo lần thanh toán. Tự kích hoạt lần đầu sau Reserve và đồng ý tại đặt hàng. Sau lỗi được phép thử lại và đã xác minh không thu tiền, cho phép khách chủ động thử lại khi còn TTL; chặn khi UNKNOWN/IN_PROGRESS. Trả thông tin để Frontend hiển thị quyền thử lại hoặc trạng thái xử lý. |
+| FR-17 | Commit Reservation | Cam kết hàng của đơn thành công đúng một lần; COMMITTED không trở về khả dụng qua Release/Cancel thông thường. Khôi phục nghĩa vụ Commit để Saga chỉ hoàn tất sau xác minh. Thứ tự kỹ thuật theo D-13. |
 
 ## Đặc tả FR-15 – Xử lý hết hạn tự động
 
@@ -35,7 +37,7 @@
 6. Nếu Order đã chuyển sang `EXPIRING`, không được xác nhận lại đơn, kể cả khi callback payment đến sau đó.
 7. Nếu có reservation cần hủy, yêu cầu Inventory Service giải phóng reservation bằng lệnh idempotent. Nếu Reserve chưa rõ, áp dụng Cancel guard. Khi nghĩa vụ Capture chưa rõ, tiếp tục đối soát và dừng bù trừ không an toàn.
 8. Nếu payment được xác minh `SUCCEEDED` nhưng Order không thể được xác nhận, yêu cầu hoàn tiền bằng lệnh idempotent theo chính sách.
-9. Chỉ chốt `EXPIRED` khi Capture và Refund không còn `UNKNOWN` hoặc `IN_PROGRESS`, các reservation cần giải phóng đã được xác nhận giải phóng, bằng chứng guard đã được xác minh khi cần và các khoản refund bắt buộc đã được xác minh hoàn tất.
+9. Chỉ chốt `EXPIRED` khi Capture và Refund không còn `UNKNOWN` hoặc `IN_PROGRESS`, các reservation cần giải phóng đã được xác nhận giải phóng, bằng chứng guard và việc xử lý Commit đã được xác minh khi áp dụng, và các khoản refund bắt buộc đã được xác minh hoàn tất.
 10. Ghi thay đổi trạng thái và sự kiện `OrderExpired` vào Outbox theo cơ chế lưu bền vững; Notification Service nhận sự kiện và gửi thông báo.
 
 ### Ngoại lệ
