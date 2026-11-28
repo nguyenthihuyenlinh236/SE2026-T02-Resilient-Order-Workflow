@@ -70,7 +70,7 @@ Mọi so sánh thời gian dùng một nguồn duy nhất là đồng hồ cơ s
 2. Trong dữ liệu kiểm thử, không có Order vừa `CONFIRMED` vừa `EXPIRED`.
 3. Không có chuyển trạng thái từ `EXPIRING` hoặc `EXPIRED` trở lại `CONFIRMED`.
 4. Nhánh xác nhận chỉ thành công khi hàng đã được giữ và bảo vệ theo phương án D-13, Capture đã xác minh `SUCCEEDED`, Order còn `PENDING` và DB clock tại thời điểm phân xử thực tế còn trước `expireAt` trong cùng câu lệnh cập nhật (D-01.1). Trường hợp payment hoàn tất trước `expireAt` nhưng chỉ được xác minh sau `expireAt` xử lý theo D-01.4.
-5. Nhánh hết hạn chỉ claim khi `currentTime >= expireAt`, payment không ở `UNKNOWN`, và conditional update từ `PENDING` sang `EXPIRING` thành công.
+5. Nhánh hết hạn chỉ claim khi DB clock tại thời điểm phân xử đã đến hoặc vượt `expireAt`, payment không ở `UNKNOWN`, và conditional update từ `PENDING` sang `EXPIRING` thành công.
 6. Nhánh thất bại chỉ claim khi điều kiện thất bại nghiệp vụ đã được xác minh và conditional update từ `PENDING` sang `COMPENSATING` thành công.
 7. Kiểm tra log và dữ liệu lưu trữ để xác nhận mọi quyết định so sánh thời gian sử dụng DB clock UTC.
 
