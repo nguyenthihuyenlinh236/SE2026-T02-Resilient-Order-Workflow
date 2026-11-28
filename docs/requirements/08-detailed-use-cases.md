@@ -144,8 +144,8 @@ Client gửi `POST /api/v1/orders` với header `Idempotency-Key`. Trigger là y
 
 1. API kiểm tra `Idempotency-Key` và payload.
 2. Order Service tra cứu khóa idempotency theo D-02.
-3. Lấy `createdAt` từ đồng hồ DB UTC; tính `expireAt = createdAt + 15 phút`.
-4. Trong một transaction, ghi Order `PENDING`, Saga `đang chạy`, bản ghi idempotency và Outbox `OrderCreated`.
+3. Lấy `createdAt` từ đồng hồ DB UTC; tính `expireAt = createdAt + TTL` theo D-06.
+4. Trong một transaction, ghi Order `PENDING`, Saga `đang chạy`, và bản ghi idempotency.
 5. Commit transaction.
 6. Trả `202 Accepted` cùng `orderId`, `status`, `createdAt`, `expireAt`, `statusUrl`.
 7. Saga tiếp tục UC-02.
@@ -179,9 +179,8 @@ Thành công tạo đúng một Order `PENDING`, Saga và Outbox record được
 
 ### 4.7. Sự kiện
 
-- **Domain event:** `OrderCreated` — đề xuất, ghi cùng transaction tạo Order.
+- **Domain event:** chưa phát khi tạo Order; D-09 quy định event cho kết quả kết thúc.
 - **Cảnh báo vận hành:** ghi nhận lỗi validation, xung đột khóa hoặc crash nếu cần.
-- Không tạo event `OrderCreated` mới khi retry thành công.
 
 ### 4.8. Tham chiếu
 
@@ -209,14 +208,14 @@ Order `PENDING`, Saga đang chạy. Trigger là Saga bắt đầu bước đặt
 3. Inventory Service kiểm tra và cập nhật tồn kho nguyên tử theo BR-02.
 4. Nếu đủ hàng, ghi Reservation `RESERVED`.
 5. Order Service lưu kết quả vào Saga.
-6. Chuyển sang UC-03.
+6. Chờ điều kiện kích hoạt Capture theo Q-10 rồi thực hiện UC-03.
 
 ### 5.4. Luồng thay thế và ngoại lệ
 
 - **UC-02-A — Không đủ hàng (EC-01):** Inventory ghi `REJECTED`. Order Service claim `PENDING → COMPENSATING` bằng conditional update; vì không có Reservation được giữ nên không cần release. Khi xác nhận không còn tác động phải bù trừ, ghi `FAILED`, Saga `hoàn tất` và `OrderFailed` trong cùng transaction. Nếu claim không thắng, đọc lại Order.
-- **UC-02-B — Timeout (EC-04):** retry cùng khóa tối đa 5 lần với backoff 1s, 2s, 4s, 8s theo D-03. Sau đó tra cứu Reservation bằng khóa reserve. Nếu `RESERVED`, tiếp tục UC-03 khi Order còn `PENDING`; nếu `REJECTED`, xử lý như UC-02-A; nếu chưa rõ, giữ Saga `đang chạy` và tiếp tục truy vấn nền. Không capture trước khi xác minh `RESERVED`.
+- **UC-02-B — Timeout (EC-04):** tra cứu Reservation bằng khóa Reserve. Chỉ gửi lại cùng khóa nếu còn hợp lệ theo D-01.5 và đủ điều kiện retry theo D-03. Nếu `RESERVED`, chỉ tiếp tục UC-03 khi Order còn `PENDING` và trigger đã đủ điều kiện; nếu `REJECTED`, xử lý như UC-02-A; nếu chưa rõ, giữ Saga `đang chạy` và tiếp tục truy vấn nền. Không capture trước khi xác minh `RESERVED`.
 - **UC-02-C — Hai đơn tranh chấp lượng hàng cuối:** Inventory cập nhật nguyên tử; không được giữ vượt tồn kho. Đơn thắng nhận `RESERVED`; đơn thua nhận `REJECTED` và đi UC-02-A.
-- **UC-02-D — Order rời PENDING khi reserve đang xử lý:** không gửi lệnh mới. Nếu reserve đã hoàn tất muộn, không tiếp tục UC-03. Tra cứu Reservation; nếu `RESERVED`, yêu cầu release bằng khóa đúng D-02 và xác minh kết quả theo D-01.5/A-13.
+- **UC-02-D — Order rời PENDING khi reserve đang xử lý:** không gửi lệnh mới. Nếu reserve đã hoàn tất muộn, không tiếp tục UC-03. Nếu kết quả Reserve chưa rõ, yêu cầu Cancel guard khi bù trừ an toàn. Giữ nhánh đang xử lý cho đến khi có bằng chứng BR-14.
 
 ### 5.5. Hậu điều kiện
 
@@ -708,7 +707,7 @@ Các khóa chính xác theo D-02:
 - **UC-10-C — Message trùng:** không lặp tác động nghiệp vụ; ghi nhận consumer/eventId.
 - **UC-10-D — Crash trước khi ghi kết quả:** truy vấn dịch vụ đích để xác minh tác động trước khi retry.
 - **UC-10-E — Crash sau khi ghi kết quả:** retry trả kết quả đã lưu, không tạo tác động mới.
-- **UC-10-F — Cùng eventId, payload khác:** từ chối xử lý như event mới và phát cảnh báo vận hành.
+- **UC-10-F — Cùng eventId, payload khác:** cách ly bền vững, không tạo tác dụng từ payload xung đột và phát cảnh báo vận hành.
 - **UC-10-G — Kiểm tra NFR-03:** gửi lại cùng request/command/event tối thiểu 10 lần cho từng loại; xác nhận chỉ một tác động logic. Ví dụ, sau ít nhất 10 lần gửi capture cùng khóa, số giao dịch thu tiền phải bằng 1.
 - **UC-10-H — Hết thời hạn lưu khóa:** không xóa idempotency record trước cửa sổ retry/replay tối đa theo D-02 và NFR-10.
 
@@ -755,9 +754,9 @@ Capture được xác minh `SUCCEEDED` sau khi Order đã vào `EXPIRING` hoặc
 
 1. Nhận kết quả capture thành công đến muộn.
 2. Đọc trạng thái Order, Payment và Reservation.
-3. Nếu Order còn `PENDING`, áp dụng đầy đủ điều kiện D-01.1; không bỏ qua điều kiện thời gian.
+3. Nếu Order còn PENDING, áp dụng D-01.1. Khi đã quá hạn, chờ claim nhánh hết hạn trước khi thực hiện Refund. Nếu nhánh khác thắng, trả quyền xử lý về nhánh đó.
 4. Nếu Order `EXPIRING` hoặc `EXPIRED`, không chuyển về `CONFIRMED`.
-5. Xác minh Reservation và khoản tiền đã thu.
+5. Xác minh khoản tiền đã thu. Khi đang EXPIRING, kiểm tra nghĩa vụ tồn kho theo UC-06; khi đã EXPIRED, phạm vi mở lại chỉ gồm Refund.
 6. Nếu Order EXPIRED và phát hiện khoản thu đã xác minh cần hoàn, mở lại Saga COMPLETED → COMPENSATING chỉ cho Refund. Gửi refund toàn phần bằng `payment:refund:{orderId}:{paymentId}:v1`.
 7. Xác minh refund; nếu chưa rõ hoặc thất bại, ghi trạng thái refund riêng và xử lý theo UC-04/UC-07.
 8. Ghi log/cảnh báo vận hành cho khoản thanh toán đến muộn.
@@ -781,8 +780,8 @@ Order `EXPIRED` không quay lại `CONFIRMED`. Capture thành công được gi�
 |---|---|---|---|---|
 | UC-11-A | EXPIRING → EXPIRING | đang chạy → tiếp tục xử lý | UNKNOWN → SUCCEEDED | RESERVED → RELEASED nếu cần |
 | UC-11-B refund thành công | EXPIRED → EXPIRED | COMPLETED → COMPENSATING → COMPLETED sau khi xác minh Refund | SUCCEEDED (refund chưa thực hiện) → SUCCEEDED (refund thành công) | RELEASED → RELEASED |
-| UC-11-C refund chưa rõ | EXPIRED → EXPIRED | hoàn tất → COMPENSATION_FAILED nếu vượt ngưỡng | SUCCEEDED (refund chưa rõ) → SUCCEEDED (refund chưa rõ) | RELEASED → RELEASED |
-| UC-11-D refund thất bại | EXPIRED → EXPIRED | hoàn tất → COMPENSATION_FAILED | SUCCEEDED (refund FAILED) → SUCCEEDED (refund FAILED) | RELEASED → RELEASED |
+| UC-11-C refund chưa rõ | EXPIRED → EXPIRED | COMPLETED → COMPENSATING; đối soát kết quả chưa rõ | SUCCEEDED (refund chưa rõ) → SUCCEEDED (refund chưa rõ) | RELEASED → RELEASED |
+| UC-11-D refund thất bại | EXPIRED → EXPIRED | COMPLETED → COMPENSATING; ghi yêu cầu can thiệp | SUCCEEDED (refund FAILED) → SUCCEEDED (refund FAILED) | RELEASED → RELEASED |
 | UC-11-E Reservation còn giữ | EXPIRED → EXPIRED | mở lại chỉ để Refund nếu đủ điều kiện | SUCCEEDED → SUCCEEDED | vi phạm tồn kho cần ghi nhận |
 | UC-11-F capture chưa rõ | EXPIRING/EXPIRED → không đổi | giữ hoặc đối soát theo nhánh; chỉ mở lại Saga sau EXPIRED khi xác minh Capture | UNKNOWN → UNKNOWN | trạng thái đã ghi → không đổi |
 
@@ -803,16 +802,16 @@ FR-08, FR-12, FR-15; BR-07, BR-08, BR-13; EC-11; D-01, D-05, D-06; NFR-01, NFR-0
 | UC | FR | BR | EC | D | NFR |
 |---|---|---|---|---|---|
 | UC-01 | FR-01, FR-02, FR-11, FR-14 | BR-11 | EC-06, EC-07 | D-02, D-06, D-07 | NFR-03, NFR-04, NFR-07 |
-| UC-02 | FR-03, FR-04, FR-11 | BR-02, BR-05, BR-06 | EC-01, EC-04 | D-01.5, D-02, D-03 | NFR-01, NFR-03, NFR-09a |
+| UC-02 | FR-03, FR-04, FR-11 | BR-02, BR-05, BR-06, BR-14 | EC-01, EC-04 | D-01.5, D-02, D-03 | NFR-01, NFR-03, NFR-09a |
 | UC-03 | FR-05, FR-06, FR-09, FR-11 | BR-01, BR-03, BR-06, BR-07, BR-11 | EC-02, EC-03, EC-05 | D-01, D-02, D-03, D-04, D-05 | NFR-01, NFR-02, NFR-03, NFR-05, NFR-06 |
-| UC-04 | FR-07, FR-08, FR-12 | BR-04, BR-05, BR-08, BR-10 | EC-02, EC-09 | D-02, D-03, D-05 | NFR-01, NFR-03, NFR-04, NFR-08 |
-| UC-05 | FR-10 | BR-09, BR-12 | EC-07, EC-08, EC-10 | D-02, D-03 | NFR-06, NFR-08, NFR-12 |
-| UC-06 | FR-12, FR-13, FR-15 | BR-01, BR-07, BR-10, BR-13 | EC-04, EC-06, EC-11 | D-01, D-04, D-05, D-06 | NFR-02, NFR-04, NFR-07 |
+| UC-04 | FR-07, FR-08, FR-12 | BR-04, BR-05, BR-08, BR-10, BR-14, BR-16, BR-17 | EC-02, EC-04, EC-09 | D-02, D-03, D-05 | NFR-01, NFR-03, NFR-04, NFR-08 |
+| UC-05 | FR-10 | BR-09, BR-12, BR-18 | EC-07, EC-08, EC-10 | D-02, D-03, D-09, D-10 | NFR-06, NFR-08, NFR-12 |
+| UC-06 | FR-12, FR-13, FR-15 | BR-01, BR-07, BR-10, BR-13, BR-14, BR-17 | EC-04, EC-06, EC-11 | D-01, D-04, D-05, D-06 | NFR-02, NFR-04, NFR-07 |
 | UC-07 | FR-05, FR-11, FR-14 | BR-07, BR-10 | EC-03, EC-05 | D-04, D-05 | NFR-05, NFR-08 |
 | UC-08 | FR-13, FR-14 | BR-08, BR-10 | EC-06, EC-08 | D-02, D-03, D-06, D-08 | NFR-04, NFR-13 |
 | UC-09 | FR-14 | BR-09, BR-12 | EC-06 | D-07 | NFR-08, NFR-09b, NFR-12 |
 | UC-10 | FR-06, FR-11 | BR-03, BR-08, BR-11 | EC-07, EC-08 | D-02 | NFR-03, NFR-06, NFR-10 |
-| UC-11 | FR-08, FR-12, FR-15 | BR-07, BR-08, BR-13 | EC-11 | D-01, D-05, D-06 | NFR-01, NFR-07 |
+| UC-11 | FR-08, FR-12, FR-15 | BR-07, BR-08, BR-13, BR-15, BR-16, BR-17 | EC-09, EC-11 | D-01, D-05, D-06 | NFR-01, NFR-07 |
 
 ## 16. Nội dung cần Người 2 và Người 3 rà soát
 

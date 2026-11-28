@@ -35,7 +35,7 @@ Các tên dưới đây là **đề xuất**; tên cuối cùng được chốt 
 
 #### Bối cảnh
 
-W1 (FR-09, BR-13.5) dùng cụm "payment thành công hợp lệ trước khi nhánh hết hạn được chốt" nhưng chưa nói rõ cách phân xử khi callback payment và TTL Worker chạy gần như đồng thời. EC-11 yêu cầu ngăn hai worker cùng xử lý một đơn và không cho phép một đơn vừa `CONFIRMED` vừa `EXPIRED`.
+FR-09 và BR-13.5 yêu cầu dùng DB clock tại thời điểm cập nhật, kể cả khi kết quả Capture đến đồng thời với TTL Worker. EC-11 yêu cầu ngăn hai worker cùng xử lý một đơn và không cho phép một đơn vừa `CONFIRMED` vừa `EXPIRED`.
 
 #### Giải pháp: Cập nhật trạng thái Order có điều kiện và nguyên tử; nhánh nào chuyển Order khỏi `PENDING` thành công trước thì thắng, nhánh còn lại không được ghi đè.
 
@@ -144,7 +144,7 @@ FR-11, FR-12, EC-09 yêu cầu retry có giới hạn, backoff, theo dõi trạn
 
 #### Quyết định đề xuất
 
-Giá trị áp dụng cho cấu hình demo, **cấu hình được** (xem D-08.4). "Tổng lần gửi" tính cả lần đầu. Chỉ retry lỗi tạm thời.
+Giá trị áp dụng cho cấu hình demo, **cấu hình được** (xem D-08.4). "Tổng lần gửi" tính cả lần đầu. Chỉ retry lỗi tạm thời. Lịch truy vấn trong D-04 độc lập với số lần gửi lệnh.
 
 | Thao tác | Tổng lần gửi tối đa | Backoff giữa các lần | Khi vượt ngưỡng |
 |---|---|---|---|
@@ -335,8 +335,8 @@ UC-01 yêu cầu tạo Order, khởi tạo Saga và trả Order ID/trạng thái
 **D-07.1. Tạo Order.** `POST /api/v1/orders`
 
 - Header bắt buộc: `Idempotency-Key: <client-generated-key>`. Thiếu header: `400`.
-- Request tối thiểu gồm sản phẩm và số lượng; schema chi tiết ở `14-api-event-contract-draft.md`.
-- Chỉ trả `202 Accepted` **sau khi** Order, Saga và Outbox record cần thiết đã được lưu bền vững.
+- Request tối thiểu gồm sản phẩm và số lượng; schema chi tiết thuộc đợt đồng bộ API/Event Contract.
+- Chỉ trả `202 Accepted` **sau khi** Order, Saga và kết quả idempotency đã được lưu bền vững.
 
 ```json
 {
@@ -456,7 +456,7 @@ Notification Service sở hữu Inbox và Notification Task. Lưu cả hai trong
 | Q-10 | Trigger Capture, kết quả lần thử và Capture logic | Chờ xác nhận tự động hay người dùng kích hoạt, khi nào thất bại kết thúc Order, và quan hệ lần thử với một Capture logic |
 | Q-11 | Notification channel | Chờ xác nhận |
 | Q-12 | Tồn kho sau CONFIRMED | Chờ xác nhận cam kết hàng đã bán và vòng đời Reservation |
-| Q-13 | Uptime và MTTR | Chờ xác nhận có mục tiêu nghiệm thu hay không theo NFR-07 và phần 7 của tài liệu NFR |
+| Q-13 | Uptime và MTTR | Chờ xác nhận có mục tiêu nghiệm thu hay không theo phần 7 của tài liệu NFR |
 
 TTL, lease, chu kỳ quét, retry, backoff, polling và retention phải cấu hình được. Giá trị D-03, D-04 và D-06 là giá trị tham chiếu demo. Đề xuất kỹ thuật cho Cancel là tái sử dụng lịch lỗi tạm thời của Release để giữ một chính sách vận hành nhất quán; xác minh vẫn dựa trên bằng chứng guard, không dựa trên hết lượt gửi.
 
