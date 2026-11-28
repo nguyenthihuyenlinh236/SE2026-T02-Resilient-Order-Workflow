@@ -32,7 +32,7 @@ Quy tắc chung:
 1. Ba nhánh cạnh tranh duy nhất từ `PENDING` là `PENDING → CONFIRMED`, `PENDING → COMPENSATING` và `PENDING → EXPIRING`. Các nhánh đều phải dùng conditional update; chỉ nhánh claim thành công được tiếp tục.
 2. Nhánh thất bại phải claim `PENDING → COMPENSATING` trước khi kết thúc `FAILED`, kể cả trường hợp không cần release hoặc refund.
 3. `RECONCILING` nghĩa là đang tự động đối soát theo lịch D-04. `RECONCILIATION_REQUIRED` chỉ dùng khi lịch đối soát đã cạn; tiến trình tiếp tục truy vấn nền mỗi 5 phút và cần theo dõi thủ công.
-4. Release/refund thất bại hoặc vượt ngưỡng retry dùng `COMPENSATION_FAILED`, không dùng trạng thái đối soát Payment.
+4. Bù trừ lỗi dùng `COMPENSATION_FAILED` theo D-03.2; Refund chưa rõ phải đối soát, Refund FAILED bền vững cần can thiệp theo D-05.3.
 5. Mọi thời điểm được so sánh theo đồng hồ cơ sở dữ liệu UTC. Điều kiện `now() < expireAt` phải được kiểm tra trong cùng câu lệnh conditional update xác nhận đơn theo D-01.1.
 6. Khi Order chuyển trạng thái kết thúc và cần phát domain event, cập nhật Order và ghi Outbox trong cùng transaction.
 7. Timeout không chứng minh rằng một lệnh chưa được thực hiện. Các lệnh retry phải sử dụng cùng khóa idempotency theo D-02.
@@ -256,7 +256,7 @@ FR-03, FR-04, FR-11; BR-02, BR-05, BR-06; EC-01, EC-04; D-01.5, D-02, D-03; NFR-
 
 ### 6.2. Tiền điều kiện và trigger
 
-Reservation `RESERVED` đã được xác minh; Order còn `PENDING`.
+Reservation `RESERVED` đã được xác minh; Order còn `PENDING`. Trigger Capture và xác thực theo Q-09/Q-10; các bước dưới đây bắt đầu khi trigger được phép.
 
 **Khóa idempotency:** `payment:capture:{orderId}:v1`.
 
@@ -275,15 +275,15 @@ Reservation `RESERVED` đã được xác minh; Order còn `PENDING`.
 
 ### 6.4. Luồng thay thế và ngoại lệ
 
-- **UC-03-A — Payment FAILED đã xác minh (EC-02):** claim `PENDING → COMPENSATING`; nếu thắng, chuyển UC-04. Nếu không thắng, đọc lại trạng thái.
-- **UC-03-B — Timeout/UNKNOWN (EC-03, EC-05):** retry cùng khóa tối đa 5 lần theo D-03. Nếu vẫn chưa rõ, đặt Payment `UNKNOWN`, Saga `RECONCILING` và chuyển UC-07. Không release hoặc refund.
+- **UC-03-A — Payment FAILED đã xác minh (EC-02):** chỉ claim `PENDING → COMPENSATING` khi đủ căn cứ BR-04; chính sách lần thử theo Q-10. Nếu thắng, chuyển UC-04; nếu thua, đọc lại trạng thái.
+- **UC-03-B — Timeout/UNKNOWN (EC-03, EC-05):** lưu kết quả chưa rõ, đặt Payment `UNKNOWN`, Saga `RECONCILING` và chuyển UC-07. Không release hoặc refund.
 - **UC-03-C — Capture thành công nhưng Order đã rời PENDING:** không xác nhận lại Order. Nếu Order `EXPIRING` hoặc `EXPIRED`, chuyển UC-11.
-- **UC-03-D — Capture thành công trước expireAt nhưng chỉ xác minh sau expireAt:** theo D-01.4, Order không được `CONFIRMED` bằng phản hồi đến muộn. TTL Worker claim `PENDING → EXPIRING` nếu điều kiện hết hạn thỏa; nếu khoản tiền đã thu, xử lý refund qua UC-11 theo D-05. Đây là hành vi đề xuất, cần Người 2 xác nhận với Q-01 trước khi chốt state machine.
+- **UC-03-D — Capture thành công trước expireAt nhưng chỉ xác minh sau expireAt:** theo D-01.4, Order không được `CONFIRMED` bằng phản hồi đến muộn. TTL Worker claim `PENDING → EXPIRING` nếu điều kiện hết hạn thỏa; nếu khoản tiền đã thu, xử lý refund qua UC-11 theo D-05.
 
 ### 6.5. Hậu điều kiện
 
 - Thành công hợp lệ: Order `CONFIRMED`, Outbox có `OrderConfirmed`.
-- Thất bại đã xác minh: Order vào `COMPENSATING` nếu claim thắng.
+- Thất bại đã xác minh: Order vào `COMPENSATING` nếu đủ căn cứ BR-04 và claim thắng.
 - Kết quả chưa rõ: Payment `UNKNOWN`, Saga `RECONCILING`.
 - Không chuyển Order từ `EXPIRING` hoặc `EXPIRED` về `CONFIRMED`.
 
@@ -318,27 +318,27 @@ FR-05, FR-06, FR-09, FR-11; BR-01, BR-03, BR-06, BR-07, BR-11; EC-02, EC-03, EC-
 
 ### 7.2. Tiền điều kiện và trigger
 
-Order đã claim nhánh thất bại `PENDING → COMPENSATING`, do Reservation bị từ chối hoặc Payment `FAILED` đã xác minh.
+Order đã claim nhánh thất bại `PENDING → COMPENSATING`, do đã đủ căn cứ thất bại theo BR-04, ví dụ Inventory từ chối giữ hàng. Không mặc định một Capture FAILED đã xác minh là thất bại cuối của Order.
 
 ### 7.3. Luồng chính
 
 1. Đọc trạng thái Order, Saga, Reservation và Payment đã lưu.
-2. Nếu Reservation `RESERVED`, gửi release bằng khóa `inventory:release:{orderId}:{reservationId}:v1`.
+2. Xác minh nghĩa vụ Capture trước khi bù trừ. Nếu Reserve đã gửi mà chưa rõ, xác minh Cancel guard theo BR-14; GET 404 không đủ. Nếu Reservation `RESERVED` và không cần Cancel, gửi release bằng khóa `inventory:release:{orderId}:{reservationId}:v1`.
 3. Nếu khoản tiền đã được thu, gửi refund bằng khóa `payment:refund:{orderId}:{paymentId}:v1`.
 4. Xác minh riêng kết quả release và refund.
 5. Khi tất cả hành động bắt buộc đã hoàn tất, ghi Order `FAILED`, Saga `hoàn tất` và Outbox `OrderFailed` trong cùng transaction.
 
 ### 7.4. Luồng thay thế và ngoại lệ
 
-- **UC-04-A — Không có Reservation hoặc khoản thu:** không gọi release/refund cho tác động không tồn tại; khi xác minh không còn việc bù trừ, ghi `FAILED`.
-- **UC-04-B — Release thất bại hoặc quá 5 lần gửi:** giữ Order `COMPENSATING`, ghi Order/Saga `COMPENSATION_FAILED`, retry nền mỗi 60 giây theo D-03.2; không dùng `RECONCILING` hoặc `RECONCILIATION_REQUIRED`.
-- **UC-04-C — Refund thất bại hoặc quá 5 lần gửi:** capture vẫn giữ trạng thái `SUCCEEDED`; trạng thái refund được lưu riêng. Ghi `COMPENSATION_FAILED` và retry nền mỗi 60 giây theo D-03.2.
+- **UC-04-A — Không có Reservation hoặc khoản thu:** không gọi release/refund cho tác động đã xác minh không tồn tại; cần guard nếu Reserve có thể đến muộn. Khi xác minh không còn việc bù trừ, ghi `FAILED`.
+- **UC-04-B — Release thất bại hoặc quá 5 lần gửi:** chuyển Order/Saga sang `COMPENSATION_FAILED`; khi tiếp tục bù trừ chuyển lại `COMPENSATING`, retry nền mỗi 60 giây theo D-03.2; không dùng `RECONCILING` hoặc `RECONCILIATION_REQUIRED`.
+- **UC-04-C — Refund chưa hoàn tất:** Capture giữ SUCCEEDED. Retry lỗi tạm thời, đối soát UNKNOWN/IN_PROGRESS; Refund FAILED bền vững yêu cầu can thiệp có audit, không tự gửi lại hoặc đổi khóa (D-05.3).
 - **UC-04-D — Crash giữa các bước:** khi khởi động lại, xác minh tác động tại Inventory/Payment trước khi gửi lại cùng khóa.
 - **UC-04-E — Capture cần xác minh trước refund:** nếu chưa biết chắc khoản tiền đã thu, truy vấn Payment trước khi refund. Nếu capture `UNKNOWN`, không kết luận Order thất bại đã được bù trừ hoàn tất; xử lý qua UC-07.
 
 ### 7.5. Hậu điều kiện
 
-Bù trừ thành công đưa Order về `FAILED` và Saga `hoàn tất`. Bù trừ thất bại giữ Order/Saga ở `COMPENSATION_FAILED` để retry nền.
+Bù trừ thành công đưa Order về `FAILED` và Saga `hoàn tất`. Bù trừ thất bại giữ nghĩa vụ mở; retry nền chỉ cho lỗi tạm thời. Phục hồi về COMPENSATING trước khi chốt FAILED.
 
 ### 7.6. Trạng thái trước → sau
 
@@ -378,10 +378,10 @@ Outbox record đã được commit cùng transaction nghiệp vụ. Publisher t�
 
 1. Publisher đọc Outbox record chưa phát.
 2. Publisher gửi event cùng `eventId` ổn định.
-3. Consumer chống xử lý trùng bằng `UNIQUE(consumerName, eventId)`.
-4. Publisher đánh dấu event đã phát sau khi gửi.
-5. Notification Service chỉ tạo thông báo từ trạng thái Order đã lưu bền vững.
-6. Nếu gửi thất bại, retry theo D-03.
+3. Publisher đánh dấu đã phát sau khi có xác nhận phát thành công.
+4. Notification Service ghi Inbox và Task cùng transaction. Cùng eventId và payload không tạo Task thứ hai; message lỗi hoặc payload khác được cách ly bền vững.
+5. Consumer ACK sau khi giao dịch tiếp nhận commit. Worker xử lý Task đã lưu, ghi kết quả và retry lỗi tạm thời theo D-03.
+6. Khi restart, tiếp tục các Task chưa hoàn tất; Order giữ nguyên.
 
 Khóa notification đề xuất theo D-02: `notification:{eventId}:{notificationType}:{channel}`.
 
@@ -391,7 +391,7 @@ Khóa notification đề xuất theo D-02: `notification:{eventId}:{notification
 - **UC-05-B — Crash sau publish nhưng trước đánh dấu (EC-08):** event có thể được gửi lại; consumer chống trùng bằng cặp `(consumerName, eventId)`.
 - **UC-05-C — Notification Service lỗi:** retry nền; khi vượt ngưỡng, retry mỗi 60 giây theo D-03 và phát cảnh báo vận hành.
 - **UC-05-D — Event trùng:** không tạo thông báo trùng khi cùng `eventId`, loại thông báo và channel.
-- **UC-05-E — Payload không hợp lệ (EC-10):** không gửi thông báo sai; ghi lỗi và cảnh báo để xử lý.
+- **UC-05-E — Payload không hợp lệ (EC-10):** không gửi thông báo sai; cách ly bền vững và cảnh báo. Crash trước commit cho phép redelivery; crash sau commit trước ACK giữ đúng một Task.
 
 ### 8.5. Hậu điều kiện
 
@@ -438,15 +438,15 @@ TTL Worker quét định kỳ theo D-06. Worker phải tìm cả:
 1. TTL Worker đọc ứng viên hết hạn và các Order `EXPIRING` đã hết lease.
 2. Với Order `PENDING`, kiểm tra trạng thái Payment. Nếu Payment `UNKNOWN`, không claim hết hạn; chuyển UC-07.
 3. Nếu đủ điều kiện hết hạn, thực hiện một conditional update kiểm tra Order còn `PENDING`, `expireAt <= now()` theo DB UTC, đồng thời ghi `claimToken`, `claimedAt`, `leaseUntil`. Update này thực hiện claim và chuyển `PENDING → EXPIRING` trong cùng thao tác.
-4. Với Order `EXPIRING` hết lease, worker mới claim tiếp bằng token/lease mới sau khi kiểm tra trạng thái hiện tại.
+4. Với Order `EXPIRING` hết lease, worker mới claim tiếp bằng token/lease mới. Worker cũ không được ghi kết quả hoặc chốt. Capture IN_PROGRESS cho phép claim; tiếp tục đối soát và không gửi lệnh tiến hoặc bù trừ không an toàn.
 5. Nếu Reservation đã xác minh `RESERVED`, gửi release bằng khóa `inventory:release:{orderId}:{reservationId}:v1`.
-6. Nếu Reservation chưa xác minh, tra cứu bằng khóa reserve trước khi quyết định release; không giả định Reservation chưa tồn tại.
+6. Nếu Reserve đã gửi nhưng chưa xác minh, dùng Cancel guard theo BR-14. GET 404 không đủ.
 7. Nếu Payment đã được xác minh là đã thu, gửi refund bằng khóa `payment:refund:{orderId}:{paymentId}:v1`.
 8. Gia hạn lease khi vẫn đang xử lý để ngăn worker khác đồng thời thực hiện cùng công việc.
 9. Chỉ chốt `EXPIRED` khi thỏa đủ các điều kiện D-06.2:
    - Order vẫn thuộc nhánh `EXPIRING` và claim hợp lệ.
-   - Không có capture chưa xác minh; kết quả thanh toán đã được xác minh.
-   - Reservation đã được xác minh không tồn tại hoặc đã `RELEASED`.
+   - Capture và Refund liên quan không còn UNKNOWN hoặc IN_PROGRESS.
+   - Tồn kho đã an toàn; có bằng chứng Cancel guard nếu Reserve còn khả năng đến muộn.
    - Nếu có khoản tiền đã thu, refund đã được xác minh hoàn tất.
    - Cập nhật Order `EXPIRED`, Saga `hoàn tất` và ghi Outbox `OrderExpired` trong cùng transaction.
 
@@ -456,10 +456,10 @@ TTL Worker quét định kỳ theo D-06. Worker phải tìm cả:
 - **UC-06-B — Nhánh thất bại đã claim:** không ghi đè `COMPENSATING`.
 - **UC-06-C — Payment UNKNOWN trước khi claim:** không claim `EXPIRING`, không release/refund; chuyển UC-07.
 - **UC-06-D — Release thất bại/quá 5 lần gửi:** Order giữ `EXPIRING`, Saga `COMPENSATION_FAILED`; retry nền mỗi 60 giây theo D-03.2.
-- **UC-06-E — Refund thất bại/quá 5 lần gửi:** Order giữ `EXPIRING`, Saga `COMPENSATION_FAILED`; capture vẫn `SUCCEEDED`, trạng thái refund riêng; retry nền mỗi 60 giây.
+- **UC-06-E — Refund chưa hoàn tất:** giữ Order EXPIRING và ghi lỗi tại Saga; retry lỗi tạm thời, đối soát UNKNOWN/IN_PROGRESS, chuyển can thiệp khi Refund FAILED bền vững.
 - **UC-06-F — Worker crash sau claim:** sau khi lease hết hạn, worker khác tiếp quản; đọc lại Order, Reservation và Payment trước khi tiếp tục. Điều kiện chốt `EXPIRED` ở bước 9 vẫn phải được kiểm tra đầy đủ.
 - **UC-06-G — Payment chuyển UNKNOWN sau khi Order đã EXPIRING (D-01.3):** dừng release/refund và không chốt `EXPIRED`. Giữ Order `EXPIRING`, Saga `RECONCILING`; chuyển UC-07 để xác minh.
-- **UC-06-H — Không có Reservation hoặc khoản tiền:** nếu Reservation chưa xác minh thì phải tra cứu bằng khóa reserve trước. Chỉ khi xác minh không có Reservation và không có capture cần refund mới được chốt `EXPIRED`.
+- **UC-06-H — Không có Reservation hoặc khoản tiền:** chỉ chốt khi đủ bằng chứng về cả hai. Nếu Reserve đã gửi chưa rõ, bắt buộc có Cancel guard theo BR-14.
 
 ### 9.5. Hậu điều kiện
 
@@ -477,7 +477,7 @@ Order chỉ `EXPIRED` khi đủ năm điều kiện tại bước 9. Không có 
 | UC-06-E | EXPIRING → EXPIRING | đang chạy → COMPENSATION_FAILED | SUCCEEDED (refund chưa rõ/FAILED) → SUCCEEDED (refund chưa rõ/FAILED) | RELEASED → RELEASED |
 | UC-06-F | EXPIRING → EXPIRING hoặc EXPIRED sau khi đủ điều kiện | trạng thái đã lưu → tiếp tục xử lý | trạng thái đã lưu → xác minh lại | trạng thái đã lưu → xác minh lại |
 | UC-06-G | EXPIRING → EXPIRING | đang chạy → RECONCILING | UNKNOWN → UNKNOWN | RESERVED → RESERVED |
-| UC-06-H | PENDING → EXPIRING → EXPIRED | đang chạy → hoàn tất | chưa có giao dịch → chưa có giao dịch | chưa xác minh → xác minh không tồn tại |
+| UC-06-H | PENDING → EXPIRING → EXPIRED | đang chạy → hoàn tất | chưa có giao dịch → chưa có giao dịch | chưa xác minh → có bằng chứng an toàn theo BR-14 |
 
 ### 9.7. Sự kiện
 
@@ -506,19 +506,19 @@ Payment `UNKNOWN`, hoặc có chênh lệch cần xác minh giữa Order, Reserv
 
 1. Ghi nhận yêu cầu đối soát.
 2. Đặt Saga `RECONCILING` khi lịch tự động D-04 còn lượt truy vấn.
-3. Truy vấn Payment bằng `paymentId`/khóa capture ổn định: mỗi 5 giây trong 60 giây đầu; sau đó mỗi 30 giây đến mốc 10 phút, tối đa 30 lần.
+3. Truy vấn Capture/Refund bằng định danh ổn định theo lịch cấu hình D-04; lưu kết quả và lịch kế tiếp.
 4. Nếu Payment `SUCCEEDED`, xử lý theo trạng thái Order:
    - `PENDING`: đánh giá điều kiện xác nhận UC-03.
    - `EXPIRING` hoặc `EXPIRED`: chuyển UC-11.
    - `COMPENSATING`: xác minh capture trước khi quyết định refund.
-5. Nếu Payment `FAILED` đã xác minh và Order còn `PENDING`, claim `PENDING → COMPENSATING`.
-6. Nếu đã dùng hết lịch 30 lần/10 phút mà vẫn UNKNOWN, đặt Saga `RECONCILIATION_REQUIRED`, cần can thiệp thủ công theo Q-02 và tiếp tục truy vấn nền mỗi 5 phút.
+5. Nếu Capture FAILED đã xác minh, chỉ claim bù trừ khi đủ căn cứ BR-04. Nếu Refund FAILED bền vững, chuyển can thiệp D-05.3.
+6. Nếu đã chạm giới hạn số lượt hoặc thời gian theo D-04 mà vẫn UNKNOWN, đặt Saga `RECONCILIATION_REQUIRED`, cần can thiệp thủ công theo Q-02 và tiếp tục truy vấn nền mỗi 5 phút.
 7. Khi chưa xác minh được Payment, không chuyển Payment thành `FAILED`, không release, không refund, không chốt `EXPIRED` và không gia hạn `expireAt`.
 
 ### 10.4. Luồng thay thế và ngoại lệ
 
 - **UC-07-A — Payment SUCCEEDED:** ghi kết quả capture đã xác minh; xử lý theo trạng thái Order hiện tại, không tự xác nhận nếu điều kiện D-01.1 không còn đúng.
-- **UC-07-B — Payment FAILED:** nếu Order còn `PENDING`, claim nhánh thất bại; nếu Order đã quá hạn, nhánh nào claim trước giữa xác nhận, thất bại và hết hạn sẽ thắng theo D-04.3.
+- **UC-07-B — Capture FAILED:** áp dụng BR-04 và Q-10; chỉ các nhánh đủ điều kiện được cạnh tranh. Xác nhận luôn bị chặn khi DB clock đã đến hạn.
 - **UC-07-C — Cạn lịch đối soát:** Saga `RECONCILIATION_REQUIRED`; tiếp tục truy vấn nền mỗi 5 phút, phát cảnh báo và không tự kết thúc đơn.
 - **UC-07-D — Payment Service không truy cập được:** ghi lỗi truy vấn, tiếp tục lịch retry; không suy diễn kết quả.
 - **UC-07-E — Reservation chưa rõ:** truy vấn bằng khóa reserve; không tạo reservation mới hoặc release trước khi biết kết quả.
@@ -575,7 +575,7 @@ Một service/worker khởi động lại sau crash hoặc phát hiện công vi
 3. Truy vấn Inventory/Payment nếu tác động trước crash chưa rõ.
 4. Tiếp tục bằng cùng khóa idempotency.
 5. Sau restart, service/worker phải phục hồi công việc trong tối đa 30 giây theo NFR-04.
-6. Worker khác tiếp quản công việc hết lease trong tối đa 45 giây theo NFR-04 và D-06.
+6. Worker khác tiếp quản công việc hết lease theo D-06 và mục tiêu demo của NFR-04. Kết quả của worker mất claim không được ghi đè.
 7. Ghi nhận kết quả và tiếp tục cho đến khi hoàn tất hoặc chuyển sang trạng thái cần xử lý.
 
 ### 11.4. Luồng thay thế và ngoại lệ
@@ -585,7 +585,7 @@ Một service/worker khởi động lại sau crash hoặc phát hiện công vi
 - **UC-08-C — Crash sau publish, trước đánh dấu Outbox (EC-08):** publish lại cùng eventId; consumer chống trùng.
 - **UC-08-D — Crash sau claim, trước release:** sau lease hết hạn, worker khác kiểm tra Reservation rồi tiếp tục release nếu cần.
 - **UC-08-E — Không xác minh được tác động:** giữ công việc dở dang. Payment còn trong lịch thì `RECONCILING`; hết lịch thì `RECONCILIATION_REQUIRED`; release/refund vượt ngưỡng thì `COMPENSATION_FAILED`.
-- **UC-08-F — Retry nền thất bại:** compensation vượt ngưỡng chuyển `COMPENSATION_FAILED` và retry mỗi 60 giây; Payment cạn lịch chuyển `RECONCILIATION_REQUIRED` và tiếp tục truy vấn nền mỗi 5 phút.
+- **UC-08-F — Retry nền thất bại:** compensation lỗi được ghi theo nhánh D-03.2; chỉ lỗi tạm thời mới retry nền; Payment cạn lịch chuyển `RECONCILIATION_REQUIRED` và tiếp tục truy vấn nền mỗi 5 phút.
 
 ### 11.5. Hậu điều kiện
 
@@ -758,7 +758,7 @@ Capture được xác minh `SUCCEEDED` sau khi Order đã vào `EXPIRING` hoặc
 3. Nếu Order còn `PENDING`, áp dụng đầy đủ điều kiện D-01.1; không bỏ qua điều kiện thời gian.
 4. Nếu Order `EXPIRING` hoặc `EXPIRED`, không chuyển về `CONFIRMED`.
 5. Xác minh Reservation và khoản tiền đã thu.
-6. Nếu khoản tiền đã thu, gửi refund bằng `payment:refund:{orderId}:{paymentId}:v1`.
+6. Nếu Order EXPIRED và phát hiện khoản thu đã xác minh cần hoàn, mở lại Saga COMPLETED → COMPENSATING chỉ cho Refund. Gửi refund toàn phần bằng `payment:refund:{orderId}:{paymentId}:v1`.
 7. Xác minh refund; nếu chưa rõ hoặc thất bại, ghi trạng thái refund riêng và xử lý theo UC-04/UC-07.
 8. Ghi log/cảnh báo vận hành cho khoản thanh toán đến muộn.
 
@@ -766,25 +766,25 @@ Capture được xác minh `SUCCEEDED` sau khi Order đã vào `EXPIRING` hoặc
 
 - **UC-11-A — Capture thành công khi Order EXPIRING:** giữ Order `EXPIRING`; không xác nhận lại. Xác minh release/refund và tiếp tục xử lý.
 - **UC-11-B — Capture thành công sau EXPIRED:** giữ Order `EXPIRED`; refund khoản tiền đã thu và xác minh kết quả.
-- **UC-11-C — Refund timeout:** capture vẫn `SUCCEEDED`, trạng thái refund chưa rõ. Retry cùng khóa; nếu vượt ngưỡng 5 lần gửi, chuyển `COMPENSATION_FAILED`, retry nền mỗi 60 giây.
-- **UC-11-D — Refund thất bại:** giữ Order `EXPIRED`, ghi Saga/Order `COMPENSATION_FAILED` để tiếp tục xử lý.
-- **UC-11-E — Reservation chưa release:** truy vấn Reservation; nếu còn `RESERVED`, release bằng khóa có `reservationId`, rồi xác minh.
+- **UC-11-C — Refund timeout:** Capture giữ SUCCEEDED. Đối soát theo D-04; retry cùng khóa chỉ đối với lỗi tạm thời đủ điều kiện.
+- **UC-11-D — Refund FAILED bền vững:** Order giữ EXPIRED, Saga ghi lỗi và yêu cầu can thiệp có audit, không tự retry hoặc đổi khóa.
+- **UC-11-E — Tồn kho chưa an toàn:** nếu đang EXPIRING, xử lý theo UC-06 trước khi chốt. Nếu đã EXPIRED, ghi nhận vi phạm BR-17 và chuyển vận hành; luồng mở lại Saga chỉ xử lý Refund.
 - **UC-11-F — Capture chưa thể xác minh:** chuyển UC-07; không kết luận đã thu hoặc đã refund.
 
 ### 14.5. Hậu điều kiện
 
-Order `EXPIRED` không quay lại `CONFIRMED`. Capture thành công được giữ là `SUCCEEDED`; kết quả refund được quản lý riêng. Nếu refund chưa hoàn tất, hệ thống ghi rõ `COMPENSATION_FAILED`.
+Order `EXPIRED` không quay lại `CONFIRMED`. Capture thành công được giữ là `SUCCEEDED`; kết quả refund được quản lý riêng. Saga chỉ trở lại COMPLETED khi Refund đã xác minh. Không gửi Reserve/Capture hoặc phát thêm event kết thúc.
 
 ### 14.6. Trạng thái trước → sau
 
 | Kịch bản | Order | Saga | Payment | Reservation |
 |---|---|---|---|---|
 | UC-11-A | EXPIRING → EXPIRING | đang chạy → tiếp tục xử lý | UNKNOWN → SUCCEEDED | RESERVED → RELEASED nếu cần |
-| UC-11-B refund thành công | EXPIRED → EXPIRED | hoàn tất → hoàn tất sau xử lý refund | SUCCEEDED (refund chưa thực hiện) → SUCCEEDED (refund thành công) | RELEASED → RELEASED |
+| UC-11-B refund thành công | EXPIRED → EXPIRED | COMPLETED → COMPENSATING → COMPLETED sau khi xác minh Refund | SUCCEEDED (refund chưa thực hiện) → SUCCEEDED (refund thành công) | RELEASED → RELEASED |
 | UC-11-C refund chưa rõ | EXPIRED → EXPIRED | hoàn tất → COMPENSATION_FAILED nếu vượt ngưỡng | SUCCEEDED (refund chưa rõ) → SUCCEEDED (refund chưa rõ) | RELEASED → RELEASED |
 | UC-11-D refund thất bại | EXPIRED → EXPIRED | hoàn tất → COMPENSATION_FAILED | SUCCEEDED (refund FAILED) → SUCCEEDED (refund FAILED) | RELEASED → RELEASED |
-| UC-11-E Reservation còn giữ | EXPIRED → EXPIRED | hoàn tất → đang chạy/COMPENSATION_FAILED | SUCCEEDED → SUCCEEDED | RESERVED → RELEASED |
-| UC-11-F capture chưa rõ | EXPIRING/EXPIRED → không đổi | đang chạy/hoàn tất → RECONCILING | UNKNOWN → UNKNOWN | trạng thái đã ghi → không đổi |
+| UC-11-E Reservation còn giữ | EXPIRED → EXPIRED | mở lại chỉ để Refund nếu đủ điều kiện | SUCCEEDED → SUCCEEDED | vi phạm tồn kho cần ghi nhận |
+| UC-11-F capture chưa rõ | EXPIRING/EXPIRED → không đổi | giữ hoặc đối soát theo nhánh; chỉ mở lại Saga sau EXPIRED khi xác minh Capture | UNKNOWN → UNKNOWN | trạng thái đã ghi → không đổi |
 
 ### 14.7. Sự kiện
 
