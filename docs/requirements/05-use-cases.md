@@ -37,12 +37,12 @@
 **Tác nhân chính:** Order Service  
 **Service phối hợp:** Payment Service
 
-1. Sau khi giữ hàng thành công, Order Service yêu cầu thanh toán.
+1. Sau khi giữ hàng thành công và đủ điều kiện trigger theo Q-10, Order Service yêu cầu Capture.
 2. Payment Service kiểm tra Idempotency Key.
 3. Payment xử lý và lưu kết quả.
 4. Nếu thành công hợp lệ, Saga tiếp tục xác nhận đơn.
-5. Nếu thất bại, kích hoạt compensation.
-6. Nếu kết quả `UNKNOWN`, truy vấn/đối soát trước khi quyết định.
+5. Nếu Capture thất bại, đánh giá điều kiện BR-04 trước khi claim bù trừ. Chính sách lần thử thanh toán chờ Q-10.
+6. Nếu kết quả `UNKNOWN` hoặc `IN_PROGRESS`, truy vấn/đối soát trước khi quyết định.
 
 ## UC-04 – Compensate Failed Order
 
@@ -50,9 +50,9 @@
 
 1. Phát hiện bước bắt buộc thất bại.
 2. Ghi Saga ở trạng thái `COMPENSATING`.
-3. Giải phóng reservation nếu đã giữ hàng.
+3. Giải phóng reservation nếu đã giữ hàng; lưu bằng chứng Cancel guard nếu Reserve chưa rõ (BR-14).
 4. Hoàn tiền nếu tiền đã thu và nghiệp vụ yêu cầu.
-5. Retry các bước bù trừ chưa hoàn tất.
+5. Retry lỗi tạm thời, đối soát bước chưa rõ, chuyển can thiệp nếu Refund FAILED bền vững.
 6. Chỉ chốt trạng thái kết thúc khi điều kiện bù trừ đã đáp ứng.
 7. Phát sự kiện thông báo.
 
@@ -61,7 +61,7 @@
 **Tác nhân chính:** Notification Service
 
 1. Nhận sự kiện nghiệp vụ từ Outbox/message broker.
-2. Kiểm tra event ID/notification ID để chống trùng.
+2. Ghi Inbox và Notification Task cùng transaction trước ACK. Cách ly message lỗi hoặc payload xung đột, không tạo Task trùng.
 3. Gửi thông báo thành công, thất bại hoặc hết hạn.
 4. Lưu kết quả.
 5. Retry lỗi tạm thời; không thay đổi trạng thái nghiệp vụ của Order.
@@ -82,32 +82,20 @@ Tự động xử lý đơn vượt thời hạn thanh toán, tránh đơn `PEND
 ### Kích hoạt
 `currentTime >= expireAt`, hoặc service khởi động lại và tìm thấy đơn đã quá hạn chưa xử lý.
 
-### Luồng chính
-1. Worker tìm đơn chưa kết thúc đã quá hạn.
-2. Worker claim đơn bằng cập nhật có điều kiện/lock.
-3. Order Service xác minh trạng thái Order và Payment.
-4. Nếu payment thành công hợp lệ trước khi nhánh hết hạn được chốt, tiếp tục luồng xác nhận nếu các điều kiện khác thỏa mãn.
-5. Nếu payment chưa thành công và kết quả đã rõ, bắt đầu xử lý hết hạn.
-6. Nếu có reservation, yêu cầu Inventory giải phóng.
-7. Inventory giải phóng đúng reservation và lưu kết quả.
-8. Khi các điều kiện kết thúc được đáp ứng, Order ghi `EXPIRED` và `OrderExpired` vào Outbox.
-9. Publisher phát sự kiện.
-10. Notification Service gửi thông báo.
+### Luồng chính và ngoại lệ
 
-### Luồng thay thế / ngoại lệ
-- **Payment `UNKNOWN`:** trì hoãn kết luận cuối cùng và tiếp tục đối soát.
-- **Inventory timeout:** truy vấn reservation/retry idempotent.
-- **Compensation thất bại:** lưu trạng thái chưa hoàn tất, retry và cảnh báo.
-- **Hai worker đồng thời:** chỉ một worker claim; worker còn lại đọc trạng thái hiện tại.
-- **Worker crash:** khởi động lại và quét lại các đơn quá hạn.
-- **Payment đến muộn sau EXPIRED:** không tự mở lại đơn; đối soát và hoàn tiền nếu cần.
-- **Notification down:** sự kiện vẫn được lưu bền vững và gửi lại.
+1. Áp dụng BR-13 và D-06 để claim `PENDING → EXPIRING` theo DB clock. Capture `UNKNOWN` chặn claim và chuyển UC-07. Capture `IN_PROGRESS` cho phép claim và tiếp tục đối soát, chưa cho phép bù trừ không an toàn.
+2. Dừng lệnh tiến mới. Chỉ worker giữ claim hợp lệ tiếp tục. Worker tiếp quản sau crash theo UC-08.
+3. Xác minh giải phóng Reservation, Cancel guard khi cần và Refund bắt buộc. Giữ `EXPIRING` nếu bù trừ chưa hoàn tất.
+4. Khi đủ điều kiện, ghi `EXPIRED` cùng Outbox `OrderExpired`; Notification xử lý theo UC-05. Nếu phát hiện Capture muộn sau EXPIRED, chuyển UC-11.
 
-### Hậu điều kiện thành công
-- Đơn được ghi nhận `EXPIRED` khi đủ điều kiện.
-- Reservation cần giải phóng đã được giải phóng.
-- `OrderExpired` được ghi vào Outbox.
-- Notification có thể được gửi lại sau sự cố.
+| Use Case | Tóm tắt |
+|---|---|
+| UC-07 – Reconcile Payment UNKNOWN | Đối soát bằng định danh ổn định, duy trì lịch sau restart và cảnh báo khi vượt ngưỡng. |
+| UC-08 – Recover after Crash | Đọc bằng chứng đã lưu, tiếp quản claim hợp lệ và tiếp tục các nghĩa vụ còn mở. |
+| UC-09 – Query Order Status | Trả trạng thái hiện tại từ dữ liệu Order đã lưu. |
+| UC-10 – Handle Duplicate Request or Message | Replay cùng khóa/cùng payload không lặp hiệu ứng; phát hiện và xử lý xung đột. |
+| UC-11 – Handle Late Payment after Expiry | Giữ EXPIRED, mở lại Saga chỉ để Refund muộn rồi xác minh hoàn tất. |
 
 ## Quy tắc chung cho các Use Case
 - Mọi command quan trọng phải có định danh ổn định.
