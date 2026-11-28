@@ -29,14 +29,14 @@
 - Giá trị TTL và quy tắc claim tuân theo `06-design-decisions.md`.
 
 ### Luồng chính
-1. Worker tìm đơn đang `PENDING` với `currentTime >= expireAt`.
+1. Worker tìm đơn đang `PENDING` với DB clock tại thời điểm phân xử đã đến hoặc vượt `expireAt`.
 2. Worker xác minh trạng thái payment trước khi claim. Nếu payment là `UNKNOWN`, không được chuyển đơn sang nhánh hết hạn; tiếp tục đối soát.
 3. Khi đủ điều kiện D-06, kể cả Capture IN_PROGRESS, Worker thực hiện cập nhật có điều kiện `PENDING -> EXPIRING`.
 4. Chỉ worker cập nhật thành công mới được xử lý nhánh hết hạn. Worker khác phải đọc lại trạng thái hiện tại và không được ghi đè.
 5. Nếu Order đã được chuyển sang `CONFIRMED` trước đó, Worker bỏ qua đơn và không được chuyển đơn sang `EXPIRING` hoặc `EXPIRED`.
 6. Nếu Order đã chuyển sang `EXPIRING`, không được xác nhận lại đơn, kể cả khi callback payment đến sau đó.
-7. Nếu có reservation cần hủy, yêu cầu Inventory Service giải phóng reservation bằng lệnh idempotent. Nếu Reserve chưa rõ, áp dụng Cancel guard. Khi nghĩa vụ Capture chưa rõ, tiếp tục đối soát và dừng bù trừ không an toàn.
-8. Nếu payment được xác minh `SUCCEEDED` nhưng Order không thể được xác nhận, yêu cầu hoàn tiền bằng lệnh idempotent theo chính sách.
+7. Claim không cấp quyền bù trừ. Trước Release, Cancel hoặc Refund, áp dụng guard Capture theo D-06, kể cả lệnh đã cấp quyền chưa rõ đã gửi. Nếu Commit chưa rõ, giữ nghĩa vụ tồn kho mở theo D-13. Khi đủ điều kiện mới Release đúng hàng hoặc dùng Cancel guard; GET 404 không đủ.
+8. Chỉ yêu cầu Refund toàn phần cho Capture SUCCEEDED đã xác minh và đúng nghĩa vụ nhánh hết hạn theo D-05.
 9. Chỉ chốt `EXPIRED` khi Capture và Refund không còn `UNKNOWN` hoặc `IN_PROGRESS`, các reservation cần giải phóng đã được xác nhận giải phóng, bằng chứng guard và việc xử lý Commit đã được xác minh khi áp dụng, và các khoản refund bắt buộc đã được xác minh hoàn tất.
 10. Ghi thay đổi trạng thái và sự kiện `OrderExpired` vào Outbox theo cơ chế lưu bền vững; Notification Service nhận sự kiện và gửi thông báo.
 

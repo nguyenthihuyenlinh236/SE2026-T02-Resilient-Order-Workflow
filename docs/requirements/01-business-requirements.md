@@ -54,6 +54,37 @@ Phạm vi demo bao gồm Commit Reservation và đối soát thủ công có c�
 4. Khi đơn không thể tiếp tục, hệ thống xác minh các nghĩa vụ liên quan, bảo vệ tồn kho và hoàn toàn bộ khoản đã thu nếu phải hủy. Chỉ chốt FAILED hoặc EXPIRED sau khi giải quyết các nghĩa vụ bù trừ. Saga của đơn thành công vẫn phải theo dõi Commit cho đến khi xác minh hoàn tất. Kết quả thanh toán chưa rõ phải được đối soát và cảnh báo khi kéo dài.
 5. Hệ thống thông báo nội bộ hoặc giả lập từ kết quả đã lưu bền vững. Lỗi gửi thông báo không làm thay đổi kết quả đơn.
 
+```mermaid
+flowchart TD
+    A["Đăng nhập, chọn phương thức và đồng ý khi đặt hàng"] --> B["Tiếp nhận Order bất đồng bộ và giữ hàng"]
+    B --> C["Reserve đã xác minh và còn đủ điều kiện: tự kích hoạt Attempt đầu"]
+    B --> T["DB clock đến hạn: xét quyền claim nhánh hết hạn"]
+    C --> P{"Kết quả Capture"}
+    P --> R["FAILED có thể thử lại, xác minh không thu: giữ PENDING và hàng khi còn hạn"]
+    R --> S["Khách chủ động thử lại: kiểm quyền và TTL"]
+    S --> P
+    R --> T
+    S -->|Đến hạn| T
+    P --> U["UNKNOWN hoặc IN_PROGRESS: đối soát và chặn Attempt mới"]
+    U -->|Có kết quả xác minh| P
+    U --> T
+    P -->|SUCCEEDED còn hạn| K["Confirm và Commit theo phương án sẽ chọn ở Phase 2"]
+    P -->|SUCCEEDED xác minh sau hạn| T
+    P -->|FAILED không thể tiếp tục| F["Xét quyền claim nhánh thất bại"]
+    T -->|UNKNOWN chặn claim| U
+    T -->|Đủ guard claim| G["EXPIRING: xác minh Capture/Commit trước bù trừ"]
+    F --> H["COMPENSATING: xác minh Capture/Commit trước bù trừ"]
+    G -->|Còn nghĩa vụ chưa rõ| J["Giữ nhánh và tiếp tục đối soát"]
+    H -->|Còn nghĩa vụ chưa rõ| J
+    G -->|Đã xử lý đủ nghĩa vụ| E["EXPIRED"]
+    H -->|Đã xử lý đủ nghĩa vụ| L["FAILED"]
+    K --> M["CONFIRMED và theo dõi Commit đến khi xác minh"]
+    M --> N["Terminal event đã commit vào Outbox"]
+    E --> N
+    L --> N
+    N --> O["Notification độc lập: tiếp nhận bền vững, retry và phục hồi"]
+```
+
 ## 6. Phục hồi và hết hạn
 
 Hệ thống phục hồi công việc còn dang dở sau gián đoạn và cung cấp bằng chứng để vận hành theo dõi các nghĩa vụ tồn kho, tiền và thông báo. Hết hạn là kết quả nghiệp vụ, không đồng nghĩa xóa dữ liệu. Thời hạn được xác định khi tạo đơn và không tự gia hạn vì retry hoặc đối soát. Đơn đã kết thúc giữ nguyên kết quả kể cả khi phát hiện khoản thu muộn cần hoàn lại.

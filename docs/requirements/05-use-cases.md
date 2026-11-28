@@ -50,7 +50,7 @@
 
 1. Phát hiện bước bắt buộc thất bại.
 2. Ghi Saga ở trạng thái `COMPENSATING`.
-3. Giải phóng reservation nếu đã giữ hàng; lưu bằng chứng Cancel guard nếu Reserve chưa rõ (BR-14).
+3. Xác minh Capture trước Release/Cancel/Refund theo D-06; đối soát khi UNKNOWN/IN_PROGRESS và giữ nghĩa vụ tồn kho nếu Commit chưa rõ. Khi đủ guard, giải phóng reservation được phép trả; lưu bằng chứng Cancel guard nếu Reserve chưa rõ (BR-14).
 4. Hoàn tiền nếu tiền đã thu và nghiệp vụ yêu cầu.
 5. Retry lỗi tạm thời, đối soát bước chưa rõ, chuyển can thiệp nếu Refund FAILED bền vững.
 6. Chỉ chốt trạng thái kết thúc khi điều kiện bù trừ đã đáp ứng.
@@ -80,13 +80,13 @@ Tự động xử lý đơn vượt thời hạn thanh toán, tránh đơn `PEND
 - Worker hoạt động hoặc có cơ chế khôi phục đơn quá hạn.
 
 ### Kích hoạt
-`currentTime >= expireAt`, hoặc service khởi động lại và tìm thấy đơn đã quá hạn chưa xử lý.
+DB clock tại thời điểm phân xử đã đến hoặc vượt `expireAt`, hoặc service khởi động lại và tìm thấy đơn đã quá hạn chưa xử lý.
 
 ### Luồng chính và ngoại lệ
 
 1. Áp dụng BR-13 và D-06 để claim `PENDING → EXPIRING` theo DB clock. Capture `UNKNOWN` chặn claim và chuyển UC-07. Capture `IN_PROGRESS` cho phép claim và tiếp tục đối soát, chưa cho phép bù trừ không an toàn.
 2. Dừng lệnh tiến mới. Chỉ worker giữ claim hợp lệ tiếp tục. Worker tiếp quản sau crash theo UC-08.
-3. Xác minh an toàn tồn kho, Cancel guard và hoàn tác Commit có kiểm soát nếu cần, cùng Refund bắt buộc. Giữ `EXPIRING` nếu bù trừ chưa hoàn tất.
+3. Trước bù trừ, xác minh Capture theo D-06 và giữ nghĩa vụ tồn kho đang chờ Commit theo D-13. Sau khi đủ guard, xác minh an toàn tồn kho, Cancel guard và hoàn tác Commit có kiểm soát nếu cần, cùng Refund bắt buộc. Giữ `EXPIRING` nếu bù trừ chưa hoàn tất.
 4. Khi đủ điều kiện, ghi `EXPIRED` cùng Outbox `OrderExpired`; Notification xử lý theo UC-05. Nếu phát hiện Capture muộn sau EXPIRED, chuyển UC-11.
 
 | Use Case | Tóm tắt |

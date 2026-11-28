@@ -66,10 +66,10 @@ Mọi so sánh thời gian dùng một nguồn duy nhất là đồng hồ cơ s
 
 **Tiêu chí kiểm chứng**
 
-1. Chạy ít nhất 1.000 lượt kiểm thử cạnh tranh; **mỗi lượt sử dụng một Order mới**. Trong mỗi lượt, ba nhánh xác nhận, hết hạn và thất bại cùng tranh chấp chuyển trạng thái từ `PENDING`; chỉ một conditional update thành công.
+1. Chạy ít nhất 1.000 lượt kiểm thử cạnh tranh, mỗi lượt dùng Order mới. Kiểm tra ngay trước, đúng bằng và ngay sau expireAt theo DB clock tại thời điểm phân xử, kể cả khi thao tác phải chờ. Chỉ nhánh đủ guard mới có thể thắng và tối đa một cập nhật thành công; nếu mọi nhánh đều thiếu guard thì không có chuyển trạng thái.
 2. Trong dữ liệu kiểm thử, không có Order vừa `CONFIRMED` vừa `EXPIRED`.
 3. Không có chuyển trạng thái từ `EXPIRING` hoặc `EXPIRED` trở lại `CONFIRMED`.
-4. Nhánh xác nhận chỉ thành công khi hàng đã được giữ và bảo vệ theo phương án D-13, Capture đã xác minh `SUCCEEDED`, Order còn `PENDING` và `now() < expireAt` theo DB clock trong cùng câu lệnh cập nhật (D-01.1). Trường hợp payment hoàn tất trước `expireAt` nhưng chỉ được xác minh sau `expireAt` xử lý theo D-01.4.
+4. Nhánh xác nhận chỉ thành công khi hàng đã được giữ và bảo vệ theo phương án D-13, Capture đã xác minh `SUCCEEDED`, Order còn `PENDING` và DB clock tại thời điểm phân xử thực tế còn trước `expireAt` trong cùng câu lệnh cập nhật (D-01.1). Trường hợp payment hoàn tất trước `expireAt` nhưng chỉ được xác minh sau `expireAt` xử lý theo D-01.4.
 5. Nhánh hết hạn chỉ claim khi `currentTime >= expireAt`, payment không ở `UNKNOWN`, và conditional update từ `PENDING` sang `EXPIRING` thành công.
 6. Nhánh thất bại chỉ claim khi điều kiện thất bại nghiệp vụ đã được xác minh và conditional update từ `PENDING` sang `COMPENSATING` thành công.
 7. Kiểm tra log và dữ liệu lưu trữ để xác nhận mọi quyết định so sánh thời gian sử dụng DB clock UTC.
@@ -220,7 +220,8 @@ Khi có nhiều yêu cầu đồng thời trên sản phẩm tồn kho thấp v�
 1. Trong toàn bộ kịch bản kiểm thử, số lần giữ hàng vượt tồn khả dụng bằng 0.
 2. Số Order tạo ra nhiều giao dịch thu tiền do retry hoặc message duplicate bằng 0.
 3. Số Order vừa `CONFIRMED` vừa `EXPIRED` bằng 0.
-4. Reservation mồ côi là reservation `RESERVED` mà Order tương ứng đã `FAILED` hoặc `EXPIRED`, hoặc không có Order tương ứng. Sau khi kết thúc chèn lỗi và quá thời gian quan sát của kịch bản (đề xuất 5 phút cho demo), số reservation mồ côi bằng 0. Reservation có nghĩa vụ được theo dõi, như Order đang `EXPIRING`, `COMPENSATING`, chờ Commit sau CONFIRMED hoặc chờ đối soát `UNKNOWN` (D-04.2, Q-03) không tính là mồ côi.
+4. Reservation mồ côi là reservation `RESERVED` mà Order tương ứng đã `FAILED` hoặc `EXPIRED`, hoặc không có Order tương ứng. Sau khi kết thúc chèn lỗi và quá thời gian quan sát của kịch bản (đề xuất 5 phút cho demo), số reservation mồ côi bằng 0. Reservation có nghĩa vụ được theo dõi, như Order đang `EXPIRING`, `COMPENSATING`, `COMPENSATION_FAILED`, chờ Commit sau CONFIRMED hoặc chờ đối soát `UNKNOWN` (D-04.2, Q-03) không tính là mồ côi.
+   - Kiểm tra riêng số lượng COMMITTED trái phép cho Order FAILED/EXPIRED bằng 0. Commit chưa rõ hoặc cần hoàn tác được theo dõi khi nhánh còn mở và phải có bằng chứng xử lý trước khi chốt; một nghĩa vụ đang được theo dõi không hợp thức hóa COMMITTED sau khi Order đã thất bại/hết hạn.
 5. Thực hiện kịch bản có nhiều yêu cầu đặt mua đồng thời cùng một sản phẩm với tồn khả dụng thấp; kiểm tra tổng số lượng được giữ không vượt số lượng khả dụng.
 6. Chèn các lỗi hỗ trợ trong D-08 và kiểm tra lại cả bốn bất biến trên.
 7. Lưu số người dùng đồng thời, thời gian chạy, dữ liệu tồn kho ban đầu, số yêu cầu, lỗi được chèn và kết quả truy vấn kiểm chứng.
@@ -380,7 +381,7 @@ Không mặc định các con số trong một kịch bản hoặc bài tập l�
 | Nhóm kiểm chứng | Tình huống | Bằng chứng cần lưu |
 |---|---|---|
 | Reliability | Inventory, Payment hoặc Notification lỗi | Trạng thái Order/Saga trước và sau lỗi; hành động tiếp theo |
-| Cạnh tranh trạng thái | Ba nhánh xác nhận, hết hạn, thất bại cùng tranh chấp Order | Kết quả conditional update; trạng thái cuối; xác nhận chỉ một nhánh thắng |
+| Cạnh tranh trạng thái | Xác nhận, hết hạn, thất bại tại các mốc trước, bằng và sau expireAt; gồm nhánh thiếu guard | Không nhánh thiếu guard thắng; tối đa một cập nhật; có thể không có nhánh thắng |
 | Idempotency | Gửi trùng request, command, event và payload xung đột | Số tác dụng phụ thực tế; khóa sử dụng; kết quả trả về |
 | Recovery | Crash tại bốn điểm trong D-08.2 | Trạng thái trước crash, dữ liệu sau restart, thời gian phục hồi |
 | Payment UNKNOWN | Timeout, truy vấn trạng thái, hết giới hạn đối soát | Lịch truy vấn, kết quả, trạng thái Saga và cảnh báo |
