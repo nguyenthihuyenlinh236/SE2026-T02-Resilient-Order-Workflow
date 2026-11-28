@@ -41,7 +41,7 @@ FR-09 và BR-13.5 yêu cầu dùng DB clock tại thời điểm cập nhật, k
 
 **D-01.1. Xác nhận đơn.** Chỉ được chuyển `PENDING -> CONFIRMED` khi đồng thời thỏa mãn:
 
-1. Reservation của chính Order đó ở trạng thái `RESERVED`.
+1. Reservation của chính Order đã được xác minh giữ thành công và hàng vẫn được bảo vệ cho Order. Trạng thái tại lúc Confirm phụ thuộc Q-12; Phương án A dùng COMMITTED, Phương án B dùng RESERVED được bảo vệ.
 2. Payment ở trạng thái `SUCCEEDED` và hợp lệ: `paymentId` thuộc đúng Order, số tiền khớp tổng đơn (nếu mô hình dữ liệu có giá), kết quả đã được Payment Service lưu bền vững; không phải `UNKNOWN`.
 3. Order đang `PENDING` và thời điểm hiện tại theo đồng hồ DB nhỏ hơn `expireAt`.
 
@@ -55,7 +55,7 @@ Chỉ worker cập nhật thành công (1 dòng) mới được xử lý nhánh 
 |---|---|
 | `PENDING -> CONFIRMED` thành công trước | TTL Worker không được chuyển Order sang `EXPIRING` hoặc `EXPIRED`. |
 | `PENDING -> EXPIRING` thành công trước | Callback payment không được chuyển Order thành `CONFIRMED`. |
-| `PENDING -> COMPENSATING` (nhánh thất bại đã đủ căn cứ theo BR-04) thành công trước | TTL Worker không claim; nhánh thất bại tiếp tục. |
+| `PENDING -> COMPENSATING` (nhánh thất bại đã đủ căn cứ theo BR-04 và DT-PAYMENT) thành công trước | TTL Worker không claim; nhánh thất bại tiếp tục. |
 | Payment thành công sau khi Order đã vào nhánh hết hạn | Đối soát payment; nếu tiền đã thu thì refund theo D-05. Không mở lại Order. |
 | Payment đang `UNKNOWN` khi đến hạn | Không claim, không giải phóng reservation, không hoàn tiền cho đến khi xác minh. |
 | Payment chuyển sang `UNKNOWN` sau khi Order đã `EXPIRING` | Đối soát theo D-04; không release, không refund, không chốt `EXPIRED` cho đến khi xác minh. |
@@ -112,14 +112,14 @@ BR-03, BR-08, BR-11 yêu cầu chống tác dụng phụ lặp, phân biệt đ�
 |---|---|---|---|---|---|
 | Tạo Order | Client | UUID ngẫu nhiên cho một yêu cầu đặt hàng logic; retry gửi lại đúng khóa | Order DB: unique theo scope đã duyệt*; lưu payload hash và response ban đầu | Trả cùng `orderId` và response đã lưu | `409 IDEMPOTENCY_KEY_CONFLICT` |
 | Giữ hàng | Order Service | `reserve:{orderId}:v1` | Inventory DB: unique theo `idempotencyKey`; unique reservation theo Order | Trả lại reservation đã lưu | Từ chối, không đổi tồn kho |
-| Thu tiền | Order Service | `payment:capture:{orderId}:v1` | Payment DB: unique theo `idempotencyKey`; không có hai capture cho cùng tác dụng | Trả lại `paymentId` và kết quả đã lưu | Từ chối, không tạo capture mới |
+| Thu tiền | Order Service | Khóa theo Attempt; đề xuất `payment:capture:{orderId}:{attemptId}:v1` | Payment DB: unique theo `idempotencyKey`; tối đa một tác dụng thu tiền thành công cho cả Order | Trả lại `paymentId` và kết quả đã lưu | Từ chối, không tạo capture mới |
 | Giải phóng reservation | Order Service | `inventory:release:{orderId}:{reservationId}:v1` | Inventory DB: unique theo `idempotencyKey` và tác dụng release trên reservation | Trả lại kết quả release đã lưu | Từ chối, không cộng tồn kho lần hai |
 | Hoàn tiền | Order Service | `payment:refund:{orderId}:{paymentId}:v1` | Payment DB: unique theo `idempotencyKey` và tác dụng refund trên payment | Trả lại `refundId` và kết quả đã lưu | Từ chối, không tạo refund mới |
 | Tạo Outbox event | Service sở hữu trạng thái | UUID sinh một lần khi ghi event | Outbox DB: `UNIQUE(eventId)` | Giữ nguyên event khi publish lại | Cùng `eventId` nhưng payload hash khác: cách ly và cảnh báo, không xử lý payload thứ hai |
 | Tiếp nhận event | Consumer | Dùng nguyên `eventId` từ producer | Inbox/processed-message store: `UNIQUE(consumerName, eventId)` | Bỏ qua xử lý nghiệp vụ đã hoàn tất | Ghi lỗi dữ liệu, không thực hiện tác dụng phụ từ payload xung đột |
 | Gửi notification | Notification Service | `notification:{eventId}:{notificationType}:{channel}` | Notification DB: unique theo `eventId`, loại và kênh | Trả lại kết quả đã lưu, không tạo giao nhận mới | Từ chối xung đột và ghi lỗi |
 
-* Phạm vi khóa tạo Order và danh tính caller chờ nhóm quyết định (Q-09). Replay trả response ban đầu; GET trả trạng thái hiện tại.
+* Phạm vi khóa tạo Order và cơ chế truyền danh tính thuộc thiết kế (Q-09); quyền thanh toán dựa trên danh tính đã xác thực. Replay trả response ban đầu; GET trả trạng thái hiện tại.
 
 #### Giới hạn quan trọng của notification
 
@@ -149,7 +149,7 @@ Giá trị áp dụng cho cấu hình demo, **cấu hình được** (xem D-08.4
 | Thao tác | Tổng lần gửi tối đa | Backoff giữa các lần | Khi vượt ngưỡng |
 |---|---|---|---|
 | Reserve inventory | 5 | 1s, 2s, 4s, 8s | Tra cứu reservation theo khóa reserve. Nếu vẫn chưa rõ: Saga chờ xác minh, truy vấn nền mỗi 30 giây, **không gọi capture** khi chưa xác nhận `RESERVED`. Nếu Order hết hạn trong lúc chờ thì xử lý theo D-01.5 và D-06 |
-| Capture payment | 5 lần gửi cùng khóa | 1s, 2s, 4s, 8s | Tra cứu payment. Nếu vẫn `UNKNOWN`: payment ở `UNKNOWN`, **bắt đầu lịch đối soát D-04**; không tạo khóa capture mới. `RECONCILIATION_REQUIRED` chỉ xảy ra khi D-04 cạn |
+| Capture payment | 5 lần gửi cùng khóa cho một Attempt | 1s, 2s, 4s, 8s | Tra cứu payment. Nếu vẫn `UNKNOWN`: payment ở `UNKNOWN`, **bắt đầu lịch đối soát D-04**; không tạo khóa capture mới. `RECONCILIATION_REQUIRED` chỉ xảy ra khi D-04 cạn |
 | Release reservation | 5 | 1s, 2s, 4s, 8s | Lưu bước release chưa hoàn tất, cảnh báo, retry nền mỗi 60 giây (xem D-03.2 về trạng thái Order) |
 | Refund payment | 5 | 1s, 2s, 4s, 8s | Lưu refund chưa hoàn tất, Saga ở trạng thái compensation lỗi, cảnh báo, retry nền mỗi 60 giây cho lỗi tạm thời; kết quả chưa rõ thì đối soát; FAILED bền vững chuyển Q-02 |
 | Publish Outbox | 8 | 1s, 2s, 4s, 8s, 16s, 32s, 60s | Giữ event chưa xác nhận, cảnh báo, tiếp tục thử mỗi 60 giây; không xóa event |
@@ -438,24 +438,53 @@ Order/Saga gọi command và query nghiệp vụ của Inventory và Payment qua
 
 ### D-10 – Durable Notification
 
-Notification Service sở hữu Inbox và Notification Task. Lưu cả hai trong một transaction rồi mới ACK. Cùng eventId và cùng payload không tạo Task thứ hai. Message lỗi hoặc eventId trùng với payload khác phải được cách ly bền vững và cảnh báo, không tạo Task từ payload lỗi. Task đã lưu tiếp tục retry và phục hồi sau restart. Notification không thay đổi Order đã kết thúc. Không cam kết exactly-once khi bên nhận không hỗ trợ idempotency.
+Trong demo, thông báo sử dụng kênh nội bộ hoặc giả lập; không yêu cầu email, SMS hoặc nhà cung cấp thật. Notification Service sở hữu Inbox và Notification Task. Lưu cả hai trong một transaction rồi mới ACK. Cùng eventId và cùng payload không tạo Task thứ hai. Message lỗi hoặc eventId trùng với payload khác phải được cách ly bền vững và cảnh báo, không tạo Task từ payload lỗi. Task đã lưu tiếp tục retry và phục hồi sau restart. Notification không thay đổi Order đã kết thúc. Không cam kết exactly-once khi bên nhận không hỗ trợ idempotency.
+
+### D-11 – Quyền thanh toán và trigger hybrid
+
+Khách chọn phương thức, đăng nhập và đồng ý thanh toán khi đặt hàng. Hệ thống kiểm tra danh tính, quyền đối với Order và quyền thực hiện lần thanh toán trước khi cấp quyền cho tác dụng thu tiền. X-Client-Id hoặc customerId tự khai báo không chứng minh danh tính. BA không quy định JWT, Session, Spring Security hoặc User Database.
+
+Create Order tiếp nhận bất đồng bộ. Saga tự khởi tạo Attempt đầu tiên khi Reserve đã xác minh và Order còn đủ điều kiện. Sau lỗi được phép thử lại, chỉ yêu cầu chủ động đã xác thực và được cấp quyền của khách mới có thể tạo Attempt mới. Technical Retry và recovery tiếp tục nghiệp vụ đã cấp quyền, kể cả khi phiên người dùng hết hiệu lực. API Contract sẽ đặc tả cách Frontend lấy kết quả và hiển thị khả năng thanh toán lại hoặc trạng thái đang xử lý/đối soát.
+
+### D-12 – Một nghĩa vụ thanh toán, nhiều Attempt
+
+Mỗi Attempt có định danh riêng, khóa ổn định và kết quả cuối lưu bền vững. Retry kỹ thuật dùng định danh cũ; một Attempt FAILED không bị ghi đè thành Attempt mới. Hai yêu cầu tạo Attempt cạnh tranh phải được phân xử nguyên tử, đồng thời dịch vụ thu tiền bảo đảm tối đa một lần thu thành công cho toàn Order. Payment tự xác minh điều kiện và số dư từ nguồn đáng tin cậy; dữ liệu amount, currency hoặc số dư tự khai báo không là căn cứ thu tiền. Refund toàn phần liên kết đúng Capture thành công.
+
+Chỉ cho phép Attempt mới nếu Order PENDING còn hạn, giữ hàng đã xác minh và được bảo vệ, chưa có Capture thành công, và kết quả trước đã xác minh không thu tiền với lỗi được phép thử lại. Không đủ số dư là ví dụ. UNKNOWN hoặc IN_PROGRESS chặn Attempt mới; tiếp tục đối soát hoặc retry kỹ thuật cùng khóa nếu đủ điều kiện. Xem DT-PAYMENT.
+
+### D-13 – Inventory Commit
+
+RESERVED là giữ tạm, COMMITTED là cam kết bán, RELEASED là đã trả phần giữ, REJECTED là từ chối Reserve. Commit idempotent và không bán vượt tồn kho. Release/Cancel thông thường không được trả hàng COMMITTED về khả dụng. Với Order CONFIRMED đang chờ Commit, nếu thiết kế cho phép, phải bảo vệ cả Reservation còn RESERVED trước yêu cầu đến muộn. Hoàn tác Commit trước khi Order kết thúc, nếu cần, phải là nghiệp vụ riêng có điều kiện và bằng chứng. Giao hàng, đổi trả và quản lý kho đầy đủ nằm ngoài phạm vi.
+
+| Phương án cần phân tích ở Phase 2 | Rủi ro cần giải quyết |
+|---|---|
+| A. Reserve → Capture → Commit → Confirm | Commit thành công nhưng Confirm thua TTL hoặc claim khác. Thiết kế hoàn tác Commit có kiểm soát và xử lý Refund trước khi chốt nhánh tương ứng. |
+| B. Reserve → Capture → Confirm → Commit | Order giữ CONFIRMED nếu Commit lỗi, chưa rõ hoặc chậm. Bảo vệ phần giữ, phục hồi Commit và giữ Saga mở. |
+
+Cả hai phương án phải chứng minh guard TTL theo DB clock, phân xử cạnh tranh, phục hồi sau crash, idempotency, compensation, xử lý Reserve/Release/Cancel đến muộn, Cancel guard và tính bất biến của Order cuối. Phase 2 phải xác định thời điểm OrderConfirmed, duy trì ghi Outbox cùng chuyển trạng thái như D-09, và chỉ hoàn tất Saga khi nghĩa vụ Commit đã được xác minh.
+
+### D-14 – Manual Reconciliation
+
+Demo gồm tra cứu Order/Saga, Payment/Refund/Reservation liên quan, cảnh báo, Audit Log, Recovery Runbook, lưu bằng chứng và kết quả xử lý. Runbook phải nêu cách xác minh, quyền hạn, bằng chứng, chuyển cấp và điều kiện xác nhận thành công. Thiết kế sẽ xác định thao tác cụ thể của Operator; sửa tùy tiện trạng thái hoặc xây dựng hệ thống quản trị tài chính đầy đủ nằm ngoài phạm vi.
+
+Vượt ngưỡng hoặc không thể tự phục hồi an toàn phải giữ nghĩa vụ mở. Không đánh dấu Refund thành công, đổi Refund key hoặc chốt FAILED/EXPIRED khi còn nghĩa vụ. Refund muộn sau EXPIRED theo D-05.4.
 
 ## 3. Decision register
 
 | ID | Chủ đề | Trạng thái |
 |---|---|---|
 | Q-01 | Capture trước hạn, xác minh sau hạn | Chốt D-01.1 và D-01.4 theo DB clock |
-| Q-02 | Can thiệp thủ công | Cần đặc tả quyền, xác minh bằng chứng và audit. Refund FAILED bền vững yêu cầu can thiệp, không đổi khóa |
+| Q-02 | Can thiệp thủ công | Chốt phạm vi demo theo D-14. Thiết kế còn phải chốt quyền cụ thể, bằng chứng, chuyển cấp và thao tác phục hồi trong Runbook |
 | Q-03 | Giữ Reservation khi Capture UNKNOWN | Chốt tiếp tục đối soát, cảnh báo, không claim hoặc gia hạn TTL theo D-04 |
 | Q-04 | Retention và cửa sổ replay | Chờ quyết định theo NFR-10, không dọn nghĩa vụ chưa giải quyết |
 | Q-05 | Quy trình và thời gian Change Request | Chờ thống nhất theo NFR-11 |
 | Q-06 | Quy mô tải và ngưỡng hiệu năng | Chờ thống nhất theo NFR-09b |
 | Q-07 | Saga sau Capture muộn | Chốt chỉ mở lại Saga để Refund, Order giữ EXPIRED theo D-05.4 |
 | Q-08 | Phạm vi Refund | Chốt hoàn toàn phần trong demo, không tạo thế hệ Refund tự động |
-| Q-09 | Authentication, danh tính caller và scope idempotency | Chờ xác nhận, gồm yêu cầu đăng nhập trước thanh toán. Client ID kỹ thuật không chứng minh danh tính |
-| Q-10 | Trigger Capture, kết quả lần thử và Capture logic | Chờ xác nhận tự động hay người dùng kích hoạt, khi nào thất bại kết thúc Order, và quan hệ lần thử với một Capture logic |
-| Q-11 | Notification channel | Chờ xác nhận |
-| Q-12 | Tồn kho sau CONFIRMED | Chờ xác nhận cam kết hàng đã bán và vòng đời Reservation |
+| Q-09 | Authentication và Authorization | Chốt bắt buộc đăng nhập và kiểm quyền thanh toán theo D-11. Cơ chế xác thực, truyền danh tính và scope idempotency thuộc thiết kế |
+| Q-10 | Trigger và Payment Attempt | Chốt trigger hybrid, Retry chủ động và một nghĩa vụ với nhiều Attempt theo D-11/D-12. Contract, phân loại lỗi chi tiết và cơ chế phân xử thuộc thiết kế |
+| Q-11 | Notification channel | Chốt kênh nội bộ hoặc giả lập; cách hiển thị và cơ chế mô phỏng theo thiết kế D-10 |
+| Q-12 | Inventory Commit | Chốt RESERVED, COMMITTED, RELEASED, REJECTED theo D-13. Phase 2 phân tích thứ tự Confirm/Commit và điều kiện phục hồi, chưa chọn phương án |
 | Q-13 | Uptime và MTTR | Chờ xác nhận có mục tiêu nghiệm thu hay không theo phần 7 của tài liệu NFR |
 
 TTL, lease, chu kỳ quét, retry, backoff, polling và retention phải cấu hình được. Giá trị D-03, D-04 và D-06 là giá trị tham chiếu demo. Đề xuất kỹ thuật cho Cancel là tái sử dụng lịch lỗi tạm thời của Release để giữ một chính sách vận hành nhất quán; xác minh vẫn dựa trên bằng chứng guard, không dựa trên hết lượt gửi.
@@ -470,6 +499,61 @@ TTL, lease, chu kỳ quét, retry, backoff, polling và retention phải cấu h
 | ADR-SYNC-09 | D-09 |
 | ADR-SYNC-10, ADR-SYNC-11 | D-03, D-04, D-06, Q-04 đến Q-06 |
 | ADR-SYNC-12 | D-02, D-10 |
+
+| ADR bổ sung | Quy tắc thiết kế |
+|---|---|
+| ADR-SYNC-13 | D-12, DT-PAYMENT |
+| ADR-SYNC-14 | D-11, Q-09 |
+| ADR-SYNC-15 | D-07, D-11 |
+| ADR-SYNC-16 | D-02, D-12 |
+| ADR-SYNC-17 | D-13, Q-12, DT-INVENTORY |
+| ADR-SYNC-18 | D-14, Q-02, DT-RECOVERY |
+| ADR-SYNC-19 | D-10, Q-11 |
+
+## Bảng quyết định
+
+### DT-PAYMENT
+
+| Attempt hoặc điều kiện | Order và quyền | Hành động | Tồn kho và Refund |
+|---|---|---|---|
+| NOT_STARTED | PENDING còn TTL, Reserve đã xác minh, đã xác thực/kiểm quyền và có đồng ý ban đầu | Saga tự tạo Attempt đầu | Giữ Reservation; chưa Refund |
+| Yêu cầu mới thiếu đăng nhập hoặc quyền | Bất kể TTL | Từ chối tạo Attempt | Không thay đổi nghĩa vụ; recovery đã cấp quyền vẫn hoạt động |
+| IN_PROGRESS | PENDING còn TTL hoặc đến hạn | Chặn Attempt mới; đối soát hoặc retry kỹ thuật hợp lệ cùng khóa. Đến hạn có thể claim EXPIRING | Giữ hàng khi nghĩa vụ còn chưa rõ; chưa Refund, chưa chốt |
+| UNKNOWN | PENDING bất kể TTL; hoặc EXPIRING đã claim | Chặn Attempt mới và claim hết hạn mới; đối soát/cảnh báo | Giữ hàng; không Refund dựa trên giả định, chưa chốt |
+| FAILED đã xác minh không thu, lỗi được phép thử lại | PENDING còn TTL | Giữ PENDING; chỉ yêu cầu chủ động đủ quyền mới được tranh quyền tạo Attempt | Giữ hàng; không Refund, không gia hạn |
+| FAILED đã xác minh không thu, lỗi không thể tiếp tục | PENDING | Claim nhánh đủ điều kiện theo D-01/D-06; không tạo Attempt | Xử lý tồn kho khi an toàn; không Refund khoản chưa thu |
+| NOT_STARTED hoặc FAILED có thể thử lại | Đến hạn | Không tạo Attempt, xử lý TTL theo D-06 | Giải phóng có bằng chứng an toàn; không Refund khoản chưa thu |
+| SUCCEEDED đã xác minh | PENDING còn TTL và đủ guard | Đánh giá Confirm/Commit theo D-01 và D-13; chặn Attempt mới | Bảo vệ hàng cho Order; chưa Refund nếu đang đi nhánh thành công |
+| SUCCEEDED đã xác minh | Đến hạn hoặc nhánh không thể xác nhận đã thắng | Không Confirm; bù trừ theo nhánh; sau EXPIRED chỉ mở lại Saga để Refund | Refund toàn phần cho đúng Capture; xử lý tồn kho theo nhánh và giữ nguyên Order cuối |
+
+### DT-INVENTORY
+
+| Kết quả hoặc cạnh tranh | Bằng chứng cần có | Hành vi mong đợi |
+|---|---|---|
+| Reserve thành công / thất bại | RESERVED / REJECTED đã lưu | Giữ đúng lượng hoặc không đổi tồn; chỉ tiếp tục sang thanh toán khi đủ điều kiện |
+| Reserve timeout | Định danh lệnh ổn định | Đối soát; GET 404 không đủ để chốt. Khi bù trừ an toàn, yêu cầu guard nếu Reserve có thể đến muộn |
+| Cancel đến trước Reserve | Guard đã lưu khi chưa giữ hàng | Reserve muộn không giữ hàng |
+| Reserve đến trước Cancel | Reservation của đúng Order và guard | Giải phóng đúng một lần và chặn lần Reserve đến muộn nếu chưa có nghĩa vụ bán cần bảo vệ |
+| Commit thành công | COMMITTED đã xác minh | Hàng vẫn không khả dụng; Saga chỉ hoàn tất khi mọi nghĩa vụ đã xong |
+| Commit UNKNOWN | Chưa có kết quả xác minh | Đối soát cùng định danh; giữ hàng và Saga mở. Phase 2 thiết kế recovery theo phương án A/B |
+| Release trùng | Cùng tác dụng đã lưu | Trả lại kết quả đã lưu, không cộng tồn lần hai |
+| Release hoặc Cancel đến muộn | COMMITTED hoặc Order CONFIRMED đang đợi Commit | Không giải phóng hàng; Phase 2 đặc tả guard và phân xử nếu Commit đang cạnh tranh |
+| Hết TTL khi Commit đang xử lý | DB clock, Order và bằng chứng Commit hiện tại | Nếu còn PENDING, không Confirm từ lúc đến hạn. Nếu đã CONFIRMED hợp lệ, giữ trạng thái và phục hồi nghĩa vụ. Phase 2 thiết kế hoàn tác Commit riêng nếu cần, không chốt khi tồn kho chưa an toàn |
+
+### DT-RECOVERY
+
+| Điểm lỗi | Bằng chứng kiểm tra | Xử lý và kết quả |
+|---|---|---|
+| Crash trước gửi command | Ý định và định danh đã lưu, chưa có bằng chứng đích xử lý | Đọc lại guard; tiếp tục cùng định danh khi hợp lệ |
+| Crash sau gửi, trước lưu kết quả | Kết quả chưa rõ | Đối soát đích; chỉ retry cùng khóa khi an toàn |
+| Crash trước/sau commit kết quả | Kết quả chưa commit / kết quả đã lưu | Trước commit đối soát; sau commit tiếp tục bước còn thiếu, không lặp tác dụng |
+| Payment UNKNOWN | Attempt hiện hành và lịch đối soát | Giữ nghĩa vụ, không Attempt mới, không chốt dựa trên timeout |
+| Refund FAILED đã xác minh | Kết quả bền vững và Capture liên kết | Cảnh báo, Audit Log, Operator theo Runbook; không retry tự động hay sinh khóa khác |
+| Notification down | Event chưa tiếp nhận hoặc Task đã commit | Redelivery hoặc tiếp tục Task; Order giữ trạng thái |
+| RabbitMQ down | Outbox chưa xác nhận phát | Giữ event và eventId, retry sau phục hồi |
+| Duplicate event | Inbox có eventId và payload | Cùng payload không tạo Task; khác payload cách ly và cảnh báo |
+| Stale worker | Token hoặc lease hết hiệu lực | Kết quả cũ không ghi đè, không chốt hoặc tạo event mới |
+| Manual Reconciliation | Nguồn xác minh, quyền Operator và audit | Lưu bằng chứng, kết quả và chuyển cấp khi cần; chỉ xác nhận xử lý khi đủ điều kiện Runbook |
 
 ## 4. Giả định cần Người 2 xác nhận khả thi
 
@@ -488,7 +572,7 @@ TTL, lease, chu kỳ quét, retry, backoff, polling và retention phải cấu h
 | A-11 | Bật/tắt được fault injection riêng trong profile demo/test | Chờ xác nhận |
 | A-12 | Notification lưu được kết quả giao nhận; mức bảo đảm không gửi trùng ra ngoài phụ thuộc khả năng bên nhận | Chờ xác nhận |
 | A-13 | Inventory lưu Cancel guard theo `orderId` và cung cấp bằng chứng chặn Reserve đến muộn | Chờ xác nhận |
-| A-14 | Phạm vi khóa và danh tính caller theo Q-09 | Chờ xác nhận |
+| A-14 | Scope khóa và cơ chế truyền danh tính đã xác thực theo Q-09 | Cần đặc tả kỹ thuật |
 | A-15 | Dùng một nguồn thời gian duy nhất (đồng hồ DB, UTC) trong conditional update; TTL, backoff, lease cấu hình được cho test | Chờ xác nhận |
 | A-16 | Worker gia hạn được lease khi đang xử lý và quét được Order `EXPIRING` có lease hết hạn | Chờ xác nhận |
 
