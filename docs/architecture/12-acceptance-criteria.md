@@ -106,7 +106,7 @@ Không dùng clock máy test làm bằng chứng quyết định branch. Test ph
 ### AC-03.2 – Clock và race
 
 - **Given** Worker chờ row lock; chạy biến thể trước, bằng, sau expireAt.
-- **When** Confirm, cấp Attempt và claim TTL cạnh tranh.
+- **When** Chạy ít nhất 1.000 lượt, mỗi lượt Order mới; Confirm, cấp Attempt và claim TTL cạnh tranh ngay trước, đúng bằng và ngay sau `expireAt`, kể cả lock wait.
 - **Then** Sau chờ lấy clock mới; từ chối Confirm/Attempt tại hoặc sau hạn; tối đa một nhánh Order thắng, có thể không nhánh nào.
 - **Invariant** Chỉ nhánh đủ guard thắng.
 - **Bằng chứng** Timeline lock/clock, số row đổi và Outbox.
@@ -247,6 +247,14 @@ Không dùng clock máy test làm bằng chứng quyết định branch. Test ph
 - **Invariant** Order giữ nguyên.
 - **Bằng chứng** Inbox, Task, quarantine và Order.
 
+### AC-08.4 – Notification Task phục hồi sau ACK
+
+- **Given** Inbox + Task đã commit và broker đã ACK, nhưng send Task lỗi hoặc worker crash.
+- **When** Notification restart/recovery scan.
+- **Then** Tìm Task bền vững, retry cùng identity; đánh dấu SENT sau xác nhận, không cần broker redelivery.
+- **Invariant** Một event/hash tạo tối đa một Task logic; Order không đổi.
+- **Bằng chứng** Inbox, Task attempts/timestamps, channel result và Order version.
+
 ### AC-09.1 – Ma trận crash
 
 - **Given** Intent hoặc command tại mỗi mốc mô tả trong 17.
@@ -262,6 +270,22 @@ Không dùng clock máy test làm bằng chứng quyết định branch. Test ph
 - **Then** Nếu closure thắng, A không debit. Nếu gate thắng trước takeover, B nhận kết quả/đối soát rồi xử lý.
 - **Invariant** Không cấp authority mới cho stale worker, không chốt mù.
 - **Bằng chứng** Generation, gate, tombstone và ledger.
+
+### AC-09.3 – Takeover còn hạn, hết hạn và renewal
+
+- **Given** Lease 30 giây; lần lượt Order còn hạn, đã hết hạn, Capture UNKNOWN và IN_PROGRESS.
+- **When** Initial claim, current-claim continue, renewal trước hạn và takeover sau lease hết chạy cạnh tranh.
+- **Then** Continue/renew không đổi token/generation; takeover mới tăng generation. Còn hạn tiếp tục đúng operation/key; hết hạn đánh giá TTL; UNKNOWN chặn claim, IN_PROGRESS cho claim nhưng chặn compensation/chốt.
+- **Invariant** Renewal không hồi sinh lease hết; conditional update 0 dòng làm worker cũ dừng và đọc lại.
+- **Bằng chứng** Token/generation/lease timeline, affected rows, dispatch/closure journal.
+
+### AC-09.4 – Manual reconciliation và stale evidence
+
+- **Given** Refund final FAILED hoặc evidence đến từ worker đã mất claim.
+- **When** Operator thực hiện manual reconciliation hoặc evidence intake nhận callback cũ.
+- **Then** Xác minh operation/hash/identity/amount/currency; audit reason/manual flag; evidence không ghi đè final result và worker stale không có quyền transition/compensation.
+- **Invariant** Refund final FAILED không vào polling UNKNOWN và không sinh key v2.
+- **Bằng chứng** Audit actor/reason, evidence dedupe, Saga reason/flag và journal Payment.
 
 ### AC-10.1 – Tồn kho hợp lệ
 
@@ -289,9 +313,9 @@ Không dùng clock máy test làm bằng chứng quyết định branch. Test ph
 
 ### AC-11.1 – Cấu hình thời gian
 
-- **Given** Hai cấu hình TTL/retry/lease hợp lệ.
+- **Given** Cấu hình demo TTL 15 phút, scan 5 giây, lease 30 giây; lịch retry D-03, reconciliation D-04 và closure/TTL D-06; thêm cấu hình test rút ngắn hợp lệ.
 - **When** Tạo Order và restart.
-- **Then** Giữ expireAt và lịch đã lưu, dùng chính sách cấu hình phù hợp.
+- **Then** Giữ expireAt và lịch đã lưu, dùng đúng policy version; D-04 tối đa 30 lượt/10 phút và lịch nền sau ngưỡng; không hard-code giá trị test.
 - **Invariant** Retry không gia hạn.
 - **Bằng chứng** Clock, expireAt và các lần gửi.
 
@@ -302,6 +326,14 @@ Không dùng clock máy test làm bằng chứng quyết định branch. Test ph
 - **Then** Phục hồi theo SD-07–SD-12.
 - **Invariant** Lỗi kỹ thuật không bị suy ra là nghiệp vụ.
 - **Bằng chứng** Trace journal, lịch và kết quả.
+
+### AC-11.5 – Idempotency replay tối thiểu
+
+- **Given** Create, Capture, Reserve, Release, Refund và terminal event với key/eventId ổn định.
+- **When** Replay từng loại ít nhất 10 lần, gồm mất response sau commit.
+- **Then** Một Order, một effect logic cho từng operation và một consumer Task; response replay khớp snapshot.
+- **Invariant** Cùng key khác payload bị conflict/quarantine, không đổi effect cũ.
+- **Bằng chứng** Count Order/Saga/journal/ledger/stock/Inbox/Task trước và sau 10 lần.
 
 ### AC-11.3 – Retention và replay
 
@@ -319,6 +351,14 @@ Không dùng clock máy test làm bằng chứng quyết định branch. Test ph
 - **Invariant** Không sửa trạng thái tùy tiện.
 - **Bằng chứng** Audit và liên kết ADR/AC.
 
+### AC-11.6 – Recovery SLA và log an toàn
+
+- **Given** Saga/Outbox/TTL Worker dở dang và fault `AFTER_CLAIM_BEFORE_RELEASE`.
+- **When** Restart service/worker và takeover lease hết.
+- **Then** Công việc được tiếp tục không quá 30 giây sau restart; mục tiêu demo takeover không quá 45 giây, gồm lease 30 giây + scan 5 giây + dự phòng.
+- **Invariant** Log/audit đủ order/operation/correlation nhưng không chứa token phiên, thông tin thanh toán nhạy cảm hoặc dữ liệu không cần thiết.
+- **Bằng chứng** DB-clock timeline, recovery trace đã redaction, alert khi vượt SLA.
+
 ### AC-12.1 – Quyền thanh toán
 
 - **Given** Có khách đúng owner, sai owner và session hết hạn.
@@ -326,6 +366,48 @@ Không dùng clock máy test làm bằng chứng quyết định branch. Test ph
 - **Then** Từ chối lần mới thiếu quyền; recovery dùng quyền đã cấp khi guard còn hợp lệ.
 - **Invariant** ID tự khai không xác lập danh tính; không tin giá/số dư từ client.
 - **Bằng chứng** Auth audit, snapshots và số Attempt.
+
+## AC-13 – Corrective concurrency và closure
+
+### AC-13.1 – Reservation mồ côi và COMMITTED trái phép
+
+- **Given** Fault injection ở Reserve/Release/Commit/undo và cửa sổ quan sát demo 5 phút.
+- **When** Kết thúc các nhánh FAILED/EXPIRED và phân biệt obligation đang được theo dõi.
+- **Then** Số Reservation RESERVED mồ côi bằng 0; số COMMITTED trái phép cho FAILED/EXPIRED bằng 0.
+- **Invariant** EXPIRING/COMPENSATING/UNKNOWN có obligation mở không bị gắn nhầm là orphan, nhưng phải có evidence và lịch xử lý.
+- **Bằng chứng** Join Order–Reservation–obligation, stock delta, journal và observation timestamp.
+
+### AC-13.2 – Sai identity, amount hoặc currency
+
+- **Given** Evidence SUCCEEDED nhưng paymentId/Order, amount hoặc currency không khớp snapshot.
+- **When** Confirm hoặc Refund guard đánh giá evidence.
+- **Then** Từ chối transition/effect, cách ly và cảnh báo; không sửa evidence thành hợp lệ.
+- **Invariant** Chỉ authoritative matching evidence cấp quyền.
+- **Bằng chứng** Conditional update 0 row, quarantine/audit và Order version.
+
+### AC-13.3 – Gate timeout và mất response
+
+- **Given** Đích giữ local lock/transaction và gọi Gate.
+- **When** Timeout trước decision hoặc Gate commit ACCEPTED nhưng response mất.
+- **Then** Local transaction rollback, không effect/journal success; query Gate/operation; transaction mới gọi Gate lại cùng command key.
+- **Invariant** Gate decision không tái sử dụng ở transaction mới; connection/lock timeout hữu hạn.
+- **Bằng chứng** Transaction rollback, Gate decision, pool/timeout metric, ledger/stock count.
+
+### AC-13.4 – Closure cũ, duplicate và Attempt mới
+
+- **Given** ATT-1 có closure và ATT-2 được cấp hợp lệ.
+- **When** Duplicate closure ATT-1, closure response mất, và closure ATT-1 đến sau ATT-2.
+- **Then** Replay snapshot/tombstone ATT-1; query cùng closure key; ATT-2/current pointer không đổi.
+- **Invariant** Tombstone scope obligation+operation+attempt+command và generation fence; không đồng nghĩa FAILED retryable.
+- **Bằng chứng** Hai Attempt journals, tombstone scope, current pointer và debit count.
+
+### AC-13.5 – Commit với Release/Cancel hai thứ tự
+
+- **Given** Reservation RESERVED và các command hợp lệ cạnh tranh.
+- **When** Chạy Commit-thắng-lock và Release/Cancel-thắng-lock; thêm Commit thắng nhưng Confirm thua TTL.
+- **Then** Một Inventory effect: COMMITTED từ chối Release thường; RELEASED/guard từ chối Commit muộn; trường hợp TTL dùng Refund + undo-commit trước EXPIRED.
+- **Invariant** Không vừa bán vừa trả cùng lượng hàng.
+- **Bằng chứng** Inventory lock/journal, stock delta, Order branch, Refund/undo evidence.
 
 ## Truy vết BA
 

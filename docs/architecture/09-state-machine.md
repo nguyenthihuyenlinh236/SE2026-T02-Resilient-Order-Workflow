@@ -105,7 +105,10 @@ RUNNING, RECONCILING, RECONCILIATION_REQUIRED, COMPENSATING, COMPENSATION_FAILED
 | S-10 | COMPENSATING | COMPLETED | Chốt nhánh hoặc đã hoàn Refund muộn | Tất cả nghĩa vụ đã xác minh | Ghi kết quả cùng terminal nếu terminal mới | Event chỉ nếu Order vừa terminal | Replay | Lặp OrderExpired |
 | S-11 | COMPLETED | COMPENSATING | Capture muộn | Order EXPIRED, Refund muộn chưa hoàn tất | Ghi nghĩa vụ duy nhất, branch LATE_REFUND | Chỉ Refund | Replay cùng nghĩa vụ | Mở lại FAILED, Reserve/Capture |
 | S-12 | RUNNING | COMPLETED | Order đã CONFIRMED | Commit và mọi nghĩa vụ Saga đã xác minh | Hoàn tất cùng T-01 nếu đã đủ, hoặc cập nhật sau | Outbox/Notification xử lý riêng | Kiểm nghĩa vụ mở sau restart | Hoàn tất vì chỉ thấy CONFIRMED |
-| S-13 | COMPENSATING | RECONCILIATION_REQUIRED | Refund FAILED đã xác minh | Kết quả bền vững, đúng Capture | Audit và giữ nghĩa vụ | Cảnh báo Operator | Runbook | Retry tự động hoặc key v2 |
+| S-13 | COMPENSATING | COMPENSATION_FAILED | Refund FAILED đã xác minh | Kết quả bền vững, đúng Capture/Refund; `reason=REFUND_FINAL_FAILED`, `manualIntervention=true` | Audit, giữ obligation và reason/flag | Cảnh báo Operator; không polling như UNKNOWN | Runbook/manual reconciliation | Retry tự động hoặc key v2 |
+| S-14 | RECONCILING | COMPENSATING | Evidence cuối yêu cầu bù trừ | Operation/identity/hash khớp; branch hiện tại cho phép | Lưu evidence rồi trở lại branch bù trừ | Chạy nghĩa vụ tiếp theo | Worker hiện hành phân xử | Worker stale tự đổi branch |
+| S-15 | RECONCILIATION_REQUIRED | COMPENSATING | Manual reconciliation cung cấp evidence cuối | Operator có quyền, evidence được audit và branch cần bù trừ | Lưu evidence + audit + reason | Tiếp tục obligation cũ | Không tạo operation identity mới | Coi xác nhận thủ công là effect |
+| S-16 | COMPENSATION_FAILED | RECONCILING | Kết quả compensation trước đó thực ra chưa rõ | Chỉ áp dụng khi reason là timeout/unknown, không áp dụng `*_FINAL_FAILED` | Lưu operation/lịch | Query identity cũ | Trở về COMPENSATING khi có evidence | Poll Refund final FAILED |
 
 ## Attempt và Refund
 
@@ -171,6 +174,19 @@ Commit, Release, Cancel và hoàn tác cùng serialize trên khóa Order/reserva
 | Outbox chưa xác nhận | Đã xác nhận phát | Broker confirm | Không bị return, claim publisher đúng | Cập nhật cùng eventId | Có thể redelivery | Inbox chống trùng, commit Task trước ACK | Event mới khi retry |
 
 ## 8. Guard, invariant và forbidden transitions
+
+### 8.0. Ánh xạ Order status và Saga status
+
+| Order | Saga hợp lệ | Ý nghĩa/giới hạn |
+|---|---|---|
+| PENDING | RUNNING, RECONCILING, RECONCILIATION_REQUIRED | Chưa có terminal; UNKNOWN có thể giữ PENDING lâu hơn TTL nhưng không gia hạn `expireAt` |
+| COMPENSATING | COMPENSATING, RECONCILING, RECONCILIATION_REQUIRED, COMPENSATION_FAILED | Failure branch đã thắng; không cấp forward command mới |
+| EXPIRING | COMPENSATING, RECONCILING, RECONCILIATION_REQUIRED, COMPENSATION_FAILED | Expiry branch đã thắng; Order không đổi sang COMPENSATION_FAILED |
+| CONFIRMED | COMPLETED hoặc trạng thái delivery kỹ thuật tách biệt | Commit/Capture đã final; TTL bỏ qua |
+| FAILED | COMPLETED hoặc COMPENSATION_FAILED nếu BA cho phép terminal kèm nghĩa vụ manual được ghi rõ | Không mở lại forward workflow |
+| EXPIRED | COMPLETED hoặc COMPENSATING/RECONCILING/COMPENSATION_FAILED cho LATE_REFUND | Order bất biến; chỉ xử lý late-refund obligation |
+
+Lifecycle không được trộn: Order là kết quả nghiệp vụ; Saga là điều phối; Attempt/Capture và Refund là hai operation Payment độc lập; Reservation/Commit/Release/undo thuộc Inventory. Một lifecycle không ghi đè final state của lifecycle khác.
 
 ### 8.1. Invariant bắt buộc
 
@@ -244,38 +260,52 @@ tryExpire(orderId, claim):
 
 | ID | Setup và cạnh tranh | Kết quả phải chứng minh |
 |---|---|---|
-| SM-01 | Capture và Commit thành công trước TTL | CONFIRMED, một event, Saga không còn nghĩa vụ |
-| SM-02 | Reserve REJECTED | Không Capture; FAILED sau closure |
-| SM-03 | Capture timeout rồi query SUCCEEDED | Không Attempt mới; tiếp tục theo evidence |
-| SM-04 | Capture timeout rồi query FAILED retryable | Có thể cấp đúng một Attempt mới trước TTL |
-| SM-05 | Capture UNKNOWN đến hết lịch | RECONCILIATION_REQUIRED, không terminal mù |
-| SM-06 | Confirm chờ khóa qua `expireAt` | TTL thắng vì clock lấy sau khóa |
-| SM-07 | TTL scan trước hạn nhưng lấy khóa sau hạn | Được claim TTL; scan time không dùng làm guard |
-| SM-08 | Commit timeout rồi query COMMITTED trước hạn | Confirm nếu guard clock vẫn hợp lệ |
-| SM-09 | Reserve đến sau Cancel guard | Inventory từ chối, không trừ tồn |
-| SM-10 | Release đua Commit | Chỉ một journal effect, tồn kho đúng |
-| SM-11 | Commit xong, TTL thắng trước Confirm | Refund + undo-commit trước EXPIRED |
-| SM-12 | Refund timeout rồi query SUCCEEDED | Không refund mới; chốt đúng nhánh |
-| SM-13 | Refund FAILED cuối | Giữ nghĩa vụ/cảnh báo, không key v2 |
-| SM-14 | Worker mất lease sau cấp quyền gửi | Đích gate/fencing và closure ngăn tác dụng trái phép |
-| SM-15 | Crash sau effect trước response | Worker mới query cùng identity |
-| SM-16 | Crash sau terminal trước publish | Outbox publisher phát lại cùng eventId |
-| SM-17 | Hai client cấp Attempt đồng thời | Một Attempt thắng, request còn lại replay/conflict |
-| SM-18 | Capture và closure đồng thời | Debit hoặc tombstone duy nhất |
-| SM-19 | Notification redelivery | Một Inbox/Task logic, Order không đổi |
-| SM-20 | Capture được phát hiện sau EXPIRED | Chỉ Saga late-refund mở; Order giữ EXPIRED |
+| SM-01 | Reserve, Capture và Commit thành công trước hạn | CONFIRMED, một event, một debit, Inventory COMMITTED |
+| SM-02 | Hết hàng khi Reserve | COMPENSATING → FAILED; không Capture |
+| SM-03 | Capture FAILED đã xác minh sau khi giữ hàng | Failure branch, Release xác minh, rồi FAILED; retryable có thể giữ PENDING theo ADR-SYNC-13 |
+| SM-04 | Capture timeout | PENDING; Saga RECONCILING; Capture UNKNOWN |
+| SM-05 | Cạn lịch Capture UNKNOWN | RECONCILIATION_REQUIRED; không release/refund/terminal mù |
+| SM-06 | Order quá hạn nhưng Capture UNKNOWN | Không claim EXPIRING cho tới evidence/closure |
+| SM-07 | Capture IN_PROGRESS tại hạn | Có thể claim EXPIRING; chưa compensation/terminal |
+| SM-08 | Confirm và TTL cạnh tranh | Một branch thắng bằng lock + DB clock |
+| SM-09 | Reservation UNKNOWN trong expiry | Query/Cancel guard; chưa EXPIRED |
+| SM-10 | Release/Refund lỗi tạm thời vượt lịch ở failure branch | COMPENSATION_FAILED, reason retryable; retry nền cùng key |
+| SM-11 | Release/Refund lỗi tạm thời vượt lịch ở expiry branch | Order giữ EXPIRING; Saga COMPENSATION_FAILED |
+| SM-12 | Refund timeout | Refund UNKNOWN; RECONCILING; không chốt |
+| SM-13 | Refund UNKNOWN cạn lịch | RECONCILIATION_REQUIRED; không key mới |
+| SM-14 | Hai worker cùng claim | Một conditional update; loser đọc lại |
+| SM-15 | Crash sau claim trước Release | Takeover sau lease; same key, không duplicate effect |
+| SM-16 | Capture SUCCEEDED, Refund UNKNOWN | Capture không đổi; chờ Refund evidence |
+| SM-17 | Capture replay ít nhất 10 lần cùng key | Một debit/effect, cùng operation snapshot |
+| SM-18 | Capture thành UNKNOWN khi Order EXPIRING | Không release/refund/chốt; RECONCILING |
+| SM-19 | Capture SUCCEEDED được phát hiện khi EXPIRING | Refund nếu cần; EXPIRED chỉ sau mọi compensation |
+| SM-20 | Capture SUCCEEDED được phát hiện sau EXPIRED | Order giữ EXPIRED; một LATE_REFUND obligation |
+| SM-21 | Capture hoàn tất trước hạn nhưng xác minh sau hạn | Không Confirm; xử lý EXPIRING và Refund theo ADR-SYNC-01/03 |
+| SM-22 | Reserve đến muộn sau Cancel/Release guard | Không reservation mồ côi; effect bị chặn hoặc được Release đúng một lần |
+| SM-23 | Notification Service ngừng hoạt động | Order không đổi; Task retry/phục hồi độc lập |
+| SM-24 | Publish thành công rồi crash trước đánh dấu | Publish lại cùng eventId; Inbox dedupe |
+| SM-25 | Payment identity hoặc amount/currency sai | Không Confirm; cách ly/audit evidence sai |
+| SM-26 | Refund FAILED đã xác minh | COMPENSATION_FAILED + manual flag; không polling/key v2 |
+| SM-27 | Gate timeout trong local transaction đích | Rollback effect/journal success; query Gate/operation rồi retry cùng command key |
+| SM-28 | Closure cũ tới sau Attempt mới | Chỉ replay/tombstone Attempt cũ; Attempt mới không bị vô hiệu hóa |
+| SM-29 | Commit và Release/Cancel hai thứ tự | Một journal effect thắng trên cùng Inventory lock |
+| SM-30 | Commit thắng nhưng Confirm thua TTL | Refund + undo-commit trước EXPIRED |
+| SM-31 | Takeover còn hạn | Tiếp tục đúng operation/key nếu branch/guard còn quyền |
+| SM-32 | Worker stale gửi compensation | Gate từ chối; evidence có thể được tiếp nhận riêng, worker không có quyền điều phối |
 
 ## 12. Traceability và bàn giao
 
-Các transition Order/Saga map tới AC trong bảng cuối; semantics thanh toán map BA-ORD-010..015, timeout/TTL map BA-ORD-016..021, terminal event map BA-NOT-001..004. API request/response cụ thể bàn giao Phase 3; schema, index, constraint và migration bàn giao Phase 4. Việc bàn giao không làm giảm các invariant của Phase 2.
+Các transition Order/Saga map tới FR-01..17, BR-01..22, EC-01..11, UC-01..11, D-01..14, NFR-01..13 và ADR-SYNC-01..19 thực tế trong BA. Payment/Attempt map FR-05/08/14/15/16, BR-01/07/13/15/16/19/20/22, D-02/04/05/14; TTL/recovery map FR-11/13/14/15, BR-10/13/15/17/22, D-03/04/06/10/13; terminal event map FR-10, BR-09/12/18, D-09 và NFR-06. API cụ thể bàn giao Phase 3; schema/index/constraint bàn giao Phase 4.
 
 ## Truy vết các ca SM
 
 | Case | Kiểm chứng |
 |---|---|
-| SM-01, SM-08, SM-21, SM-25 | AC-03.1, AC-03.2 và AC-10.3 |
-| SM-02, SM-09, SM-22 | AC-02.2, AC-02.3, AC-06.2 |
-| SM-03, SM-04, SM-05, SM-17 | AC-04.1, AC-05.1, AC-05.4, AC-10.2 |
-| SM-06, SM-07, SM-14, SM-15, SM-18 | AC-06.1, AC-06.4, AC-09.2 |
-| SM-10, SM-11, SM-12, SM-13, SM-16, SM-19, SM-26 | AC-04.2, AC-06.3, AC-07.1, AC-07.2, AC-07.4 |
-| SM-20, SM-23, SM-24 | AC-07.3, AC-08.2, AC-08.3 |
+| SM-01, SM-08, SM-21, SM-25 | AC-03.1, AC-03.2, AC-10.3, AC-13.2 |
+| SM-02, SM-09, SM-22 | AC-02.2, AC-02.3, AC-06.2, AC-13.1 |
+| SM-03, SM-04, SM-05, SM-17 | AC-04.1, AC-05.1, AC-05.4, AC-10.2, AC-11.5 |
+| SM-06, SM-07, SM-14, SM-15, SM-18 | AC-06.1, AC-06.4, AC-09.2, AC-09.3 |
+| SM-10, SM-11, SM-12, SM-13, SM-16, SM-19, SM-26 | AC-04.2, AC-06.3, AC-07.1/07.2/07.4, AC-09.4 |
+| SM-20, SM-23, SM-24 | AC-07.3, AC-08.2/08.3, AC-08.4 |
+| SM-27, SM-28, SM-31, SM-32 | AC-09.2/09.3, AC-13.3/13.4 |
+| SM-29, SM-30 | AC-06.2/06.3, AC-10.1, AC-13.5 |

@@ -20,19 +20,27 @@ sequenceDiagram
     O->>O: TX tạo Order Saga và snapshot replay
     O-->>U: Tiếp nhận bất đồng bộ
     O->>O: TX lưu Reserve intent và quyền gửi
-    O->>I: Reserve cùng key
-    I->>O: Gate đúng claim và DB clock
-    I->>I: TX giữ hàng và journal
+    O->>I: Reserve cùng key (Order không giữ TX)
+    I->>I: BEGIN TX, lock Inventory Order/SKU
+    I->>O: Gate đúng claim/command/hash
+    O->>O: TX ngắn commit Gate decision
+    O-->>I: ACCEPTED
+    I->>I: Giữ hàng + journal, COMMIT TX
     I-->>O: RESERVED
     O->>O: TX lưu evidence và cấp ATT-1
-    O->>P: Capture với key ATT-1
-    P->>O: Gate quyền dispatch đúng Attempt khi giữ khóa Payment
-    P->>P: TX lock nghĩa vụ, debit và snapshot
+    O->>P: Capture với key ATT-1 (ngoài TX Order)
+    P->>P: BEGIN TX, lock payment obligation
+    P->>O: Gate đúng ATT-1/command/hash
+    O->>O: TX ngắn commit Gate decision
+    O-->>P: ACCEPTED
+    P->>P: Debit + journal + snapshot, COMMIT TX
     P-->>O: SUCCEEDED
     O->>O: TX lưu evidence và cấp Commit intent
     O->>I: Commit cùng key
+    I->>I: BEGIN TX, lock reservation
     I->>O: Gate quyền Commit
-    I->>I: TX COMMITTED và journal
+    O-->>I: Gate decision commit: ACCEPTED
+    I->>I: COMMITTED + journal, COMMIT TX
     I-->>O: Bằng chứng Commit
     O->>O: TX kiểm clock, Confirm và Outbox. Saga đủ nghĩa vụ
     O-->>U: GET trả CONFIRMED
@@ -155,14 +163,25 @@ sequenceDiagram
     participant A as Worker A
     participant B as Worker B
     A->>O: TX cấp quyền gửi rồi bị treo
-    B->>O: TX takeover, tăng generation và đóng quyền tiến
-    B->>P: Closure cùng Attempt
-    P->>P: TX khóa nghĩa vụ. tombstone hoặc trả kết quả nếu Capture thắng trước
-    A->>P: Dispatch cũ đến muộn
-    P->>O: Gate kiểm generation, lease, branch và clock
-    O-->>P: Từ chối quyền mới
-    P-->>B: Chứng cứ closure hoặc snapshot
-    B->>O: TX lưu evidence. chốt chỉ khi mọi nghĩa vụ xong
+    B->>O: TX takeover lease hết, tăng generation
+    alt Order còn hạn và branch còn quyền
+        B->>P: Retry cùng command/key, generation mới
+        P->>P: BEGIN TX, lock obligation
+        P->>O: Gate generation mới
+        O-->>P: ACCEPTED
+        P->>P: Effect/journal COMMIT
+    else Order hết hạn
+        B->>P: Closure đúng ATT-1/command
+        alt Closure thắng khóa trước Capture cũ
+            P->>P: TX tombstone no-effect ATT-1
+            A->>P: Capture cũ tới muộn
+            P-->>A: Replay tombstone, không debit
+        else Capture cũ đã Gate/effect trước
+            P-->>B: SUCCEEDED/IN_PROGRESS snapshot
+            B->>O: Lưu evidence và xử lý Refund
+        end
+    end
+    Note over A,O: A không dispatch/compensate mới; response cũ chỉ vào evidence intake
 ```
 
 ## SD-09 · Commit cạnh tranh TTL và Release/Cancel
@@ -172,17 +191,24 @@ sequenceDiagram
     participant O as Order và Saga
     participant I as Inventory
     participant P as Payment
-    O->>I: Commit qua gate, key ổn định
-    I->>I: TX COMMITTED
-    I--xO: Mất phản hồi Commit
-    O->>O: TTL thắng, đóng Confirm
-    O->>I: Đóng intent và query Commit
-    I-->>O: COMMITTED đúng reservation
-    O->>I: Release thông thường đến muộn
-    I-->>O: Từ chối COMMITTED
-    O->>I: Hoàn tác được cấp từ nhánh EXPIRING
-    I->>I: TX cùng khóa, đảo đúng một lần và lưu guard
-    O->>O: Chốt EXPIRED sau khi Refund cũng đã xác minh
+    alt Commit thắng Inventory lock trước
+        O->>I: Commit qua gate, key ổn định
+        I->>I: TX COMMITTED + journal
+        I--xO: Mất phản hồi Commit
+        O->>O: TTL thắng Order lock, đóng Confirm
+        O->>I: Query Commit
+        I-->>O: COMMITTED đúng reservation
+        O->>I: Release thường đến muộn
+        I-->>O: Từ chối COMMITTED
+        O->>I: Undo-commit được EXPIRING cấp quyền
+        I->>I: TX đảo đúng một lần + guard
+    else Release/Cancel thắng Inventory lock trước
+        O->>I: Release/Cancel đúng branch
+        I->>I: TX RELEASED/guard + journal
+        O->>I: Commit đến muộn
+        I-->>O: Từ chối, replay journal
+    end
+    O->>O: EXPIRED chỉ sau Refund và Inventory evidence
 ```
 
 ## SD-10 · Refund FAILED bền vững
@@ -235,8 +261,69 @@ sequenceDiagram
     Q->>N: Deliver hoặc redeliver
     N->>N: TX Inbox và Task hoặc quarantine
     N-->>Q: ACK sau commit
-    N->>N: Phục hồi Task sau crash. cùng hash không thêm Task
+    N->>N: Worker gửi Task sau ACK
+    N--xN: Task send lỗi/crash
+    N->>N: Recovery scan Task bền vững, retry cùng identity
+    N->>N: Đánh dấu SENT khi kênh xác nhận
+    Note over N: cùng event/hash không thêm Task; payload khác quarantine
     Note over O,N: Lỗi gửi thông báo không đổi Order
+```
+
+## SD-13 · Gate timeout và mất response
+
+```mermaid
+sequenceDiagram
+    participant O as Order Gate
+    participant D as Payment hoặc Inventory
+    D->>D: BEGIN local TX, lock obligation/Order
+    D->>O: Gate(command, attempt, hash, generation)
+    alt Gate timeout trước decision
+        D->>D: ROLLBACK, không effect/journal success
+    else Gate commit ACCEPTED nhưng response mất
+        O->>O: TX Gate decision COMMIT
+        D--xO: Mất response
+        D->>D: ROLLBACK local TX
+        Note over D: Không tái sử dụng quyền trong TX mới
+    end
+    D->>O: Query Gate/operation cùng identity
+    D->>D: Lần mới lock lại và gọi Gate lại cùng command key
+```
+
+## SD-14 · Replay Create sau terminal
+
+```mermaid
+sequenceDiagram
+    participant U as Principal sở hữu Order
+    participant O as Order API
+    participant D as Destination services
+    U->>O: Replay Create cùng key/payload sau CONFIRMED/EXPIRED
+    O->>O: TX kiểm principal + hash, đọc replay snapshot
+    O-->>U: Snapshot tiếp nhận gốc
+    U->>O: GET Order
+    O-->>U: Trạng thái terminal hiện tại
+    Note over O,D: Không tạo Saga/intent và không gọi đích
+```
+
+## SD-15 · Release timeout, đối soát và retry
+
+```mermaid
+sequenceDiagram
+    participant O as Saga/Recovery
+    participant I as Inventory
+    O->>I: Release stable key
+    I->>I: BEGIN TX + lock reservation + Gate
+    I--xO: Timeout/mất response
+    O->>I: Query Release cùng key
+    alt RELEASED đã commit
+        I-->>O: RELEASED journal
+        O->>O: Đóng inventory obligation
+    else UNKNOWN/IN_PROGRESS
+        I-->>O: Chưa final
+        O->>O: Lưu lịch D-06, không chốt terminal
+    else Retryable no-effect
+        I-->>O: FAILED retryable đã xác minh
+        O->>I: Retry Release cùng key khi đến lịch D-06
+    end
 ```
 
 ## 14. Contract chi tiết cho từng kịch bản
