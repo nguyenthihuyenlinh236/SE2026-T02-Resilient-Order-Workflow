@@ -1,590 +1,316 @@
-
 # 12. Acceptance Criteria – Resilient Order Workflow
 
-## 1. Mục đích
-
-Tài liệu xác định các tiêu chí nghiệm thu có thể kiểm thử cho những chức năng chính của hệ thống Resilient Order Workflow.
-
-Các tiêu chí được viết theo hướng:
-- Có điều kiện đầu vào rõ ràng.
-- Có hành động hoặc sự kiện kích hoạt.
-- Có kết quả mong đợi có thể quan sát và xác minh.
-- Bao phủ luồng thành công, thất bại, timeout, retry và phục hồi.
-- Hỗ trợ Người 3 xây dựng test case và Người 2 kiểm tra hành vi triển khai.
-
-Các tiêu chí này bổ sung cho Use Case, Business Rules, State Machine và Saga Workflow; không thay thế các tài liệu đó.
-
-## 2. Quy ước
-
-- `Order`: trạng thái nghiệp vụ của đơn hàng.
-- `Saga`: tiến trình điều phối các bước đặt hàng và bù trừ.
-- `Reservation`: bản ghi giữ hàng tại Inventory Service.
-- `Capture`: giao dịch thu tiền.
-- `Refund`: giao dịch hoàn tiền, có trạng thái độc lập với Capture.
-- `UNKNOWN`: chưa xác minh được kết quả; không đồng nghĩa với `FAILED`.
-- `expireAt`: thời điểm hết hạn được tính từ `createdAt + TTL`.
-- Thời gian nghiệp vụ được so sánh bằng đồng hồ DB UTC.
-- Các hành động có tác động nghiệp vụ phải sử dụng idempotency key ổn định.
-
-## 3. AC-01 – Tạo đơn hàng
+Các tiêu chí dưới đây mô tả bằng chứng cần thu khi triển khai; không phải kết quả kiểm thử đã chạy. Giữ các mã AC hiện có.
 
 ### AC-01.1 – Tạo Order hợp lệ
 
-**Given**
-- Khách hàng gửi yêu cầu đặt hàng hợp lệ.
-- Yêu cầu chưa được xử lý trước đó.
-
-**When**
-- Order Service tiếp nhận yêu cầu.
-
-**Then**
-- Hệ thống tạo một Order ở trạng thái `PENDING`.
-- Hệ thống lưu `createdAt` và `expireAt`.
-- `expireAt` được tính bằng `createdAt + TTL`.
-- Hệ thống lưu thông tin cần thiết để khôi phục tiến trình Saga.
-- API trả về `orderId` và trạng thái `PENDING` sau khi Order được lưu thành công.
-
-### AC-01.2 – Trả kết quả khi yêu cầu trùng
-
-**Given**
-- Một yêu cầu đặt hàng đã được xử lý và gắn với idempotency key.
-- Khách hàng gửi lại cùng yêu cầu.
-
-**When**
-- Order Service nhận yêu cầu trùng.
-
-**Then**
-- Hệ thống không tạo thêm Order cho cùng một thao tác logic.
-- Hệ thống trả lại phản hồi ban đầu của yêu cầu trùng, gồm mã phản hồi `202 Accepted` và `orderId` đã tạo.
-- Client dùng API truy vấn trạng thái Order để lấy trạng thái hiện tại; không yêu cầu API tạo đơn trả về trạng thái đã cập nhật như một phản hồi mới.
-- Hệ thống không tạo thêm chuỗi capture chỉ vì khách hàng gửi lại yêu cầu.
-
-### AC-01.3 – Không tạo Order khi lưu thất bại
-
-**Given**
-- Order Service không thể commit việc tạo Order.
-
-**When**
-- Hệ thống xử lý yêu cầu đặt hàng.
-
-**Then**
-- Hệ thống không trả về xác nhận rằng Order đã được tạo thành công.
-- Nếu kết quả commit chưa rõ, hệ thống phải tra cứu theo khóa yêu cầu ổn định trước khi thử tạo lại.
-- Hệ thống không được tạo trùng Order do retry.
-
-### AC-01.4 – Cùng idempotency key nhưng payload khác
-
-**Given**
-- Một idempotency key đã được dùng cho yêu cầu tạo Order.
-- Client gửi yêu cầu khác nội dung nhưng tái sử dụng key đó.
-
-**When**
-- Order Service kiểm tra idempotency key và payload của yêu cầu mới.
-
-**Then**
-- Hệ thống từ chối yêu cầu hoặc trả lỗi xung đột theo API contract đã thống nhất.
-- Hệ thống không tạo Order mới và không thực hiện reserve/capture cho payload xung đột.
-- Hệ thống ghi nhận lỗi vận hành phù hợp; không phát domain event thành công cho yêu cầu bị từ chối.
-
-## 4. AC-02 – Giữ hàng thành công
-
-### AC-02.1 – Reservation thành công
-
-**Given**
-- Order đang ở `PENDING`.
-- Sản phẩm có đủ tồn kho.
-- Yêu cầu reserve hợp lệ.
-
-**When**
-- Order Service yêu cầu Inventory Service giữ hàng.
-
-**Then**
-- Inventory Service trả kết quả `RESERVED`.
-- Reservation được liên kết với Order tương ứng.
-- Saga chỉ tiếp tục sang bước thanh toán sau khi kết quả reserve được xác minh.
-- Retry cùng hành động sử dụng khóa `reserve:{orderId}:v1`.
-
-### AC-02.2 – Không đủ hàng
-
-**Given**
-- Order đang ở `PENDING`.
-- Inventory Service xác định không đủ tồn kho.
-
-**When**
-- Yêu cầu reserve được xử lý.
-
-**Then**
-- Inventory Service trả `REJECTED`.
-- Order Service nhận nhánh thất bại bằng chuyển trạng thái có điều kiện `PENDING -> COMPENSATING`.
-- Nếu chưa có Reservation và chưa capture tiền, hệ thống không thực hiện release hoặc refund không cần thiết.
-- Sau khi xác minh không còn compensation bắt buộc, Order chuyển sang `FAILED`.
-- Hệ thống ghi sự kiện nghiệp vụ tương ứng vào Outbox cùng transaction với thay đổi trạng thái Order.
-
-### AC-02.3 – Reserve timeout
-
-**Given**
-- Yêu cầu reserve đã được gửi.
-- Order Service không nhận được phản hồi rõ ràng.
-
-**When**
-- Yêu cầu reserve timeout.
-
-**Then**
-- Hệ thống không mặc định Reservation đã thất bại.
-- Hệ thống truy vấn Reservation bằng khóa `reserve:{orderId}:v1`.
-- Hệ thống chỉ tiếp tục theo kết quả đã xác minh.
-- Không tạo Reservation trùng khi thử lại.
-
-## 5. AC-03 – Thanh toán thành công
-
-### AC-03.1 – Capture thành công trước hạn
-
-**Given**
-- Order đang ở `PENDING`.
-- Reservation được xác minh là `RESERVED`.
-- Capture được xác minh là `SUCCEEDED`.
-- DB UTC time nhỏ hơn `expireAt`.
-
-**When**
-- Order Service đánh giá điều kiện xác nhận.
-
-**Then**
-- Order chuyển sang `CONFIRMED` bằng cập nhật có điều kiện.
-- Nếu cập nhật trạng thái và ghi `OrderConfirmed` vào Outbox cùng một bước commit, hai thao tác phải thuộc cùng transaction DB.
-- Hệ thống không phát `OrderConfirmed` trước khi transaction commit.
-- Notification Service chỉ gửi thông báo dựa trên trạng thái đã commit.
-
-### AC-03.2 – Hai nhánh xử lý cạnh tranh
-
-**Given**
-- Order đang ở `PENDING`.
-- Hai worker đồng thời cố gắng nhận nhánh xác nhận và nhánh hết hạn hoặc thất bại.
-
-**When**
-- Hai worker thực hiện cập nhật có điều kiện.
-
-**Then**
-- Chỉ một nhánh nhận được quyền chuyển trạng thái.
-- Nhánh còn lại không được ghi đè trạng thái đã được commit.
-- Order không thể vừa `CONFIRMED` vừa `EXPIRED`.
-- Hệ thống đọc lại trạng thái hiện tại và xử lý theo nhánh hợp lệ.
-
-## 6. AC-04 – Thanh toán thất bại
-
-### AC-04.1 – Capture thất bại đã xác minh
-
-**Given**
-- Order đang ở `PENDING`.
-- Reservation đang `RESERVED`.
-- Payment Service trả về `FAILED` đã xác minh.
-
-**When**
-- Order Service nhận kết quả thanh toán.
-
-**Then**
-- Order chuyển qua `COMPENSATING` bằng cập nhật có điều kiện.
-- Saga yêu cầu Inventory Service release Reservation.
-- Hệ thống chỉ kết thúc nhánh thất bại sau khi xác minh các compensation bắt buộc đã hoàn tất.
-- Order chuyển sang `FAILED` khi đủ điều kiện.
-- Không refund nếu capture chưa từng thành công.
-
-### AC-04.2 – Release thất bại hoặc chưa rõ
-
-**Given**
-- Order đang ở `COMPENSATING`.
-- Yêu cầu release thất bại hoặc kết quả chưa xác định.
-
-**When**
-- Saga thực hiện retry.
-
-**Then**
-- Hệ thống sử dụng cùng khóa `inventory:release:{orderId}:{reservationId}:v1` cho cùng một hành động release.
-- Tổng số lần gửi tự động tối đa là 5, tính cả lần gửi đầu tiên; các lần retry dùng backoff cấu hình `1s, 2s, 4s, 8s`.
-- Nếu kết quả release chưa rõ, hệ thống truy vấn bằng khóa ổn định trước khi kết luận; không giả định Reservation đã được giải phóng.
-- Khi đã vượt ngưỡng gửi mà compensation vẫn chưa hoàn tất, Saga được ghi `COMPENSATION_FAILED` và tiếp tục retry nền mỗi 60 giây.
-- Order không được chuyển sang trạng thái kết thúc `FAILED` khi Reservation vẫn chưa được giải quyết. Trạng thái Order trong nhánh thất bại phải tuân theo State Machine; nhánh hết hạn giữ Order ở `EXPIRING` trong khi compensation còn tồn đọng.
-
-## 7. AC-05 – Thanh toán timeout và UNKNOWN
-
-### AC-05.1 – Capture timeout
-
-**Given**
-- Order đã có Reservation được xác minh.
-- Yêu cầu capture đã được gửi.
-- Payment Service không trả về kết quả rõ ràng.
-
-**When**
-- Capture timeout.
-
-**Then**
-- Capture status được lưu là `UNKNOWN` nếu chưa có kết quả xác minh.
-- Saga chuyển sang `RECONCILING`.
-- Hệ thống không tự chuyển Payment sang `FAILED`.
-- Hệ thống không release Reservation hoặc refund chỉ dựa trên timeout.
-- Hệ thống không tạo yêu cầu capture mới với khóa khác để né kết quả chưa rõ.
-
-### AC-05.2 – Đối soát tìm thấy capture thành công
-
-**Given**
-- Capture đang `UNKNOWN`.
-- Reconciliation Worker truy vấn được kết quả `SUCCEEDED`.
-
-**When**
-- Kết quả được xác minh và lưu lại.
-
-**Then**
-- Capture status chuyển sang `SUCCEEDED`.
-- Orchestrator đánh giá lại điều kiện chuyển trạng thái Order.
-- Chỉ xác nhận Order nếu Order vẫn `PENDING`, DB UTC time nhỏ hơn `expireAt` và các điều kiện nghiệp vụ khác được thỏa mãn.
-- Nếu nhánh hết hạn hoặc thất bại đã nhận quyền xử lý, hệ thống không ghi đè trạng thái đó.
-
-### AC-05.3 – Đối soát tìm thấy capture thất bại
-
-**Given**
-- Capture đang `UNKNOWN`.
-- Reconciliation Worker xác minh capture `FAILED`.
-
-**When**
-- Kết quả được lưu lại.
-
-**Then**
-- Hệ thống nhận nhánh thất bại nếu Order vẫn `PENDING`.
-- Order chuyển qua `COMPENSATING`.
-- Các compensation cần thiết được thực hiện theo trạng thái thực tế của Reservation.
-- Không refund giao dịch chưa capture thành công.
-
-### AC-05.4 – Hết lịch đối soát chính
-
-**Given**
-- Capture vẫn `UNKNOWN`.
-- Lịch đối soát chính đã thực hiện tối đa 30 lần truy vấn trong khoảng 10 phút.
-
-**When**
-- Không xác minh được kết quả cuối cùng.
-
-**Then**
-- Sau tổng cộng 30 lần truy vấn trong tối đa 10 phút, Saga chuyển sang `RECONCILIATION_REQUIRED` và phát cảnh báo vận hành.
-- Hệ thống tiếp tục polling nền mỗi 5 phút; các truy vấn nền này không tính vào 30 lần truy vấn của lịch đối soát chính.
-- Không tự kết luận Payment `FAILED`.
-- Không release Reservation, refund hoặc hoàn tất `EXPIRED` khi điều kiện an toàn chưa được thỏa mãn.
-- Không gia hạn `expireAt` chỉ vì đối soát kéo dài.
-
-## 8. AC-06 – Hết hạn đơn hàng
-
-### AC-06.1 – Nhận nhánh hết hạn
-
-**Given**
-- Order đang ở `PENDING`.
-- DB UTC time đã đến hoặc vượt `expireAt`.
-- Không có kết quả Payment chưa xác định cần giải quyết trước khi nhận nhánh hết hạn.
-
-**When**
-- TTL Worker quét Order.
-
-**Then**
-- Worker nhận xử lý bằng cập nhật có điều kiện `PENDING -> EXPIRING`.
-- `claimToken`, `claimedAt` và `leaseUntil` được lưu trong cùng thao tác nhận quyền.
-- Nếu worker khác đã nhận nhánh xử lý, cập nhật của worker hiện tại thất bại và không được ghi đè.
-- TTL Worker tiếp tục quét theo chu kỳ mặc định 5 giây.
-
-### AC-06.2 – Reservation chưa được xác minh
-
-**Given**
-- Order đã vào `EXPIRING`.
-- Trạng thái Reservation chưa rõ.
-
-**When**
-- TTL Worker chuẩn bị giải phóng hàng.
-
-**Then**
-- Worker truy vấn Reservation bằng khóa `reserve:{orderId}:v1`.
-- Nếu Reservation đã `RESERVED`, worker yêu cầu release.
-- Nếu Reservation không tồn tại hoặc đã `RELEASED`, worker không gửi release không cần thiết.
-- Nếu trạng thái vẫn chưa rõ, worker không hoàn tất `EXPIRED`.
-
-### AC-06.3 – Hoàn tất hết hạn
-
-**Given**
-- Order đang ở `EXPIRING`.
-- Nhánh hết hạn vẫn có quyền xử lý.
-- Không còn giao dịch capture chưa được giải quyết.
-- Reservation được xác minh không tồn tại hoặc đã `RELEASED`.
-- Nếu đã capture tiền, refund được xác minh hoàn tất.
-
-**When**
-- TTL Worker hoàn tất quy trình hết hạn.
-
-**Then**
-- Order chuyển sang `EXPIRED`.
-- Saga được đánh dấu hoàn tất.
-- Sự kiện `OrderExpired` được ghi vào Outbox trong cùng transaction DB với cập nhật trạng thái.
-- Nếu bất kỳ điều kiện bắt buộc nào chưa đạt, Order không được kết thúc ở `EXPIRED`.
-
-### AC-06.4 – Worker bị gián đoạn
-
-**Given**
-- Worker đã nhận xử lý Order và lưu lease.
-- Worker chết trước khi hoàn thành.
-
-**When**
-- `leaseUntil` đã hết hạn.
-
-**Then**
-- Worker khác có thể tiếp quản.
-- Hệ thống tiếp tục từ trạng thái đã lưu.
-- Các hành động đã thực hiện được kiểm tra bằng idempotency key trước khi gửi lại.
-- Không tạo thêm capture, Reservation, release hoặc refund chỉ vì worker được khởi động lại.
-
-## 9. AC-07 – Refund
-
-### AC-07.1 – Refund sau capture thành công
-
-**Given**
-- Capture được xác minh là `SUCCEEDED`.
-- Quy trình nghiệp vụ yêu cầu hoàn tiền.
-
-**When**
-- Saga yêu cầu refund.
-
-**Then**
-- Payment Service nhận khóa `payment:refund:{orderId}:{paymentId}:v1`.
-- Refund status được theo dõi độc lập với capture status.
-- Order không được kết thúc ở `EXPIRED` nếu refund bắt buộc chưa được xác minh hoàn tất.
-- Việc gửi lại cùng refund request không tạo nhiều tác động refund ngoài ý muốn.
+- **Given** Principal có quyền, consent và dữ liệu hợp lệ.
+- **When** Gửi Create.
+- **Then** Tạo Order PENDING, Saga và snapshot tiếp nhận; Reserve chạy bất đồng bộ.
+- **Invariant** Một Order và TTL bất biến.
+- **Bằng chứng** Snapshot Create, Order, Saga và intent.
+
+### AC-01.2 – Replay Create
+
+- **Given** Order đã CONFIRMED hoặc EXPIRED và có snapshot Create.
+- **When** Gửi lại cùng principal/key/payload.
+- **Then** Trả snapshot gốc; GET trả trạng thái hiện tại.
+- **Invariant** Không thêm Saga, intent hay debit.
+- **Bằng chứng** Số bản ghi trước/sau và hai response.
+
+### AC-01.3 – Rollback Create
+
+- **Given** Tạo Order đang trong transaction.
+- **When** Lỗi trước commit.
+- **Then** Không có Order/Saga khả dụng và không dispatch.
+- **Invariant** Không tác dụng khi chưa commit intent.
+- **Bằng chứng** DB và journal đích.
+
+### AC-01.4 – Xung đột khóa
+
+- **Given** Key đã có snapshot.
+- **When** Replay payload khác.
+- **Then** Từ chối xung đột.
+- **Invariant** Không đổi intent ban đầu.
+- **Bằng chứng** Snapshot và số lần gọi đích.
+
+### AC-02.1 – Reserve thành công
+
+- **Given** Tồn đủ và intent hợp lệ.
+- **When** Gửi Reserve và replay.
+- **Then** Giữ đúng một lần, ghi RESERVED.
+- **Invariant** Số khả dụng không âm.
+- **Bằng chứng** Stock và journal.
+
+### AC-02.2 – Inventory từ chối
+
+- **Given** Tồn không đủ.
+- **When** Reserve trả REJECTED.
+- **Then** Không cấp Attempt; claim nhánh lỗi và chỉ chốt khi an toàn.
+- **Invariant** Không thu tiền.
+- **Bằng chứng** Inventory snapshot, Saga và Outbox.
+
+### AC-02.3 – Reserve chưa rõ
+
+- **Given** Reserve đã có quyền gửi nhưng mất phản hồi.
+- **When** GET trả 404, Cancel guard cạnh tranh Reserve.
+- **Then** Phân xử ở Inventory; nếu Reserve thắng thì trả đúng lượng, nếu guard thắng thì Reserve không giữ.
+- **Invariant** Không chốt từ 404.
+- **Bằng chứng** Hai thứ tự khóa, chứng cứ guard và snapshot.
+
+### AC-03.1 – Capture rồi Commit rồi Confirm
+
+- **Given** Capture đúng số tiền; Commit đã xác minh COMMITTED.
+- **When** Confirm khi còn hạn.
+- **Then** Ghi CONFIRMED + OrderConfirmed cùng tx; Saga chỉ hoàn tất khi đủ nghĩa vụ.
+- **Invariant** Không Confirm chỉ với RESERVED.
+- **Bằng chứng** Chứng cứ Commit, record giờ phân xử, Order, Saga và Outbox.
+
+### AC-03.2 – Clock và race
+
+- **Given** Worker chờ row lock; chạy biến thể trước, bằng, sau expireAt.
+- **When** Confirm, cấp Attempt và claim TTL cạnh tranh.
+- **Then** Sau chờ lấy clock mới; từ chối Confirm/Attempt tại hoặc sau hạn; tối đa một nhánh Order thắng, có thể không nhánh nào.
+- **Invariant** Chỉ nhánh đủ guard thắng.
+- **Bằng chứng** Timeline lock/clock, số row đổi và Outbox.
+
+### AC-04.1 – Lỗi có thể thử lại
+
+- **Given** ATT-1 FAILED cuối do thiếu số dư; không debit; còn TTL.
+- **When** Khách đủ quyền yêu cầu thử lại; thử cả cùng key và hai key khác nhau.
+- **Then** Giữ hàng và TTL; chỉ một Attempt mới; replay cùng key không cấp lần khác.
+- **Invariant** Một Capture thành công tối đa.
+- **Bằng chứng** Attempt journal, request snapshot và ledger.
+
+### AC-04.2 – Lỗi compensation
+
+- **Given** Đã claim thất bại hoặc hết hạn.
+- **When** Tiêm lỗi tạm thời, UNKNOWN và lỗi cuối.
+- **Then** Retry cùng key cho lỗi tạm thời; query UNKNOWN; lỗi cuối cần audit/Operator.
+- **Invariant** EXPIRING giữ nguyên; COMPENSATION_FAILED chỉ phục hồi qua COMPENSATING.
+- **Bằng chứng** Lịch, statuses, audit và số tác dụng.
+
+### AC-05.1 – Capture chưa rõ
+
+- **Given** ATT-1 đã dispatch.
+- **When** Mất phản hồi khi IN_PROGRESS; khách yêu cầu lần mới.
+- **Then** Lưu UNKNOWN sau timeout; giữ intent, chặn lần mới và bù trừ.
+- **Invariant** Thiếu response không phải FAILED.
+- **Bằng chứng** Query cùng ID, không ATT-2 hoặc Release.
+
+### AC-05.2 – Capture đã xác minh
+
+- **Given** Payment đã commit debit, Order chưa ghi.
+- **When** Query trả SUCCEEDED.
+- **Then** Tiếp tục Commit/Confirm nếu đủ guard hoặc nhánh bù trừ đúng; không gửi Capture mới.
+- **Invariant** Một debit.
+- **Bằng chứng** Journal Capture và bước kế tiếp.
+
+### AC-05.3 – Kết quả FAILED
+
+- **Given** Capture trả FAILED cuối khi query.
+- **When** So sánh lỗi được thử lại với lỗi không thể tiếp tục.
+- **Then** Giữ PENDING nếu đủ điều kiện; chỉ claim lỗi nếu guard thất bại hợp lệ.
+- **Invariant** Không tự cấp Attempt mới.
+- **Bằng chứng** Order/Saga và lịch.
+
+### AC-05.4 – Hết lịch đối soát
+
+- **Given** Kết quả chưa rõ sau ngưỡng cấu hình.
+- **When** Cạn lịch chính.
+- **Then** Cảnh báo và duy trì query nền, lịch bền qua restart.
+- **Invariant** Không chốt bằng ngưỡng retry.
+- **Bằng chứng** Đếm lượt, audit, lịch nền.
+
+### AC-06.1 – Claim khác với bù trừ
+
+- **Given** PENDING đến hạn, lần lượt UNKNOWN và IN_PROGRESS.
+- **When** TTL worker scan.
+- **Then** UNKNOWN chặn claim. IN_PROGRESS có thể claim nhưng chặn bù trừ/chốt.
+- **Invariant** Không gửi Release, Cancel hoặc Refund khi Capture chưa rõ.
+- **Bằng chứng** Claim log và journal đích.
+
+### AC-06.2 – Bằng chứng tồn kho
+
+- **Given** EXPIRING và Reserve hoặc Commit chưa rõ.
+- **When** Query 404 hoặc mất response Commit.
+- **Then** Closure/Cancel guard và đối soát; nếu COMMITTED, hoàn tác riêng được cấp quyền.
+- **Invariant** Không hoàn tác bằng Release thường.
+- **Bằng chứng** Evidence Commit, guard, tồn và intent.
+
+### AC-06.3 – Chốt hết hạn
+
+- **Given** EXPIRING và đã xử lý tiền/hàng.
+- **When** Yêu cầu chốt với/không đầy đủ chứng cứ.
+- **Then** Chỉ đủ guard mới ghi EXPIRED + OrderExpired.
+- **Invariant** Không còn COMMITTED trái phép hoặc intent có thể thu.
+- **Bằng chứng** Order, journal và Outbox.
+
+### AC-06.4 – Crash sau claim
+
+- **Given** Worker claim TTL rồi dừng.
+- **When** Lease hết và worker khác tiếp quản.
+- **Then** Cùng branch, generation mới, đối soát/closure rồi xử lý nghĩa vụ.
+- **Invariant** Worker cũ không chốt hoặc cấp quyền mới.
+- **Bằng chứng** Hai token, TTL log, journal.
+
+### AC-07.1 – Refund toàn phần
+
+- **Given** Capture đã xác minh, nhánh không thể Confirm.
+- **When** Gửi và replay Refund cùng định danh.
+- **Then** Đúng Capture, hoàn toàn phần một lần.
+- **Invariant** Refund không ghi đè kết quả Capture.
+- **Bằng chứng** Ledger và snapshot.
 
 ### AC-07.2 – Refund chưa rõ
 
-**Given**
-- Capture đã `SUCCEEDED`.
-- Refund đang `UNKNOWN`.
+- **Given** Refund đã dispatch.
+- **When** Timeout và query Refund SUCCEEDED.
+- **Then** Đóng nghĩa vụ Refund, không tạo Capture/Refund khác.
+- **Invariant** R01 tách operation.
+- **Bằng chứng** Query log, ledger và bước Saga.
 
-**When**
-- Payment Service không trả về kết quả refund rõ ràng.
+### AC-07.3 – Refund muộn sau EXPIRED
 
-**Then**
-- Capture status vẫn là `SUCCEEDED`.
-- Refund status được giữ là `UNKNOWN`.
-- Hệ thống đối soát refund hoặc thử lại theo chính sách tương ứng.
-- Tổng số lần gửi refund tự động tối đa là 5, tính cả lần đầu; retry dùng cùng khóa `payment:refund:{orderId}:{paymentId}:v1` và backoff cấu hình `1s, 2s, 4s, 8s`.
-- Nếu refund timeout hoặc vẫn `UNKNOWN`, hệ thống truy vấn/đối soát theo chính sách; không tạo refund mới bằng khóa khác.
-- Nếu lỗi tạm thời vượt ngưỡng gửi, Saga ghi `COMPENSATION_FAILED`, phát cảnh báo và tiếp tục retry nền mỗi 60 giây.
-- Nếu Payment Service xác minh refund `FAILED` (không phải timeout/UNKNOWN), Saga chuyển `RECONCILIATION_REQUIRED` để theo dõi/can thiệp theo chính sách; không đánh đồng lỗi nghiệp vụ đã xác minh với kết quả chưa rõ.
-- Không kết luận refund thành công khi chưa được xác minh.
+- **Given** EXPIRED và nghĩa vụ muộn chưa hoàn tất.
+- **When** Nhận bằng chứng Capture thành công muộn hai lần.
+- **Then** Chỉ mở lại Saga một nghĩa vụ, giữ EXPIRED; hoàn tất sau Refund xác minh.
+- **Invariant** Không Reserve/Capture hoặc terminal event mới.
+- **Bằng chứng** Lịch sử Saga, Order và số Outbox.
 
-### AC-07.3 – Capture thành công muộn sau khi Order đã EXPIRED
+### AC-07.4 – Refund thất bại cuối
 
-**Given**
-- Order đã ở trạng thái `EXPIRED`.
-- Payment Service sau đó xác minh capture của Order đã `SUCCEEDED`.
+- **Given** Refund FAILED bền vững.
+- **When** Chạy recovery và chuyển cấp.
+- **Then** Giữ nghĩa vụ mở, cảnh báo Operator và audit.
+- **Invariant** Không sinh key v2, không hoàn tất giả.
+- **Bằng chứng** Runbook, audit và Refund record.
 
-**When**
-- Reconciliation Worker ghi nhận kết quả capture muộn.
+### AC-08.1 – Terminal và Outbox
 
-**Then**
-- Order giữ nguyên `EXPIRED`; hệ thống không mở lại Order và không chuyển Order sang `CONFIRMED`.
-- Saga ghi nhận công việc refund muộn theo mô hình đã thống nhất trong State Machine và Design Decisions.
-- Hệ thống gửi refund bằng khóa ổn định `payment:refund:{orderId}:{paymentId}:v1`.
-- Refund được theo dõi riêng; chỉ đánh dấu hoàn tất khi Payment Service xác minh `SUCCEEDED`.
-- Nếu refund timeout/UNKNOWN, hệ thống tiếp tục đối soát; nếu refund `FAILED` đã xác minh, phát cảnh báo và xử lý theo chính sách can thiệp.
-- Không tạo domain event `OrderConfirmed` cho Order đã hết hạn.
+- **Given** Order đủ guard terminal.
+- **When** Tiêm lỗi trước và sau commit.
+- **Then** Trước commit không có cả hai; sau commit cùng tồn tại.
+- **Invariant** Một event logic cho mỗi Order.
+- **Bằng chứng** DB Order/Outbox theo eventId.
 
-## 10. AC-08 – Outbox và thông báo
+### AC-08.2 – Publish retry
 
-### AC-08.1 – Ghi sự kiện nhất quán
+- **Given** Outbox có eventId.
+- **When** Mất confirm, broker down hoặc message bị return.
+- **Then** Giữ chưa xác nhận và retry cùng eventId.
+- **Invariant** Không tạo Outbox mới.
+- **Bằng chứng** Broker confirm/return và số Outbox.
 
-**Given**
-- Order cần chuyển sang trạng thái nghiệp vụ mới và phát domain event tương ứng.
+### AC-08.3 – Notification độc lập
 
-**When**
-- Order Service commit thay đổi trạng thái.
+- **Given** Terminal event đã commit.
+- **When** Crash trước commit Inbox/Task, sau commit trước ACK, và duplicate khác hash.
+- **Then** Redelivery phục hồi một Task; payload xung đột bị cách ly; ACK sau commit.
+- **Invariant** Order giữ nguyên.
+- **Bằng chứng** Inbox, Task, quarantine và Order.
 
-**Then**
-- Cập nhật trạng thái và ghi sự kiện Outbox thuộc cùng transaction DB.
-- Nếu transaction rollback, không được tồn tại sự kiện nghiệp vụ đã commit mà không có thay đổi trạng thái tương ứng.
-- Publisher chỉ phát các sự kiện đã được lưu bền vững.
+### AC-09.1 – Ma trận crash
 
-### AC-08.2 – Publisher phát lại sự kiện
+- **Given** Intent hoặc command tại mỗi mốc mô tả trong 17.
+- **When** Crash và restart.
+- **Then** Phục hồi từ intent/journal, xử lý đúng operation và cùng identity.
+- **Invariant** Không bỏ nghĩa vụ chờ; không terminal thiếu proof.
+- **Bằng chứng** Dấu vết từng điểm crash.
 
-**Given**
-- Publisher đã phát sự kiện nhưng gặp sự cố trước khi đánh dấu đã gửi.
+### AC-09.2 – Stale dispatch
 
-**When**
-- Publisher khởi động lại và phát lại sự kiện.
+- **Given** A có intent Capture và mất lease, B xử lý TTL.
+- **When** Chạy cả hai thứ tự gate/closure với request A chậm.
+- **Then** Nếu closure thắng, A không debit. Nếu gate thắng trước takeover, B nhận kết quả/đối soát rồi xử lý.
+- **Invariant** Không cấp authority mới cho stale worker, không chốt mù.
+- **Bằng chứng** Generation, gate, tombstone và ledger.
 
-**Then**
-- Consumer chống xử lý trùng bằng `UNIQUE(consumerName, eventId)`.
-- Hệ thống không tạo tác động nghiệp vụ trùng do cùng một event được nhận nhiều lần.
-- Cơ chế gửi thông báo được mô tả là at-least-once; không cam kết exactly-once tuyệt đối với hệ thống bên ngoài.
+### AC-10.1 – Tồn kho hợp lệ
 
-### AC-08.3 – Thông báo phản ánh trạng thái thật
+- **Given** Hai lệnh cạnh tranh và một đơn đã COMMITTED.
+- **When** Chạy Reserve cạnh tranh, Commit với Release/Cancel, rồi TTL trên CONFIRMED.
+- **Then** Không bán vượt; hàng COMMITTED của CONFIRMED không được trả và không Refund do TTL.
+- **Invariant** Không COMMITTED trái phép trên FAILED/EXPIRED.
+- **Bằng chứng** Stock, journal, Order và audit.
 
-**Given**
-- Notification Service nhận sự kiện nghiệp vụ đã commit.
+### AC-10.2 – Một tác dụng thanh toán
 
-**When**
-- Hệ thống gửi thông báo cho khách hàng.
+- **Given** Hai Attempt hoặc nhiều replay, cùng Order.
+- **When** Đưa command cũ FAILED và hai key đến Payment.
+- **Then** Một debit thành công tối đa và FAILED cũ không đổi.
+- **Invariant** Unique theo nghĩa vụ ngoài unique key.
+- **Bằng chứng** Ledger, snapshot và DB constraint.
 
-**Then**
-- Nội dung thông báo phản ánh trạng thái Order đã commit.
-- Không thông báo xác nhận đơn thành công khi Order chưa `CONFIRMED`.
-- Không tạo domain event mới chỉ để ghi nhận một lần retry kỹ thuật.
+### AC-10.3 – Terminal bất biến
 
-## 11. AC-09 – Retry và phục hồi
-
-### AC-09.1 – Khởi động lại service
-
-**Given**
-- Service, Publisher hoặc TTL Worker dừng khi còn công việc chưa hoàn tất.
-
-**When**
-- Thành phần khởi động lại.
-
-**Then**
-- Hệ thống phục hồi tiến trình từ trạng thái đã lưu.
-- Các Saga chưa hoàn tất được tiếp tục.
-- Outbox chưa phát được tiếp tục xử lý.
-- Order hết hạn chưa được nhận xử lý được quét lại.
-- Order `EXPIRING` có lease hết hạn được tiếp quản.
-- Các công việc đối soát và bù trừ tiếp tục theo chính sách đã cấu hình.
-- Mục tiêu là tiếp tục xử lý trong vòng không quá 30 giây sau khi khởi động lại.
-
-### AC-09.2 – Tiếp quản sau lỗi worker
-
-**Given**
-- Worker chết sau khi nhận lease nhưng trước khi hoàn thành release.
-- Lease mặc định là 30 giây và chu kỳ scan là 5 giây.
-
-**When**
-- Worker khác phát hiện lease hết hạn.
-
-**Then**
-- Worker mới tiếp quản công việc.
-- Mục tiêu tiếp quản là không quá 45 giây theo cấu hình lease, scan và phần dự phòng.
-- Hệ thống không thực hiện release trùng gây tác động nghiệp vụ lặp.
-- Trạng thái Order chỉ được cập nhật khi đủ điều kiện.
-
-## 12. AC-10 – Tính nhất quán và tải đồng thời
-
-### AC-10.1 – Không vượt tồn kho
-
-**Given**
-- Nhiều yêu cầu đặt cùng sản phẩm trong điều kiện cạnh tranh.
-
-**When**
-- Các yêu cầu cùng cố gắng giữ hàng.
-
-**Then**
-- Hệ thống không xác nhận số lượng Reservation vượt quá tồn kho có thể bán.
-- Tồn kho được cập nhật theo cơ chế bảo đảm tính nhất quán của Inventory Service.
-- Các yêu cầu không giữ được hàng phải đi vào nhánh thất bại phù hợp.
-
-### AC-10.2 – Không thanh toán trùng
-
-**Given**
-- Cùng một Order được gửi capture nhiều lần do retry hoặc mất phản hồi.
-
-**When**
-- Payment Service nhận ít nhất 10 yêu cầu capture có cùng idempotency key.
-
-**Then**
-- Chỉ một lần capture có hiệu lực.
-- Các yêu cầu lặp trả về hoặc tra cứu cùng kết quả giao dịch.
-- Không phát sinh giao dịch thu tiền thứ hai cho cùng thao tác nghiệp vụ.
-
-### AC-10.3 – Không có hai trạng thái kết thúc mâu thuẫn
-
-**Given**
-- Các worker xác nhận, thất bại và hết hạn chạy đồng thời.
-
-**When**
-- Các worker cập nhật cùng Order.
-
-**Then**
-- Chỉ một nhánh nhận quyền chuyển trạng thái từ `PENDING`.
-- Order không thể vừa `CONFIRMED` vừa `EXPIRED`.
-- Order đã ở `FAILED` hoặc `EXPIRED` không được chuyển lại `CONFIRMED`.
-
-## 13. AC-11 – Khả năng cấu hình và kiểm thử
+- **Given** Có terminal Order và nhiều request đồng thời.
+- **When** Replay, TTL và kết quả trễ.
+- **Then** Không chuyển Order terminal hay phát terminal event thứ hai.
+- **Invariant** Saga có thể còn mở/được mở lại trong phạm vi được phép.
+- **Bằng chứng** Order version, eventId và Saga.
 
 ### AC-11.1 – Cấu hình thời gian
 
-**Given**
-- Môi trường kiểm thử cần điều chỉnh TTL hoặc chu kỳ worker.
-
-**When**
-- Người có trách nhiệm cấu hình thay đổi tham số.
-
-**Then**
-- TTL, scan interval, lease và chính sách retry/đối soát có thể được cấu hình theo thiết kế.
-- Giá trị mặc định là TTL 15 phút, scan 5 giây và lease 30 giây.
-- Mọi phép so sánh thời gian nghiệp vụ vẫn sử dụng DB UTC.
-- Thay đổi cấu hình không tự động gia hạn `expireAt` của Order đã tạo.
+- **Given** Hai cấu hình TTL/retry/lease hợp lệ.
+- **When** Tạo Order và restart.
+- **Then** Giữ expireAt và lịch đã lưu, dùng chính sách cấu hình phù hợp.
+- **Invariant** Retry không gia hạn.
+- **Bằng chứng** Clock, expireAt và các lần gửi.
 
 ### AC-11.2 – Fault injection
 
-**Given**
-- Môi trường kiểm thử có cấu hình fault injection.
+- **Given** Demo bật lỗi có kiểm soát.
+- **When** Tiêm mất response, crash và outage.
+- **Then** Phục hồi theo SD-07–SD-12.
+- **Invariant** Lỗi kỹ thuật không bị suy ra là nghiệp vụ.
+- **Bằng chứng** Trace journal, lịch và kết quả.
 
-**When**
-- Kịch bản kiểm thử yêu cầu mô phỏng lỗi.
+### AC-11.3 – Retention và replay
 
-**Then**
-- Có thể kiểm thử các điểm lỗi như trước commit, sau commit nhưng trước phản hồi, sau publish nhưng trước đánh dấu, hoặc sau claim nhưng trước release.
-- Fault injection mặc định tắt ngoài môi trường được cấu hình cho kiểm thử.
-- Sau khi fault injection kết thúc, hệ thống có thể phục hồi các công việc bị gián đoạn.
+- **Given** Có nghĩa vụ đang mở và snapshot idempotency.
+- **When** Xét cleanup/replay.
+- **Then** Bảo toàn bằng chứng trong phạm vi chính sách sẽ duyệt.
+- **Invariant** Không cleanup nghĩa vụ mở.
+- **Bằng chứng** Bản ghi trước/sau, cấu hình dự kiến.
 
-### AC-11.3 – Chính sách lưu giữ dữ liệu
+### AC-11.4 – Audit và Change Request
 
-**Given**
-- Order, Saga, kết quả Reservation/Payment, Outbox/Inbox và log kiểm toán thuộc phạm vi lưu giữ đã được xác định.
-- Chính sách lưu giữ đã xác định phạm vi dữ liệu, căn cứ lưu giữ và mốc thời gian áp dụng cho từng loại dữ liệu.
+- **Given** Có lỗi không tự phục hồi hoặc yêu cầu thay đổi.
+- **When** Operator đọc tình trạng và truy vết.
+- **Then** Có evidence, quyền, chuyển cấp và kết quả; đo theo tiêu chí đã duyệt khi có.
+- **Invariant** Không sửa trạng thái tùy tiện.
+- **Bằng chứng** Audit và liên kết ADR/AC.
 
-**When**
-- Dữ liệu được lưu trong hệ thống và tiến trình dọn dẹp dữ liệu chạy.
+### AC-12.1 – Quyền thanh toán
 
-**Then**
-- Dữ liệu thuộc phạm vi bắt buộc không bị xóa trước khi hết thời hạn lưu giữ đã được chính sách xác định.
-- Chính sách nêu rõ dữ liệu nào được xóa, ẩn danh hoặc lưu tiếp sau thời hạn; không suy ra rằng mọi dữ liệu phải xóa đúng tại ngày thứ 29 nếu chính sách chưa quy định.
-- Việc dọn dẹp không xóa dữ liệu cần thiết để điều tra Saga chưa hoàn tất, đối soát Payment hoặc chứng minh kết quả nghiệp vụ.
+- **Given** Có khách đúng owner, sai owner và session hết hạn.
+- **When** Yêu cầu lần mới, replay hoặc recovery.
+- **Then** Từ chối lần mới thiếu quyền; recovery dùng quyền đã cấp khi guard còn hợp lệ.
+- **Invariant** ID tự khai không xác lập danh tính; không tin giá/số dư từ client.
+- **Bằng chứng** Auth audit, snapshots và số Attempt.
 
-### AC-11.4 – Theo dõi và đánh giá Change Request
+## Truy vết BA
 
-**Given**
-- Nhóm tiếp nhận một Change Request trong quá trình phát triển W2.
-- Thời điểm tiếp nhận và thời điểm phản hồi được ghi nhận.
+| ADR-SYNC | FR / BR | EC / NFR | Bảng BA | Kiểm chứng |
+|---|---|---|---|---|
+| 01 | FR-09; BR-01, BR-15 | EC-11; NFR-02, NFR-07 | DT-PAYMENT | AC-03.1/03.2 |
+| 02 | FR-05, FR-14/15; BR-07 | EC-03, EC-05; NFR-05 | DT-PAYMENT | AC-05.1/05.4, AC-06.1 |
+| 03 | FR-15; BR-13 | EC-11; NFR-07 | DT-PAYMENT | AC-06.1/06.3 |
+| 04 | FR-03/04/07; BR-02/05/14 | EC-04; NFR-03 | DT-INVENTORY | AC-02.1–02.3, AC-06.2 |
+| 05 | FR-11/12; BR-04/10/16 | EC-09; NFR-01 | DT-RECOVERY | AC-04.2 |
+| 06 | FR-08/13; BR-15/17 | EC-11; NFR-02 | DT-RECOVERY | AC-07.3 |
+| 07 | FR-08/14; BR-16/22 | EC-09; NFR-05/08 | DT-RECOVERY | AC-07.4 |
+| 08 | FR-08; BR-08/16 | EC-09; NFR-03 | DT-PAYMENT | AC-07.1/07.2 |
+| 09 | FR-01/02/10; BR-12 | EC-07/08; NFR-06 | DT-RECOVERY | AC-01.1–01.4, AC-08.1 |
+| 10 | FR-11/13/15; BR-10/13 | EC-06/11; NFR-04/13 | DT-RECOVERY | AC-09.1, AC-11.1 |
+| 11 | FR-14; BR-22 | NFR-09b/10/11 | DT-RECOVERY | AC-11.3/11.4 |
+| 12 | FR-10; BR-09/11/18 | EC-07/08/10; NFR-03/06 | DT-RECOVERY | AC-08.2/08.3 |
+| 13 | FR-05/16; BR-04/20 | EC-02/05; NFR-05/12 | DT-PAYMENT | AC-04.1, AC-05.3 |
+| 14 | FR-16; BR-19 | NFR-08 | DT-PAYMENT | AC-12.1 |
+| 15 | FR-01/05/16; BR-06/19 | EC-01/02; NFR-12 | DT-PAYMENT | AC-01.1, AC-02.2, AC-04.1 |
+| 16 | FR-06/16; BR-03/11/20 | EC-02/06; NFR-03/09a | DT-PAYMENT, DT-RECOVERY | AC-04.1, AC-09.2, AC-10.2 |
+| 17 | FR-07/09/17; BR-01/02/05/17/21 | EC-04/11; NFR-02/09a | DT-INVENTORY | AC-03.1, AC-06.2/06.3, AC-10.1 |
+| 18 | FR-13/14; BR-10/22 | EC-06/09; NFR-04/08 | DT-RECOVERY | AC-07.4, AC-09.1, AC-11.4 |
+| 19 | FR-10; BR-09/18 | EC-10; NFR-06/12 | DT-RECOVERY | AC-08.3, AC-11.2 |
 
-**When**
-- Nhóm đánh giá tác động đến Use Case, State Machine, Saga, API/event contract và Acceptance Criteria.
-
-**Then**
-- Có thể truy xuất thời điểm tiếp nhận, người phụ trách, kết quả đánh giá và thời điểm phản hồi.
-- Kết quả đánh giá, quyết định tiếp theo, người phụ trách và các điểm cần xác nhận được ghi nhận.
-- Các thay đổi chưa thể đánh giá đầy đủ phải nêu rõ thông tin còn thiếu và trạng thái xử lý; không mặc định thời gian đánh giá là SLA runtime của Order Service.
-
-## 14. Liên kết yêu cầu
-
-| Nhóm tiêu chí | Use Case liên quan | Truy vết FR/BR/D/NFR | Tài liệu đối chiếu |
-|---|---|---|---|
-| Tạo Order, phản hồi bất đồng bộ và yêu cầu trùng | UC-01, UC-10 | FR-01, BR-03, BR-11, D-02, D-07 | Detailed Use Cases, Design Decisions |
-| Giữ hàng, hết hàng và reserve timeout | UC-02 | FR-03, FR-04, BR-02, BR-05, D-03 | State Machine, Saga Workflow |
-| Capture thành công và phân xử nhánh cạnh tranh | UC-01, UC-03, UC-06 | FR-05, FR-09, BR-01, D-01 | State Machine, Saga Workflow |
-| Capture thất bại, release và compensation | UC-03, UC-04 | FR-07, FR-12, BR-04, BR-08, D-03 | State Machine, Saga Workflow |
-| Timeout, UNKNOWN và đối soát | UC-03, UC-07 | FR-05, FR-11, FR-14, BR-07, D-04 | State Machine, Saga Workflow |
-| TTL, claim, lease và hết hạn | UC-06 | FR-15, BR-13, D-01, D-06 | State Machine, Saga Workflow |
-| Refund, refund UNKNOWN và payment muộn | UC-04, UC-06, UC-11 | FR-08, FR-12, BR-08, D-05 | State Machine, Saga Workflow |
-| Outbox, event trùng và Notification | UC-05, UC-10 | FR-10, BR-09, BR-12, D-02 | Functional Requirements, Saga Workflow |
-| Khởi động lại và phục hồi | UC-08 | FR-13, FR-14, BR-10, NFR-01, D-03/D-04/D-06 | Non-functional Requirements, State Machine |
-| Tính nhất quán dưới tải | UC-01, UC-02, UC-03, UC-06 | FR-03, FR-06, FR-09, NFR-C01, NFR-02 | Non-functional Requirements, State Machine |
-| Lưu giữ dữ liệu và phản hồi Change Request | Áp dụng quy trình W2 | NFR-C02, NFR-C03 | Non-functional Requirements |
-
-**Lưu ý khi chốt với nhóm:** Tên trạng thái `COMPENSATION_FAILED` cần được dùng rõ theo từng đối tượng. Trong State Machine, Order có trạng thái này; Saga cũng có trạng thái này. Với nhánh hết hạn, Order giữ `EXPIRING` trong khi Saga ghi nhận compensation lỗi. Cần giữ quy tắc này nhất quán giữa `09-state-machine.md`, `10-saga-workflow-and-compensation.md` và tiêu chí tương ứng ở đây.
-
-## 15. Điều kiện hoàn thành
-
-- Mỗi chức năng chính có tiêu chí nghiệm thu với điều kiện đầu vào và kết quả mong đợi.
-- Có tiêu chí cho luồng thành công, hết hàng, thanh toán thất bại, timeout, retry và hết hạn.
-- Các tiêu chí không coi `UNKNOWN` là `FAILED`.
-- Các tiêu chí phân biệt capture và refund.
-- Các tiêu chí phù hợp với State Machine, Saga Workflow và Use Case.
-- Người 3 có thể chuyển tiêu chí thành test case mà không phải tự đoán hành vi nghiệp vụ.
-- Các ngưỡng cấu hình và mục tiêu hiệu năng cần được xác nhận với nhóm trước khi dùng làm kết quả nghiệm thu cuối cùng.
