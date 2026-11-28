@@ -115,15 +115,15 @@ flowchart LR
 
 | ID | Tên | Kết quả chính |
 |---|---|---|
-| UC-01 | FR-01, FR-02, FR-11, FR-14, FR-16 | BR-11, BR-19, BR-20 | EC-06, EC-07 | D-02, D-06, D-07, D-11, D-12 | NFR-03, NFR-04, NFR-07 |
+| UC-01 | Place Order | Tiếp nhận và lưu đơn |
 | UC-02 | Reserve Inventory | Đặt trước tồn kho |
 | UC-03 | Process Payment | Xử lý thanh toán |
 | UC-04 | Compensate Failed Order | Bù trừ nhánh thất bại |
 | UC-05 | Notify Order Result | Phát Outbox và gửi thông báo |
 | UC-06 | Expire Order / TTL Cleanup | Xử lý hết hạn |
-| UC-07 | FR-05, FR-11, FR-14, FR-16 | BR-07, BR-10, BR-19, BR-20 | EC-03, EC-05 | D-04, D-05, D-11, D-12 | NFR-05, NFR-08 |
+| UC-07 | Reconcile Payment UNKNOWN | Đối soát thanh toán |
 | UC-08 | Recover after Crash | Khôi phục tiến trình |
-| UC-09 | FR-14, FR-16 | BR-09, BR-12, BR-19, BR-20 | EC-06 | D-07, D-11, D-12 | NFR-08, NFR-09b, NFR-12 |
+| UC-09 | Query Order Status | Tra cứu trạng thái |
 | UC-10 | Handle Duplicate Request or Message | Xử lý yêu cầu/message trùng |
 | UC-11 | Handle Late Payment after Expiry | Xử lý thanh toán đến muộn |
 
