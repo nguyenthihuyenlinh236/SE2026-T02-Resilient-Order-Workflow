@@ -2,6 +2,33 @@
 
 Thiết kế Phase 2 theo BA `869ef9755ccdb1282822c9922c264ab4d01edeb1`. Các bước dưới đây là thiết kế cần hiện thực. Xem [State Machine](09-state-machine.md), [Workflow](10-saga-workflow-and-compensation.md) và [kiểm chứng](12-acceptance-criteria.md).
 
+## 1. Phạm vi và mô hình dữ liệu logic
+
+Mục tiêu là khôi phục đúng bước còn thiếu sau crash mà không phụ thuộc memory, log hoặc một worker cụ thể. Tên bảng/cột vật lý thuộc Phase 4; các nhóm dữ liệu logic sau là bắt buộc.
+
+| Nhóm | Trường logic tối thiểu | Ý nghĩa phục hồi |
+|---|---|---|
+| Order | orderId, ownerPrincipal, status, version, createdAt, expireAt, terminalAt | Guard nghiệp vụ, ownership, TTL và optimistic conflict |
+| Saga | sagaId, orderId, state, branch, currentStep, generation, claimToken, leaseUntil | Tiến trình, chủ worker và fencing |
+| Obligation | type, ownerService, status, relatedEntityId, openedAt, closedAt | Danh sách công việc phải đóng trước terminal |
+| Intent | intentId, operation, commandId, key, payload/hash, generation, dispatchAuthorizedAt | Chứng minh quyền command và identity để query/closure |
+| Attempt | attemptId, obligationId, ordinal, clientKey/hash, captureStatus, amount/currency | Multiple Attempt nhưng một payment obligation |
+| Evidence | source, operation, entityId, status, payload/hash, observedAt, verifiedAt | Snapshot authoritative dùng cho transition |
+| Retry schedule | operation, sendCount, queryCount, nextAt, policyVersion, lastError | Không reset budget sau restart |
+| Outbox | eventId, aggregateId/version, eventType, payload/hash, publish status/claim | Phát terminal event sau commit |
+| Audit | actor/worker, action, old/new state, reason, trace/correlation, happenedAt | Điều tra race và thao tác Runbook |
+
+Payload snapshot phải đủ để retry đúng command: product/store/SKU identity, quantity, price snapshot, amount/currency, reservation/capture reference và consent reference cần thiết. Không lưu session cookie, access token hoặc bí mật thanh toán trong intent.
+
+### 1.1. Constraint logic
+
+- Unique terminal result và terminal event logic theo Order.
+- Unique command journal theo owner + operation + identity; replay cùng hash, conflict khi khác hash.
+- Unique successful debit theo payment obligation, không chỉ theo Attempt.
+- Một current Attempt mở cho obligation; ordinal tăng đơn điệu.
+- Một refund obligation toàn phần theo successful Capture.
+- Generation tăng đơn điệu; claim token là giá trị ngẫu nhiên không tái sử dụng.
+
 ## Quyền, intent và dữ liệu phục hồi
 
 Order DB giữ snapshot quyền đã cấp, Order/Saga, branch, version, claim token ngẫu nhiên, lease hết hạn theo DB clock, generation tăng đơn điệu theo Order, và từng intent với commandId, attemptId nếu có, khóa, operation, payload/hash, kết quả đã xác minh, mốc gửi, lịch truy vấn/retry và audit. Claim token nhận diện chủ sở hữu hiện tại; lease giới hạn thời gian; version bảo vệ cập nhật cạnh tranh; generation là hàng rào mà đích xác minh. Generation không phải khóa idempotency. Hết lease vô hiệu ghi cục bộ nhưng không thu hồi HTTP đã bay. Lưu và kiểm tra kết quả theo đúng operation, Order, định danh, số tiền và currency.
@@ -52,6 +79,106 @@ Lease Order không thể đồng bộ tức thời với đích. Chọn hàng r�
 | Sau response trước lưu kết quả | Có thể chỉ còn snapshot đích | Có | Query lại; worker hiện hành ghi bằng chứng | Chốt sau khi chứng cứ và hành động bắt buộc commit |
 | Sau lưu kết quả trước bước sau | Kết quả đã xác minh | Có, đã biết | Tiếp tục bước thiếu; không khởi tạo lại tác dụng | Guard terminal và Outbox cùng transaction |
 
+### Durable Intent, Gate và Closure
+
+`Intent` trả lời “operation nào đã được cấp về mặt nghiệp vụ”; `dispatch right` trả lời “request này có thể đã rời Order”; `gate` trả lời “service đích có được bắt đầu tác dụng dưới generation/branch hiện tại”; `closure` tạo bằng chứng rằng tác dụng cũ đã kết thúc hoặc không còn có thể bắt đầu. Bốn khái niệm không được gộp thành một cờ boolean.
+
+| Mốc | Có thể khẳng định | Chưa thể khẳng định |
+|---|---|---|
+| Intent commit | Operation/key/payload được bảo toàn | Request đã gửi hoặc tác dụng đã xảy ra |
+| Dispatch right commit | Request có thể đến đích | Đích đã nhận hoặc đã commit |
+| Gate accepted | Đích đã tuyến tính hóa quyền bắt đầu | Transaction đích chắc chắn commit |
+| Destination journal final | Kết quả/tác dụng cục bộ authoritative | Order đã quan sát kết quả |
+| Closure/tombstone final | Late command cùng identity/generation không tạo effect | Mọi operation khác đã an toàn |
+
+Closure phải query/replay được, idempotent, kiểm operation identity và cạnh tranh với tác dụng trên cùng khóa đích. `404` không thay closure vì row có thể chưa được tạo trong lúc request đang bay.
+
+## 4. Dispatcher
+
+Dispatcher không scan rồi gửi trực tiếp. Nó claim intent đến hạn, mở transaction ngắn để đọc lại Order/Saga/branch/clock và ghi quyền dispatch, commit, sau đó mới gọi mạng.
+
+```text
+dispatch(candidateId):
+  begin
+    lock Order -> Saga -> Intent
+    now := clock_timestamp()
+    require claimToken/generation current and leaseUntil > now
+    require intent not final and schedule due
+    require branch permits operation; forward command also requires now < expireAt
+    mark dispatch-authorized; increment durable sendCount; store trace/correlation
+  commit
+  response := call destination with service identity, operation, key, hash, generation
+  begin
+    lock same rows; verify response identity/hash
+    accept response as evidence even if caller claim became stale
+    only current claimant chooses and writes next transition
+  commit
+```
+
+Nếu timeout sau dispatch, dispatcher không tự gửi key mới. Nó đặt query/closure schedule cho đúng operation. Retry transport cùng key chỉ xảy ra khi policy và destination contract cho phép.
+
+## 5. Recovery Worker
+
+Recovery Worker xử lý lease hết hạn, schedule đến hạn và terminal Order còn obligation mở. Candidate scan có thể stale; takeover thật xảy ra dưới khóa.
+
+```text
+recover(orderId):
+  begin
+    lock Order -> Saga
+    now := clock_timestamp()
+    require lease absent/expired OR task assigned to current claimant
+    increment generation; assign random claimToken; set leaseUntil
+    load open obligations/intents/evidence and choose next durable action
+  commit
+  for each chosen action:
+    reconcile first when dispatch may have been authorized
+    execute only through dispatcher/closure with current fencing
+    persist authoritative evidence and re-evaluate state machine
+  finalize only when the closure checklist is empty
+```
+
+Worker gia hạn lease trong transaction riêng có conditional update theo token/generation. Mất lease giữa HTTP không hủy request; response vẫn có thể là evidence, nhưng worker cũ không được phát command tiếp hoặc ghi transition kế.
+
+## 6. Retry schedules
+
+| Operation | Hành vi chính | Khi cạn lịch chính | Điều kiện không retry |
+|---|---|---|---|
+| Reserve query | D-03, poll snapshot cùng key | Reconciliation nền + cảnh báo | REJECTED/RESERVED/closure cuối |
+| Capture/Refund query | D-04 theo operation riêng | RECONCILIATION_REQUIRED | Kết quả cuối hoặc tombstone đúng identity |
+| Commit/Release/Cancel/undo | Retry lỗi tạm thời cùng key theo D-06; query khi unknown | Runbook/cảnh báo | Journal cuối hoặc branch không còn quyền |
+| Outbox publish | Backoff, cùng eventId, broker confirm + return check | Cảnh báo nhưng giữ record | Confirm hợp lệ |
+| Notification Task | Backoff độc lập | Retention/Runbook | SENT hoặc quyết định nghiệp vụ được audit |
+
+Schedule lưu `nextAt`, số lần, policy version và lỗi cuối. Clock dùng DB time. Restart không đưa số lần về 0; thay đổi cấu hình không sửa lịch sử đã audit.
+
+## 7. Ma trận cạnh tranh
+
+| Cạnh tranh | Điểm serialize | Evidence cần giữ | Cách phục hồi |
+|---|---|---|---|
+| Worker cũ và takeover | Order Saga row + destination gate | token, generation, gate decision | Query command cũ; worker mới tiếp tục |
+| Confirm và TTL | Order row + clock sau lock | branch/version/decision time | Nhánh thắng tiếp tục; nhánh thua dừng |
+| Capture và closure | Payment obligation row | debit hoặc tombstone journal | Query cùng Attempt |
+| Commit và Release/undo | Inventory Order/reservation lock | operation journal + stock delta | Chọn action phù hợp snapshot cuối |
+| Attempt mới và callback cũ | Order payment obligation/current pointer | Attempt IDs và final evidence | Callback cũ lưu evidence, không chiếm pointer sai |
+| Outbox publisher A/B | claim/version trên Outbox | broker confirmation | Redelivery an toàn qua Inbox |
+
+## 8. Bằng chứng phục hồi và closure checklist
+
+Trước `CONFIRMED`: Capture SUCCEEDED, Commit COMMITTED, amount/currency/reservation khớp và decision clock trước TTL. Trước `FAILED`/`EXPIRED`: mọi forward intent có final evidence hoặc closure; successful Capture có Refund SUCCEEDED; Inventory có RELEASED/no-effect hoặc undo COMMITTED effect; không còn obligation chưa đóng. Mọi terminal cần terminal Outbox cùng transaction.
+
+Evidence bundle cho kiểm thử/review gồm:
+
+1. Order/Saga/branch/version và decision timestamp từ DB.
+2. claim token/generation/lease history và dispatch trace.
+3. Intent identity, payload hash, Attempt/Reservation/Capture/Refund references.
+4. Destination journal/ledger/stock delta hoặc tombstone closure.
+5. Retry schedule và lỗi đã quan sát.
+6. Outbox/Inbox/Task records cho terminal notification.
+
+## 9. Dependency API và Database
+
+Phase 3 phải định nghĩa command/query/closure endpoint, authentication service-to-service, status semantics, replay/conflict response và correlation headers. Phase 4 phải chọn schema vật lý, kiểu thời gian UTC, FK/unique/check constraint, index cho due scan, lock order, isolation, retention và migration. Không endpoint hay schema nào được phép làm mất operation identity, payload hash, evidence, generation hoặc audit được yêu cầu ở Phase 2.
+
 ## Ranh giới giao dịch
 
 | Owner | Cùng transaction | Ngoài transaction |
@@ -62,6 +189,17 @@ Lease Order không thể đồng bộ tức thời với đích. Chọn hàng r�
 | Notification | Inbox và Task hoặc bản ghi quarantine commit trước ACK | Gửi giả lập, retry Task; không đổi Order |
 
 Mỗi hop lỗi giữa chừng phục hồi theo kết quả đã lưu. Không ghép transaction của các service thành transaction phân tán.
+
+### Transaction boundary chi tiết
+
+- Create: Order + Saga + replay snapshot + first intent commit cùng nhau.
+- Issue Attempt: Attempt + current pointer + durable Capture intent commit cùng nhau.
+- Terminal: Order terminal + branch decision + terminal Outbox commit cùng nhau.
+- Payment mock effect: journal + debit/refund ledger + final result commit cùng nhau.
+- Inventory effect: guard + stock/reserved delta + journal commit cùng nhau.
+- Consumer: Inbox + Notification Task commit cùng nhau, rồi mới ACK.
+
+Mạng, broker publish và notification send luôn ngoài transaction DB. Vì vậy mỗi boundary đều có crash test trước commit, sau commit trước response và sau response trước bước kế.
 
 ## I22-01 đến I22-08
 
@@ -75,3 +213,7 @@ Mỗi hop lỗi giữa chừng phục hồi theo kết quả đã lưu. Không g
 | I22-06 | IN_PROGRESS cho claim TTL; UNKNOWN chặn; cả hai chặn bù trừ/chốt | AC-06 và closure |
 | I22-07 | Tách Capture và Refund, định danh chính thức thuộc #41 | R01 |
 | I22-08 | Q-01/03/07/08 đã chốt; Q-02 đã chốt phạm vi, thao tác Operator còn thiết kế | R02, D-14, Runbook |
+
+## 12. Kiểm chứng và bàn giao
+
+Tối thiểu phải fault-inject tại mọi dòng của crash matrix, giữ khóa qua `expireAt`, cho worker mất lease trong lúc HTTP, làm Payment/Inventory unavailable khi closure, và redeliver terminal event. Test chỉ đạt khi state cuối đúng và evidence bundle chứng minh không còn tác dụng có thể xuất hiện muộn. API/schema cụ thể được bàn giao Phase 3/4; thuật toán phục hồi, invariant và acceptance evidence vẫn thuộc phạm vi review Phase 2.

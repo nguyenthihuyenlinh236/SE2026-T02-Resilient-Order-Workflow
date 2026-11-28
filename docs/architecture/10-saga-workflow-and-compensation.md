@@ -2,6 +2,134 @@
 
 Thiết kế Phase 2 dựa trên [BA đã duyệt](../requirements/README.md). Order điều phối command/query qua HTTP. Chỉ sự kiện kết thúc đã commit đi qua RabbitMQ. Các contract và schema dưới đây là yêu cầu dẫn xuất, chưa phải API đã hiện thực.
 
+## 1. Mục đích và nguyên tắc
+
+Saga bảo đảm workflow có thể tiếp tục sau timeout, duplicate, crash hoặc service gián đoạn mà không cần distributed transaction. Orchestrator quyết định bước tiếp theo từ state và evidence bền vững; service đích chịu trách nhiệm idempotency và journal của tác dụng cục bộ.
+
+1. Không suy diễn kết quả từ timeout hay `404`.
+2. Lưu intent trước dispatch; lưu quyền gửi trước I/O; query cùng identity khi kết quả chưa rõ.
+3. Chỉ bù trừ tác dụng đã được xác minh, và chỉ chốt terminal khi tác dụng đến muộn đã bị đóng.
+4. Retry kỹ thuật dùng cùng key; Attempt nghiệp vụ mới là quyết định có guard riêng.
+5. Terminal Order + Outbox commit nguyên tử. Broker/Notification là eventually consistent.
+
+## 2. Thành phần và trách nhiệm
+
+| Thành phần | Trách nhiệm | Không được làm |
+|---|---|---|
+| Client/Web | Xác thực phiên, gửi consent/phương thức và idempotency key | Tự khai giá tiền/quyền sở hữu đáng tin cậy |
+| Order API | Tạo Order/Saga/replay snapshot, authorize owner, trả trạng thái | Giữ HTTP mở tới khi Saga xong |
+| Saga Orchestrator | Claim, chọn branch, cấp durable intent, ghi evidence, chốt terminal | Giữ transaction trong lúc gọi mạng |
+| Dispatcher | Gửi command đã có quyền và query snapshot | Tạo operation identity mới khi retry |
+| Recovery Worker | Takeover lease, tìm bước thiếu, đối soát và tiếp tục | Tin trace gửi như evidence tác dụng |
+| Inventory | Reserve/Commit/Release/Cancel/undo dưới khóa cục bộ | Đọc trực tiếp DB Order hoặc chấp nhận stale generation |
+| Payment | Journal Capture/Refund, unique successful debit theo obligation | Cho hai Attempt cùng thu hoặc sửa terminal result |
+| Outbox Publisher | Publish terminal event cùng eventId, chờ confirm/return | Tạo event mới mỗi retry |
+| Notification | Inbox dedupe, tạo Task, retry gửi độc lập | Thay đổi Order/Saga |
+
+## 3. Workflow tổng quát
+
+```mermaid
+flowchart TD
+  A[Create Order + Saga + Reserve intent] --> B[Reserve]
+  B -->|REJECTED| F[Failure branch]
+  B -->|UNKNOWN| R[Reconcile same operation]
+  B -->|RESERVED| C[Capture Attempt]
+  C -->|FAILED retryable before TTL| N[Authorized next Attempt]
+  N --> C
+  C -->|UNKNOWN/IN_PROGRESS| R
+  C -->|SUCCEEDED| D[Commit reservation]
+  D -->|COMMITTED and before TTL| E[Confirm + Outbox]
+  D -->|unknown| R
+  F --> X[Close intents; refund/release/undo as evidenced]
+  R -->|evidence| B
+  R -->|branch requires compensation| X
+  X --> T[FAILED or EXPIRED only when safe]
+```
+
+## 4. Luồng thành công từng bước
+
+| Bước | Durable state trước I/O | Command/evidence | Kết quả và bước kế |
+|---|---|---|---|
+| 1. Create | Order PENDING, Saga RUNNING, pricing/consent snapshot, replay record | Không gọi mạng trong transaction Create | Client nhận accepted snapshot; replay không tạo Saga mới |
+| 2. Reserve | Reserve intent + commandId/key/payload hash | Inventory journal `RESERVED` | Lưu reservationId/quantity/evidence; cấp Capture intent |
+| 3. Capture | Attempt, obligation, stable key và dispatch right | Payment journal `SUCCEEDED` + matching debit | Lưu amount/currency/attempt evidence; cấp Commit intent |
+| 4. Commit | Commit intent gắn reservation/generation | Inventory journal `COMMITTED` | Lưu evidence; xét Confirm bằng DB clock mới |
+| 5. Confirm | Không I/O; khóa Order/Saga/evidence | Order CONFIRMED + OrderConfirmed Outbox cùng tx | Publisher phát sau commit; Saga complete khi hết nghĩa vụ |
+| 6. Notify | Inbox + Task commit trước ACK | Gửi notification retryable | Không ảnh hưởng Order terminal |
+
+Mỗi response phải được kiểm identity, operation, payload hash và owner service trước khi lưu. Response đến từ worker mất claim chỉ được tiếp nhận như evidence nếu khớp intent; worker đó không được tự chọn transition kế.
+
+## 5. Luồng thất bại và bù trừ
+
+### 5.1. Không đủ hàng
+
+Inventory `REJECTED` đã xác minh đóng Reserve. Saga không cấp Capture. Failure branch thắng dưới khóa Order, kiểm không còn command tiến có quyền xuất hiện muộn, rồi chốt FAILED cùng Outbox. Reserve timeout không đi vào luồng này; nó đi reconciliation/closure.
+
+### 5.2. Capture FAILED đã xác minh
+
+Nếu lỗi retryable, không thu tiền, còn trước TTL và người dùng còn quyền, Saga giữ PENDING để cấp Attempt mới theo yêu cầu hợp lệ. Nếu không retryable hoặc không còn điều kiện, failure/expiry branch đóng quyền Capture, xử lý Reservation bằng Release/Cancel và chốt khi Inventory evidence an toàn. Không Refund một Capture FAILED.
+
+### 5.3. Capture UNKNOWN hoặc IN_PROGRESS
+
+Giữ payment obligation và chặn Attempt mới. Query theo lịch D-04. Khi hết TTL, closure cạnh tranh với Capture dưới khóa Payment; debit thắng thì Refund toàn phần, tombstone thắng thì chứng minh no-effect. Chỉ sau evidence đó mới xử lý hàng và chốt EXPIRED.
+
+### 5.4. Commit lỗi hoặc chưa rõ
+
+Query cùng Commit identity. Khi còn quyền tiến, lỗi tạm thời có thể retry cùng key. Khi nhánh TTL/failure đã khóa Confirm, closure phải xác định Commit bị chặn hay đã COMMITTED. Nếu COMMITTED, dùng undo-commit riêng; nếu chưa Commit, Release/Cancel theo guard. Không gửi cả Release và undo-commit “để chắc chắn”.
+
+### 5.5. Crash và takeover
+
+Worker mới claim generation cao hơn, đọc durable intent/evidence rồi thực hiện đúng bước thiếu. Nó không phát lại mù: với intent đã có dispatch right, query/closure trước; với intent chưa từng có quyền gửi, có thể đóng dưới cùng khóa Order. Fencing tại đích ngăn worker cũ nhận quyền mới.
+
+## 6. Compensation matrix
+
+| Evidence đã xác minh | Nhánh FAILURE/EXPIRY cần làm | Không được làm | Điều kiện đóng |
+|---|---|---|---|
+| Reserve REJECTED/no-effect | Không tác dụng Inventory | Release giả | Không Capture intent mở |
+| RESERVED, Capture no-effect | Release hoặc Cancel cùng identity/guard | Refund | RELEASED/guard đã xác minh |
+| RESERVED, Capture SUCCEEDED | Refund toàn phần + Release | Chốt trước Refund | Refund SUCCEEDED và RELEASED |
+| COMMITTED, Capture SUCCEEDED | Refund + undo-commit riêng | Release thường | Cả hai evidence SUCCEEDED |
+| Commit UNKNOWN | Query/closure Commit trước | Gửi Release và undo đồng thời | COMMITTED hoặc no-effect cuối |
+| Capture UNKNOWN | Query/closure Capture trước | Attempt mới, Release, Refund mù | Debit/no-effect cuối |
+| Refund UNKNOWN | Query Refund cùng ID | Tạo refund key mới | Refund result cuối |
+| Notification lỗi | Retry Task riêng | Đổi Order/Saga | Task sent hoặc retention/runbook |
+
+## 7. Idempotency và định danh
+
+| Phạm vi | Khóa ổn định | Ràng buộc |
+|---|---|---|
+| Create replay | principal + client key | Cùng payload trả snapshot; payload khác conflict |
+| Reserve/Commit/Release/Cancel/undo | owner + operation + Order + commandId/key | Payload hash bất biến; journal replay |
+| Capture Attempt | payment obligation + attemptId + key | Tối đa một successful debit cho obligation |
+| Refund | successful capture + refund obligation | Một refund logic toàn phần; không key v2 |
+| Terminal event | Order + terminal event type/eventId | Một terminal event logic |
+| Consumer | eventId | Inbox unique; duplicate khác hash quarantine |
+
+Idempotency không thay thế authorization, fencing hay transaction. Replay chỉ được trả sau khi caller có quyền xem Order/operation và payload hash khớp.
+
+## 8. Retry, reconciliation và lịch
+
+- Retry transport áp dụng cho lỗi tạm thời và dùng cùng key/payload.
+- Query áp dụng khi response mất, `IN_PROGRESS` hoặc `UNKNOWN`; không tạo tác dụng mới.
+- Lịch Reserve dùng D-03; Payment dùng D-04; compensation dùng D-06. Tổng số lần tính cả lần đầu và được lưu bền vững.
+- Cạn lịch chính chuyển `RECONCILIATION_REQUIRED`, phát cảnh báo và tiếp tục lịch nền/Runbook; không tự biến thành FAILED.
+- Recovery scan chỉ chọn candidate. Mọi guard được đọc lại sau khóa và dựa DB clock.
+
+```text
+recover(intent):
+  claim with token, lease and incremented generation
+  if final authoritative evidence exists: persist and continue
+  else if dispatch right may have existed: query or execute closure
+  else if branch still grants operation: grant dispatch atomically, then send
+  else: close without send under the same authorization lock
+```
+
+## 9. Outbox, recovery và dependency
+
+Order terminal và Outbox được ghi cùng transaction. Publisher claim record, publish cùng eventId, chỉ đánh dấu sau broker confirm và không bị mandatory return. Consumer commit Inbox và Notification Task trước ACK; redelivery không tạo Task logic thứ hai.
+
+Phase 3 phải chốt endpoint, status code, request/response, auth service-to-service và query/closure contract. Phase 4 phải chốt bảng, index, unique constraint, lease/claim columns, retention và migrations. Hai Phase này được quyền chọn biểu diễn nhưng không được hạ thấp invariant, transaction boundary hoặc evidence requirement ở đây.
+
 ## Quyết định Confirm và Commit Reservation
 
 | Trường hợp | A · Reserve → Capture → Commit → Confirm | B · Reserve → Capture → Confirm → Commit |
@@ -52,3 +180,9 @@ Payment DB khóa một hàng nghĩa vụ duy nhất theo Order ID. Attempt uniqu
 Dùng lịch cấu hình D-03/D-04/D-06, đếm lần gửi gồm lần đầu; không reset lịch sau crash. Capture chưa rõ chặn Release, Cancel và Refund. EXPIRING giữ nguyên khi bù trừ lỗi. Order FAILED chỉ được chốt nếu mọi intent có chứng cứ kết quả hoặc bị chặn và Refund/tồn kho đã an toàn. Capture muộn sau FAILED vì thế không xảy ra trong mô hình mock và journal còn đầy đủ. Nếu phát hiện lệch ngoài giả định như mất dữ liệu, mở sự cố/audit và chuyển cấp, giữ Order FAILED; chưa có quyền mở lại Saga theo ADR-SYNC-06. Sau EXPIRED chỉ mở lại Saga cho Refund muộn chưa hoàn tất, không phát sự kiện mới.
 
 Runbook demo: Operator được cấp quyền tra cứu Order/Saga/Attempt/Refund/Reservation và journal; đối chiếu đúng ID, owner, amount/currency, generation và dấu thời gian; ghi bằng chứng, lý do và kết quả, cảnh báo và chuyển cấp nếu chưa xác minh; chỉ xác nhận hoàn tất bằng bằng chứng đích. Không sửa tay trạng thái hoặc sinh Refund key mới. Quyền thao tác phục hồi cụ thể chuyển sang contract và thiết kế dữ liệu.
+
+## 13. Acceptance và điều kiện bàn giao
+
+Workflow chỉ đạt khi các test chứng minh happy path, từng failure path, duplicate/replay, timeout từng hop, crash ở mỗi boundary, stale worker, TTL/Confirm race, multiple Attempt và late Capture. Bằng chứng tối thiểu gồm state snapshot, journal/ledger, intent/audit, Outbox/Inbox và số lượng tồn kho trước/sau. Danh sách executable criteria nằm tại [12](12-acceptance-criteria.md); sequence theo kịch bản nằm tại [11](11-sequence-diagrams.md).
+
+Thiết kế được bàn giao cho independent review, không phải tự phê duyệt. Mọi thay đổi làm khác lựa chọn A, semantics UNKNOWN, unique debit, durable intent, DB clock hoặc terminal event phải cập nhật ADR/traceability và được review lại.

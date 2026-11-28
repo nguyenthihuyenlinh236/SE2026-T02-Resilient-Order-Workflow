@@ -12,6 +12,7 @@ Tài liệu tập trung vào cách các thành phần phối hợp để xử l�
 | [10-saga-workflow-and-compensation.md](10-saga-workflow-and-compensation.md) | Luồng Saga, các bước xử lý, retry và compensation |
 | [11-sequence-diagrams.md](11-sequence-diagrams.md) | Biểu đồ tuần tự mô tả tương tác giữa các service và các nhánh lỗi |
 | [12-acceptance-criteria.md](12-acceptance-criteria.md) | Acceptance Criteria theo Given–When–Then, liên kết với Use Case và yêu cầu |
+| [phase2-content-preservation-report.md](phase2-content-preservation-report.md) | Đối chiếu toàn bộ section quan trọng của BASE và cách xử lý P2-F01–P2-F07 |
 
 ## Thiết kế phục hồi Saga
 

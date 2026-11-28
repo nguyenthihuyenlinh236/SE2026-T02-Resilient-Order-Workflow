@@ -2,7 +2,62 @@
 
 Order/Saga, Payment và Inventory sở hữu trạng thái ở các DB riêng. Các bảng là thiết kế theo [BA](../requirements/README.md). Mọi guard đọc từ dữ liệu đã lưu, không dựa trên chỉ một phản hồi HTTP. [17](17-saga-persistence-and-recovery.md) định nghĩa clock, khóa, intent, generation và phục hồi; [10](10-saga-workflow-and-compensation.md) định nghĩa thứ tự Commit trước Confirm.
 
+## 1. Mục đích và quy ước
+
+Tài liệu này là đặc tả có thể triển khai và kiểm thử, không chỉ là danh sách trạng thái. Mỗi transition phải trả lời đủ: ai sở hữu trạng thái, bằng chứng nào cho phép đổi trạng thái, dữ liệu nào commit nguyên tử, tác dụng ngoài DB nào còn nợ, và worker mới tiếp tục thế nào sau crash.
+
+- `Order` biểu diễn kết quả nghiệp vụ người dùng nhìn thấy.
+- `Saga` biểu diễn tiến trình điều phối và nghĩa vụ kỹ thuật còn mở.
+- `Attempt`/`Refund` là snapshot phía Order của operation do Payment sở hữu.
+- `Reservation` là state machine do Inventory sở hữu.
+- `Intent` và `Command execution` chứng minh quyền gửi command; chúng không chứng minh tác dụng đã xảy ra.
+- `UNKNOWN` nghĩa là chưa đủ bằng chứng, tuyệt đối không đồng nghĩa `FAILED`.
+- Thời hạn được phân xử bằng DB clock sau khi lấy đủ khóa guard. Tại đúng `expireAt`, nhánh tiến không còn quyền và nhánh TTL mới có quyền claim.
+
+### 1.1. Nguyên tắc sở hữu
+
+Mỗi service chỉ ghi trạng thái do mình sở hữu. Order không tự suy diễn Payment/Inventory thành công từ HTTP timeout, `404`, log hoặc message broker. Nó lưu evidence có định danh và chỉ chuyển trạng thái khi snapshot authoritative hoặc closure/tombstone chứng minh tác dụng không thể xuất hiện muộn.
+
+### 1.2. Trạng thái xử lý và trạng thái nghiệp vụ
+
+`COMPENSATING`, `EXPIRING`, `RECONCILING` là trạng thái đang xử lý, không phải kết quả cuối. UI có thể trình bày “đang xử lý” nhưng không được thông báo thất bại/hết hạn hoàn tất trước khi mọi nghĩa vụ đã đóng. `COMPENSATION_FAILED` và `RECONCILIATION_REQUIRED` yêu cầu theo dõi; chúng không mở lại quyền Capture/Commit.
+
+## 2. Tổng quan state machine
+
+```mermaid
+stateDiagram-v2
+  [*] --> PENDING: Create committed
+  PENDING --> CONFIRMED: Capture + Commit verified, before TTL
+  PENDING --> COMPENSATING: failure branch wins
+  PENDING --> EXPIRING: TTL branch wins
+  COMPENSATING --> FAILED: all obligations closed
+  COMPENSATING --> COMPENSATION_FAILED: durable failure
+  COMPENSATION_FAILED --> COMPENSATING: authorized recovery
+  EXPIRING --> EXPIRED: refund/inventory safe
+  CONFIRMED --> [*]
+  FAILED --> [*]
+  EXPIRED --> [*]
+```
+
+Order terminal là bất biến, nhưng Saga có thể tiếp tục xử lý delivery hoặc late-refund. Vì vậy không được dùng `Order terminal` như bằng chứng duy nhất rằng `Saga COMPLETED`.
+
 ## Order
+
+### 3.1. Ý nghĩa trạng thái Order
+
+| Trạng thái | Ý nghĩa | Điều kiện vào | Điều kiện ra |
+|---|---|---|---|
+| PENDING | Đơn đã được tiếp nhận; kết quả cuối chưa được quyết định | Create Order/Saga/replay snapshot commit thành công | Một nhánh terminal hoặc nhánh xử lý độc quyền thắng guard |
+| COMPENSATING | Nhánh thất bại đã thắng và đang đóng tác dụng | Claim failure dưới khóa; không còn quyền tiến mới | FAILED khi an toàn, hoặc COMPENSATION_FAILED khi cần phục hồi |
+| EXPIRING | Nhánh TTL đã thắng và đang đóng tác dụng | DB clock `>= expireAt`; guard Capture cho phép claim | EXPIRED khi tiền và hàng an toàn |
+| COMPENSATION_FAILED | Có nghĩa vụ bù trừ bền vững chưa hoàn tất | Retry budget cạn hoặc lỗi cuối cần Operator | COMPENSATING qua Runbook có audit |
+| CONFIRMED | Tiền và Commit đã xác minh trước hạn | T-01 nguyên tử với terminal Outbox | Không có transition nghiệp vụ ra |
+| FAILED | Nhánh failure đã đóng mọi nghĩa vụ | T-05 | Không có transition nghiệp vụ ra |
+| EXPIRED | Nhánh TTL đã đóng mọi nghĩa vụ | T-08 | Không mở lại Order; late Capture chỉ mở nghĩa vụ Refund của Saga |
+
+### 3.2. Boundary của transition
+
+Mỗi dòng trong bảng dưới là một quyết định cục bộ tại Order DB. HTTP, publish RabbitMQ và notification không nằm trong transaction đó. Sau khi lấy khóa, code phải đọc lại state/version/branch/evidence và lấy DB clock mới; kết quả scan trước khóa chỉ dùng để chọn candidate.
 
 Trạng thái cuối CONFIRMED, FAILED, EXPIRED bất biến. Khi cập nhật lần đầu, ghi đúng một terminal event trong cùng transaction với Order; ràng buộc một terminal event logic theo Order và eventId ổn định. Saga và Outbox có vòng đời riêng.
 
@@ -20,6 +75,19 @@ Trạng thái cuối CONFIRMED, FAILED, EXPIRED bất biến. Khi cập nhật l
 | T-09 | PENDING | PENDING | Capture FAILED được thử lại hoặc đang đối soát | FAILED phải đã xác minh không thu để cho lần mới; UNKNOWN/IN_PROGRESS chặn lần mới | Lưu Attempt và quyền thử lại/lịch | Hiển thị đúng hiện trạng | Không gia hạn TTL | Tự tạo Attempt nghiệp vụ mới |
 
 ## Saga
+
+### 4.1. Ý nghĩa trạng thái Saga
+
+| Trạng thái | Ý nghĩa |
+|---|---|
+| RUNNING | Luồng tiến còn quyền hoặc đang chuẩn bị bước tiếp theo |
+| RECONCILING | Có operation cụ thể cần query/closure để xác minh |
+| RECONCILIATION_REQUIRED | Lịch chính đã cạn nhưng nghĩa vụ chưa được phép bỏ |
+| COMPENSATING | Đang đóng nhánh FAILURE, EXPIRY hoặc LATE_REFUND |
+| COMPENSATION_FAILED | Nghĩa vụ bù trừ lỗi bền vững, cần retry nền/Operator |
+| COMPLETED | Không còn nghĩa vụ Saga; không đồng nghĩa message đã được mọi consumer xử lý |
+
+Branch (`SUCCESS`, `FAILURE`, `EXPIRY`, `LATE_REFUND`) được lưu riêng với state. Worker không được đổi branch chỉ bằng cách đổi Saga state.
 
 RUNNING, RECONCILING, RECONCILIATION_REQUIRED, COMPENSATING, COMPENSATION_FAILED, COMPLETED lưu cạnh trường branch. Các trạng thái lỗi không xóa thông tin FAILURE/EXPIRY/LATE_REFUND. Trạng thái theo dõi có thể đổi dù Order terminal.
 
@@ -41,6 +109,28 @@ RUNNING, RECONCILING, RECONCILIATION_REQUIRED, COMPENSATING, COMPENSATION_FAILED
 
 ## Attempt và Refund
 
+### 5.1. Multiple Payment Attempts
+
+Một Order có một payment obligation nhưng có thể có nhiều Attempt tuần tự. Attempt mới chỉ được cấp khi Attempt trước `FAILED` cuối, evidence xác minh không thu tiền, loại lỗi cho phép thử lại, người dùng còn quyền và DB clock còn trước hạn. `UNKNOWN`, `IN_PROGRESS` hoặc intent đã được cấp quyền gửi đều chiếm slot hiện hành. Unique debit theo obligation bảo vệ cả trường hợp hai Attempt dùng key khác nhau.
+
+```text
+issueNextAttempt(orderId, userKey, payloadHash):
+  begin
+    lock Order -> Saga -> payment obligation -> current Attempt
+    now := database_clock_after_lock()
+    require Order=PENDING and now < expireAt
+    require authenticated principal owns Order and consent is present
+    require current Attempt absent OR verified FAILED/no-effect/retryable
+    require no open capture intent and no successful debit for obligation
+    create Attempt + stable command key + replay snapshot atomically
+  commit
+  return accepted snapshot; dispatcher sends only from durable intent
+```
+
+### 5.2. Refund semantics
+
+Refund là operation độc lập, không phải trạng thái phụ của Capture. Nó tham chiếu đúng successful Capture, amount/currency và một refund obligation toàn phần. Retry/query dùng cùng identity. `FAILED` cuối không được né bằng key v2; `UNKNOWN` phải query Refund endpoint, không query Capture thay thế.
+
 Payment là chủ kết quả. NOT_STARTED là chưa có tác dụng đã xác minh bắt đầu; đối với bên gọi, intent dispatch chưa rõ có thể che một Capture đã thu. IN_PROGRESS có bằng chứng đang xử lý; UNKNOWN là thiếu bằng chứng xác định ở bên gọi. FAILED và SUCCEEDED là kết quả cuối bất biến theo operation. Tombstone no-effect là bằng chứng đóng quyền, được ghi riêng hoặc như kết quả cuối không thu đã phân loại; không biến timeout thành lỗi có thể thử lại.
 
 | Owner / operation | From | To | Trigger | Guard | Transaction cục bộ | Tác dụng | Phục hồi | Cấm |
@@ -52,6 +142,15 @@ Payment là chủ kết quả. NOT_STARTED là chưa có tác dụng đã xác m
 | Payment / Refund | NOT_STARTED | IN_PROGRESS hoặc kết quả cuối | Nhận lệnh Refund | Đúng Capture thành công, toàn phần, một nghĩa vụ, branch đúng | Khóa nghĩa vụ, journal và credit mock/kết quả cùng tx nếu hoàn tất ngay | Refund tối đa một lần | Truy vấn Refund độc lập | Refund chưa xác minh Capture hoặc tái sinh key |
 
 ## Reservation
+
+### 6.1. Ý nghĩa trạng thái Inventory
+
+- `RESERVED`: lượng hàng đã bị giữ, chưa ghi bán; chỉ Commit hoặc Release/Cancel hợp lệ có thể thắng.
+- `REJECTED`: Inventory xác minh không thể giữ; replay trả cùng snapshot.
+- `COMMITTED`: lượng giữ đã chuyển thành bán. Release/Cancel thường bị từ chối.
+- `RELEASED`: lượng đã được trả đúng một lần hoặc guard đã đóng Reserve muộn.
+
+Commit, Release, Cancel và hoàn tác cùng serialize trên khóa Order/reservation ở Inventory. Đây là điều kiện chống race; thứ tự message đến broker hoặc thời gian response không phải điều kiện thắng.
 
 | From | To | Trigger | Guard | Transaction cục bộ Inventory | Tác dụng | Phục hồi | Cấm |
 |---|---|---|---|---|---|---|---|
@@ -70,6 +169,105 @@ Payment là chủ kết quả. NOT_STARTED là chưa có tác dụng đã xác m
 | Có quyền gửi | Đã gửi/chưa rõ | Gửi hoặc timeout | Đúng key và operation | Lưu trace/lịch | Query hoặc retry hợp lệ | Đối chiếu journal | Stale worker ghi đè |
 | Có thể đã gửi | Đã xác minh hoặc đã chặn | Kết quả/closure | Chứng cứ đích authoritative hoặc intent chưa từng có quyền gửi | Journal/tombstone tại đích; lưu evidence riêng tại Order | Tiếp tục hoặc chốt nếu đủ guard | Replay | Chốt từ 404 |
 | Outbox chưa xác nhận | Đã xác nhận phát | Broker confirm | Không bị return, claim publisher đúng | Cập nhật cùng eventId | Có thể redelivery | Inbox chống trùng, commit Task trước ACK | Event mới khi retry |
+
+## 8. Guard, invariant và forbidden transitions
+
+### 8.1. Invariant bắt buộc
+
+1. Mỗi Order có đúng một kết quả terminal và tối đa một terminal event logic.
+2. `CONFIRMED` đòi hỏi Capture `SUCCEEDED` và Reservation `COMMITTED` đã xác minh, tại điểm phân xử trước TTL.
+3. `FAILED`/`EXPIRED` đòi hỏi không còn Capture có thể xuất hiện muộn mà chưa closure; nếu đã thu thì Refund phải được xác minh.
+4. Hàng không được vừa `COMMITTED` vừa được Release/Cancel thường; hoàn tác Commit là operation riêng có audit.
+5. Một payment obligation có tối đa một successful debit, bất kể số Attempt.
+6. Retry không thay operation identity hoặc payload hash.
+7. Claim/lease hết hạn chỉ tước quyền ghi/gửi mới; không xóa tác dụng của request đã được đích chấp nhận.
+8. Outbox terminal commit cùng Order terminal; notification không được đổi Order.
+
+### 8.2. Forbidden transitions
+
+| Transition bị cấm | Lý do | Hành vi khi gặp |
+|---|---|---|
+| terminal Order → trạng thái khác | Vi phạm kết quả bất biến | Từ chối, audit; chỉ Saga late-refund được mở nghĩa vụ |
+| PENDING → CONFIRMED khi `now >= expireAt` | TTL đã có quyền phân xử | Không Confirm; chạy closure/TTL |
+| PENDING → FAILED/EXPIRED trực tiếp từ timeout | Timeout không phải evidence | RECONCILING/closure |
+| UNKNOWN → FAILED do cạn retry | Cạn lịch không chứng minh không tác dụng | RECONCILIATION_REQUIRED |
+| RESERVED → RELEASED khi Capture UNKNOWN | Có thể thu tiền muộn | Giữ nghĩa vụ, đối soát Capture |
+| COMMITTED → RELEASED bằng Release thường | Mất dấu hoàn tác bán | Chỉ operation undo-commit được phép |
+| Capture FAILED → SUCCEEDED cùng operation | Kết quả cuối bất biến | Cách ly/audit inconsistency |
+| Refund FAILED cuối → retry bằng identity mới | Có thể hoàn hai lần | Operator/Runbook, query identity cũ |
+| Saga COMPLETED → RUNNING | Mở lại luồng tiến | Chỉ COMPLETED → COMPENSATING cho late-refund đã định nghĩa |
+
+## 9. Race conditions và cách phân xử
+
+| Race | Khóa/điểm tuyến tính | Kết quả hợp lệ |
+|---|---|---|
+| Confirm và TTL | Order row + DB clock sau khóa | Chỉ một nhánh ghi branch/terminal |
+| Attempt A và Attempt B | payment obligation/current Attempt | Chỉ một Attempt mới được cấp; request thua đọc snapshot |
+| Commit và Release/Cancel | Inventory Order/reservation lock | Một tác dụng thắng; tác dụng còn lại replay/từ chối |
+| Capture và capture-closure | Payment obligation lock | Debit hoặc tombstone thắng, không cả hai |
+| Worker cũ và takeover | Order claim token + generation + destination gate | Worker cũ không được cấp quyền mới |
+| Publisher duplicate và consumer retry | eventId Outbox + Inbox unique | Một Task logic, ACK sau commit |
+
+## 10. Pseudocode transition quan trọng
+
+```text
+tryConfirm(orderId, claim):
+  begin
+    lock Order -> Saga -> capture evidence -> commit evidence
+    now := database_clock_after_lock()
+    require current claim/generation and lease > now
+    require Order=PENDING and branch allows forward progress
+    require now < expireAt
+    require Capture=SUCCEEDED with matching Attempt/amount/currency
+    require Reservation=COMMITTED with matching reservation/command
+    set Order=CONFIRMED; close forward intents
+    insert OrderConfirmed(eventId stable) into Outbox
+    mark Saga COMPLETED only if no other obligation remains
+  commit
+```
+
+```text
+tryExpire(orderId, claim):
+  begin
+    lock Order -> Saga -> open intents/evidence
+    now := database_clock_after_lock()
+    require Order=PENDING and now >= expireAt
+    require Capture != UNKNOWN
+    claim EXPIRY branch; increment generation; close new forward dispatch
+  commit
+  reconcile/close Capture and Commit intents
+  refund verified debit; release or undo verified inventory effect
+  finalize EXPIRED only after every obligation has authoritative evidence
+```
+
+## 11. Bộ kiểm thử state machine
+
+| ID | Setup và cạnh tranh | Kết quả phải chứng minh |
+|---|---|---|
+| SM-01 | Capture và Commit thành công trước TTL | CONFIRMED, một event, Saga không còn nghĩa vụ |
+| SM-02 | Reserve REJECTED | Không Capture; FAILED sau closure |
+| SM-03 | Capture timeout rồi query SUCCEEDED | Không Attempt mới; tiếp tục theo evidence |
+| SM-04 | Capture timeout rồi query FAILED retryable | Có thể cấp đúng một Attempt mới trước TTL |
+| SM-05 | Capture UNKNOWN đến hết lịch | RECONCILIATION_REQUIRED, không terminal mù |
+| SM-06 | Confirm chờ khóa qua `expireAt` | TTL thắng vì clock lấy sau khóa |
+| SM-07 | TTL scan trước hạn nhưng lấy khóa sau hạn | Được claim TTL; scan time không dùng làm guard |
+| SM-08 | Commit timeout rồi query COMMITTED trước hạn | Confirm nếu guard clock vẫn hợp lệ |
+| SM-09 | Reserve đến sau Cancel guard | Inventory từ chối, không trừ tồn |
+| SM-10 | Release đua Commit | Chỉ một journal effect, tồn kho đúng |
+| SM-11 | Commit xong, TTL thắng trước Confirm | Refund + undo-commit trước EXPIRED |
+| SM-12 | Refund timeout rồi query SUCCEEDED | Không refund mới; chốt đúng nhánh |
+| SM-13 | Refund FAILED cuối | Giữ nghĩa vụ/cảnh báo, không key v2 |
+| SM-14 | Worker mất lease sau cấp quyền gửi | Đích gate/fencing và closure ngăn tác dụng trái phép |
+| SM-15 | Crash sau effect trước response | Worker mới query cùng identity |
+| SM-16 | Crash sau terminal trước publish | Outbox publisher phát lại cùng eventId |
+| SM-17 | Hai client cấp Attempt đồng thời | Một Attempt thắng, request còn lại replay/conflict |
+| SM-18 | Capture và closure đồng thời | Debit hoặc tombstone duy nhất |
+| SM-19 | Notification redelivery | Một Inbox/Task logic, Order không đổi |
+| SM-20 | Capture được phát hiện sau EXPIRED | Chỉ Saga late-refund mở; Order giữ EXPIRED |
+
+## 12. Traceability và bàn giao
+
+Các transition Order/Saga map tới AC trong bảng cuối; semantics thanh toán map BA-ORD-010..015, timeout/TTL map BA-ORD-016..021, terminal event map BA-NOT-001..004. API request/response cụ thể bàn giao Phase 3; schema, index, constraint và migration bàn giao Phase 4. Việc bàn giao không làm giảm các invariant của Phase 2.
 
 ## Truy vết các ca SM
 

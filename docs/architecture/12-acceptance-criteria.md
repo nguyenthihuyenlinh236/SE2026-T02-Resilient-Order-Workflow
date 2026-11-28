@@ -2,6 +2,43 @@
 
 Các tiêu chí dưới đây mô tả bằng chứng cần thu khi triển khai; không phải kết quả kiểm thử đã chạy. Giữ các mã AC hiện có.
 
+## 1. Mục đích, quy ước và Definition of Done
+
+Mỗi AC là hợp đồng để viết test, không phải tiêu đề rút gọn. `Given` phải dựng dữ liệu và clock/identity cụ thể; `When` phải nêu điểm tiêm lỗi hoặc thứ tự cạnh tranh; `Then` kiểm cả trạng thái và tác dụng; `Invariant` phải đúng ở mọi interleaving; `Bằng chứng` là artifact assertion phải thu từ các owner DB/journal.
+
+Một AC chỉ đạt khi:
+
+1. Chạy đường chuẩn và các biến thể lỗi/cạnh tranh được nêu, không chỉ happy path.
+2. Kiểm số lượng effect (debit, refund, stock delta, event, Task), không chỉ HTTP status.
+3. Kiểm operation identity, payload hash, owner, amount/currency và generation liên quan.
+4. Khởi động lại worker/service tại boundary được yêu cầu và dùng state bền vững để tiếp tục.
+5. Không có obligation/intent mở trái với kết quả terminal.
+
+### 1.1. Bộ dữ liệu kiểm thử chuẩn
+
+| Fixture | Giá trị/điều kiện | Dùng để chứng minh |
+|---|---|---|
+| USER-A / USER-B | Hai principal, chỉ A sở hữu Order | Authorization, replay scope, data isolation |
+| STORE-1 / SKU-1 | Tồn ban đầu biết trước, quantity có thể cấu hình | Reserve/Commit/Release và over-sell |
+| ACCOUNT-A | Số dư đủ hoặc thiếu theo case | Capture result và unique debit |
+| ORDER-TTL | `createdAt`, `expireAt` từ DB clock | trước/bằng/sau hạn và lock-wait |
+| ATT-1 / ATT-2 | Hai Attempt thuộc cùng obligation | retry nghiệp vụ và one-debit invariant |
+| EVT-TERM | eventId ổn định, payload hash cố định | Outbox retry, Inbox dedupe/conflict |
+
+Không dùng clock máy test làm bằng chứng quyết định branch. Test phải lấy decision timestamp/DB clock hoặc điều khiển clock DB theo cơ chế được thiết kế.
+
+### 1.2. Ma trận biến thể áp dụng chung
+
+| Biến thể | Điểm tiêm | Assertion chung |
+|---|---|---|
+| Duplicate | trước/sau response, cùng key/hash | Cùng snapshot/effect; không record nghiệp vụ mới |
+| Conflicting replay | cùng key, hash khác | Conflict; state/effect ban đầu không đổi |
+| Timeout | sau dispatch trước response | UNKNOWN/reconcile; không tự FAILED |
+| Crash-before-commit | trong transaction owner | Không thấy partial state/effect |
+| Crash-after-commit | trước response/ACK | Query/redelivery phục hồi cùng identity |
+| Stale worker | sau lease expiry/takeover | Không cấp authority mới; evidence cũ vẫn đối soát được |
+| Lock wait qua TTL | scan trước hạn, lock sau hạn | Guard dùng clock mới sau lock |
+
 ### AC-01.1 – Tạo Order hợp lệ
 
 - **Given** Principal có quyền, consent và dữ liệu hợp lệ.
