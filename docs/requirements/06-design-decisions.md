@@ -456,6 +456,7 @@ Notification Service sở hữu Inbox và Notification Task. Lưu cả hai trong
 | Q-10 | Trigger Capture, kết quả lần thử và Capture logic | Chờ xác nhận tự động hay người dùng kích hoạt, khi nào thất bại kết thúc Order, và quan hệ lần thử với một Capture logic |
 | Q-11 | Notification channel | Chờ xác nhận |
 | Q-12 | Tồn kho sau CONFIRMED | Chờ xác nhận cam kết hàng đã bán và vòng đời Reservation |
+| Q-13 | Uptime và MTTR | Chờ xác nhận có mục tiêu nghiệm thu hay không theo NFR-07 và phần 7 của tài liệu NFR |
 
 TTL, lease, chu kỳ quét, retry, backoff, polling và retention phải cấu hình được. Giá trị D-03, D-04 và D-06 là giá trị tham chiếu demo. Đề xuất kỹ thuật cho Cancel là tái sử dụng lịch lỗi tạm thời của Release để giữ một chính sách vận hành nhất quán; xác minh vẫn dựa trên bằng chứng guard, không dựa trên hết lượt gửi.
 

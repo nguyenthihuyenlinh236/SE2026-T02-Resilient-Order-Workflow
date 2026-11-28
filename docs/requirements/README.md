@@ -1,30 +1,16 @@
-# APP-08 – Resilient Order Workflow: Business Analysis
+# APP-08 – Resilient Order Workflow
 
-Tài liệu phân tích nghiệp vụ cho hệ thống mô phỏng quy trình xử lý đơn hàng phân tán, tập trung vào Saga Pattern, Outbox Pattern, idempotency và Order Expiration / TTL. Các yêu cầu được trình bày theo nguyên tắc nghiệp vụ; thông số tải, lưu giữ và vận hành cần được xác định theo bối cảnh triển khai, không dùng các tham số riêng của một bài tập làm mặc định.
+Đọc mục tiêu và phạm vi trước khi dùng tài liệu này để dẫn xuất thiết kế hoặc nghiệm thu. BR là nguồn quy tắc nghiệp vụ; D và decision register ghi quyết định đã chốt, thông số demo và câu hỏi còn mở.
 
-## Danh mục tài liệu
-
-| File | Nội dung |
+| Tài liệu | Vai trò |
 |---|---|
-| [01-business-requirements.md](01-business-requirements.md) | Tài liệu nghiệp vụ ngắn: mục tiêu, phạm vi, tác nhân, luồng tổng quan |
-| [02-functional-requirements.md](02-functional-requirements.md) | Danh sách yêu cầu chức năng FR-01 đến FR-15 |
-| [03-business-rules.md](03-business-rules.md) | Quy tắc nghiệp vụ BR-01 đến BR-13 |
-| [04-failure-scenarios.md](04-failure-scenarios.md) | Danh sách tình huống lỗi EC-01 đến EC-11 |
-| [05-use-cases.md](05-use-cases.md) | Use case tổng quát, bao gồm Expire Order / TTL Cleanup |
+| [01 – Business Requirements](01-business-requirements.md) | Mục tiêu, phạm vi, tác nhân và luồng nghiệp vụ |
+| [03 – Business Rules](03-business-rules.md) | Bất biến của đơn, tồn kho, thanh toán và thông báo |
+| [06 – Design Decisions](06-design-decisions.md) | Quyết định D, ánh xạ ADR-SYNC và decision register |
+| [02 – Functional Requirements](02-functional-requirements.md) | Hành vi có thể kiểm thử theo FR |
+| [04 – Failure Scenarios](04-failure-scenarios.md) | Kịch bản lỗi và kết quả mong đợi theo EC |
+| [05 – General Use Cases](05-use-cases.md) | Danh mục UC-01 đến UC-11 |
+| [08 – Detailed Use Cases](08-detailed-use-cases.md) | Đặc tả và ma trận truy vết FR, BR, EC, D |
+| [07 – Non-Functional Requirements](07-non-functional-requirements.md) | Bằng chứng kiểm chứng, mục tiêu demo và thông số cần thống nhất |
 
-## Phạm vi
-
-- Order Service
-- Inventory Service
-- Payment Service (giả lập)
-- Notification Service
-- TTL Worker / Expiration Scheduler (có thể triển khai bên trong Order Service)
-
-## Quy ước nghiệp vụ chính
-
-- TTL mặc định đề xuất: 15 phút kể từ thời điểm tạo đơn thành công.
-- `expireAt = createdAt + TTL`.
-- Đơn hết hạn không đồng nghĩa với việc bản ghi bị xóa.
-- `UNKNOWN` không đồng nghĩa với `FAILED`; kết quả thanh toán chưa rõ phải được xác minh.
-- Nếu đơn hết hạn và đã giữ hàng, phải giải phóng reservation trước khi coi compensation đã hoàn tất.
-- Retry và phát lại sự kiện phải an toàn nhờ idempotency.
+Giữ ổn định các ID. Khi sửa một quy tắc, rà soát FR, EC, UC, NFR liên quan và đánh dấu ảnh hưởng lên kiến trúc hoặc AC. Các tài liệu kiến trúc hiện hành cần được đối chiếu lại trong các phase sau.
