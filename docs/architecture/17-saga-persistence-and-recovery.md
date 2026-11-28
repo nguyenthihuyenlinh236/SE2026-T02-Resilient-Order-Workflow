@@ -43,7 +43,7 @@ Order DB giữ snapshot quyền đã cấp, Order/Saga, branch, version, claim t
 
 ### Phân xử tại Order DB
 
-Tất cả tác vụ đổi nhánh, cấp Attempt/dispatch, ghi bằng chứng, đóng intent, gia hạn/takeover và chốt dùng cùng thứ tự khóa Order → Saga → bước/Attempt. Không gọi mạng trong transaction. Dùng READ COMMITTED với đọc lại hàng sau khi lấy khóa, hoặc retry serialization failure nếu dùng isolation cao hơn. Mở transaction riêng, ngắn cho mỗi phân xử.
+Tất cả tác vụ đổi nhánh, cấp Attempt/dispatch, ghi bằng chứng, đóng intent, gia hạn/takeover và chốt dùng cùng thứ tự khóa Order → Saga → bước/Attempt. Order không giữ transaction khi dispatch command nghiệp vụ tới Payment/Inventory. Ngoại lệ có chủ ý là Payment/Inventory giữ local transaction và khóa nghĩa vụ khi gọi HTTP Gate ngắn về Order; ngoại lệ này được phân tích ở mục kế tiếp. Dùng READ COMMITTED với đọc lại hàng sau khi lấy khóa, hoặc retry serialization failure nếu dùng isolation cao hơn.
 
 ```text
 BEGIN
@@ -62,9 +62,17 @@ COMMIT
 
 ### Hàng rào tại Payment và Inventory
 
-Lease Order không thể đồng bộ tức thời với đích. Chọn hàng rào tại đích kết hợp xác minh quyền dispatch tuyến tính ở Order, cùng khóa tác dụng cho mọi lần gửi lại. Mỗi service đích xác thực service caller, đối chiếu operation, identity, hash và generation với chứng cứ dispatch. Để chặn tác dụng bắt đầu sau khi claim mất, đối với command tiến đích giữ **khóa cục bộ của nghĩa vụ/Order tại đích**, gọi Order để kiểm và đăng ký chấp nhận dispatch trong transaction Order ngắn. Order kiểm token, generation, lease, branch, TTL và intent tại thời điểm phân xử rồi trả quyết định gắn đúng command. Route kiểm quyền có timeout hữu hạn, fail closed; không lấy khóa đích từ transaction Order và Order không callback ngược trong route này. Đích giữ khóa đến hết transaction mock để serialize ghi tác dụng với closure. Gate chỉ được dùng trong transaction đích đang giữ khóa, trên kênh xác thực, gắn đúng request và không tái sử dụng như token bearer ngoại tuyến. Replay snapshot đã commit có thể trả cho caller đủ quyền sau khi kiểm hash mà không cấp lại quyền tác dụng. Quyết định chấp nhận linearize trước takeover là tác dụng đang bay hợp lệ, kể cả khi commit đích đến sau. Worker cũ không được **cấp quyền mới** sau takeover. Nếu crash hoặc mất phản hồi quyền, từ chối thực hiện khi chưa xác minh, và vẫn đối soát intent đã cấp quyền gửi. Bù trừ và closure cũng xác minh quyền theo operation, branch và claim với cùng gate, không dùng điều kiện còn TTL của command tiến. Lệnh tăng generation không tự cấp quyền bù trừ. Closure kỹ thuật khi PENDING đã tới hạn chỉ đóng quyền tiến sau kiểm guard; không cấp quyền đổi hàng hay hoàn tiền.
+Lease Order không thể đồng bộ tức thời với đích. Payment/Inventory xác thực caller, mở local transaction, khóa nghĩa vụ/Order tại đích rồi gọi Gate về Order. Gate mở transaction Order riêng và ngắn, khóa Order/Saga/intent, kiểm token, generation, lease, branch, TTL, operation, command/Attempt và payload hash, commit một quyết định Gate gắn đúng request rồi trả kết quả. Order Gate không gọi ngược Payment/Inventory và không giữ transaction dispatch ban đầu. Sau khi nhận `ACCEPTED`, đích vẫn giữ khóa cho tới khi effect và journal commit hoặc rollback; do đó effect và closure serialize trên cùng khóa.
 
-**Đóng Capture intent.** Khi không còn quyền gửi tiến, đóng cửa dispatch trong Order DB. B chuyển generation, gửi yêu cầu đóng đúng Attempt tới Payment. Cùng khóa nghĩa vụ Payment, Payment ghi generation tối thiểu, từ chối lần đến muộn và lưu tombstone từ chối Capture nếu chưa có hiệu ứng/hành động đã chấp nhận còn đang chạy. Nếu Capture thắng khóa trước, trả snapshot đã thu/đang chạy để B đối soát và hoàn toàn phần khi nhánh yêu cầu. Khi B thắng trước, worker A tới sau chỉ nhận kết quả đã lưu/từ chối, không ghi debit. Quy trình đóng có key ổn định, query/replay và bằng chứng ràng buộc Attempt, operation và generation. Ngay cả khi không có Payment row, thao tác đóng tạo được hàng nghĩa vụ dưới ràng buộc duy nhất và ghi tombstone; đây là đường tiến triển cho intent chưa gửi. Nếu Payment unavailable, giữ nghĩa vụ, cảnh báo và thử lại closure khi dịch vụ trở lại; không chốt mù. Order PENDING với Capture UNKNOWN vẫn chưa được claim TTL; closure/đối soát chỉ giải quyết quyền Capture đã hết hạn, không phải claim hoặc hoàn tiền. Khi chứng minh no-effect hoặc nhận kết quả cuối, cập nhật lại guard và xét TTL. IN_PROGRESS cho phép claim nhưng B vẫn phải đợi closure/kết quả trước bù trừ.
+Đây là ngoại lệ có chủ ý của quy tắc “không giữ transaction qua I/O”. Giới hạn bắt buộc: Gate timeout và lock timeout hữu hạn, connection pool dành đủ capacity để tránh circular starvation, Order Gate fail closed, và không retry Gate song song trên transaction đích khác. Nếu Gate timeout hoặc mất response, transaction đích rollback, không effect/journal success; caller query quyết định Gate/operation bằng identity cũ trước khi thử lại. Nếu Gate đã commit `ACCEPTED` nhưng response mất, quyết định chỉ có giá trị cho transaction đích đang giữ đúng lock và request; transaction đó rollback thì quyền không được tái sử dụng trong transaction mới. Lần thử mới phải gọi Gate lại bằng stable command key. Gate `ACCEPTED` trước takeover là tác dụng đang bay hợp lệ dù effect commit sau; worker mới phải query/closure thay vì giả định takeover hủy tác dụng.
+
+Bù trừ và closure cũng đi qua Gate theo operation/branch riêng, không dùng điều kiện TTL của command tiến. Worker stale không được cấp quyền mới. Response/evidence từ request cũ được tiếp nhận qua đường evidence độc lập, không trao quyền điều phối. Replay snapshot đã commit có thể được trả sau khi kiểm caller/hash mà không mở quyền effect mới.
+
+**Đóng Capture intent.** Closure identity gồm obligationId + operation + attemptId + commandId; generation là fencing version của quyền điều phối, không phải identity nghiệp vụ và không thay stable idempotency key. Tombstone no-effect chỉ chặn đúng Capture Attempt/command đó và các dispatch generation cũ hơn hoặc bằng generation đóng; nó không chặn Attempt mới đã được Order cấp hợp lệ với attemptId khác. Duplicate closure replay cùng snapshot. Closure cũ đến sau Attempt mới chỉ đọc journal của Attempt cũ, không sửa current pointer hoặc tombstone Attempt mới. Closure commit nhưng mất response được query bằng closure key cũ.
+
+Capture và closure cùng khóa payment obligation/Attempt. Capture thắng trước thì closure trả `SUCCEEDED/IN_PROGRESS` để worker mới đối soát; closure thắng trước thì ghi no-effect tombstone và Capture muộn không debit. No-effect tombstone khác `FAILED retryable`: tombstone chứng minh command cụ thể không thể tạo effect và không tự cấp Attempt mới; `FAILED retryable` là kết quả Payment cuối, không debit, nhưng Attempt mới còn cần authorization/TTL guard ở Order. Nếu Payment unavailable, giữ obligation và retry closure cùng key; không chốt mù.
+
+Takeover không mặc định hủy Order. Khi còn hạn, worker mới có thể tiếp tục forward branch và cấp lại dispatch cùng command/key dưới generation mới sau khi query quyết định/effect cũ. Khi hết hạn, worker mới đóng quyền forward rồi query/closure. Capture `UNKNOWN` chặn claim TTL và Attempt mới cho tới evidence/closure; Capture `IN_PROGRESS` cho phép claim EXPIRING nhưng vẫn chặn compensation/terminal. Generation áp dụng cho quyền worker/dispatch của Order; destination journal và tombstone luôn scope thêm operation + Attempt/command để không vô hiệu hóa nghĩa vụ hợp lệ khác.
 
 **Inventory.** Reserve, Commit, Cancel, Release và hoàn tác dùng cùng khóa cục bộ theo Order, journal theo operation/key, generation và payload hash. Cancel guard/closure hoặc kết quả được xác minh ở đích mới làm mất khả năng Reserve đến muộn. Commit đã dispatch phải được phân xử với closure tại cùng khóa. Nhánh bù trừ chỉ nhận chứng cứ Commit đã bị chặn hoặc kết quả Commit cuối; nếu COMMITTED thì chỉ hành động hoàn tác riêng với quyền từ nhánh không thể Confirm. Release/Cancel thông thường từ chối COMMITTED. Không dùng GET Order hay GET 404 làm chứng cứ an toàn duy nhất.
 
@@ -122,22 +130,28 @@ Nếu timeout sau dispatch, dispatcher không tự gửi key mới. Nó đặt q
 Recovery Worker xử lý lease hết hạn, schedule đến hạn và terminal Order còn obligation mở. Candidate scan có thể stale; takeover thật xảy ra dưới khóa.
 
 ```text
-recover(orderId):
-  begin
-    lock Order -> Saga
-    now := clock_timestamp()
-    require lease absent/expired OR task assigned to current claimant
-    increment generation; assign random claimToken; set leaseUntil
-    load open obligations/intents/evidence and choose next durable action
-  commit
-  for each chosen action:
-    reconcile first when dispatch may have been authorized
-    execute only through dispatcher/closure with current fencing
-    persist authoritative evidence and re-evaluate state machine
-  finalize only when the closure checklist is empty
+initialClaim(orderId):
+  UPDATE Saga SET token=random(), generation=generation+1, leaseUntil=dbNow+lease
+  WHERE orderId=? AND token IS NULL AND claimable=true
+
+takeoverExpiredLease(orderId, observedGeneration):
+  UPDATE Saga SET token=random(), generation=generation+1, leaseUntil=dbNow+lease
+  WHERE orderId=? AND generation=? AND leaseUntil<=dbNow
+
+continueWithCurrentClaim(orderId, token, generation):
+  SELECT ... FOR UPDATE
+  require token/generation match AND leaseUntil>dbNow
+  -- không đổi token/generation; chọn bước từ branch, TTL và evidence hiện tại
+
+renewLease(orderId, token, generation):
+  UPDATE Saga SET leaseUntil=dbNow+lease
+  WHERE orderId=? AND token=? AND generation=? AND leaseUntil>dbNow
+  require affectedRows=1; nếu 0: dừng quyền điều phối và đọc lại
 ```
 
-Worker gia hạn lease trong transaction riêng có conditional update theo token/generation. Mất lease giữa HTTP không hủy request; response vẫn có thể là evidence, nhưng worker cũ không được phát command tiếp hoặc ghi transition kế.
+Initial claim và takeover mới tăng generation/đổi token. Continue và renewal hợp lệ không làm vậy. Lease đã hết không được “hồi sinh” bằng renewal; phải takeover bằng conditional update. Sau takeover: còn hạn thì tiếp tục operation/evidence thực tế; hết hạn thì đánh giá claim TTL; UNKNOWN/IN_PROGRESS áp guard riêng như trên. Technical retry/takeover giữ command idempotency key.
+
+Worker stale không được ghi transition, gia hạn, dispatch hay compensation. Response từ request cũ đi qua `recordEvidence`: xác thực service source, operation, command/Attempt, payload hash, amount/currency; insert/dedupe evidence và không ghi đè final result. Worker hiện hành đọc evidence rồi tự phân xử bước kế. Như vậy tiếp nhận sự thật từ đích không trao lại quyền điều phối cho worker stale.
 
 ## 6. Retry schedules
 
@@ -184,8 +198,8 @@ Phase 3 phải định nghĩa command/query/closure endpoint, authentication ser
 | Owner | Cùng transaction | Ngoài transaction |
 |---|---|---|
 | Order | Snapshot quyền và tạo Order/Saga/replay; cấp Attempt/intent; xác nhận quyền dispatch; ghi kết quả có fencing; terminal + Outbox | HTTP nghiệp vụ và publish |
-| Payment | Lock nghĩa vụ, kiểm journal/tombstone, ghi debit mock và kết quả; Refund toàn phần và audit cùng khóa | Contract xác minh quyền dispatch gọi vào Order với timeout hữu hạn, không có commit phân tán |
-| Inventory | Lock luồng theo Order và hàng theo thứ tự ổn định; guard, stock và journal | Contract xác minh quyền dispatch, không đọc DB Order |
+| Payment | Mở local tx, lock nghĩa vụ; gọi Gate trong lúc giữ lock; sau ACCEPTED ghi debit/refund, journal và result rồi commit/rollback | Query/reconciliation sau transaction; Gate là ngoại lệ I/O có chủ ý |
+| Inventory | Mở local tx, lock Order/hàng; gọi Gate trong lúc giữ lock; sau ACCEPTED ghi guard, stock và journal rồi commit/rollback | Query/reconciliation sau transaction; không đọc DB Order trực tiếp |
 | Notification | Inbox và Task hoặc bản ghi quarantine commit trước ACK | Gửi giả lập, retry Task; không đổi Order |
 
 Mỗi hop lỗi giữa chừng phục hồi theo kết quả đã lưu. Không ghép transaction của các service thành transaction phân tán.
@@ -199,7 +213,7 @@ Mỗi hop lỗi giữa chừng phục hồi theo kết quả đã lưu. Không g
 - Inventory effect: guard + stock/reserved delta + journal commit cùng nhau.
 - Consumer: Inbox + Notification Task commit cùng nhau, rồi mới ACK.
 
-Mạng, broker publish và notification send luôn ngoài transaction DB. Vì vậy mỗi boundary đều có crash test trước commit, sau commit trước response và sau response trước bước kế.
+Dispatch command từ Order, broker publish và notification send luôn ngoài transaction DB. Gate từ Payment/Inventory về Order là ngoại lệ duy nhất: đích giữ local lock/transaction qua HTTP Gate ngắn để tuyến tính hóa effect với closure. Gate timeout phải rollback; không giữ hoặc tái sử dụng quyền Gate ở transaction mới. Mỗi boundary có crash/timeout test trước Gate, sau Gate trước effect commit, sau effect commit trước response và sau response trước bước kế.
 
 ## I22-01 đến I22-08
 

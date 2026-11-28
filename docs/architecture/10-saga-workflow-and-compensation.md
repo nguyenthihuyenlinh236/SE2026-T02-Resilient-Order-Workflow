@@ -32,17 +32,23 @@ Saga bảo đảm workflow có thể tiếp tục sau timeout, duplicate, crash 
 flowchart TD
   A[Create Order + Saga + Reserve intent] --> B[Reserve]
   B -->|REJECTED| F[Failure branch]
-  B -->|UNKNOWN| R[Reconcile same operation]
+  B -->|UNKNOWN| R[Reconcile exact operation]
   B -->|RESERVED| C[Capture Attempt]
   C -->|FAILED retryable before TTL| N[Authorized next Attempt]
   N --> C
   C -->|UNKNOWN/IN_PROGRESS| R
   C -->|SUCCEEDED| D[Commit reservation]
   D -->|COMMITTED and before TTL| E[Confirm + Outbox]
-  D -->|unknown| R
+  D -->|UNKNOWN/IN_PROGRESS| R
   F --> X[Close intents; refund/release/undo as evidenced]
-  R -->|evidence| B
-  R -->|branch requires compensation| X
+  R -->|Reserve RESERVED| C
+  R -->|Reserve REJECTED| F
+  R -->|Capture SUCCEEDED| D
+  R -->|Capture FAILED| F
+  R -->|Commit COMMITTED + forward guard| E
+  R -->|Commit COMMITTED + TTL/failure branch| X
+  R -->|Refund SUCCEEDED| X
+  R -->|Release/Cancel/Undo final| X
   X --> T[FAILED or EXPIRED only when safe]
 ```
 
@@ -57,7 +63,11 @@ flowchart TD
 | 5. Confirm | Không I/O; khóa Order/Saga/evidence | Order CONFIRMED + OrderConfirmed Outbox cùng tx | Publisher phát sau commit; Saga complete khi hết nghĩa vụ |
 | 6. Notify | Inbox + Task commit trước ACK | Gửi notification retryable | Không ảnh hưởng Order terminal |
 
-Mỗi response phải được kiểm identity, operation, payload hash và owner service trước khi lưu. Response đến từ worker mất claim chỉ được tiếp nhận như evidence nếu khớp intent; worker đó không được tự chọn transition kế.
+Mỗi response phải được kiểm identity, operation, payload hash và owner service trước khi lưu. Sau reconciliation, Saga tiếp tục từ operation/evidence thực tế, không quay về Reserve mặc định; mọi bước đọc lại branch, TTL, claim và guard. Response từ worker mất claim chỉ vào đường tiếp nhận evidence độc lập; worker đó không được tự chọn transition kế.
+
+### 4.1. Gate và transaction boundary tại đích
+
+Order commit durable intent/dispatch right rồi gọi Payment/Inventory ngoài transaction Order. Đích mở local transaction, khóa obligation/Order, gọi Gate HTTP ngắn về Order trong lúc giữ khóa, rồi chỉ khi Gate `ACCEPTED` mới ghi effect + journal và commit. Gate Order dùng transaction riêng, không callback đích. Đây là ngoại lệ có chủ ý của quy tắc không giữ transaction qua I/O: timeout/lock timeout phải rollback local transaction, không tái sử dụng Gate decision ở transaction mới, và lần thử sau dùng cùng command key nhưng gọi Gate lại. Connection pool/timeout phải ngăn circular starvation. Closure và compensation đi cùng mô hình nhưng kiểm operation/branch riêng.
 
 ## 5. Luồng thất bại và bù trừ
 
