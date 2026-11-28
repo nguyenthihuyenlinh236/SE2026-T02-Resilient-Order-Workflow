@@ -39,11 +39,12 @@ Order Service sử dụng conditional update để chuyển `PENDING` sang `EXPI
 
 ### BR-13.3 – Giải phóng hàng
 
+- Claim hết hạn không cấp quyền bù trừ hay chốt. Trước Release, Cancel hoặc Refund, xác minh Capture theo D-06, kể cả lệnh đã cấp quyền nhưng chưa rõ đã gửi. Khi UNKNOWN hoặc IN_PROGRESS, giữ nghĩa vụ mở và đối soát.
 - Nếu có reservation, Order Service yêu cầu Inventory Service giải phóng đúng reservation.
 - Inventory Service ghi nhận kết quả bền vững và bảo đảm lệnh idempotent.
 - Nếu chưa có reservation, không được tăng tồn. Nếu Commit đang chưa rõ hoặc đã thành công trước khi chốt đơn, cần xử lý theo BR-21; Release/Cancel thông thường không hoàn tác Commit.
-- Nếu giải phóng thất bại hoặc kết quả chưa rõ, tiếp tục retry/truy vấn bằng cùng idempotency key; không giả định reservation đã được giải phóng.
-- Không giải phóng hàng hoặc hoàn tiền trong khi nghĩa vụ Capture chưa rõ. Kết quả của Reserve đã gửi nhưng chưa rõ phải được bảo vệ bằng Cancel guard bền vững theo BR-14.
+- Nếu giải phóng thất bại hoặc kết quả chưa rõ, chỉ retry lỗi tạm thời đủ điều kiện bằng cùng khóa; đối soát kết quả chưa rõ và chuyển xử lý lỗi cuối; không giả định reservation đã được giải phóng.
+- GET 404 không loại trừ Reserve đến muộn. Khi đủ guard bù trừ, dùng Cancel guard bền vững theo BR-14 nếu Reserve vẫn có thể đến muộn.
 
 ### BR-13.4 – Chốt `EXPIRED`
 
