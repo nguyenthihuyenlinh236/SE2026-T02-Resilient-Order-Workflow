@@ -2,10 +2,10 @@
 
 | ID | Quy tắc | Kiểm soát |
 |---|---|---|
-| BR-01 | Không xác nhận đơn khi thiếu điều kiện | Chỉ xác nhận khi reservation đã được xác nhận `RESERVED`, payment được xác minh `SUCCEEDED`, Order vẫn ở `PENDING` và conditional update từ `PENDING` sang `CONFIRMED` thành công trước khi nhánh hết hạn claim đơn. Nếu đơn đã chuyển sang `EXPIRING`, không được xác nhận lại; nếu tiền đã thu, phải đối soát và hoàn tiền theo chính sách. |
+| BR-01 | Không xác nhận đơn khi thiếu điều kiện | Chỉ xác nhận khi reservation đã được xác nhận `RESERVED`, payment được xác minh `SUCCEEDED`, Order vẫn ở `PENDING` và conditional update từ `PENDING` sang `CONFIRMED` thành công khi DB clock còn nhỏ hơn `expireAt`. Nếu đơn đã chuyển sang `EXPIRING`, không được xác nhận lại; nếu tiền đã thu, phải đối soát và hoàn tiền theo chính sách. |
 | BR-02 | Không giữ vượt tồn khả dụng | Kiểm tra và cập nhật tồn kho nguyên tử. |
 | BR-03 | Không thu tiền hai lần | Dùng Idempotency Key ổn định và ràng buộc duy nhất. |
-| BR-04 | Giải phóng hàng khi payment thất bại | Nếu đã giữ hàng và payment thất bại được xác nhận, bắt buộc kích hoạt compensation. |
+| BR-04 | Giải phóng hàng khi payment thất bại | Giải phóng hàng khi Order đã đủ căn cứ vào nhánh thất bại và đã claim bù trừ. Một Capture FAILED đã xác minh không tự xác định số phận Order; chính sách lần thử thanh toán chờ Q-10. |
 | BR-05 | Không giải phóng hàng của đơn khác | Reservation phải gắn với Order ID/Reservation ID duy nhất. |
 | BR-06 | Không sai thứ tự nghiệp vụ | Chỉ thanh toán sau khi giữ hàng thành công theo workflow đã chọn. |
 | BR-07 | Timeout không đồng nghĩa thất bại | Với payment chưa rõ kết quả, truy vấn/đối soát trước khi quyết định compensation. |
@@ -32,7 +32,7 @@
 
 - `currentTime >= expireAt`.
 - Order vẫn ở trạng thái `PENDING`.
-- Payment đã được xác minh hoặc có thể xử lý an toàn; nếu payment là `UNKNOWN`, chưa được claim nhánh hết hạn.
+- Capture `UNKNOWN` chặn claim; Capture `IN_PROGRESS` cho phép claim nhưng phải tiếp tục đối soát và chặn bù trừ không an toàn.
 - Không có tiến trình khác đã claim nhánh hết hạn thành công.
 
 Order Service sử dụng conditional update để chuyển `PENDING` sang `EXPIRING`. Chỉ tiến trình cập nhật thành công mới được tiếp tục xử lý hết hạn. Nếu Order đã `CONFIRMED`, tiến trình hết hạn phải dừng; nếu Order đã `EXPIRING`, các tiến trình khác không được xác nhận đơn.
@@ -43,7 +43,7 @@ Order Service sử dụng conditional update để chuyển `PENDING` sang `EXPI
 - Inventory Service ghi nhận kết quả bền vững và bảo đảm lệnh idempotent.
 - Nếu chưa có reservation, không được tạo tác dụng phụ tăng tồn kho.
 - Nếu giải phóng thất bại hoặc kết quả chưa rõ, tiếp tục retry/truy vấn bằng cùng idempotency key; không giả định reservation đã được giải phóng.
-- Không giải phóng hàng khi payment vẫn `UNKNOWN`; phải đối soát trước khi quyết định compensation.
+- Không giải phóng hàng hoặc hoàn tiền trong khi nghĩa vụ Capture chưa rõ. Kết quả của Reserve đã gửi nhưng chưa rõ phải được bảo vệ bằng Cancel guard bền vững theo BR-14.
 
 ### BR-13.4 – Chốt `EXPIRED`
 
@@ -51,18 +51,18 @@ Chỉ chốt `EXPIRED` khi đáp ứng tất cả điều kiện áp dụng:
 
 1. Đơn đã quá hạn và nhánh hết hạn đã được claim thành công.
 2. Không có thanh toán thành công hợp lệ cho phép xác nhận đơn theo quy tắc BR-13.5.
-3. Không còn kết quả payment `UNKNOWN` cần đối soát.
-4. Reservation cần giải phóng đã được giải phóng thành công.
+3. Capture và Refund liên quan không còn `UNKNOWN` hoặc `IN_PROGRESS`.
+4. Reservation cần giải phóng đã được giải phóng. Nếu Reserve vẫn có thể đến muộn, Inventory phải cung cấp bằng chứng Cancel guard bền vững.
 5. Nếu payment đã thu tiền nhưng đơn không thể xác nhận, việc hoàn tiền bắt buộc đã được xác minh thành công.
 6. Trạng thái Order và sự kiện `OrderExpired` được ghi bền vững thông qua Outbox trong cùng giao dịch lưu trữ phù hợp.
 
-Nếu compensation chưa hoàn tất, lưu tiến trình bù trừ chưa hoàn tất hoặc trạng thái `COMPENSATION_FAILED`; tiếp tục retry, theo dõi và cảnh báo. Không được chốt `EXPIRED` chỉ vì đã gửi yêu cầu giải phóng hàng hoặc hoàn tiền.
+Nếu compensation chưa hoàn tất, giữ Order `EXPIRING`, ghi lỗi tại Saga và xử lý theo BR-16. Không được chốt `EXPIRED` chỉ vì đã gửi yêu cầu giải phóng hàng hoặc hoàn tiền.
 
 ### BR-13.5 – Thanh toán và hết hạn đồng thời
 
 - Dùng conditional update hoặc cơ chế tương đương để ngăn Order vừa `CONFIRMED` vừa `EXPIRED`.
-- Chỉ một nhánh được phép claim chuyển trạng thái từ `PENDING`: xác nhận đơn (`CONFIRMED`) hoặc bắt đầu hết hạn (`EXPIRING`).
-- Nhánh xác nhận chỉ được cập nhật `PENDING -> CONFIRMED` khi reservation đã được xác nhận `RESERVED`, payment được xác minh `SUCCEEDED`, payment hoàn tất hợp lệ trước `expireAt`, và cập nhật có điều kiện thành công.
+- Chỉ một nhánh được phép claim chuyển trạng thái từ `PENDING`: xác nhận đơn (`CONFIRMED`), bắt đầu hết hạn (`EXPIRING`) hoặc bắt đầu bù trừ lỗi (`COMPENSATING`).
+- Nhánh xác nhận chỉ được cập nhật `PENDING -> CONFIRMED` khi reservation đã được xác nhận `RESERVED`, payment được xác minh `SUCCEEDED`, DB clock tại phép cập nhật nhỏ hơn `expireAt`, và cập nhật có điều kiện thành công.
 - Nhánh hết hạn chỉ được cập nhật `PENDING -> EXPIRING` khi `currentTime >= expireAt`, payment không còn `UNKNOWN`, và cập nhật có điều kiện thành công.
 - Nếu nhánh xác nhận thắng, tiến trình hết hạn không được chuyển đơn sang `EXPIRING` hoặc `EXPIRED`.
 - Nếu nhánh hết hạn thắng, không được chuyển đơn từ `EXPIRING` hoặc `EXPIRED` trở lại `CONFIRMED`.
@@ -87,3 +87,13 @@ Kiểm tra và cập nhật số lượng phải nguyên tử. Khi hết hạn, 
 - Dùng khóa ổn định, unique constraint và lưu kết quả xử lý.
 - Cùng khóa và cùng payload phải trả lại kết quả đã lưu; cùng khóa nhưng payload khác phải bị từ chối hoặc báo xung đột.
 - Consumer cần chống xử lý trùng sự kiện; không được tạo tác dụng phụ nghiệp vụ lần thứ hai khi nhận lại cùng `eventId`.
+
+## Bất biến kết thúc và phục hồi
+
+| ID | Quy tắc | Kiểm soát |
+|---|---|---|
+| BR-14 | Ngăn Reserve đến muộn | Khi Reserve đã gửi và kết quả chưa rõ, GET 404 không loại trừ giữ hàng đến muộn. Cancel giải phóng reservation đã tồn tại hoặc lưu guard khi chưa có reservation. Saga cần bằng chứng guard bền vững trước FAILED/EXPIRED khi tác dụng đó còn có thể xảy ra. |
+| BR-15 | Trạng thái cuối bất biến | CONFIRMED, FAILED và EXPIRED không đổi. Capture xác minh sau hạn không cho phép xác nhận, kể cả khi tiền được thu trước hạn. Sau EXPIRED chỉ mở lại Saga COMPLETED → COMPENSATING để Refund muộn, không chạy Reserve/Capture hoặc phát thêm event kết thúc. |
+| BR-16 | Bù trừ và hoàn tiền an toàn | Nhánh lỗi phục hồi COMPENSATION_FAILED → COMPENSATING trước FAILED. Nhánh hết hạn giữ EXPIRING khi bù trừ lỗi. Chỉ Refund toàn phần cho khoản Capture thành công đã xác minh. Refund FAILED bền vững yêu cầu can thiệp có audit, giữ nghĩa vụ chưa giải quyết, không tự retry kết quả đó hoặc đổi khóa. |
+| BR-17 | Điều kiện kết thúc Saga | Saga chỉ COMPLETED khi đã xử lý đủ nghĩa vụ của nhánh. FAILED/EXPIRED cần bằng chứng tồn kho an toàn, kết quả Capture đã rõ và Refund bắt buộc đã xác minh thành công. Saga mở lại chỉ trở về COMPLETED sau Refund muộn đã xác minh. |
+| BR-18 | Thông báo bền vững | Notification tiếp nhận bằng Inbox và Task cùng giao dịch trước ACK. Duplicate không tạo thêm Task; payload xung đột bị cách ly. Retry hoặc lỗi thông báo không đổi trạng thái Order cuối. |
