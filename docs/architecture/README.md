@@ -52,7 +52,7 @@ Các thành phần và cơ chế được mô tả trong nhóm tài liệu này 
 
 ## Audit Phase 2
 
-Nguồn nghiệp vụ là BA `869ef9755ccdb1282822c9922c264ab4d01edeb1`. PR #40 dùng branch `docs/22-saga-state-recovery` tại `d0fd4cd3a308aef24c7913efe94a1bc145f29c0c`. GitHub merge ref có cha thứ nhất là `dev` tại `a513241d0e71e2c0eb7adaa32198e0b3902cf766`, cha thứ hai là head #40. Head chưa là tổ tiên dev, không đổi so với Phase 0. Metadata trạng thái, review comment và issue chưa xác minh được vì API GitHub trả 403.
+Nguồn nghiệp vụ là BA `869ef9755ccdb1282822c9922c264ab4d01edeb1`. PR #40 dùng branch `docs/22-saga-state-recovery` tại `d0fd4cd3a308aef24c7913efe94a1bc145f29c0c`. GitHub merge ref có cha thứ nhất là `dev` tại `a513241d0e71e2c0eb7adaa32198e0b3902cf766`, cha thứ hai là head #40. Head chưa là tổ tiên dev, không đổi so với Phase 0. Trang web GitHub xác nhận #40 đang mở, có 5 commit và hiển thị “No reviews” ở mục Reviewers; trang conversation công khai không hiển thị inline review comment. API GitHub trả 403 nên chưa đối chiếu comment qua API.
 
 Diff gốc #40 gồm 09, 10, 17 và README. Tái sử dụng mã transition, phân nhánh Order/Saga, conditional update, identity bước, lease, cách theo dõi retry và nguyên tử terminal/Outbox. File 11 và 12 kế thừa từ dev, được đồng bộ trong Phase 2; 12 là Acceptance Criteria, 17 là Saga Persistence and Recovery. Nhánh feature `7c8fc07` có phân loại Refund lỗi tạm thời và lỗi cuối phù hợp, được đưa vào thiết kế theo ngữ nghĩa BA. PR #34 (`ac2ac0e`) đề xuất schema, #41 (`28473fb`) định nghĩa contract, #42 (`bcbdac7`) định nghĩa broker/consumer. Các nhánh này là đầu vào dependency.
 
@@ -84,17 +84,17 @@ Bằng chứng dưới đây từ cây dev, không phải kết quả test runti
 
 | Issue | Trạng thái quan sát | Có thể tái sử dụng | Thay đổi và dependency | Milestone | AC |
 |---|---|---|---|---|---|
-| #26 | Có Create/Get và snapshot trên dev | Order API và validation/catalog | Chủ sở hữu, consent, scope replay sau auth | HP-1 | AC-01.1–01.4 |
-| #27 | PR #46 đã vào dev, có state/Outbox | Conditional update/terminal | Clock sau khóa, proof COMMITTED, branch và guard intent | HP-1/RP | AC-03.1/03.2, AC-08.1 |
-| #28 | Có Reserve nguyên tử | Stock snapshot và validation | Gate/identity, tích hợp Saga | HP-1 | AC-02.1/02.2 |
-| #29 | Có Release/Cancel/query | Journal và Cancel guard | Cùng khóa với Commit, evidence và phân loại lệnh muộn | HP-1/RP | AC-02.3, AC-06.2, AC-10.1 |
-| #30 | Có Capture/query, một record mỗi Order | Validation và replay theo key | Model Attempt và ledger, gate/closure; phụ thuộc auth/Order snapshot và Payment DB | HP-1/RP | AC-04.1, AC-05.2, AC-10.2 |
-| #31 | Controller/migration hiện chỉ có Capture | Mẫu query, journal và validation | Refund toàn phần, liên kết debit và unique nghĩa vụ | HP-1 tối thiểu/RP | AC-07.1–07.4 |
-| #32 | Có test Order/Inventory/Payment | Fixtures và integration tests | Contract/harness sau khi chốt thiết kế; API và end-to-end HP-1 | HP-1 | AC-01.1, AC-03.1, AC-12.1 |
-| #33 | Có test transition và replay | Integration/fault fixtures | Race, crash, phục hồi và gửi trùng | RP | AC-03.2, AC-09.1/09.2 |
-| #45 | Có persistence, chưa thấy orchestrator đầy đủ | Order transaction, step/attempt persistence | Dispatcher, quyền lệnh, gate, closure và lịch; phụ thuộc #26–31 và Commit | HP-1/RP | AC-06.1, AC-09.1/09.2 |
+| #26 | OPEN — Có Create/Get và snapshot trên dev | Order API và validation/catalog | Chủ sở hữu, consent, scope replay sau auth | HP-1 | AC-01.1–01.4 |
+| #27 | OPEN — PR #46 đã vào dev, có state/Outbox | Conditional update/terminal | Clock sau khóa, proof COMMITTED, branch và guard intent | HP-1/RP | AC-03.1/03.2, AC-08.1 |
+| #28 | OPEN — Có Reserve nguyên tử | Stock snapshot và validation | Gate/identity, tích hợp Saga | HP-1 | AC-02.1/02.2 |
+| #29 | OPEN — Có Release/Cancel/query | Journal và Cancel guard | Cùng khóa với Commit, evidence và phân loại lệnh muộn | HP-1/RP | AC-02.3, AC-06.2, AC-10.1 |
+| #30 | OPEN — Có Capture/query, một record mỗi Order | Validation và replay theo key | Model Attempt và ledger, gate/closure; phụ thuộc auth/Order snapshot và Payment DB | HP-1/RP | AC-04.1, AC-05.2, AC-10.2 |
+| #31 | OPEN — Controller/migration hiện chỉ có Capture | Mẫu query, journal và validation | Refund toàn phần, liên kết debit và unique nghĩa vụ | HP-1 tối thiểu/RP | AC-07.1–07.4 |
+| #32 | OPEN — Có test Order/Inventory/Payment | Fixtures và integration tests | Contract/harness sau khi chốt thiết kế; API và end-to-end HP-1 | HP-1 | AC-01.1, AC-03.1, AC-12.1 |
+| #33 | OPEN — Có test transition và replay | Integration/fault fixtures | Race, crash, phục hồi và gửi trùng | RP | AC-03.2, AC-09.1/09.2 |
+| #45 | OPEN — Có persistence, chưa thấy orchestrator đầy đủ | Order transaction, step/attempt persistence | Dispatcher, quyền lệnh, gate, closure và lịch; phụ thuộc #26–31 và Commit | HP-1/RP | AC-06.1, AC-09.1/09.2 |
 
-Trạng thái GitHub của từng issue chưa xác minh do 403. Nếu issue hiện có chưa bao phủ, đề xuất tách Authentication/Authorization, Payment Attempt Model, Inventory Commit + hoàn tác, Durable Dispatch/Closure và Durable Notification. Không suy ra issue đã đóng từ việc có code.
+Đọc nội dung và trạng thái OPEN trên trang web của cả chín issue. #45 hiện mô tả Create → Reserve → Capture → Confirm và phụ thuộc #26–#30; cần cập nhật dependency Commit và quyền cấp lệnh khi chốt contract. #31 đã bao phủ Refund và trạng thái giao dịch. Authentication/Authorization và Commit + hoàn tác chưa xuất hiện như đầu việc riêng trong nhóm issue đã đọc. Payment Attempt Model có thể mở rộng #30 hoặc tách nếu nhóm muốn bàn giao riêng. Durable Dispatch/Closure có thể đưa vào #45. Kiểm tra trùng với các issue ngoài nhóm này trước khi tạo mới.
 
 **HP-1.** Chốt contract/giao dịch tối thiểu trước khi tách công việc. Critical path là auth + Create → Reserve → cấp ATT-1 và Capture an toàn → Commit → Confirm + Outbox → GET. Các nhóm auth/Create, Payment ledger và Inventory Commit có thể xây/test song song sau khi chốt identity và contract; ghép bằng Saga. Điều kiện demo là có API đăng nhập, Order và Saga hoàn tất với một Capture, tồn COMMITTED, đúng event; duy trì idempotency, TTL guard, intent và xử lý an toàn tối thiểu cho Commit thắng rồi TTL hoặc Capture chưa rõ. Closure, Refund/hoàn tác tối thiểu phải dùng được hoặc giữ nghĩa vụ mở có dấu vết và cảnh báo trong ca ngoài demo; không được chốt mù. Những ca RP chưa tự phục hồi đầy đủ phải được nhận diện khi demo.
 
@@ -145,6 +145,6 @@ R01 đã tách hai loại query. R02 đã có đường tiến triển với tom
 
 ## Tích hợp PR
 
-Nhánh Phase 2 tích hợp local head #40 và BA đã duyệt. Chỉ review diff từ merge base làm việc `f82b472ace3167f59a0f54506eda211214e7b21e` tới HEAD Phase 2. Khi BA vào dev, fetch lại, xác minh nội dung BA, tích hợp dev vào nhánh #40 và áp các commit Phase 2 theo thứ tự trên nhánh local đi từ head #40 mới nhất. Kiểm tra diff so với dev chỉ còn Architecture, xử lý thay đổi của tác giả #40 nếu có, rồi xin phép trước khi cập nhật nhánh remote. Cách này áp dụng được cả khi BA được squash merge, không đổi base PR và không rewrite commit upstream.
+Tìm PR theo head BA trên trang web GitHub không thấy kết quả. Thao tác tạo PR BA qua GitHub API bị từ chối 403; chưa có URL PR. Nhánh Phase 2 tích hợp local head #40 và BA đã duyệt. Chỉ review diff từ merge base làm việc `f82b472ace3167f59a0f54506eda211214e7b21e` tới HEAD Phase 2. Khi BA vào dev, fetch lại, xác minh nội dung BA, tích hợp dev vào nhánh #40 và áp các commit Phase 2 theo thứ tự trên nhánh local đi từ head #40 mới nhất. Kiểm tra diff so với dev chỉ còn Architecture, xử lý thay đổi của tác giả #40 nếu có, rồi xin phép trước khi cập nhật nhánh remote. Cách này áp dụng được cả khi BA được squash merge, không đổi base PR và không rewrite commit upstream.
 
 Phase 3 chốt contract gate, closure, Attempt, Commit/hoàn tác, identity và cách Frontend lấy trạng thái. Phase 4 chốt locking/ledger, unique cấp nghĩa vụ, journal, evidence, transaction/schema và retention. Phase 5 chốt broker confirms/returns, Inbox/Task/quarantine và cách kiểm chứng phục hồi.
