@@ -371,11 +371,11 @@ Không dùng clock máy test làm bằng chứng quyết định branch. Test ph
 
 ### AC-13.1 – Reservation mồ côi và COMMITTED trái phép
 
-- **Given** Fault injection ở Reserve/Release/Commit/undo và cửa sổ quan sát demo 5 phút.
-- **When** Kết thúc các nhánh FAILED/EXPIRED và phân biệt obligation đang được theo dõi.
-- **Then** Số Reservation RESERVED mồ côi bằng 0; số COMMITTED trái phép cho FAILED/EXPIRED bằng 0.
-- **Invariant** EXPIRING/COMPENSATING/UNKNOWN có obligation mở không bị gắn nhầm là orphan, nhưng phải có evidence và lịch xử lý.
-- **Bằng chứng** Join Order–Reservation–obligation, stock delta, journal và observation timestamp.
+- **Given** Fault injection ở Reserve/Release/Commit/undo; khoảng thời gian quan sát được cấu hình (tham chiếu demo 5 phút).
+- **When** Quét (a) Reservation `RESERVED` thuộc Order `FAILED`/`EXPIRED`, (b) Reservation `RESERVED` không có Order tương ứng, và (c) Reservation `COMMITTED` thuộc Order `FAILED`/`EXPIRED`.
+- **Then** Sau khoảng quan sát, số RESERVED mồ côi ở (a)/(b) bằng 0 và số COMMITTED trái phép ở (c) bằng 0.
+- **Invariant** Nghĩa vụ có record/evidence/lịch xử lý thuộc Order `EXPIRING`, `COMPENSATING`, `COMPENSATION_FAILED`, chờ Commit sau CONFIRMED hoặc chờ đối soát UNKNOWN không bị gắn nhầm là orphan; việc được theo dõi không hợp thức hóa COMMITTED sau FAILED/EXPIRED.
+- **Bằng chứng** Join Order–Reservation–Saga/obligation, trường hợp missing Order, stock delta, journal và mốc bắt đầu/kết thúc observation window cấu hình.
 
 ### AC-13.2 – Sai identity, amount hoặc currency
 

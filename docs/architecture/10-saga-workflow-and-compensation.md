@@ -33,19 +33,23 @@ flowchart TD
   A[Create Order + Saga + Reserve intent] --> B[Reserve]
   B -->|REJECTED| F[Failure branch]
   B -->|UNKNOWN| R[Reconcile exact operation]
-  B -->|RESERVED| C[Capture Attempt]
-  C -->|FAILED retryable before TTL| N[Authorized next Attempt]
-  N --> C
+  B -->|RESERVED + forward guard| C[Capture Attempt]
+  C -->|FAILED retryable + PENDING + before TTL| N[Wait for authorized customer request]
+  N -->|new Attempt guard passes| C
   C -->|UNKNOWN/IN_PROGRESS| R
-  C -->|SUCCEEDED| D[Commit reservation]
+  C -->|SUCCEEDED + forward guard| D[Commit reservation]
+  C -->|SUCCEEDED + TTL/failure branch| X
   D -->|COMMITTED and before TTL| E[Confirm + Outbox]
   D -->|UNKNOWN/IN_PROGRESS| R
   F --> X[Close intents; refund/release/undo as evidenced]
-  R -->|Reserve RESERVED| C
+  R -->|Reserve RESERVED + forward guard| C
+  R -->|Reserve RESERVED + TTL/failure branch| X
   R -->|Reserve REJECTED| F
-  R -->|Capture SUCCEEDED| D
-  R -->|Capture FAILED| F
-  R -->|Commit COMMITTED + forward guard| E
+  R -->|Capture SUCCEEDED + forward guard| D
+  R -->|Capture SUCCEEDED + TTL/failure branch| X
+  R -->|Capture FAILED retryable + eligible| N
+  R -->|Capture FAILED non-retryable/ineligible| F
+  R -->|Commit COMMITTED + forward guard + before TTL| E
   R -->|Commit COMMITTED + TTL/failure branch| X
   R -->|Refund SUCCEEDED| X
   R -->|Release/Cancel/Undo final| X
@@ -125,14 +129,7 @@ Idempotency không thay thế authorization, fencing hay transaction. Replay ch�
 - Cạn lịch chính chuyển `RECONCILIATION_REQUIRED`, phát cảnh báo và tiếp tục lịch nền/Runbook; không tự biến thành FAILED.
 - Recovery scan chỉ chọn candidate. Mọi guard được đọc lại sau khóa và dựa DB clock.
 
-```text
-recover(intent):
-  claim with token, lease and incremented generation
-  if final authoritative evidence exists: persist and continue
-  else if dispatch right may have existed: query or execute closure
-  else if branch still grants operation: grant dispatch atomically, then send
-  else: close without send under the same authorization lock
-```
+Recovery tuân theo thuật toán chuẩn tại [17 §5](17-saga-persistence-and-recovery.md): chỉ initial claim và takeover lease hết mới tăng generation/đổi token; continue và renewal giữ nguyên; renewal không hồi sinh lease hết. Mỗi quyết định lấy DB clock sau khi khóa đủ guard. File này không duy trì pseudocode recovery thứ hai.
 
 ## 9. Outbox, recovery và dependency
 

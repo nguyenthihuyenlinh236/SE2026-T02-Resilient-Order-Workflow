@@ -69,8 +69,8 @@ Trạng thái cuối CONFIRMED, FAILED, EXPIRED bất biến. Khi cập nhật l
 | T-03 | PENDING | COMPENSATING | Capture hoặc Commit không thể tiếp tục | Kết quả cuối và guard nghiệp vụ; không áp dụng nếu Capture được thử lại còn hạn | Claim nhánh, đóng cấp quyền tiến | Xác minh intent, bù trừ khi đủ guard | Tiếp tục theo nhánh thắng | Timeout tự biến thành FAILED |
 | T-04 | PENDING | EXPIRING | TTL | Clock tại/sau hạn, Capture khác UNKNOWN; IN_PROGRESS cho claim | Claim, generation và đóng cấp lệnh tiến | Đối soát/closure; chưa cấp bù trừ nếu Capture chưa rõ | Takeover cùng nhánh | Claim khi UNKNOWN hoặc terminal |
 | T-05 | COMPENSATING | FAILED | Bù trừ xong | Không intent Capture có thể tạo tác dụng; Refund và tồn kho an toàn; đủ Cancel guard | Terminal + OrderFailed | Event sau commit | Replay terminal | Chốt khi COMMITTED trái phép hoặc còn nghĩa vụ |
-| T-06 | COMPENSATING | COMPENSATION_FAILED | Lỗi bù trừ cần phục hồi | Lỗi tạm thời vượt ngưỡng hoặc lỗi cuối cần theo dõi riêng | Lưu lỗi và lịch/hướng xử lý | Cảnh báo | Retry chỉ khi đủ điều kiện | Áp transition này cho EXPIRING |
-| T-07 | COMPENSATION_FAILED | COMPENSATING | Tiếp tục được phép | Đến lịch lỗi tạm thời hoặc Operator có bằng chứng theo Runbook | Claim hợp lệ, lưu audit | Tiếp tục cùng nghĩa vụ/key | Replay kết quả | Tự sinh Refund key mới |
+| T-06 | COMPENSATING | COMPENSATION_FAILED | S-07 hoặc S-13 xác nhận nghĩa vụ bù trừ chưa hoàn tất | Lỗi tạm thời vượt ngưỡng, hoặc Refund FAILED cuối với reason/manual flag; chỉ nhánh FAILURE | Order/Saga lưu cùng reason, obligation, lịch hoặc manual flag | Cảnh báo; không chốt FAILED | S-08 tiếp tục đúng nghĩa vụ/key khi đủ điều kiện | Áp cho EXPIRING; coi Refund FAILED cuối là UNKNOWN |
+| T-07 | COMPENSATION_FAILED | COMPENSATING | S-08 cho phép tiếp tục | Lỗi tạm thời đến lịch, hoặc Operator cung cấp quyết định/evidence hợp lệ theo Runbook; token/claim hiện hành | Lưu claim/audit và giữ nguyên branch/identity | Tiếp tục nghĩa vụ cũ; S-13 final FAILED không tự retry | Đối soát trước dispatch nếu effect chưa rõ | Tự sinh Refund key mới; chốt FAILED khi nghĩa vụ còn mở |
 | T-08 | EXPIRING | EXPIRED | Nghĩa vụ hoàn tất | Claim hợp lệ; Capture/Refund đã rõ; tồn kho an toàn, guard/hoàn tác và Refund đủ | Terminal + OrderExpired | Event sau commit | Replay terminal | Chốt khi Capture/Commit hoặc Refund chưa rõ |
 | T-09 | PENDING | PENDING | Capture FAILED được thử lại hoặc đang đối soát | FAILED phải đã xác minh không thu để cho lần mới; UNKNOWN/IN_PROGRESS chặn lần mới | Lưu Attempt và quyền thử lại/lịch | Hiển thị đúng hiện trạng | Không gia hạn TTL | Tự tạo Attempt nghiệp vụ mới |
 
@@ -121,8 +121,13 @@ issueNextAttempt(orderId, userKey, payloadHash):
   begin
     lock Order -> Saga -> payment obligation -> current Attempt
     now := database_clock_after_lock()
+    if replay record exists for principal + orderId + userKey:
+      require stored payloadHash = payloadHash
+      return stored replay snapshot; do not create Attempt or intent
     require Order=PENDING and now < expireAt
     require authenticated principal owns Order and consent is present
+    require Reservation=RESERVED with matching Order/quantity and still protected
+    require branch permits forward progress and no Commit/Release/Cancel conflict
     require current Attempt absent OR verified FAILED/no-effect/retryable
     require no open capture intent and no successful debit for obligation
     create Attempt + stable command key + replay snapshot atomically
@@ -183,10 +188,11 @@ Commit, Release, Cancel và hoàn tác cùng serialize trên khóa Order/reserva
 | COMPENSATING | COMPENSATING, RECONCILING, RECONCILIATION_REQUIRED, COMPENSATION_FAILED | Failure branch đã thắng; không cấp forward command mới |
 | EXPIRING | COMPENSATING, RECONCILING, RECONCILIATION_REQUIRED, COMPENSATION_FAILED | Expiry branch đã thắng; Order không đổi sang COMPENSATION_FAILED |
 | CONFIRMED | COMPLETED hoặc trạng thái delivery kỹ thuật tách biệt | Commit/Capture đã final; TTL bỏ qua |
-| FAILED | COMPLETED hoặc COMPENSATION_FAILED nếu BA cho phép terminal kèm nghĩa vụ manual được ghi rõ | Không mở lại forward workflow |
-| EXPIRED | COMPLETED hoặc COMPENSATING/RECONCILING/COMPENSATION_FAILED cho LATE_REFUND | Order bất biến; chỉ xử lý late-refund obligation |
+| COMPENSATION_FAILED | COMPENSATION_FAILED | Failure branch chưa được phép chốt FAILED; S-08/T-07 phải tiếp tục hoặc chờ manual intervention |
+| FAILED | COMPLETED | Tất cả nghĩa vụ đã đóng theo D-14; không mở lại forward workflow hoặc late Refund |
+| EXPIRED | COMPLETED hoặc COMPENSATING/RECONCILING/RECONCILIATION_REQUIRED/COMPENSATION_FAILED cho LATE_REFUND | Order bất biến; chỉ xử lý late-refund obligation của EXPIRED |
 
-Lifecycle không được trộn: Order là kết quả nghiệp vụ; Saga là điều phối; Attempt/Capture và Refund là hai operation Payment độc lập; Reservation/Commit/Release/undo thuộc Inventory. Một lifecycle không ghi đè final state của lifecycle khác.
+Lifecycle không được trộn: Order là kết quả nghiệp vụ; Saga là điều phối; Attempt/Capture và Refund là hai operation Payment độc lập; Reservation/Commit/Release/undo thuộc Inventory. Một lifecycle không ghi đè final state của lifecycle khác. Outbox publish và Notification delivery tiếp tục độc lập sau terminal/Saga completion; lỗi delivery không chuyển Saga sang COMPENSATION_FAILED và không mở lại Order.
 
 ### 8.1. Invariant bắt buộc
 
