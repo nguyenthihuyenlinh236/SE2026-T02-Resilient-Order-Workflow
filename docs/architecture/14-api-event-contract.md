@@ -344,7 +344,7 @@ Response khi không đủ tồn kho (`200 OK`):
 }
 ```
 
-Hash Reserve gồm operation, orderId, reservationId, storeId và items đã gộp/sắp. Header tracing không tham gia hash. Cùng key đổi một trường nghiệp vụ trả 409; ID đã thuộc Order khác trả 409 RESERVATION_ID_CONFLICT. Inventory không gọi vòng sang Order hoặc đọc Order DB để kiểm tra tồn tại; không yêu cầu 404 ORDER_NOT_FOUND ở Reserve.
+Hash Reserve mục tiêu tuân theo schema tại mục 5.1: SHA-256 của canonical JSON gồm operation, orderId, reservationId, storeId, items đã gộp/sắp và intentId; không gồm tracing headers, claimToken hoặc generation. Các record legacy giữ nguyên hash theo phiên bản đã lưu, không tính lại bằng công thức mới.
 
 ### 5.2. Tra cứu Reservation
 
