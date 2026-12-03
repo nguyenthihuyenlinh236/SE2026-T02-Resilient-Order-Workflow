@@ -1,625 +1,453 @@
-# 11. Sequence Diagrams – Resilient Order Workflow
+# 11. Sequence Diagrams
 
-## 1. Mục đích
+Các diagram là thiết kế. TX chỉ áp dụng trong service sở hữu dữ liệu. HTTP sau commit intent. Gate và closure theo [17](17-saga-persistence-and-recovery.md). Chỉ principal đã xác thực và đủ quyền được yêu cầu Attempt mới. Xem [Acceptance Criteria](12-acceptance-criteria.md).
 
-Tài liệu mô tả trình tự tương tác giữa các thành phần trong quy trình đặt hàng, từ khi khách hàng gửi yêu cầu đến khi đơn hàng được xác nhận hoặc được xử lý theo nhánh thất bại, hết hạn hay cần phục hồi.
+## 1. Cách đọc và phạm vi
 
-Các sơ đồ được xây dựng dựa trên Use Case, State Machine và Saga Workflow, nhằm:
+Mũi tên tới `Order và Saga` có thể là Order API, orchestrator, dispatcher hoặc recovery worker; vai trò cụ thể được ghi trong bước. `TX` chỉ bao quanh dữ liệu một service. Mũi tên HTTP không nằm trong TX nguồn. Response nét đứt là evidence chỉ sau khi Order xác minh operation identity, entity ID, payload hash và kết quả từ owner authoritative.
 
-- Giúp thống nhất thứ tự gọi service, API và event contract trước khi triển khai.
-- Xác định điểm kiểm thử, điều kiện rẽ nhánh và kết quả mong đợi.
-- Làm rõ cách hệ thống xử lý timeout, retry, compensation, sự kiện trùng và lỗi khi tiến trình bị gián đoạn.
-- Bảo đảm thay đổi trạng thái Order nhất quán với các nghiệp vụ đã thực hiện và các sự kiện được ghi vào Outbox.
+Mỗi kịch bản dưới đây có contract kiểm thử tại mục cuối: mục đích, tiền điều kiện, participant, kết quả, invariant và AC. Diagram mô tả thứ tự; contract ngăn người đọc bỏ qua guard khi chuyển diagram thành test.
 
-> **Quy ước:** Các sơ đồ mô tả luồng logic. Tên API, payload, mã lỗi, tên event và cấu trúc bảng cần được thống nhất trong hợp đồng giao tiếp trước khi triển khai.
-
-## 2. Thành phần tham gia
-
-| Thành phần | Trách nhiệm |
-|---|---|
-| Customer | Gửi yêu cầu đặt hàng và truy vấn trạng thái Order |
-| Order Service / Saga Orchestrator | Tạo Order, điều phối Saga, kiểm tra điều kiện chuyển trạng thái |
-| Order DB | Lưu Order, trạng thái Saga, thông tin Reservation, capture/refund và dữ liệu phục hồi |
-| Outbox | Lưu domain event trong cùng transaction với thay đổi trạng thái nghiệp vụ |
-| Inventory Service | Tạo, truy vấn và giải phóng Reservation |
-| Payment Service | Capture, truy vấn kết quả giao dịch và refund |
-| TTL Worker | Phát hiện Order hết hạn và nhận quyền xử lý nhánh hết hạn |
-| Reconciliation Worker | Đối soát giao dịch thanh toán chưa xác định |
-| Saga Recovery Worker | Tìm Saga bị gián đoạn và tiếp tục xử lý từ trạng thái đã lưu |
-| Outbox Publisher | Phát các event chưa được đánh dấu đã gửi |
-| Notification Service | Nhận event nghiệp vụ và gửi thông báo |
-| Consumer Inbox / Idempotency Store | Ghi nhận event hoặc yêu cầu đã xử lý để chống xử lý trùng |
-
-## 3. Luồng 1 – Đặt hàng thành công
-
-**Use Case:** UC-01
-
-### Điều kiện trước
-
-- Yêu cầu đặt hàng hợp lệ.
-- Sản phẩm còn đủ hàng.
-- Thanh toán được xác minh thành công.
-- Order chưa hết hạn và vẫn đủ điều kiện xác nhận.
+## SD-01 · Happy Path
 
 ```mermaid
 sequenceDiagram
-autonumber
-actor C as Customer
-participant O as Order Service / Orchestrator
-participant DB as Order DB + Outbox
-participant I as Inventory Service
-participant P as Payment Service
-participant PUB as Outbox Publisher
-participant N as Notification Service
-C->>O: Gửi yêu cầu đặt hàng + idempotency key
-O->>DB: Kiểm tra idempotency key
-DB-->>O: Chưa tồn tại yêu cầu tương ứng
-O->>DB: Tạo Order PENDING, Saga và expireAt
-Note over O,DB: Lưu Order và dữ liệu Saga trong transaction
-DB-->>O: Commit thành công
-O-->>C: 202 Accepted + orderId + PENDING
-O->>I: Reserve hàng bằng reserve key
-I-->>O: RESERVED đã xác minh
-O->>DB: Lưu kết quả Reservation
-O->>P: Capture bằng capture key
-P-->>O: SUCCEEDED đã xác minh
-O->>DB: Lưu captureStatus = SUCCEEDED
-O->>DB: Conditional update PENDING -> CONFIRMED
-Note over O,DB: Chỉ xác nhận nếu Order chưa hết hạn và chưa bị nhánh khác nhận quyền
-O->>DB: Ghi OrderConfirmed vào Outbox
-Note over O,DB: Cập nhật Order và ghi Outbox trong cùng transaction
-DB-->>O: Commit thành công
-PUB->>DB: Đọc event chưa được đánh dấu đã gửi
-DB-->>PUB: OrderConfirmed + eventId
-PUB->>N: Phát OrderConfirmed
-N->>N: Kiểm tra eventId và chống xử lý trùng
-N-->>PUB: Đã tiếp nhận event
+    participant U as Khách hoặc Operator
+    participant O as Order và Saga
+    participant I as Inventory
+    participant P as Payment
+    U->>O: Đăng nhập và đặt hàng có consent
+    O->>O: TX tạo Order Saga và snapshot replay
+    O-->>U: Tiếp nhận bất đồng bộ
+    O->>O: TX lưu Reserve intent và quyền gửi
+    O->>I: Reserve cùng key (Order không giữ TX)
+    I->>I: BEGIN TX, lock Inventory Order/SKU
+    I->>O: Gate đúng claim/command/hash
+    O->>O: TX ngắn commit Gate decision
+    O-->>I: ACCEPTED
+    I->>I: Giữ hàng + journal, COMMIT TX
+    I-->>O: RESERVED
+    O->>O: TX lưu evidence và cấp ATT-1
+    O->>P: Capture với key ATT-1 (ngoài TX Order)
+    P->>P: BEGIN TX, lock payment obligation
+    P->>O: Gate đúng ATT-1/command/hash
+    O->>O: TX ngắn commit Gate decision
+    O-->>P: ACCEPTED
+    P->>P: Debit + journal + snapshot, COMMIT TX
+    P-->>O: SUCCEEDED
+    O->>O: TX lưu evidence và cấp Commit intent
+    O->>I: Commit cùng key
+    I->>I: BEGIN TX, lock reservation
+    I->>O: Gate quyền Commit
+    O-->>I: Gate decision commit: ACCEPTED
+    I->>I: COMMITTED + journal, COMMIT TX
+    I-->>O: Bằng chứng Commit
+    O->>O: TX kiểm clock, Confirm và Outbox. Saga đủ nghĩa vụ
+    O-->>U: GET trả CONFIRMED
 ```
 
-### Kết quả mong đợi
-
-- API trả về `orderId`; trạng thái ban đầu là `PENDING`.
-- Reservation được xác minh là `RESERVED`.
-- Capture được xác minh là `SUCCEEDED`.
-- Order chỉ chuyển sang `CONFIRMED` khi thỏa mãn điều kiện của State Machine.
-- Thay đổi trạng thái và ghi `OrderConfirmed` vào Outbox phải nằm trong cùng transaction.
-- Nếu publisher phát lại event, consumer không được gửi thông báo hoặc thực hiện tác dụng nghiệp vụ trùng ngoài chính sách đã định.
-- Nếu điều kiện chuyển trạng thái không còn hợp lệ, Orchestrator phải đọc trạng thái hiện tại và xử lý theo nhánh đã thắng, không ghi đè.
-
-## 4. Luồng 2 – Hết hàng
-
-**Use Case:** UC-02
-
-### Điều kiện trước
-
-- Yêu cầu đặt hàng hợp lệ.
-- Inventory Service xác định không đủ tồn kho để tạo Reservation.
+## SD-02 · Inventory không đủ hàng
 
 ```mermaid
 sequenceDiagram
-autonumber
-actor C as Customer
-participant O as Order Service / Orchestrator
-participant DB as Order DB + Outbox
-participant I as Inventory Service
-participant PUB as Outbox Publisher
-participant N as Notification Service
-C->>O: Gửi yêu cầu đặt hàng
-O->>DB: Tạo Order PENDING và Saga
-DB-->>O: Commit thành công
-O-->>C: 202 Accepted + orderId + PENDING
-O->>I: Reserve hàng bằng reserve key
-I-->>O: REJECTED - không đủ hàng
-O->>DB: Lưu kết quả Reservation đã xác minh
-O->>DB: Conditional claim nhánh thất bại
-alt Order vẫn PENDING và chưa hết hạn
-    DB-->>O: Đã nhận quyền xử lý
-    Note over O,DB: Xác minh không có Reservation và chưa capture thành công
-    O->>DB: Chuyển Order sang FAILED và ghi OrderFailed vào Outbox
-    Note over O,DB: Order và Outbox được commit cùng transaction
-    DB-->>O: Commit thành công
-else Nhánh khác đã nhận quyền xử lý
-    DB-->>O: Conditional update thất bại
-    O->>DB: Đọc trạng thái Order và Saga hiện tại
-end
-PUB->>DB: Đọc event chưa gửi
-DB-->>PUB: OrderFailed
-PUB->>N: Phát OrderFailed
-N->>N: Chống xử lý trùng và gửi thông báo
+    participant O as Order và Saga
+    participant I as Inventory
+    participant P as Payment
+    O->>O: TX chuẩn bị Reserve
+    O->>I: Reserve cùng key, qua gate
+    I->>I: TX kiểm tồn và lưu REJECTED
+    I-->>O: REJECTED đã xác minh
+    O->>O: Claim COMPENSATING và kiểm không còn intent/tác dụng
+    O->>O: TX FAILED và OrderFailed
+    Note over O,P: Không cấp Attempt
 ```
 
-### Kết quả mong đợi
-
-- Nếu nhánh hết hàng được nhận quyền xử lý, Order chuyển theo luồng `PENDING -> COMPENSATING -> FAILED` hoặc theo trạng thái trung gian đã được quy định trong State Machine.
-- Không thực hiện capture khi chưa có Reservation hợp lệ.
-- Không yêu cầu release nếu đã xác minh không có Reservation cần giải phóng.
-- Nếu kết quả reserve chưa rõ, phải truy vấn lại bằng cùng `reserve key`; không giả định rằng Reservation không tồn tại.
-- Nếu một nhánh khác đã nhận quyền xử lý Order, Orchestrator không được ghi đè trạng thái hiện tại.
-
-## 5. Luồng 3 – Thanh toán thất bại sau khi giữ hàng
-
-**Use Case:** UC-03
-
-### Điều kiện trước
-
-- Order đang `PENDING`.
-- Reservation đã được xác minh là `RESERVED`.
-- Payment Service trả về `FAILED` đã xác minh.
+## SD-03 · Capture FAILED có thể thử lại
 
 ```mermaid
 sequenceDiagram
-autonumber
-actor C as Customer
-participant O as Order Service / Orchestrator
-participant DB as Order DB + Outbox
-participant I as Inventory Service
-participant P as Payment Service
-participant PUB as Outbox Publisher
-participant N as Notification Service
-C->>O: Gửi yêu cầu đặt hàng
-O->>DB: Tạo Order PENDING và Saga
-DB-->>O: Commit thành công
-O-->>C: 202 Accepted + orderId + PENDING
-O->>I: Reserve bằng reserve key
-I-->>O: RESERVED đã xác minh
-O->>DB: Lưu Reservation
-O->>P: Capture bằng capture key
-P-->>O: FAILED đã xác minh
-O->>DB: Lưu captureStatus = FAILED
-O->>DB: Conditional claim nhánh thất bại
-alt Order vẫn PENDING và chưa hết hạn
-    DB-->>O: Đã nhận quyền xử lý
-    O->>DB: Lưu bước compensation cần thực hiện
-    O->>I: Release Reservation bằng release key
-    I-->>O: RELEASED đã xác minh
-    O->>DB: Lưu releaseStatus = SUCCEEDED
-    O->>DB: Xác minh không còn compensation bắt buộc
-    O->>DB: Chuyển Order sang FAILED và ghi OrderFailed vào Outbox
-    Note over O,DB: Commit trạng thái cuối và event trong cùng transaction
-    DB-->>O: Commit thành công
-else Nhánh khác đã nhận quyền xử lý
-    DB-->>O: Conditional update thất bại
-    O->>DB: Đọc trạng thái hiện tại và tiếp tục nhánh hợp lệ
-end
-PUB->>DB: Đọc event chưa gửi
-DB-->>PUB: OrderFailed
-PUB->>N: Phát OrderFailed
-N->>N: Chống xử lý trùng và gửi thông báo
+    participant U as Khách hoặc Operator
+    participant O as Order và Saga
+    participant I as Inventory
+    participant P as Payment
+    O->>P: ATT-1 đã cấp quyền, stable key
+    P->>P: TX lưu FAILED, không debit
+    P-->>O: Thiếu số dư đã xác minh
+    O-->>U: PENDING, có thể thử lại, TTL giữ nguyên
+    U->>O: Yêu cầu thử lại và request key
+    O->>O: TX kiểm session, owner, clock và khóa Order. cấp ATT-2
+    O->>P: Capture ATT-2 qua gate
+    P->>P: TX khóa nghĩa vụ và debit một lần
+    P-->>O: SUCCEEDED
+    O->>O: Tiếp tục Commit rồi Confirm như SD-01
 ```
 
-### Kết quả mong đợi
-
-- Order không được xác nhận thành công khi capture đã được xác minh thất bại.
-- Reservation phải được giải phóng và kết quả release được xác minh trước khi hoàn tất nhánh thất bại.
-- Không refund khi capture đã được xác minh là `FAILED`.
-- Nếu release timeout hoặc trả kết quả chưa rõ, truy vấn Reservation bằng cùng `release key` trước khi quyết định retry.
-- Nếu release thất bại, Saga không được coi compensation đã hoàn tất.
-- Nếu vượt ngưỡng retry, Saga có thể chuyển sang `COMPENSATION_FAILED` theo file `10-saga-workflow-and-compensation.md`; tiến trình phục hồi phải tiếp tục xử lý sau đó.
-- Không phát `OrderFailed` như trạng thái kết thúc nghiệp vụ nếu các compensation bắt buộc vẫn chưa được xử lý theo chính sách.
-
-## 6. Luồng 4 – Timeout khi thanh toán và đối soát
-
-**Use Case:** UC-03, UC-07
-
-### Điều kiện trước
-
-- Reservation đã được xác minh là `RESERVED`.
-- Capture được gửi đi nhưng Order Service không nhận được kết quả rõ ràng.
-- Timeout không đủ để kết luận giao dịch đã thất bại.
+## SD-04 · Capture UNKNOWN chặn lần mới
 
 ```mermaid
 sequenceDiagram
-autonumber
-participant O as Order Service
-participant P as Payment Service
-participant DB as Order DB
-participant R as Reconciliation Worker
-O->>P: Capture using capture key
-P--xO: Timeout or no response
-O->>DB: Save captureStatus UNKNOWN
-O->>DB: Save Saga reconciliation state
-Note over O,DB: Persist state before retry or process exit
-loop Scheduled reconciliation
-    R->>DB: Find UNKNOWN transactions
-    DB-->>R: Capture key and Order/Saga state
-    R->>P: Query transaction using capture key
-    P-->>R: Transaction status
-    R->>DB: Save reconciliation result
-    alt Capture SUCCEEDED is verified
-        R->>DB: Save captureStatus SUCCEEDED
-    else Capture FAILED is verified
-        R->>DB: Save captureStatus FAILED
-    else Result remains UNKNOWN
-        R->>DB: Keep status UNKNOWN
-    end
-end
-alt Capture SUCCEEDED is verified
-    R->>DB: Request Order eligibility check
-    Note over R,DB: Confirm only if Order is eligible and not expired
-else Capture FAILED is verified
-    R->>DB: Request failure branch evaluation
-    Note over R,DB: Run required compensation if eligible
-else Still UNKNOWN after primary reconciliation window
-    R->>DB: Set Saga RECONCILIATION_REQUIRED
-    Note over R,DB: Apply reservation policy and continue background reconciliation
-end
+    participant U as Khách hoặc Operator
+    participant O as Order và Saga
+    participant I as Inventory
+    participant P as Payment
+    O->>O: TX lưu quyền gửi ATT-1
+    O->>P: Capture ATT-1 qua gate
+    P--xO: Mất phản hồi
+    O->>O: Lưu UNKNOWN và lịch query
+    U->>O: Xin Attempt mới
+    O-->>U: Đang xác minh. chặn yêu cầu
+    O->>P: Query ATT-1 theo key cũ
+    Note over O,I: Giữ hàng và không claim hết hạn khi UNKNOWN
 ```
 
-### Kết quả mong đợi
-
-- Timeout không tự động chuyển `captureStatus` thành `FAILED`.
-- Khi capture còn `UNKNOWN`, không được release Reservation hoặc refund chỉ dựa trên giả định giao dịch thất bại/thành công.
-- Retry capture phải dùng lại cùng `capture key`; không tạo giao dịch capture mới chỉ vì mất phản hồi.
-- Lịch đối soát và số lần truy vấn tuân theo file Saga Workflow.
-- Khi có kết quả xác minh, hệ thống phải đọc lại trạng thái Order trước khi quyết định xác nhận, thất bại hay xử lý hết hạn.
-- Không chuyển Order trở lại `CONFIRMED` nếu nhánh hết hạn hoặc nhánh khác đã nhận quyền xử lý hợp lệ.
-
-## 7. Luồng 5 – Order hết hạn (TTL)
-
-**Use Case:** UC-06, UC-07
-
-### Điều kiện trước
-
-- DB UTC time đã đến hoặc vượt `expireAt`.
-- Order còn thuộc trạng thái cho phép nhận nhánh hết hạn.
-- Kết quả capture và Reservation được xác minh hoặc được đưa vào tiến trình xử lý chưa xác định theo State Machine.
+## SD-05 · Capture xác minh sau TTL
 
 ```mermaid
 sequenceDiagram
-    autonumber
-    participant T as TTL Worker
-    participant DB as Order DB
-    participant I as Inventory Service
-    participant P as Payment Service
+    participant O as Order và Saga
+    participant I as Inventory
+    participant P as Payment
+    O->>P: Query ATT-1 sau hạn
+    P-->>O: SUCCEEDED đã lưu
+    O->>O: TX lưu chứng cứ. claim EXPIRING, không Confirm
+    O->>I: Query/đóng intent Commit. Release hoặc hoàn tác nếu đủ guard
+    I-->>O: Chứng cứ tồn kho và guard
+    O->>P: Refund toàn phần, khóa ổn định
+    P->>P: TX khóa nghĩa vụ, credit và snapshot
+    P-->>O: Refund SUCCEEDED
+    O->>O: TX EXPIRED, Saga hoàn tất và OrderExpired
+```
 
-    T->>DB: Find expired PENDING orders
-    DB-->>T: Expired Order candidates
-    T->>DB: Read captureStatus and Saga state
-    DB-->>T: Current Order and Saga state
+## SD-06 · Reserve đến muộn sau Cancel
 
-    alt Capture status is UNKNOWN
-        T->>DB: Keep reconciliation pending
-        Note over T,DB: Do not refund or release based on an unknown payment result
-    else Capture is not successful
-        T->>DB: Claim expiration branch conditionally
-        DB-->>T: Claim result
+```mermaid
+sequenceDiagram
+    participant O as Order và Saga
+    participant I as Inventory
+    participant P as Payment
+    O->>I: Query Reserve
+    I-->>O: 404, chưa có snapshot
+    O->>O: Kiểm closure Capture và branch trước Cancel
+    O->>I: Cancel cùng key
+    I->>I: TX khóa Order, ghi guard kể cả khi chưa giữ
+    I-->>O: Chứng cứ guard
+    O->>I: Reserve đã bị chậm trên mạng
+    I-->>O: Từ chối, không đổi tồn
+    O->>O: Chốt nếu tất cả nghĩa vụ đều đủ chứng cứ
+```
 
-        alt Claim failed
-            T->>DB: Read current Order state
-        else Claim succeeded
-            T->>DB: Read Reservation status
-            T->>I: Query Reservation using reserve key
-            I-->>T: Reservation status
-            alt Reservation is RESERVED
-                T->>I: Release using release key
-                I-->>T: Release result
-                T->>DB: Save verified release result
-            else Reservation is absent or RELEASED
-                T->>DB: Save that no release is required
-            end
-            T->>DB: Verify expiration completion conditions
-            T->>DB: Commit EXPIRED and OrderExpired Outbox if eligible
-        end
-    else Capture SUCCEEDED is verified
-        T->>DB: Claim expiration branch conditionally
-        DB-->>T: Claim result
-        alt Claim succeeded
-            T->>P: Refund using refund key
-            P-->>T: Refund result
-            T->>DB: Save refund status
-            alt Refund SUCCEEDED is verified
-                T->>I: Query Reservation using reserve key
-                I-->>T: Reservation status
-                alt Reservation is RESERVED
-                    T->>I: Release using release key
-                    I-->>T: Release result
-                    T->>DB: Save release result
-                else Reservation is absent or RELEASED
-                    T->>DB: No additional release required
-                end
-                T->>DB: Verify all completion conditions
-                T->>DB: Commit EXPIRED and OrderExpired Outbox if eligible
-            else Refund is UNKNOWN or FAILED
-                T->>DB: Keep expiration Saga incomplete
-                Note over T,DB: Do not mark Saga complete
-            end
-        else Claim failed
-            T->>DB: Read current Order state
+## SD-07 · Crash khi Capture có thể đã thành công
+
+```mermaid
+sequenceDiagram
+    participant O as Order và Saga
+    participant I as Inventory
+    participant P as Payment
+    O->>O: TX lưu quyền dispatch
+    O->>P: Capture qua gate
+    P->>P: TX debit và snapshot
+    P--xO: Crash trước lưu kết quả
+    O->>O: Phục hồi intent, không tin thiếu trace gửi
+    O->>P: Query cùng Attempt/key
+    P-->>O: SUCCEEDED đã commit
+    O->>O: Ghi chứng cứ với claim hiện tại, tiếp tục theo TTL
+```
+
+## SD-08 · Mất lease và tiếp quản
+
+```mermaid
+sequenceDiagram
+    participant O as Order và Saga
+    participant I as Inventory
+    participant P as Payment
+    participant A as Worker A
+    participant B as Worker B
+    A->>O: TX cấp quyền gửi rồi bị treo
+    B->>O: TX takeover lease hết, tăng generation
+    alt Order còn hạn và branch còn quyền
+        B->>P: Retry cùng command/key, generation mới
+        P->>P: BEGIN TX, lock obligation
+        P->>O: Gate generation mới
+        O-->>P: ACCEPTED
+        P->>P: Effect/journal COMMIT
+    else Order hết hạn
+        B->>P: Closure đúng ATT-1/command
+        alt Closure thắng khóa trước Capture cũ
+            P->>P: TX tombstone no-effect ATT-1
+            A->>P: Capture cũ tới muộn
+            P-->>A: Replay tombstone, không debit
+        else Capture cũ đã Gate/effect trước
+            P-->>B: SUCCEEDED/IN_PROGRESS snapshot
+            B->>O: Lưu evidence và xử lý Refund
         end
     end
+    Note over A,O: A không dispatch/compensate mới; response cũ chỉ vào evidence intake
 ```
 
-### Kết quả mong đợi
-
-- TTL mặc định là 15 phút; việc quét và lease tuân theo cấu hình dự án.
-- Điều kiện hết hạn được đánh giá bằng DB UTC time.
-- Chỉ một worker được quyền nhận nhánh hết hạn tại một thời điểm.
-- Reservation chưa được xác minh phải được truy vấn bằng `reserve key` trước khi quyết định release.
-- Nếu capture đã thành công, phải xử lý refund theo chính sách đã thống nhất và chỉ coi refund hoàn tất khi được xác minh.
-- Nếu refund hoặc release còn `UNKNOWN`/`FAILED`, không được đánh dấu Saga hoàn tất.
-- Worker tiếp quản phải đọc lại trạng thái trước khi thực hiện hành động.
-- Chỉ chuyển sang `EXPIRED` khi thỏa mãn đầy đủ điều kiện trong State Machine và Saga Workflow.
-
-## 8. Luồng 6 – Release thất bại hoặc kết quả release chưa rõ
-
-**Use Case:** UC-03, UC-06, UC-07
-
-### Điều kiện trước
-
-- Saga cần giải phóng Reservation do thanh toán thất bại hoặc Order hết hạn.
-- Inventory Service trả về lỗi, timeout hoặc kết quả chưa đủ để xác nhận Reservation đã được giải phóng.
+## SD-09 · Commit cạnh tranh TTL và Release/Cancel
 
 ```mermaid
 sequenceDiagram
-autonumber
-participant O as Order Service / Orchestrator
-participant DB as Order DB
-participant I as Inventory Service
-participant R as Saga Recovery Worker
-O->>DB: Lưu bước compensation RELEASE_REQUIRED
-O->>I: Release bằng release key ổn định
-I--xO: Timeout hoặc lỗi
-O->>DB: Lưu releaseStatus = UNKNOWN hoặc FAILED
-Note over O,DB: Không coi Reservation đã được giải phóng
-O->>I: Query Reservation bằng reserve key hoặc release key
-I-->>O: Trạng thái Reservation
-O->>DB: Lưu kết quả truy vấn
-alt Reservation đã RELEASED
-    O->>DB: Đánh dấu release đã xác minh thành công
-    O->>DB: Đánh giá các compensation còn lại
-else Reservation vẫn RESERVED
-    O->>I: Retry release bằng cùng release key
-    I-->>O: Kết quả release
-    O->>DB: Lưu kết quả đã xác minh
-else Trạng thái vẫn chưa xác định hoặc service không khả dụng
-    O->>DB: Lưu bước compensation còn tồn đọng
-    O->>DB: Cập nhật trạng thái Saga cần phục hồi
-end
-opt Vượt ngưỡng retry
-    O->>DB: Saga = COMPENSATION_FAILED
-    Note over O,DB: Order status và Saga status là hai trường riêng biệt
-end
-R->>DB: Tìm Saga có compensation chưa hoàn tất
-DB-->>R: Bước release cần tiếp tục
-R->>I: Query hoặc retry release bằng key ổn định
-I-->>R: Trạng thái Reservation
-R->>DB: Lưu kết quả và cập nhật tiến trình Saga
+    participant O as Order và Saga
+    participant I as Inventory
+    participant P as Payment
+    alt Commit thắng Inventory lock trước
+        O->>I: Commit qua gate, key ổn định
+        I->>I: TX COMMITTED + journal
+        I--xO: Mất phản hồi Commit
+        O->>O: TTL thắng Order lock, đóng Confirm
+        O->>I: Query Commit
+        I-->>O: COMMITTED đúng reservation
+        O->>I: Release thường đến muộn
+        I-->>O: Từ chối COMMITTED
+        O->>I: Undo-commit được EXPIRING cấp quyền
+        I->>I: TX đảo đúng một lần + guard
+    else Release/Cancel thắng Inventory lock trước
+        O->>I: Release/Cancel đúng branch
+        I->>I: TX RELEASED/guard + journal
+        O->>I: Commit đến muộn
+        I-->>O: Từ chối, replay journal
+    end
+    O->>O: EXPIRED chỉ sau Refund và Inventory evidence
 ```
 
-### Kết quả mong đợi
-
-- Timeout khi release không đồng nghĩa với release thất bại; phải truy vấn trạng thái trước khi quyết định retry.
-- Retry phải dùng cùng `release key`, bảo đảm không tạo tác dụng nghiệp vụ trùng.
-- Chỉ đánh dấu release hoàn tất khi kết quả đã được xác minh hoặc Reservation được xác minh không còn tồn tại/đã giải phóng.
-- Nếu vượt ngưỡng retry, Saga có thể chuyển sang `COMPENSATION_FAILED` và phải được theo dõi, phục hồi.
-- `COMPENSATION_FAILED` là trạng thái tiến trình Saga; không tự động đồng nghĩa với một trạng thái Order cùng tên.
-- Không phát sự kiện kết thúc nghiệp vụ nếu các compensation bắt buộc vẫn chưa đáp ứng điều kiện kết thúc đã quy định.
-
-## 9. Luồng 7 – Saga bị crash và phục hồi
-
-**Use Case:** UC-07
-
-### Điều kiện trước
-
-- Order và Saga đã được lưu bền vững.
-- Orchestrator hoặc worker bị dừng giữa các bước xử lý.
-- Có thể có bước đã được service đích thực hiện nhưng kết quả chưa được ghi vào Order DB.
+## SD-10 · Refund FAILED bền vững
 
 ```mermaid
 sequenceDiagram
-autonumber
-participant O as Order Service / Orchestrator
-participant DB as Order DB
-participant I as Inventory Service
-participant P as Payment Service
-participant R as Saga Recovery Worker
-O->>DB: Lưu bước tiếp theo và trạng thái Saga
-O->>I: Reserve bằng reserve key
-I-->>O: RESERVED
-Note over O: Tiến trình bị crash trước khi lưu kết quả
-R->>DB: Quét Saga chưa hoàn tất hoặc có lease hết hạn
-DB-->>R: Saga state + bước đang xử lý + operation keys
-R->>DB: Claim quyền phục hồi bằng cập nhật có điều kiện
-DB-->>R: Kết quả claim
-alt Không nhận được quyền phục hồi
-    R->>DB: Đọc lại trạng thái hiện tại
-    Note over R,DB: Không chạy song song với worker đang giữ lease hợp lệ
-else Nhận được quyền phục hồi
-    R->>I: Query Reservation bằng reserve key
-    I-->>R: Reservation status
-    alt Reservation đã RESERVED
-        R->>DB: Ghi nhận kết quả Reservation
-    else Reservation chưa tồn tại và có thể retry an toàn
-        R->>I: Retry Reserve bằng cùng reserve key
-        I-->>R: Kết quả Reservation
-        R->>DB: Lưu kết quả đã xác minh
-    else Kết quả chưa xác định
-        R->>DB: Giữ bước cần đối soát
-    end
-    opt Reservation đã được xác minh và Saga còn đủ điều kiện thanh toán
-        R->>P: Query hoặc tiếp tục Capture bằng capture key đã lưu
-        P-->>R: Kết quả giao dịch
-        R->>DB: Lưu kết quả capture
-    end
-    R->>DB: Xác định bước tiếp theo từ trạng thái bền vững
-    Note over R,DB: Không khởi tạo Saga mới chỉ vì worker cũ bị crash
-end
+    participant U as Khách hoặc Operator
+    participant O as Order và Saga
+    participant I as Inventory
+    participant P as Payment
+    O->>P: Refund đúng Capture và stable key
+    P->>P: TX lưu FAILED cuối
+    P-->>O: FAILED đã xác minh
+    O->>O: TX lưu audit, giữ nghĩa vụ và trạng thái Order
+    O-->>U: Cảnh báo Operator
+    U->>O: Tra cứu, đối chiếu chứng cứ và chuyển cấp
+    Note over O,P: Không key v2 và không tự tuyên bố đã hoàn tiền
 ```
 
-### Kết quả mong đợi
-
-- Recovery Worker tiếp tục Saga từ trạng thái bền vững, không tạo Order hoặc Saga mới cho cùng thao tác nghiệp vụ.
-- Trước khi retry một hành động, phải kiểm tra trạng thái service đích nếu lần thực hiện trước có thể đã thành công.
-- Sử dụng lại operation key đã lưu cho reserve, capture, release và refund.
-- Lease và cơ chế claim ngăn nhiều worker cùng điều phối một Saga tại cùng thời điểm.
-- Nếu kết quả giao dịch chưa xác định, chuyển sang đối soát thay vì giả định thất bại.
-- Các bước compensation chưa hoàn tất phải được tiếp tục phục hồi.
-- Sau khi phục hồi, trạng thái Order và Saga phải tiếp tục tuân thủ State Machine và Saga Workflow.
-
-## 10. Luồng 8 – Gửi lại yêu cầu, event trùng và idempotency
-
-**Use Case:** UC-10
-
-### Điều kiện trước
-
-- Khách hàng gửi lại yêu cầu do timeout hoặc không nhận được phản hồi.
-- Publisher phát lại event hoặc consumer nhận cùng event nhiều lần.
-- Một thao tác nghiệp vụ có thể được retry sau khi mất phản hồi.
+## SD-11 · Capture muộn sau EXPIRED
 
 ```mermaid
 sequenceDiagram
-    autonumber
-    actor C as Customer
-    participant O as Order Service
-    participant DB as Order DB and Outbox
-    participant I as Inventory Service
-    participant P as Payment Service
-    participant PUB as Outbox Publisher
-    participant N as Notification Service
-    participant IN as Consumer Inbox
+    participant O as Order và Saga
+    participant I as Inventory
+    participant P as Payment
+    P-->>O: Bằng chứng khoản thu muộn
+    O->>O: TX mở lại Saga chỉ cho LATE_REFUND nếu nghĩa vụ chưa xong
+    O->>P: Refund toàn phần với key ổn định
+    P->>P: TX journal và credit đúng một lần
+    P-->>O: Refund SUCCEEDED đã xác minh
+    O->>O: TX Saga COMPLETED
+    Note over O,I: EXPIRED bất biến, không Reserve/Capture hoặc terminal event mới
+```
 
-    C->>O: Submit request with idempotency key
-    O->>DB: Look up idempotency key
-    DB-->>O: Lookup result
+## SD-12 · RabbitMQ hoặc Notification gián đoạn
 
-    alt New request
-        O->>DB: Create Order and store idempotency key
-        DB-->>O: Commit success
-        O-->>C: Return 202 Accepted and orderId
-    else Duplicate request
-        O->>DB: Read existing Order
-        DB-->>O: Existing orderId and current status
-        O-->>C: Return existing orderId and status
+```mermaid
+sequenceDiagram
+    participant O as Order và Saga
+    participant I as Inventory
+    participant P as Payment
+    participant Q as RabbitMQ
+    participant N as Notification
+    O->>O: TX Order terminal và Outbox
+    O->>Q: Publish với eventId ổn định
+    Q--xO: Broker down hoặc mất confirm
+    O->>Q: Retry cùng eventId khi phục hồi
+    Q-->>O: Confirm, không return
+    Q->>N: Deliver hoặc redeliver
+    N->>N: TX Inbox và Task hoặc quarantine
+    N-->>Q: ACK sau commit
+    N->>N: Worker gửi Task sau ACK
+    N--xN: Task send lỗi/crash
+    N->>N: Recovery scan Task bền vững, retry cùng identity
+    N->>N: Đánh dấu SENT khi kênh xác nhận
+    Note over N: cùng event/hash không thêm Task; payload khác quarantine
+    Note over O,N: Lỗi gửi thông báo không đổi Order
+```
+
+## SD-13 · Gate timeout và mất response
+
+```mermaid
+sequenceDiagram
+    participant O as Order Gate
+    participant D as Payment hoặc Inventory
+    D->>D: BEGIN local TX, lock obligation/Order
+    D->>O: Gate(command, attempt, hash, generation)
+    alt Gate timeout trước decision
+        D->>D: ROLLBACK, không effect/journal success
+    else Gate commit ACCEPTED nhưng response mất
+        O->>O: TX Gate decision COMMIT
+        D--xO: Mất response
+        D->>D: ROLLBACK local TX
+        Note over D: Không tái sử dụng quyền trong TX mới
     end
+    D->>O: Query Gate/operation cùng identity
+    D->>D: Lần mới lock lại và gọi Gate lại cùng command key
+```
 
-    O->>I: Reserve using stable reserve key
-    I-->>O: Reservation result
-    Note over O,I: Do not create duplicate reservations
+## SD-14 · Replay Create sau terminal
 
-    opt Order is eligible for payment
-        O->>P: Capture using stable capture key
-        P-->>O: Capture result
-    end
+```mermaid
+sequenceDiagram
+    participant U as Principal sở hữu Order
+    participant O as Order API
+    participant D as Destination services
+    U->>O: Replay Create cùng key/payload sau CONFIRMED/EXPIRED
+    O->>O: TX kiểm principal + hash, đọc replay snapshot
+    O-->>U: Snapshot tiếp nhận gốc
+    U->>O: GET Order
+    O-->>U: Trạng thái terminal hiện tại
+    Note over O,D: Không tạo Saga/intent và không gọi đích
+```
 
-    O->>DB: Commit business state and Outbox event
-    PUB->>DB: Read unpublished events
-    DB-->>PUB: Event and eventId
-    PUB->>N: Publish event
-    N->>IN: Check consumerName and eventId
+## SD-15 · Release timeout, đối soát và retry
 
-    alt Event already processed
-        IN-->>N: Duplicate detected
-        N-->>PUB: Acknowledge without repeating business effect
-    else New event
-        IN-->>N: Event not found
-        N->>N: Process event and notification
-        N->>IN: Record successful processing
-        N-->>PUB: Acknowledge event
+```mermaid
+sequenceDiagram
+    participant O as Saga/Recovery
+    participant I as Inventory
+    O->>I: Release stable key
+    I->>I: BEGIN TX + lock reservation + Gate
+    I--xO: Timeout/mất response
+    O->>I: Query Release cùng key
+    alt RELEASED đã commit
+        I-->>O: RELEASED journal
+        O->>O: Đóng inventory obligation
+    else UNKNOWN/IN_PROGRESS
+        I-->>O: Chưa final
+        O->>O: Lưu lịch D-06, không chốt terminal
+    else Retryable no-effect
+        I-->>O: FAILED retryable đã xác minh
+        O->>I: Retry Release cùng key khi đến lịch D-06
     end
 ```
 
-### Kết quả mong đợi
+## 14. Contract chi tiết cho từng kịch bản
 
-- Gửi lại cùng yêu cầu không tạo Order thứ hai cho cùng một thao tác logic.
-- API trả lại `orderId` đã được liên kết với idempotency key.
-- Idempotency key cần được ràng buộc với nội dung yêu cầu phù hợp; tái sử dụng key cho nội dung khác phải được xử lý theo hợp đồng API.
-- Retry reserve, capture, release và refund phải dùng operation key ổn định.
-- Capture lặp lại với cùng key không được tạo nhiều lần capture có hiệu lực nếu Payment Service hỗ trợ idempotency theo hợp đồng.
-- Publisher có thể phát lại event sau lỗi; consumer phải chống xử lý trùng bằng định danh event, ví dụ `UNIQUE(consumerName, eventId)`.
-- Ghi nhận event đã xử lý phải nhất quán với tác dụng nghiệp vụ của consumer để tránh đánh dấu thành công khi tác dụng chưa được commit.
-- Không tạo domain event mới chỉ vì retry kỹ thuật; chỉ phát event phù hợp với thay đổi nghiệp vụ đã commit.
+### SD-01 – Happy Path
 
-## 11. Quy tắc chung áp dụng cho các sơ đồ
+- **Mục đích:** chứng minh lựa chọn Reserve → Capture → Commit → Confirm và terminal Outbox.
+- **Tiền điều kiện:** session hợp lệ, consent và pricing snapshot tin cậy, tồn/số dư đủ, clock trước TTL.
+- **Thành phần:** Client, Order API/Saga/Dispatcher, Inventory, Payment; Outbox Publisher sau bước cuối.
+- **Các bước cần quan sát:** Create commit trước response; mỗi intent commit trước HTTP; destination gate trước effect; Confirm đọc clock sau khóa.
+- **Kết quả:** Order CONFIRMED, Reservation COMMITTED, một debit, một OrderConfirmed Outbox; Saga không còn obligation.
+- **Invariant:** không Confirm từ RESERVED hoặc Capture chưa final; retry giữ identity.
+- **AC:** AC-01.1, AC-02.1, AC-03.1, AC-08.1, AC-10.1/10.2.
 
-### 11.1. Conditional update và quyền xử lý
+### SD-02 – Inventory không đủ hàng
 
-- Các bước cạnh tranh như xác nhận Order, nhận nhánh thất bại và nhận nhánh hết hạn phải sử dụng cập nhật có điều kiện dựa trên trạng thái hiện tại.
-- Chỉ một nhánh được quyền nhận xử lý từ `PENDING` theo các chuyển trạng thái được cho phép trong State Machine.
-- Nhánh hết hạn có thể sử dụng `EXPIRING` cùng claim token và lease để quản lý việc tiếp quản.
-- Nếu conditional update thất bại, thành phần xử lý phải đọc lại trạng thái Order và Saga, sau đó tiếp tục theo nhánh hợp lệ.
-- Không ghi đè trạng thái chỉ vì worker hiện tại đã có dữ liệu cũ.
+- **Mục đích:** kết thúc an toàn mà không tạo payment effect.
+- **Tiền điều kiện:** Create đã commit; Inventory authoritative xác định lượng khả dụng không đủ.
+- **Thành phần:** Order/Saga, Inventory; Payment chỉ dùng để khẳng định không có call.
+- **Các bước cần quan sát:** Reserve journal REJECTED; Order lưu evidence; failure branch claim; kiểm intent mở trước terminal.
+- **Kết quả:** FAILED + OrderFailed đúng một lần, không Attempt/debit.
+- **Invariant:** response timeout/404 không được thay REJECTED final.
+- **AC:** AC-02.2, AC-08.1, AC-10.3.
 
-### 11.2. Phân biệt Order status và Saga status
+### SD-03 – Capture FAILED và Attempt mới
 
-- `Order.status` phản ánh trạng thái nghiệp vụ của đơn hàng.
-- `Saga.status` phản ánh tiến trình điều phối và các bước compensation.
-- `COMPENSATION_FAILED` và `RECONCILIATION_REQUIRED` phải được hiểu theo mô hình trạng thái của Saga Workflow; không tự động gán chúng thành trạng thái Order.
-- Trạng thái Order cuối chỉ được ghi khi thỏa mãn các điều kiện nghiệp vụ trong State Machine.
-- Khi Saga còn bước compensation hoặc đối soát chưa hoàn tất, không được coi toàn bộ quy trình đã hoàn tất.
+- **Mục đích:** phân biệt retry transport với Attempt nghiệp vụ mới.
+- **Tiền điều kiện:** ATT-1 final FAILED/no-effect/retryable, Reservation RESERVED, còn TTL, principal còn quyền.
+- **Thành phần:** Client, Order/Saga, Payment, Inventory giữ reservation.
+- **Các bước cần quan sát:** khóa obligation/current Attempt; hai request cạnh tranh; ATT-2 có identity riêng; Payment unique successful debit theo obligation.
+- **Kết quả:** tối đa một ATT-2 được cấp; happy path có thể tiếp tục mà TTL không đổi.
+- **Invariant:** ATT-1 không đổi FAILED; không có hai successful debit.
+- **AC:** AC-04.1, AC-05.3, AC-10.2, AC-12.1.
 
-### 11.3. Capture, refund và trạng thái UNKNOWN
+### SD-04 – Capture UNKNOWN
 
-- Capture status và refund status là hai thông tin riêng biệt.
-- Timeout không chứng minh capture hoặc refund đã thất bại.
-- Khi capture là `UNKNOWN`, cần đối soát bằng cùng capture key trước khi quyết định bước tiếp theo.
-- Không refund khi chưa xác minh capture thành công.
-- Khi refund là `UNKNOWN`, phải truy vấn giao dịch refund trước khi retry.
-- Khi refund được xác minh `FAILED`, ghi nhận lỗi và xử lý theo chính sách đã phê duyệt; không tự động tạo một refund mới nếu chưa bảo đảm chống hoàn tiền trùng.
-- Không kết thúc nhánh hết hạn hoặc compensation khi các bước bắt buộc còn kết quả chưa xác định.
+- **Mục đích:** chứng minh mất response không mở quyền Attempt/bù trừ mới.
+- **Tiền điều kiện:** ATT-1 có dispatch right; chưa có final snapshot.
+- **Thành phần:** Client, Order/Saga/Recovery, Payment, Inventory.
+- **Các bước cần quan sát:** lưu UNKNOWN/lịch; từ chối ATT-2; query cùng Attempt; thử claim TTL khi UNKNOWN.
+- **Kết quả:** PENDING/RECONCILING và reservation được bảo vệ cho tới evidence/closure.
+- **Invariant:** không Release, Cancel, Refund hay terminal từ UNKNOWN.
+- **AC:** AC-05.1, AC-05.4, AC-06.1.
 
-### 11.4. Transaction và Outbox
+### SD-05 – Capture được xác minh sau TTL
 
-- Thay đổi trạng thái nghiệp vụ và ghi domain event tương ứng phải được commit trong cùng transaction DB.
-- Không gọi service ngoài như Inventory hoặc Payment trong một transaction DB kéo dài để chờ phản hồi mạng.
-- Kết quả của từng bước gọi service phải được lưu bền vững để Saga có thể phục hồi sau crash.
-- Outbox Publisher đọc các event chưa gửi và đánh dấu trạng thái phát theo cơ chế được triển khai.
-- Nếu publisher crash sau khi phát nhưng trước khi đánh dấu đã gửi, event có thể được phát lại.
-- Consumer phải idempotent để xử lý an toàn việc phát lại.
-- Notification Service chỉ gửi thông báo dựa trên event nghiệp vụ hợp lệ đã được commit.
+- **Mục đích:** không Confirm sau hạn nhưng vẫn hoàn lại tiền và làm hàng an toàn.
+- **Tiền điều kiện:** Capture intent cũ; query sau `expireAt` trả SUCCEEDED.
+- **Thành phần:** Order/Saga, Payment, Inventory.
+- **Các bước cần quan sát:** claim EXPIRY bằng DB clock; đóng/query Commit; chọn Release hoặc undo từ evidence; Refund đúng Capture.
+- **Kết quả:** EXPIRED bất biến, Refund SUCCEEDED, Inventory RELEASED/no-effect, một OrderExpired.
+- **Invariant:** không Confirm/Commit mới sau nhánh TTL; không chốt trước compensation.
+- **AC:** AC-05.2, AC-06.2/06.3, AC-07.1.
 
-### 11.5. Retry và phục hồi
+### SD-06 – Reserve muộn sau Cancel guard
 
-- Retry phải dùng lại operation key của cùng thao tác logic.
-- Trước khi retry hành động có thể đã thành công nhưng mất phản hồi, cần query trạng thái hoặc dùng cơ chế idempotency của service đích.
-- Giới hạn retry, khoảng cách giữa các lần retry và điều kiện chuyển sang trạng thái cần phục hồi phải thống nhất với file Saga Workflow.
-- Worker phục hồi phải sử dụng claim/lease hoặc cơ chế tương đương để tránh nhiều worker cùng điều phối một Saga.
-- Không coi việc hết retry kỹ thuật là bằng chứng rằng nghiệp vụ đã thất bại.
-- Mọi bước chưa hoàn tất phải được lưu đủ thông tin để tiếp tục sau khi tiến trình bị dừng.
+- **Mục đích:** chứng minh `404` được thay bằng closure có thể cạnh tranh tuyến tính.
+- **Tiền điều kiện:** Reserve có thể đang bay; Order đã đóng forward branch hợp lệ.
+- **Thành phần:** Order/Saga, Inventory; Payment dùng để bảo đảm Capture đã đóng.
+- **Các bước cần quan sát:** Cancel tạo guard ngay cả khi chưa có reservation; Reserve muộn lấy cùng khóa; replay guard.
+- **Kết quả:** hoặc Reserve thắng rồi được Release, hoặc guard thắng và Reserve bị từ chối; tồn cuối giống nhau.
+- **Invariant:** không chốt chỉ dựa GET 404; không trả tồn hai lần.
+- **AC:** AC-02.3, AC-06.2, AC-10.1.
 
-### 11.6. TTL, thời gian và lease
+### SD-07 – Crash sau Capture effect
 
-- TTL mặc định: 15 phút.
-- TTL Worker quét theo cấu hình, mặc định mỗi 5 giây.
-- Lease mặc định: 30 giây, nếu phù hợp với cấu hình triển khai.
-- So sánh thời gian hết hạn bằng DB UTC time.
-- Không gia hạn `expireAt` chỉ vì hệ thống timeout hoặc đang đối soát.
-- Worker phải phát hiện cả Order `PENDING` đã hết hạn và Order `EXPIRING` có lease hết hạn.
-- Worker tiếp quản phải đọc lại trạng thái Order, Saga, Reservation và thanh toán trước khi tiếp tục.
+- **Mục đích:** phục hồi từ destination journal thay vì gửi lại mù.
+- **Tiền điều kiện:** dispatch right đã commit; Payment có thể đã debit; Order chưa lưu response.
+- **Thành phần:** Dispatcher/Recovery, Order/Saga, Payment.
+- **Các bước cần quan sát:** restart đọc intent; query ATT-1; xác minh amount/currency/hash; tiếp tục theo clock/branch hiện tại.
+- **Kết quả:** một debit; evidence được lưu; không ATT mới do thiếu trace.
+- **Invariant:** log/trace không phải source of truth.
+- **AC:** AC-05.2, AC-09.1, AC-10.2.
 
-## 12. Liên kết với tài liệu yêu cầu
+### SD-08 – Lease mất và takeover
 
-| Sơ đồ | Use Case liên quan | Trọng tâm kiểm thử |
-|---|---|---|
-| Luồng 1 – Thành công | UC-01 | Xác nhận Order, transaction và Outbox |
-| Luồng 2 – Hết hàng | UC-02 | Không capture, không release khi đã xác minh không có Reservation |
-| Luồng 3 – Thanh toán thất bại | UC-03 | Release Reservation và hoàn tất compensation |
-| Luồng 4 – Timeout thanh toán | UC-03, UC-07 | `UNKNOWN`, đối soát và retry an toàn |
-| Luồng 5 – Hết hạn TTL | UC-06, UC-07 | Claim, release/refund và điều kiện `EXPIRED` |
-| Luồng 6 – Release thất bại | UC-03, UC-06, UC-07 | Retry release, trạng thái chưa rõ và phục hồi compensation |
-| Luồng 7 – Saga crash/recovery | UC-07 | Phục hồi từ trạng thái bền vững, không tạo tác vụ trùng |
-| Luồng 8 – Idempotency | UC-10 | Yêu cầu trùng, event trùng và chống double payment |
+- **Mục đích:** chứng minh fencing không dựa riêng vào lease cục bộ.
+- **Tiền điều kiện:** A có intent/dispatch state; lease hết; B tăng generation.
+- **Thành phần:** Worker A/B, Order gate, Payment; Inventory áp dụng tương tự.
+- **Các bước cần quan sát:** cả thứ tự gate-thắng và closure-thắng; stale A không được authority mới; response cũ vẫn có thể là evidence.
+- **Kết quả:** debit hoặc tombstone duy nhất; B tiếp tục đúng branch.
+- **Invariant:** takeover không phủ nhận request đã được gate chấp nhận trước đó.
+- **AC:** AC-06.4, AC-09.2.
 
-Tài liệu liên quan:
+### SD-09 – Commit/TTL/Release race
 
-- `docs/requirements/02-functional-requirements.md`
-- `docs/requirements/03-business-rules.md`
-- `docs/requirements/06-design-decisions.md`
-- `docs/requirements/07-non-functional-requirements.md`
-- `docs/requirements/08-detailed-use-cases.md`
-- `docs/architecture/09-state-machine.md`
-- `docs/architecture/10-saga-workflow-and-compensation.md`
-- `docs/architecture/12-acceptance-criteria.md`
+- **Mục đích:** xử lý cửa sổ Commit thành công nhưng chưa Confirm.
+- **Tiền điều kiện:** Capture SUCCEEDED, Commit dispatch, TTL có thể thắng Order lock.
+- **Thành phần:** Order/Saga, Inventory, Payment Refund.
+- **Các bước cần quan sát:** query Commit; Release thường bị từ chối khi COMMITTED; undo-commit có branch/generation/command riêng.
+- **Kết quả:** nếu TTL thắng, Refund + undo trước EXPIRED; nếu Confirm thắng trước hạn, không compensation.
+- **Invariant:** Commit và Release/undo serialize; không dùng Release để đảo COMMITTED.
+- **AC:** AC-03.2, AC-06.2/06.3, AC-10.1.
 
-## 13. Tiêu chí hoàn thành
+### SD-10 – Refund FAILED cuối
 
-- [ ] Tất cả sơ đồ sử dụng khối Mermaid hợp lệ và được đặt trong code fence.
-- [ ] Có luồng thành công và nhiều luồng thất bại hoặc phục hồi.
-- [ ] Thể hiện rõ thành phần gửi, thành phần nhận, phản hồi và điều kiện rẽ nhánh.
-- [ ] Có luồng hết hàng, thanh toán thất bại, timeout/UNKNOWN, TTL, release thất bại, crash/recovery và idempotency.
-- [ ] Thể hiện việc cập nhật trạng thái nghiệp vụ và ghi Outbox trong cùng transaction.
-- [ ] Có xử lý publisher phát lại event và consumer chống xử lý trùng.
-- [ ] Không coi timeout là bằng chứng giao dịch thất bại.
-- [ ] Không hoàn tất Order hoặc Saga khi các compensation bắt buộc chưa đáp ứng điều kiện kết thúc.
-- [ ] Trạng thái và chuyển trạng thái thống nhất với `09-state-machine.md`.
-- [ ] Retry, compensation và phục hồi thống nhất với `10-saga-workflow-and-compensation.md`.
-- [ ] Các API, event, operation key, ngưỡng retry và điều kiện kết thúc được thống nhất với các thành viên phụ trách trước khi triển khai.
+- **Mục đích:** không che giấu nghĩa vụ tiền bằng retry identity mới hoặc terminal giả.
+- **Tiền điều kiện:** successful Capture và Refund final FAILED.
+- **Thành phần:** Order/Saga, Payment, Operator/Runbook.
+- **Các bước cần quan sát:** lưu evidence/audit; cảnh báo; tra cứu đúng Capture/Refund; không mutation thủ công.
+- **Kết quả:** obligation mở và trạng thái theo dõi phản ánh lỗi cho tới khi có quyết định được audit.
+- **Invariant:** không key v2, không báo đã hoàn tiền.
+- **AC:** AC-04.2, AC-07.4, AC-11.4.
+
+### SD-11 – Late Capture sau EXPIRED
+
+- **Mục đích:** xử lý sai lệch đến muộn mà không sửa terminal Order.
+- **Tiền điều kiện:** Order EXPIRED; evidence mới chứng minh debit chưa refund.
+- **Thành phần:** Order/Saga Recovery, Payment; Inventory không chạy lại.
+- **Các bước cần quan sát:** dedupe evidence; mở đúng một LATE_REFUND obligation; replay Refund stable key.
+- **Kết quả:** Order vẫn EXPIRED, Saga COMPLETED sau Refund, không terminal event mới.
+- **Invariant:** không Reserve/Capture/Confirm lại.
+- **AC:** AC-07.2/07.3, AC-10.3.
+
+### SD-12 – Broker/Notification outage
+
+- **Mục đích:** chứng minh delivery độc lập với terminal transaction.
+- **Tiền điều kiện:** terminal Order + Outbox đã commit.
+- **Thành phần:** Outbox Publisher, RabbitMQ, Notification Inbox/Task.
+- **Các bước cần quan sát:** mất confirm, mandatory return, redelivery, crash trước/sau Inbox commit và duplicate khác hash.
+- **Kết quả:** cùng eventId được publish lại; một Task logic; conflict quarantine; Order không đổi.
+- **Invariant:** ACK sau Inbox/Task commit; notification failure không rollback terminal.
+- **AC:** AC-08.1–08.3, AC-11.2.
+
+## 15. Quy tắc chung và điều kiện hoàn thành
+
+Tất cả diagram phải được test với duplicate, mất response và crash tại boundary có commit. Test log phải phân biệt “request sent”, “gate accepted”, “effect committed”, “evidence persisted” và “terminal committed”. Một scenario chưa đạt nếu chỉ chứng minh trạng thái cuối mà không chứng minh số effect, identity replay, Outbox/Inbox hoặc inventory/payment ledger liên quan.
