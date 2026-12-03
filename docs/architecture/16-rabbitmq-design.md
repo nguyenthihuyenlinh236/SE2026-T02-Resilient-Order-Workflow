@@ -88,11 +88,11 @@ Exchange/queue phải được provision và kiểm tra binding trước khi cho
 | Publisher confirms | Bật trên channel; theo dõi từng lần publish |
 | Header schemaVersion | Nếu gửi phải bằng schemaVersion trong JSON; body là nguồn schema chính |
 
-Envelope giữ nguyên schema canonical tại file 14: `eventId`, `aggregateId=orderId`, `aggregateVersion`, `commandId` nullable, `correlationId`, `schemaVersion=1`, `eventType`, `occurredAt`, `producer=order-service`, `payloadHash`, `payload`. `payloadHash` là SHA-256 canonical payload, không hash field hash; Inbox tính riêng canonical envelope dedupe hash trên envelope hoàn chỉnh. Toàn identity/hash/routing được ghi cùng terminal Order và bất biến qua retry.
+Envelope giữ nguyên schema canonical tại [API Contract §8.2](14-api-event-contract.md#82-message-envelope): `eventId`, `aggregateId=orderId`, `aggregateVersion`, `commandId` nullable, `correlationId`, `schemaVersion=1`, `eventType`, `occurredAt`, `producer=order-service`, `payloadHash`, `payload`. `payloadHash` là SHA-256 của riêng object `payload`, serialize theo [API Contract §3.1.2](14-api-event-contract.md#312-canonical-json-và-sha-256); Inbox tính riêng canonical envelope dedupe hash trên envelope hoàn chỉnh. Toàn identity/hash/routing được ghi cùng terminal Order và bất biến qua retry.
 
 ```json
 {
-  "eventId": "evt-confirmed-001",
+  "eventId": "00000000-0000-4000-8000-000000000016",
   "aggregateId": "ORD-001",
   "aggregateVersion": 7,
   "commandId": "cmd-capture-001",
@@ -101,7 +101,7 @@ Envelope giữ nguyên schema canonical tại file 14: `eventId`, `aggregateId=o
   "eventType": "OrderConfirmed",
   "occurredAt": "2026-11-04T10:00:06Z",
   "producer": "order-service",
-  "payloadHash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "payloadHash": "0cc976e8414dc1db2265394da6ca4a132def98fefd17c9f5882a1d637c9b6293",
   "payload": {
     "orderId": "ORD-001",
     "status": "CONFIRMED",
@@ -126,7 +126,7 @@ Queue không có message TTL, queue expiry, auto-delete hoặc chính sách drop
 
 Bộ xử lý return/confirm phải bảo toàn thứ tự trên channel và tương quan theo messageId, không xử lý confirm độc lập làm mất cờ returned. Mandatory chỉ phát hiện không có queue nào nhận; kiểm tra đúng queue/binding và quyền thay đổi topology để tránh route nhầm queue khác.
 
-Dữ liệu Publisher ánh xạ sang schema tại [Database Design §14.1](15-database-design.md): eventId, aggregate identity/version, command/correlation, type/schema/producer/time, payload và payload_hash bất biến, exchange/routing key, status, attempt_count, next_attempt_at, claim_token, lease_until, last_error, created_at, published_at. Claim dùng conditional update/lease; retry không tái tạo envelope hoặc hash.
+Dữ liệu Publisher ánh xạ sang schema tại [Database Design §7.2](15-database-design.md#72-outbox_events-trong-order_db): eventId, aggregate identity/version, command/correlation, type/schema/producer/time, payload, envelope và payload_hash bất biến, exchange/routing key, status, attempt_count, next_attempt_at, claim_token, lease_until, last_error, created_at, published_at. Claim dùng conditional update/lease; retry không tái tạo envelope hoặc hash.
 
 ## 7. Consumer, ACK và chống trùng
 
@@ -135,14 +135,14 @@ Dùng manual ACK, prefetch demo=10 mỗi consumer (cấu hình được), transa
 | Tình huống | Xử lý dữ liệu | Hành động broker |
 |---|---|---|
 | Event mới hợp lệ | Một transaction insert Inbox và tạo tác vụ notification bền vững | ACK sau commit |
-| Cùng consumerName/eventId, cùng hash | Xác minh Inbox đã commit cùng tác vụ; không tạo lại công việc | ACK |
+| Cùng consumerName/eventId, cả hai hash khớp | Xác minh Inbox đã commit cùng tác vụ; không tạo lại công việc | ACK |
 | Cùng eventId, khác nội dung | Lưu bản xung đột và lý do vào kho cách ly; giữ nguyên bản đúng | ACK chỉ sau commit cách ly |
-| JSON/schema sai, version chưa hỗ trợ, metadata lệch body | Cách ly raw bytes và thuộc tính cùng lỗi, không gọi bên ngoài | ACK sau commit cách ly |
+| JSON/schema sai, version chưa hỗ trợ, payloadHash sai, metadata lệch body | Cách ly raw bytes và thuộc tính cùng lỗi, không gọi bên ngoài | ACK sau commit cách ly |
 | DB không khả dụng/commit chưa xác định | Không giả định đã lưu; pause listener, để redelivery | Không ACK; đóng channel hoặc nack requeue=true có backoff |
 | Crash trước commit | DB rollback | Broker giao lại |
 | Crash sau commit trước ACK | Inbox/tác vụ đã tồn tại | Giao lại và dedupe |
 
-Inbox unique `(consumer_name,event_id)`; lưu `payload_hash` nhận từ envelope sau khi tự tính lại canonical payload, và `envelope_dedupe_hash` tự tính trên canonical envelope hoàn chỉnh (không gồm AMQP redelivery headers). Cùng eventId chỉ duplicate khi cả schema/identity/hash khớp; khác nội dung phải cách ly. Canonicalization xác định key order/number/string; không so raw JSON chỉ vì whitespace.
+Inbox unique `(consumer_name,event_id)`; lưu `payload_hash` nhận từ envelope sau khi tự tính lại canonical payload, và `envelope_dedupe_hash` tự tính trên canonical envelope hoàn chỉnh (không gồm AMQP redelivery headers). Cùng eventId chỉ duplicate khi cả schema/identity/hash khớp; khác nội dung phải cách ly. Dùng cùng canonicalization API §3.1.2 cho hai hash. Inbox và 0..N Task theo schema tại [Database Design §14.4](15-database-design.md#144-notification-storage).
 
 Một Inbox có 0..N Task (theo các notification type/channel cấu hình). Task unique `(inbox_id,notification_type,channel)` và stable identity `notification:{eventId}:{notificationType}:{channel}` UNIQUE. Inbox tiếp nhận và toàn bộ Task dự kiến commit cùng transaction. Event không cần gửi vẫn commit Inbox với disposition rõ; `processed_at` chỉ biểu thị đã lập kế hoạch, không phải đã gửi.
 
