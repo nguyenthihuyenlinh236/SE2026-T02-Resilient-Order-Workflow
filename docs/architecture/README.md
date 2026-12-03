@@ -12,6 +12,7 @@ Tài liệu tập trung vào cách các thành phần phối hợp để xử l�
 | [10-saga-workflow-and-compensation.md](10-saga-workflow-and-compensation.md) | Luồng Saga, các bước xử lý, retry và compensation |
 | [11-sequence-diagrams.md](11-sequence-diagrams.md) | Biểu đồ tuần tự mô tả tương tác giữa các service và các nhánh lỗi |
 | [12-acceptance-criteria.md](12-acceptance-criteria.md) | Acceptance Criteria theo Given–When–Then, liên kết với Use Case và yêu cầu |
+| [14-api-event-contract.md](14-api-event-contract.md) | API, command, domain event, request/response, lỗi, timeout, idempotency và quy tắc schema |
 | [15-database-design.md](15-database-design.md) | Thiết kế dữ liệu Order/Saga, Payment, Inventory và Notification; transaction boundary, ràng buộc, migration và recovery (#21) |
 | [phase2-content-preservation-report.md](phase2-content-preservation-report.md) | Đối chiếu toàn bộ section quan trọng của BASE và cách xử lý P2-F01–P2-F07 |
 | [phase2-legacy-id-traceability.md](phase2-legacy-id-traceability.md) | Migration mapping từng mã INV, SW, SM, P, R, V, O và N từ BASE sang thiết kế mới |
