@@ -61,7 +61,17 @@ G0 chỉ hoàn thành khi đồng thời có bằng chứng:
 - Architecture README liên kết đầy đủ và merge không làm mất nội dung.
 - Baseline tích hợp không conflict và CI liên quan thành công.
 
-Trạng thái kiểm tra ngày 2026-12-03: `origin/dev = 017537d19e2b545569ab5db4affc0da4dcbb3597`; PR [#41](https://github.com/nguyenthihuyenlinh236/SE2026-T02-Resilient-Order-Workflow/pull/41), [#34](https://github.com/nguyenthihuyenlinh236/SE2026-T02-Resilient-Order-Workflow/pull/34), [#42](https://github.com/nguyenthihuyenlinh236/SE2026-T02-Resilient-Order-Workflow/pull/42) còn OPEN. File 14/15/16 chưa có trên `origin/dev`; vì vậy **G0 CHƯA HOÀN THÀNH**. Approved design heads để chuẩn bị độc lập là API `db8afcdc382ad76f56c77148489197d221c6cc3a`, DB `9c14262bdf61e4de7f0cc939993cd587228329c2`, MQ `7bbb34c17ef2bef253bf4a1bdb2187a4d8a00bbf`. Không dùng các SHA riêng này như integrated dev SHA.
+Snapshot lịch sử ngày 2026-12-03: tại thời điểm đó `origin/dev = 017537d19e2b545569ab5db4affc0da4dcbb3597`, PR [#41](https://github.com/nguyenthihuyenlinh236/SE2026-T02-Resilient-Order-Workflow/pull/41), [#34](https://github.com/nguyenthihuyenlinh236/SE2026-T02-Resilient-Order-Workflow/pull/34), [#42](https://github.com/nguyenthihuyenlinh236/SE2026-T02-Resilient-Order-Workflow/pull/42) còn OPEN và file 14/15/16 chưa có trên `origin/dev`. Kết luận `G0 CHƯA HOÀN THÀNH` của snapshot này **không phải trạng thái hiện tại** và không được dùng để tiếp tục báo BLOCKED.
+
+Mỗi agent phải xác minh động trước khi thực hiện issue:
+
+1. Chạy `git fetch origin --prune`, ghi lại SHA hiện tại của `origin/dev` và trạng thái merge thực tế của PR #41/#34/#42.
+2. Xác minh merge commit của từng PR là ancestor của `origin/dev`, rồi đối chiếu nội dung approved head qua merge resolution; trạng thái review `APPROVED` riêng lẻ không thay cho trạng thái merged.
+3. Đọc file 14/15/16 và Architecture README trực tiếp từ `origin/dev`; đối chiếu nội dung đã duyệt, liên kết và merge resolution, không chỉ kiểm tra tên file.
+4. Kiểm tra conflict và CI/status checks của integrated baseline, rồi ghi SHA `origin/dev`, thời điểm và bằng chứng G0 vào plan/PR.
+5. Nếu bốn điều kiện G0 đã đạt, dùng SHA tích hợp thực tế trên `origin/dev` và tiếp tục theo dependency hiện hành. Nếu chưa đạt, chỉ chuẩn bị phần độc lập/mock được ghi rõ; không merge implementation.
+
+Approved design heads API `db8afcdc382ad76f56c77148489197d221c6cc3a`, DB `9c14262bdf61e4de7f0cc939993cd587228329c2`, MQ `7bbb34c17ef2bef253bf4a1bdb2187a4d8a00bbf` chỉ dùng để đối chiếu nội dung; không dùng các SHA riêng này như integrated dev SHA.
 
 Năm trạng thái không đồng nghĩa: nội dung được reviewer chấp nhận; GitHub review `APPROVED`; PR đã merge; source đã triển khai; chức năng đã nghiệm thu runtime.
 
@@ -117,43 +127,46 @@ Bảng chỉ giải mã backlog ID và owner; description GitHub mới là scope
 
 ## 6. Complete Dependency Matrix
 
-Loại: **H** hard trước tích hợp; **P** partial/checkpoint; **S** soft song song; **A** acceptance trước đóng issue. G0 là hard gate chung cho merge implementation; trước G0 chỉ làm phần độc lập/mock được ghi rõ.
+Loại: **H** hard trước tích hợp; **P** partial/checkpoint; **S** soft song song; **A** acceptance trước đóng issue. Dependency luôn trỏ tới **deliverable/checkpoint được nêu**, không mặc định yêu cầu issue nguồn phải đóng. G0 là hard gate chung cho merge implementation; trước G0 chỉ làm phần độc lập/mock được ghi rõ.
 
 | Issue | Dependency và loại | Điều kiện cần đáp ứng | Phần có thể làm độc lập / checkpoint nghiệm thu |
 |---|---|---|---|
 | O01 #48 Session/CSRF/service auth | P O03 schema; A O02 ownership; S A02/A06/H06/H07 | Contract auth/service identity; principal schema phối hợp O03 | Security config/test fixture; đóng khi O02 ownership và internal auth integration có evidence |
 | O02 #26 Create/Get/Catalog | H O01 public auth; P O03 columns; P O05 retry view | Principal, pricing/consent schema và owner-before-replay | DTO/catalog/replay regression; migration chỉ qua O03 |
 | O03 #27 Migration/State Machine | P O02/O04 schema consumers; P H05 Outbox interface | Owner duy nhất Order migration; fresh+upgrade; canonical claim/terminal+Outbox | Thiết kế/migration primitives độc lập; acceptance cần contract baseline và integration consumers |
-| O04 #49 Intent/Gate/Evidence | H O03 primitives; P A02/A06 Gate clients; P O05/O06/O07 | Intent/authority commit, Gate endpoint và evidence protocol | Server/fixture độc lập; checkpoint là Gate authority thật trước Forward Gate tests |
+| O04 #49 Intent/Gate/Evidence | H O03 primitives; P A02/A06 Forward Gate clients; P O05/O06/O07 | Intent/authority commit, Gate endpoint và evidence protocol | Bàn giao Gate authority/server/fixture trước; A02/A06 tích hợp Forward Gate; full Closure là checkpoint sau, không chờ đóng chéo issue |
 | O05 #45 Orchestrator/HP | H O01–O04; H A01/A04; H Forward Gate A02/A06 | Reserve→Capture→Commit→Confirm, Gate thật, trusted evidence | HTTP clients/mock fixture được làm sớm; HP1 không nghiệm thu bằng mock/bypass |
 | O06 #50 TTL/Compensation | H O03; P O04/O07; H full A02/A05/A06 | Claim/closure/checklist, Cancel/Undo/Refund effects đã bảo vệ | Worker/state plan độc lập; acceptance cần full closure và compensation integration |
 | O07 #51 Retry/Recovery | H O03/O04; P O06; P H10 policy | Durable schedules, lease/takeover, closure và operator audit | Scheduler primitives/test profile; late refund acceptance cần A05/A06/O06 |
-| O08 #33 Resilience tests | A O05–O07, A A07/A08, A H05–H08 | 46 AC/MQ evidence, real services/DB/broker, race/restart | Harness/matrix sớm; không PASS dependency chưa chạy |
-| O09 #52 Observability/Runbook | A O08, H10, H09; S mọi owner metrics | Final SHA/evidence, policy, runbook scenarios | Log/metric convention sớm; release closure cần reports thật |
-| A01 #53 Commit/Undo | P A02 Gate wiring; schema Inventory owned A | Domain/migration/journal, stock invariant | Pure domain/schema + Gate stub test; endpoint effect fail closed đến Forward Gate |
-| A02 #54 Inventory Gate/Closure | H O04 authority; P A01 domain; P O01 auth | Forward Reserve/Commit Gate trước HP1; full closure trước M2/RP | Client/closure code song song; Forward checkpoint phá vòng A01↔A02 |
+| O08 #33 Resilience tests | A O05–O07; A A07; P A08 fault fixtures; A H05–H08 | 46 AC/MQ evidence, real services/DB/broker, race/restart | Nhận hooks/fixtures A08 để chạy; trả runtime evidence cho A08/O09/H09, không chờ A08 đóng issue |
+| O09 #52 Observability/Runbook | A O08 evidence; P H10 policy; P H09 demo result; S mọi owner metrics | Final SHA/evidence, policy, runbook scenarios | Bàn giao README/runbook chạy được cho H09 trước; nhận demo result để tổng hợp cuối, không chờ H09 đóng issue |
+| A01 #53 Commit/Undo | P A02 Forward Gate wiring; schema Inventory owned A | Domain/migration/journal, stock invariant | Bàn giao pure domain/schema checkpoint trước; A02 nối Gate sau; endpoint effect fail closed đến Forward Gate, không chờ đóng chéo issue |
+| A02 #54 Inventory Gate/Closure | H O04 Gate authority checkpoint; P A01 domain checkpoint; P O01 auth | Forward Reserve/Commit Gate trước HP1; full closure trước M2/RP | Merge slice an toàn theo checkpoint; dùng `Refs` khi chưa đủ DoD, chỉ `Closes` khi toàn bộ issue hoàn tất |
 | A03 #55 Account/Obligation/Ledger | P A04/A05/A06 | Append-only Payment schema, lock order, unique debit/credit | Schema/repository/race tests độc lập; consumers phối hợp, không migration trùng |
-| A04 #30 Capture/Attempts | H A03; H Forward A06; P O05 Attempt authority | Canonical Capture, real debit, one debit/obligation | Domain/query + stub test; HP1 chỉ khi Gate và Order Attempt thật |
-| A05 #31 Refund | H A03; H Refund Gate A06; P O06/O07 | Full credit đúng successful Capture; FAILED final manual | Domain/query tests trước; effect endpoint không bật nếu chưa Gate |
-| A06 #56 Payment Gate/Closure | H O04; P A03/A04/A05; P O01 auth | Capture Forward Gate trước HP1; Refund/full closure trước M2 | Gate client/closure fixtures; checkpoint phá vòng với A04/A05 |
+| A04 #30 Capture/Attempts | H A03; H A06 Forward Capture Gate checkpoint; P O05 Attempt authority | Canonical Capture, real debit, one debit/obligation | Bàn giao domain/query checkpoint và stub test trước; HP1 chỉ khi Forward Gate và Order Attempt thật |
+| A05 #31 Refund | H A03; H A06 Refund Gate checkpoint; P O06/O07 | Full credit đúng successful Capture; FAILED final manual | Bàn giao domain/query checkpoint trước; effect endpoint không bật nếu chưa Gate; full Closure nghiệm thu sau |
+| A06 #56 Payment Gate/Closure | H O04 Gate authority checkpoint; P A03/A04/A05 domain checkpoints; P O01 auth | Capture Forward Gate trước HP1; Refund Gate/full closure trước M2 | Tích hợp Forward Gate từ checkpoint domain; merge slice an toàn bằng `Refs`; không chờ A04/A05 đóng issue |
 | A07 #57 Contract/Invariant tests | A A01–A06 | Fresh/upgrade PostgreSQL, replay/race/rollback | Test skeleton sớm; report component thật cho O08 |
-| A08 #58 Fault injection | P A01–A06; A O08 | Hook đúng transaction boundary, disabled mặc định | Fixture/map fault sớm; runtime restart evidence phối hợp O08 |
+| A08 #58 Fault injection | P A01–A06; P O08 runtime evidence | Hook đúng transaction boundary, disabled mặc định | Bàn giao hooks/fixtures cho O08 trước; nhận evidence sau khi O08 chạy, không chờ O08 đóng issue |
 | H01 #59 User flow/Wireframe | S O02/O05/A contracts | State/API mapping được owner review | Làm ngay từ approved contract; không giả backend đã tồn tại |
 | H02 #60 Frontend auth/catalog/cart | P H01; H O01/O02 cho integration | Same-origin/CSRF/catalog contract | Frontend + mock contract độc lập; mock không phải integration |
 | H03 #61 Checkout/status/retry | H H01/H02; H O02/O05; P H07 read contract | canRetryPayment/consent/status từ backend | UI/mock/network tests; E2E chỉ backend thật |
 | H04 #62 RabbitMQ topology | P H06 Notification DB/role; S H05/H06 | Version pin, exact topology, durable volume/readiness | Provision config sớm; MQ acceptance với publisher/consumer thật |
 | H05 #63 Outbox Publisher | H O03 Outbox schema; H H04 topology; P H06 fixtures | Canonical immutable envelope, confirms/returns/lease | Publisher repository tests; broker acceptance sau topology/schema |
-| H06 #64 Inbox/Task/Quarantine | P H04 infra; P H07 task schema; H canonical event | Notification migration, ACK after Inbox+Tasks, durable quarantine | Module/schema/consumer song song; broker tests sau H04 |
-| H07 #65 Task Worker/Recovery | H H06; P H03 read need; P H10 retention | Durable task claim/retry/provider identity | Worker tests sau task schema; UI API cần approved contract/CR |
+| H06 #64 Inbox/Task/Quarantine | P H04 infra; P H07 task schema; P H10 policy checkpoint; H canonical event | Notification migration, ACK after Inbox+Tasks, durable quarantine | Module/schema/consumer song song; cleanup chỉ theo policy đã duyệt, không chờ H10 final evidence |
+| H07 #65 Task Worker/Recovery | H H06 schema checkpoint; P H03 read need; P H10 policy checkpoint | Durable task claim/retry/provider identity | Worker tests sau task schema; cleanup/replay theo policy checkpoint, không chờ H10 đóng issue |
 | H08 #32 Happy Path integration | H O05 + A Forward Gates; H H04–H07 cho HP2 | HP1 HTTP thật/Gate thật; HP2 terminal event→Task | Harness/scaffold sớm; mock/health-only không phải pass |
-| H09 #66 E2E/Demo | H H02/H03/H08; A O08/O09/H10 | Clean run, real backend, final evidence/SHA | Script/layout sớm; demo không DB edit/mock Gate |
-| H10 #67 Retention/Replay/CR | S mọi owner; A O08/O09/H06/H07 | Policy được duyệt trước cleanup; safe replay/audit | Decision log/CR template ngay; cleanup blocked khi policy TBD |
+| H09 #66 E2E/Demo | H H02/H03/H08; P O09 runnable runbook; A O08 evidence; P H10 policy | Clean run, real backend, final evidence/SHA | Chạy từ README/runbook checkpoint O09; trả demo result cho O09 tổng hợp, không chờ O09 đóng issue |
+| H10 #67 Retention/Replay/CR | S mọi owner; P H06/H07 implementation evidence; A O08/O09 final evidence | Policy checkpoint được duyệt trước cleanup; safe replay/audit | Tách policy decision sớm cho H06/H07 khỏi final evidence cuối dự án; không tạo vòng chờ đóng issue |
 
 ### 6.1 Checkpoint và cycle review
 
-- Không có hard-dependency cycle nếu dùng checkpoint đúng description.
-- O04 có thể hoàn thành Gate authority/fixture trước; A02/A06 sau đó hoàn thành Forward Gate client; integration hai chiều là acceptance checkpoint, không phải lý do bypass Gate.
-- A01/A03/A04 có thể hoàn thành domain/schema với test stub. Effect endpoint chỉ tích hợp khi A02/A06 Forward Gate thật sẵn sàng.
+- Không có vòng chờ bắt buộc khi graph được dựng bằng deliverable/checkpoint thay vì trạng thái đóng issue. Partial slice chỉ ghi `Refs #...`; chỉ dùng `Closes #...` khi toàn bộ DoD của issue đó đã đạt.
+- O09 bàn giao README/runbook đủ chạy → H09 chạy demo → H09 trả kết quả → O09 tổng hợp cuối. Hai issue không chờ nhau đóng.
+- A08 bàn giao fault hooks/fixtures → O08 chạy system tests → O08 trả runtime evidence. Evidence có thể hoàn thiện acceptance A08 nhưng không tạo cạnh chờ đóng O08↔A08.
+- H10 bàn giao policy decision checkpoint trước cleanup cho H06/H07; implementation/runtime evidence quay lại H10 để tổng hợp cuối. O08/O09 chỉ phụ thuộc final evidence cần thiết, không chặn policy checkpoint.
+- O04 bàn giao Gate authority/server/fixture → A02/A06 hoàn thành Forward Gate → O05/H08 chạy HP1; full Closure tiếp tục trước M2/resilience. Đây là các checkpoint tách biệt, không phải vòng đóng O04↔A02/A06.
+- A01 bàn giao domain/schema → A02 nối Forward Gate → integration evidence quay lại acceptance. A04/A05 bàn giao domain Payment → A06 nối Forward Capture/Refund Gate → full Closure; effect endpoint luôn fail closed đến đúng Gate checkpoint.
 - H04 provision broker/role và H06 xây schema/module song song bằng interface đã thống nhất; acceptance cần chạy chung, không bên nào tự tuyên bố dependency hoàn thành.
 - Forward Inventory/Payment Gate là hard checkpoint trước HP1. Full Closure có thể bàn giao sau Forward checkpoint nhưng phải xong trước resilience/compensation acceptance.
 - O03 phải thống nhất Outbox schema trước H05 integration. Frontend được dùng mock contract trước backend nhưng phải ghi mock; mock không phải runtime evidence.
@@ -179,9 +192,10 @@ Nguồn rút gọn: BA `03/06/07`, Architecture `09/10/12/17`, contract `14/15/1
 
 - Không Confirm khi DB clock `>= expireAt` (D-06; 09 Order; 17 DB clock).
 - Confirm chỉ sau Capture SUCCEEDED và Inventory COMMITTED đã xác minh; luồng chính Reserve→Capture→Commit→Confirm (ADR-SYNC-01/17; 10; AC-03).
-- Capture UNKNOWN chặn EXPIRING; IN_PROGRESS có thể cho claim nhưng chặn compensation/terminal đến evidence cuối (D-04/D-06; 09/17; AC-05/06).
+- Capture UNKNOWN chặn expiry claim và phải giữ Reservation để reconciliation xác minh kết quả (ADR-SYNC-02; D-04/D-06; 09/17; AC-05/06).
+- Capture IN_PROGRESS có thể được claim để tiếp tục kiểm tra/takeover hợp lệ, nhưng chưa được bù trừ hoặc chốt terminal đến khi có evidence cuối (ADR-SYNC-03; D-04/D-06; 09/17; AC-05/06).
 - Timeout, mất response và HTTP 404 không chứng minh no-effect (BR recovery; ADR-SYNC-03; 17 Closure).
-- Không mở Attempt mới khi current Attempt UNKNOWN/IN_PROGRESS; business retry chỉ khi NO_DEBIT, retryable, owner/consent/TTL/Reservation guard hợp lệ (ADR-SYNC-13/16/19; 10; AC-04/05).
+- Không mở Attempt mới khi current Attempt UNKNOWN/IN_PROGRESS; business retry chỉ khi NO_DEBIT, retryable, owner/consent/TTL/Reservation guard hợp lệ (ADR-SYNC-13/14/15/16; 10; AC-04/05).
 - Một Payment Obligation có tối đa một successful debit. Refund toàn phần đúng successful Capture và không credit trùng (D-02/D-05; 09/15; AC-07/10).
 - Refund FAILED final chuyển manual intervention; không tạo key v2 để né kết quả (D-05/D-14; 10/17).
 - Reservation COMMITTED không bị Release/Cancel thông thường; Undo chỉ với compensation authority hợp lệ và không sau CONFIRMED (ADR-SYNC-01/17; 09/10; AC-10/13).
@@ -193,35 +207,37 @@ Nguồn rút gọn: BA `03/06/07`, Architecture `09/10/12/17`, contract `14/15/1
 - Terminal transition và Outbox cùng transaction; rollback một phần là cấm (D-09; 15; AC-08.1).
 - RabbitMQ chỉ dùng ba terminal domain events; Saga commands vẫn qua HTTP (D-02/D-10; 14/16).
 - Inbox và toàn bộ Notification Task dự kiến commit trước ACK. Notification failure không rollback Order (D-10; 15/16; AC-08.3/08.4).
-- Replay/reconciliation không gia hạn TTL. Không hard-code tham số cá nhân hoặc biến Q-04/Q-05/Q-06/Q-13 chưa duyệt thành yêu cầu nhóm (D-06; 06 open questions; H10).
-- Không cross-DB FK/query runtime; mỗi service chỉ sở hữu DB của mình (ADR-SYNC-07; 15).
-- Auth/ownership phải kiểm trước idempotency replay; không tin client `customerId`, `accountId`, amount hoặc quyền (ADR-SYNC-14/19; 14).
+- Replay/reconciliation không gia hạn TTL. Không đưa tham số cá nhân hóa vào dự án chung; Q-04/Q-05/Q-06/Q-13 và các ngưỡng chưa duyệt phải giữ TBD/configuration theo quyết định nhóm (ADR-SYNC-11; D-06; 06 open questions; H10).
+- Không cross-DB FK/query runtime; mỗi service chỉ sở hữu DB của mình (Database Design 15 §2–3).
+- Auth/ownership phải kiểm trước idempotency replay; không tin client `customerId`, `accountId`, amount hoặc quyền (ADR-SYNC-14; 14).
 
 Không bổ sung invariant nghiệp vụ mới trong code. Nếu nguồn không đủ rõ, dùng Change Request.
 
 ### 8.1 Coverage 19 ADR-SYNC
 
-| ADR | Quyết định phải bảo toàn | Nguồn chính |
-|---|---|---|
-| ADR-SYNC-01 | Clock/conditional transition và Commit guard | D-01; 09; 17 |
-| ADR-SYNC-02 | Durable Intent, Gate và closure khi command có thể đã bay | D-01/D-04/D-06; 17 |
-| ADR-SYNC-03 | Dispatch compensation/terminal phải có guard; IN_PROGRESS chưa được bù/chốt | D-01/D-04/D-06; 09/17 |
-| ADR-SYNC-04 | 404 không đóng Reserve; Cancel/closure cung cấp bằng chứng | D-01.5/D-06; 17 |
-| ADR-SYNC-05 | Giữ failure/expiry/compensation branch xuyên recovery | D-03.2/D-06; 09/10 |
-| ADR-SYNC-06 | Chỉ EXPIRED được reopen Saga cho late Refund; Order không reopen | D-05/Q-02; 09/10 |
-| ADR-SYNC-07 | Refund final failure có audit/manual intervention, không retry né | D-05/Q-02; 10/12 |
-| ADR-SYNC-08 | Refund toàn phần gắn đúng successful Capture | D-05/Q-02; 10/12 |
-| ADR-SYNC-09 | HTTP orchestration; đúng ba terminal event; terminal+Outbox atomic | D-09; 09/10/11 |
-| ADR-SYNC-10 | Lịch D-03/D-04/D-06 bền vững, không reset sau crash | D-03/D-04/D-06; 10/17 |
-| ADR-SYNC-11 | Tham số/ngưỡng dự án chưa duyệt phải ghi TBD | Q-04..Q-06; 12 |
-| ADR-SYNC-12 | Inbox+Task atomic; duplicate/conflict/quarantine rõ | D-02/D-10; 09/10/11/16 |
-| ADR-SYNC-13 | Retryable Capture FAILED chỉ cho Attempt mới khi NO_DEBIT và đủ guard | D-12/DT-PAYMENT; 09/10 |
-| ADR-SYNC-14 | Principal/owner/consent phải từ nguồn tin cậy | D-11/Q-09; 10/12/14 |
-| ADR-SYNC-15 | Attempt đầu tự động; Attempt sau do owner yêu cầu; Create bất đồng bộ | D-07/D-11; 10/11 |
-| ADR-SYNC-16 | Nhiều Attempt, một Payment Obligation và tối đa một debit | D-02/D-12; 09/10/17 |
-| ADR-SYNC-17 | Commit trước Confirm; Undo là operation riêng có guard | D-13/Q-12/DT-INVENTORY; 09/10/11 |
-| ADR-SYNC-18 | Operator/reconciliation chỉ qua evidence, role và audit | D-14/Q-02/DT-RECOVERY; 10/12/14 |
-| ADR-SYNC-19 | Notification dùng kênh nội bộ/mock với durable Task recovery | D-10/Q-11; 10/11/12/16 |
+Mỗi hàng tách **quyết định nghiệp vụ gốc** trong BA 06 khỏi **cơ chế kỹ thuật** mà Architecture dùng để thực thi; chi tiết kỹ thuật không được nâng thành nghiệp vụ mới.
+
+| ADR | Quyết định nghiệp vụ gốc (BA 06) | Chi tiết Architecture triển khai quyết định | Nguồn |
+|---|---|---|---|
+| ADR-SYNC-01 | Transition/clock phải có điều kiện đúng và Commit phải được bảo vệ | Conditional update theo DB clock; Commit guard trước Confirm | D-01; 09; 17 |
+| ADR-SYNC-02 | Không được expiry khi Capture còn UNKNOWN; phải giữ Reservation để xác minh | Durable Intent, Gate, business lock và closure/tombstone khi command có thể đã gửi | D-01/D-04/D-06; 09/17 |
+| ADR-SYNC-03 | IN_PROGRESS có thể được claim nhưng chưa được bù trừ/chốt terminal | Claim/takeover có fencing; compensation và terminal guard chờ final evidence | D-01/D-04/D-06; 09/17 |
+| ADR-SYNC-04 | Mất response/404 không chứng minh Reserve không có effect | Cancel/closure và evidence xác minh kết quả trước khi đóng | D-01.5/D-06; 17 |
+| ADR-SYNC-05 | Nhánh failure/expiry/compensation đã thắng phải được giữ | Persist branch/generation và kiểm tra lại guard xuyên recovery | D-03.2/D-06; 09/10 |
+| ADR-SYNC-06 | Late Refund chỉ mở lại nghĩa vụ Saga của EXPIRED; Order không reopen | Reconciliation state/guard riêng cho late Capture và Refund | D-05/Q-02; 09/10 |
+| ADR-SYNC-07 | Refund final failure cần manual intervention, không retry né kết quả | Stable operation key, audit và trạng thái COMPENSATION_FAILED | D-05/Q-02; 10/12 |
+| ADR-SYNC-08 | Refund toàn phần phải gắn đúng successful Capture | Capture reference, amount invariant và duplicate-credit guard | D-05/Q-02; 10/12 |
+| ADR-SYNC-09 | Orchestration dùng HTTP; chỉ ba terminal domain event; terminal atomic với event | Outbox cùng transaction và immutable terminal envelope | D-09; 09/10/11 |
+| ADR-SYNC-10 | Retry/recovery schedule phải bền vững qua crash | Persist due time/counter/lease; restart không reset ngân sách D-03/D-04/D-06 | D-03/D-04/D-06; 10/17 |
+| ADR-SYNC-11 | Ngưỡng còn mở không được biến thành yêu cầu chung đã chốt | Giữ TBD/configuration; không đưa tham số cá nhân hóa vào dự án chung | Q-04..Q-06/Q-13; 06; 12 |
+| ADR-SYNC-12 | Notification phải chống duplicate và không mất công việc sau ACK | Inbox+Task atomic; conflict/quarantine và task recovery bền vững | D-02/D-10; 09/10/11/16 |
+| ADR-SYNC-13 | Capture FAILED retryable chỉ cho business retry khi xác nhận NO_DEBIT | Attempt mới, stable obligation và guard retry/TTL/Reservation | D-12/DT-PAYMENT; 09/10 |
+| ADR-SYNC-14 | Principal/owner/consent phải từ nguồn tin cậy | Session/service auth, ownership-before-replay và không tin identity client | D-11/Q-09; 10/12/14 |
+| ADR-SYNC-15 | Attempt đầu tự động; Attempt sau do owner yêu cầu; Create bất đồng bộ | Attempt authority, request/replay distinction và API flow | D-07/D-11; 10/11 |
+| ADR-SYNC-16 | Nhiều Attempt thuộc một Obligation nhưng tối đa một debit | Unique debit invariant, attempt ledger và lock ordering | D-02/D-12; 09/10/17 |
+| ADR-SYNC-17 | Commit trước Confirm; Undo là operation riêng có thẩm quyền | Forward Commit Gate, Confirm guard và Undo invocation riêng | D-13/Q-12/DT-INVENTORY; 09/10/11 |
+| ADR-SYNC-18 | Operator/reconciliation phải dựa trên evidence, role và audit | Protected operator API/runbook và evidence intake có trace | D-14/Q-02/DT-RECOVERY; 10/12/14 |
+| ADR-SYNC-19 | Notification dùng kênh nội bộ/mock và phục hồi task bền vững | Inbox/Task/Quarantine, worker retry và provider recovery; không áp dụng cho Payment auth/retry | D-10/Q-11; 10/11/12/16 |
 
 ## 9. Implementation Rules
 
