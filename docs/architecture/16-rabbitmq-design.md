@@ -2,15 +2,16 @@
 
 ## 1. Phạm vi và quyết định giao tiếp
 
-Thực hiện Issue #24; chỉ thiết kế, chưa khai báo topology hoặc triển khai Java. Nền đối chiếu: dev tại 2203b89; API/Event Contract của PR #41 tại 28473fb; DB Design của PR #34 tại d628fdf. Các PR thiết kế vẫn cần nhóm review, chưa coi là đã merge hoặc nghiệm thu runtime.
+Thực hiện Issue #24; chỉ thiết kế, chưa khai báo topology hoặc triển khai Java. Nền đối chiếu là `dev` sau Phase 2; API/Event Contract của PR #41 và Database Design của PR #34 được kiểm tra chéo trong đợt đồng bộ Phase 3–5. Ba tài liệu vẫn cần independent cross-review; không coi nội dung thiết kế là bằng chứng đã nghiệm thu runtime.
 
 RabbitMQ chuyên chở kết quả nghiệp vụ đã commit sang Notification. Saga do Order điều phối qua HTTP; không đồng thời tạo command queue cho cùng Reserve/Capture để tránh hai đường thực thi. Notification là vai trò logic đã có trong tài liệu; việc đóng gói thành module riêng hay chạy trong một tiến trình là quyết định triển khai sau, không thêm microservice bắt buộc trong issue này.
 
 | Giao tiếp | Bên gửi → nhận | Kênh | Cách nhận kết quả |
 |---|---|---|---|
 | Create/Get Order | Client → Order | HTTP public | 202 khi tạo; GET trạng thái |
-| Reserve/Get Reservation/Release/Cancel/Get Operation | Order → Inventory | HTTP nội bộ theo API Contract | Response đã xác minh; mất response thì query/retry cùng key |
-| Capture/Get Payment/Refund/Get Refund | Order → Payment | HTTP nội bộ theo API Contract | Response hoặc query theo transaction ID/key |
+| Reserve/Commit/Undo/Get Reservation/Get Operation/Closure | Order → Inventory | HTTP nội bộ theo API Contract | Response đã xác minh; mất response thì query/retry cùng khóa ổn định |
+| Capture/Get Attempt/Refund/Get Refund/Gate/Closure | Order → Payment | HTTP nội bộ theo API Contract | Response hoặc query theo obligation/Attempt/command/key |
+| Request Payment Attempt | Client → Order | HTTP public, session + CSRF | Replay cùng key trả cùng Attempt; Attempt mới chỉ được cấp qua guard hiện hành |
 | OrderConfirmed/OrderFailed/OrderExpired | Order Outbox → Notification | RabbitMQ | Consumer tiếp nhận bền vững, ACK broker |
 | Callback hoặc message trả kết quả Inventory/Payment | Không có trong phiên bản này | Không khai báo reply queue | Không dùng broker ACK làm kết quả Saga |
 
@@ -87,7 +88,7 @@ Exchange/queue phải được provision và kiểm tra binding trước khi cho
 | Publisher confirms | Bật trên channel; theo dõi từng lần publish |
 | Header schemaVersion | Nếu gửi phải bằng schemaVersion trong JSON; body là nguồn schema chính |
 
-Envelope giữ nguyên API Contract: eventId, commandId (có thể null), correlationId, schemaVersion=1, eventType, occurredAt UTC, producer=order-service và payload. Chỉ commandId nullable; validate event/status/timestamp và reasonCode của OrderFailed theo contract.
+Envelope giữ nguyên API Contract: eventId, commandId (có thể null), correlationId, schemaVersion=1, eventType, occurredAt UTC, producer=order-service và payload. Chỉ commandId nullable; validate event/status/timestamp và reasonCode của OrderFailed theo contract. `eventId`, canonical envelope, payload hash, event type, schema version và routing key được ghi cùng terminal Order trong một transaction; publisher không tái tạo payload từ trạng thái có thể đã đổi.
 
 ```json
 {
@@ -122,7 +123,7 @@ Queue không có message TTL, queue expiry, auto-delete hoặc chính sách drop
 
 Bộ xử lý return/confirm phải bảo toàn thứ tự trên channel và tương quan theo messageId, không xử lý confirm độc lập làm mất cờ returned. Mandatory chỉ phát hiện không có queue nào nhận; kiểm tra đúng queue/binding và quyền thay đổi topology để tránh route nhầm queue khác.
 
-Dữ liệu Publisher cần có: eventId, envelope bất biến, payload_hash, exchange/routing key hoặc mapping version bất biến, status, attempt_count, next_attempt_at, claim_token, lease_until, last_error, created_at, published_at. Các trường bổ sung thuộc issue triển khai; không khẳng định migration hiện tại đã có đủ.
+Dữ liệu Publisher ánh xạ sang schema tại [Database Design §14.1](15-database-design.md): eventId, envelope bất biến, payload_hash, exchange/routing key hoặc mapping version bất biến, status, attempt_count, next_attempt_at, claim_token, lease_until, last_error, created_at, published_at. Claim dùng conditional update và lease ngắn; index quét `(status, next_attempt_at)` và fencing token ngăn worker mất lease ghi kết quả. Các trường bổ sung thuộc issue triển khai; không khẳng định migration hiện tại đã có đủ.
 
 ## 7. Consumer, ACK và chống trùng
 
@@ -219,15 +220,61 @@ Kiểm chứng tài liệu: bảng tên và binding nhất quán; JSON mẫu par
 | HA | Demo một node không bảo đảm mất volume | Nếu cần HA, triển khai cluster và fault test riêng |
 | Review | Tài liệu sẵn sàng review | Chưa thay thế approve của thành viên nhóm |
 
-Giữ đúng tên bàn giao 16-rabbitmq-design.md theo Issue #24. File 16-saga-persistence-and-recovery.md ở PR #40 là tài liệu khác; không ghi đè hoặc đổi tên phần việc của Issue #22.
+Giữ đúng tên bàn giao 16-rabbitmq-design.md theo Issue #24. [17-saga-persistence-and-recovery.md](17-saga-persistence-and-recovery.md) là tài liệu Saga Persistence của Phase 2; không ghi đè hoặc đổi tên phần việc của Issue #22.
 
-## 12. Tài liệu tham chiếu
+## 12. Đồng bộ liên tài liệu và bàn giao triển khai
+
+### 12.1 Ranh giới HTTP và broker
+
+Broker chỉ vận chuyển ba terminal event trong §2. Reserve, Capture, cấp Payment Attempt, Gate, Closure, Commit, undo, query và reconciliation tiếp tục dùng HTTP theo [API/Event Contract](14-api-event-contract.md). `publisher confirm`, `consumer ACK` hoặc redelivery không được phép:
+
+- cấp quyền tiến Saga, mở Gate hoặc tạo Payment Attempt;
+- suy ra Capture/Refund/Commit thành công;
+- thay thế query evidence khi kết quả HTTP là `UNKNOWN`;
+- đổi Order/Saga state, TTL winner hoặc quyền compensation.
+
+Order chỉ ghi terminal Outbox sau khi Gate/Closure và evidence thỏa guard của [Saga Workflow](10-saga-workflow-and-compensation.md). Inventory `COMMITTED` là trạng thái nghiệp vụ bền vững; nó không phát thêm event broker trong topology này. Callback, command, reply queue và wildcard binding đều nằm ngoài thiết kế hiện tại.
+
+### 12.2 Ánh xạ envelope, Outbox, Inbox và Task
+
+| Khái niệm | Contract/API | Database | RabbitMQ/worker |
+|---|---|---|---|
+| Terminal event | Ba event, envelope v1 và payload theo file 14 | Outbox ghi nguyên tử cùng terminal Order; envelope/hash bất biến | `message_id=eventId`, exact routing key, persistent + mandatory + confirm |
+| Publish claim | Không lộ ra public API | status, attempt, schedule, token, lease và conditional update | Timeout/nack/return giữ event chưa publish; replay cùng `eventId` |
+| Consumer dedupe | `eventId` ổn định | unique `(consumer_name,event_id)`, canonical hash | Duplicate cùng hash ACK sau kiểm tra; khác hash cách ly |
+| Notification work | Không đổi Order | Inbox và toàn bộ Task dự kiến commit cùng transaction | ACK chỉ sau commit; worker retry từ DB, không giữ delivery mở |
+| Quarantine | Không phải Saga failure | raw body/metadata/fingerprint/lý do bền vững | Chỉ ACK sau lưu; replay có audit và đi lại validate/dedupe |
+
+Việc dọn Outbox/Inbox/Task/quarantine phải tuân retention và cửa sổ replay trong file 15. Không xóa dedupe record trong khi event tương ứng còn có thể được publisher, operator hoặc backup replay.
+
+### 12.3 Crash, outage và vận hành thủ công
+
+Khi broker outage, Outbox giữ dữ liệu và publisher backoff; Order terminal đã commit không rollback. Khi Notification DB outage, consumer pause/đóng channel hoặc nack có backoff, không hot-loop. Khi worker gửi notification có kết quả chưa biết, worker dùng cùng idempotency key/provider reference để query hoặc retry và công bố giới hạn nếu provider không hỗ trợ chống trùng.
+
+Manual replay phải chọn tập event rõ ràng, giữ nguyên envelope/eventId/routing key, ghi actor–reason–time–source và quan sát duplicate/quarantine. Không sửa payload dưới cùng eventId, không purge queue để “làm sạch”, và không biến bản quarantine thành event mới để né xung đột.
+
+Compose hiện dùng tag nổi `rabbitmq:4-management`, một node và volume local. Bản triển khai phải pin minor/digest, xác minh quorum arguments (đặc biệt delivery limit và overflow) trên đúng phiên bản, kiểm thử confirm/return/redelivery/restart, rồi lưu bằng chứng. Tài liệu và Maven CI không chứng minh HA, mất volume, hay hành vi broker runtime.
+
+### 12.4 Implementation handoff
+
+| Hạng mục | Việc triển khai tối thiểu | Bằng chứng bàn giao |
+|---|---|---|
+| Provisioning | Idempotently declare exchange, quorum queue và ba exact binding; fail readiness khi lệch | Export topology + kiểm tra quyền + MQ-01/MQ-02/MQ-12 |
+| Order Outbox publisher | Claim/lease/fencing, stable envelope, confirm + mandatory return correlation, retry schedule | Crash tests MQ-03/MQ-04 và metric tuổi Outbox |
+| Notification receiver | Validate envelope, atomic Inbox + Task, hash conflict quarantine, manual ACK | MQ-05–MQ-08/MQ-10/MQ-16 và DB evidence |
+| Task worker | Durable schedule, claim lease, provider idempotency/query, restart recovery | MQ-09/MQ-14 và metric pending/unknown |
+| Operations | Alarm, retention, audited replay, backup/restore, single-node runbook | MQ-11/MQ-15; nêu rõ giới hạn mất volume |
+
+Dependencies chuyển sang các issue triển khai API, Database và RabbitMQ/Notification; không chỉnh migration/source/test trong phase tài liệu này. Hoàn tất MQ-01–MQ-16 trên hạ tầng thật mới được dùng từ “runtime verified”.
+
+## 13. Tài liệu tham chiếu
 
 - [Issue #24](https://github.com/nguyenthihuyenlinh236/SE2026-T02-Resilient-Order-Workflow/issues/24).
 - [Design Decisions – D-02, D-03](../requirements/06-design-decisions.md).
 - [State Machine](09-state-machine.md), [Saga Workflow](10-saga-workflow-and-compensation.md), [Sequence Diagrams](11-sequence-diagrams.md).
-- [API/Event Contract – bản đối chiếu 28473fb](https://github.com/nguyenthihuyenlinh236/SE2026-T02-Resilient-Order-Workflow/blob/28473fbceeb41b1c171323426cf2c5684b218c9d/docs/architecture/14-api-event-contract.md) – PR #41 chưa merge tại thời điểm soạn.
-- [Database Design – bản đối chiếu d628fdf](https://github.com/nguyenthihuyenlinh236/SE2026-T02-Resilient-Order-Workflow/blob/d628fdf55aa25f391cdb397b1a643d1dbb378201/docs/architecture/15-database-design.md).
+- [API/Event Contract](14-api-event-contract.md).
+- [Database Design](15-database-design.md).
+- [Saga Persistence and Recovery](17-saga-persistence-and-recovery.md).
 - [R1 – RabbitMQ: Consumer Acknowledgements and Publisher Confirms](https://www.rabbitmq.com/docs/confirms).
 - [R2 – RabbitMQ: Quorum Queues, data safety và delivery limit](https://www.rabbitmq.com/docs/quorum-queues).
 
