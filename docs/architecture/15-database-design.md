@@ -75,17 +75,25 @@ erDiagram
         uuid saga_id PK
         varchar order_id FK,UK
         varchar status
+        varchar branch
+        uuid claim_token
+        timestamptz claimed_at
+        timestamptz lease_until
+        bigint generation
     }
     SAGA_STEPS {
         uuid step_id PK
         uuid saga_id FK
         varchar operation
         varchar idempotency_key UK
+        uuid intent_id FK,UK
     }
     INBOX_MESSAGES {
-        varchar consumer_name PK
-        varchar event_id PK
+        uuid inbox_id PK
+        varchar consumer_name
+        varchar event_id
         char payload_hash
+        char envelope_dedupe_hash
     }
 ```
 
@@ -131,7 +139,7 @@ Không tạo FK hoặc JOIN sang `inventory_db`. Cặp `(store_id, sku)` phải 
 | `refund_id` | `varchar(128)` | NULL trước khi cần Refund | Tham chiếu logic Refund |
 | `refund_status` | `varchar(32)` | NOT NULL, default `NOT_REQUIRED`, CHECK | Trạng thái Refund độc lập |
 | `refund_verified` | `boolean` | NOT NULL, default false | Refund đã được xác minh |
-| `claim_token` | `uuid` | NULL khi chưa có claim | Quyền xử lý nhánh hết hạn |
+| `claim_token` | `uuid` | NULL khi chưa có claim | Projection legacy để quan sát; quyền thuộc Saga |
 | `claimed_at` | `timestamptz` | NULL khi chưa có claim | Thời điểm claim |
 | `lease_until` | `timestamptz` | NULL khi chưa có claim | Hạn quyền xử lý |
 | `created_at`, `updated_at` | `timestamptz` | NOT NULL | Thời điểm tạo/cập nhật |
@@ -176,8 +184,13 @@ PK `(order_id, sku)` loại bỏ dòng SKU trùng trong một Order; mỗi Order
 | `saga_id` | `uuid` | PK | Định danh Saga |
 | `order_id` | `varchar(128)` | NOT NULL, UNIQUE, FK → orders | Một Saga cho một Order |
 | `status` | `varchar(32)` | NOT NULL, default `RUNNING`, CHECK | Tiến trình điều phối |
-| `branch` | `varchar(16)` | NOT NULL, default `FORWARD`, CHECK | `FORWARD`, `FAILURE`, `EXPIRATION` |
-| `current_operation` | `varchar(16)` | NULL hoặc RESERVE/CAPTURE/RELEASE/CANCEL/REFUND | Bước đang xử lý |
+| `branch` | `varchar(16)` | NOT NULL, default `SUCCESS`, CHECK | `SUCCESS`, `FAILURE`, `EXPIRY`, `LATE_REFUND` |
+| `claim_token` | `uuid` | NULL trước initial claim | Token canonical |
+| `claimed_at`, `lease_until` | `timestamptz` | Cùng null với token; lease_until > claimed_at khi có claim | Mốc cấp và hạn lease theo DB |
+| `forward_dispatch_open` | `boolean` | NOT NULL DEFAULT true | Guard cấp forward dispatch; kiểm thêm branch, lease, TTL và intent |
+| `generation` | `bigint` | NOT NULL DEFAULT 0 CHECK >= 0 | Fencing tăng đơn điệu |
+| `next_action_at` | `timestamptz` | Nullable | Lịch recovery |
+| `current_operation` | `varchar(16)` | NULL hoặc RESERVE/CAPTURE/COMMIT/RELEASE/CANCEL/UNDO_COMMIT/REFUND/CLOSURE | Bước đang xử lý |
 | `last_error` | `text` | NULL khi chưa lỗi | Nguyên nhân lỗi gần nhất |
 | `created_at`, `updated_at` | `timestamptz` | NOT NULL | Mốc tạo/cập nhật |
 | `completed_at` | `timestamptz` | NULL khi chưa hoàn tất | Mốc hoàn tất gần nhất |
@@ -185,7 +198,7 @@ PK `(order_id, sku)` loại bỏ dòng SKU trùng trong một Order; mỗi Order
 
 Saga có các trạng thái `RUNNING`, `RECONCILING`, `RECONCILIATION_REQUIRED`, `COMPENSATING`, `COMPENSATION_FAILED`, `COMPLETED`.
 
-Khi Capture thành công được phát hiện sau `EXPIRED`, giữ Order `EXPIRED`; dùng lại Saga để theo dõi Refund muộn, chuyển `COMPLETED → COMPENSATING` và xóa `completed_at` trong khi xử lý. Khi Refund hoàn tất mới đặt lại `completed_at`. Không tạo Saga thứ hai hoặc phát `OrderConfirmed`.
+Migration ánh xạ branch FORWARD → SUCCESS và EXPIRATION → EXPIRY, giữ FAILURE; không dùng EXPIRING làm Saga status. Khi Capture thành công được phát hiện sau `EXPIRED`, giữ Order `EXPIRED`; dùng lại Saga để theo dõi Refund muộn, đặt branch LATE_REFUND, chuyển `COMPLETED → COMPENSATING` và xóa `completed_at` trong khi xử lý. Khi Refund hoàn tất mới đặt lại `completed_at`. Không tạo Saga thứ hai hoặc phát `OrderConfirmed`.
 
 ### 4.6. Bảng `saga_steps`
 
@@ -193,7 +206,8 @@ Khi Capture thành công được phát hiện sau `EXPIRED`, giữ Order `EXPIR
 |---|---|---|---|
 | `step_id` | `uuid` | PK | Định danh bước |
 | `saga_id` | `uuid` | NOT NULL, FK → sagas | Saga sở hữu |
-| `operation` | `varchar(16)` | NOT NULL, CHECK | RESERVE/CAPTURE/RELEASE/CANCEL/REFUND |
+| `operation` | `varchar(16)` | NOT NULL, CHECK | RESERVE/CAPTURE/COMMIT/RELEASE/CANCEL/UNDO_COMMIT/REFUND/CLOSURE |
+| `intent_id` | `uuid` | NOT NULL, UNIQUE, FK → saga_intents | Một lịch theo durable intent; Gate invocation lưu riêng |
 | `idempotency_key` | `varchar(512)` | NOT NULL, UNIQUE | Khóa tác dụng nghiệp vụ |
 | `request_payload` | `jsonb` | NOT NULL | Dữ liệu để gửi lại cùng lệnh |
 | `status` | `varchar(32)` | NOT NULL, CHECK | NOT_STARTED/IN_PROGRESS/SUCCEEDED/FAILED/UNKNOWN |
@@ -201,15 +215,16 @@ Khi Capture thành công được phát hiện sau `EXPIRED`, giữ Order `EXPIR
 | `attempt_count` | `integer` | NOT NULL, default 0, CHECK >= 0 | Tổng số lần gửi lệnh |
 | `next_attempt_at` | `timestamptz` | NULL nếu không cần gửi | Lịch retry |
 | `unknown_since` | `timestamptz` | NULL nếu chưa UNKNOWN | Mốc bắt đầu lịch đối soát |
-| `query_count` | `integer` | NOT NULL, default 0, CHECK 0..30 | Số truy vấn lịch chính |
+| `query_count` | `integer` | NOT NULL, default 0, CHECK >= 0 | Số truy vấn lịch chính |
 | `background_query_count` | `integer` | NOT NULL, default 0, CHECK >= 0 | Số truy vấn nền |
+| `policy_version` | `varchar(64)` | NOT NULL | Policy theo operation, D-04 chỉ cho Payment UNKNOWN |
 | `next_query_at` | `timestamptz` | NULL nếu không cần đối soát | Lịch truy vấn |
-| `claim_token` | `uuid` | NULL khi chưa claim | Quyền thực hiện bước |
+| `claim_token`, `saga_generation` | `uuid`, `bigint` | NULL khi chưa claim | Lease job con gắn generation của Saga; không cấp quyền dispatch |
 | `claimed_at`, `lease_until` | `timestamptz` | NULL khi chưa claim | Lease của bước |
 | `last_error` | `text` | NULL khi chưa lỗi | Lỗi gần nhất |
 | `created_at`, `updated_at`, `completed_at` | `timestamptz` | Hai cột đầu NOT NULL | Mốc xử lý |
 
-`UNIQUE(saga_id, operation)` bảo đảm một tác dụng mỗi loại trong demo v1. `FAILED` ở đây là kết quả nghiệp vụ đã xác minh; lỗi mạng ghi `last_error` và lịch retry/đối soát, không tự biến thành kết quả cuối.
+Thay UNIQUE(saga_id, operation) legacy bằng UNIQUE(intent_id) và UNIQUE(idempotency_key). Intent có UNIQUE(saga_id, operation, command_id), Capture có một intent cho mỗi Attempt và kiểm cùng obligation/Attempt/command khi ghi; nhiều Attempt tuần tự có key riêng. Các bản ghi SEND/QUERY ở §4.7 là lần vận chuyển/đối soát của intent, không phải Payment Attempt. `FAILED` ở đây là kết quả nghiệp vụ đã xác minh; lỗi mạng ghi `last_error` và lịch retry/đối soát, không tự biến thành kết quả cuối.
 
 ### 4.7. Bảng `saga_attempts`
 
@@ -460,6 +475,7 @@ Tạo Order luôn lưu phản hồi `202` ban đầu để replay; client lấy 
 | `occurred_at` | `timestamptz` | NOT NULL | Bằng mốc chuyển trạng thái trong payload |
 | `payload`, `envelope` | `jsonb` | NOT NULL | Business payload và canonical envelope bất biến |
 | `payload_hash` | `char(64)` | NOT NULL | SHA-256 canonical payload; envelope hash tính riêng ở Inbox |
+| `exchange_name`, `routing_key` | `varchar(128)` | NOT NULL | Routing snapshot theo file 16 |
 | `status` | `varchar(16)` | NOT NULL, default NEW, CHECK | NEW/PUBLISHED |
 | `attempt_count` | `integer` | NOT NULL, default 0, CHECK >= 0 | Số lần publish |
 | `next_attempt_at` | `timestamptz` | NOT NULL khi NEW | Lịch publish |
@@ -473,14 +489,16 @@ Tạo Order luôn lưu phản hồi `202` ban đầu để replay; client lấy 
 
 | Cột | Kiểu | Ràng buộc | Ý nghĩa |
 |---|---|---|---|
-| `consumer_name` | `varchar(128)` | PK thành phần | Định danh consumer |
-| `event_id` | `varchar(128)` | PK thành phần | ID từ producer |
-| `payload_hash` | `char(64)` | NOT NULL | Phát hiện cùng ID khác payload |
+| `inbox_id` | `uuid` | PK | Khóa Task FK |
+| `consumer_name` | `varchar(128)` | NOT NULL; UNIQUE(consumer_name,event_id) | Định danh consumer |
+| `event_id` | `varchar(128)` | NOT NULL | ID từ producer |
+| `payload_hash` | `char(64)` | NOT NULL | payloadHash nhận từ envelope, xác minh bằng SHA-256 canonical business payload |
 | `envelope_dedupe_hash` | `char(64)` | NOT NULL | Hash canonical envelope hoàn chỉnh, không gồm AMQP delivery metadata |
 | `received_at`, `processed_at` | `timestamptz` | NOT NULL | Mốc nhận và commit xử lý |
 | `retain_until` | `timestamptz` | NOT NULL | Hạn chống trùng |
+| `disposition` | `varchar(16)` | NOT NULL; CHECK ACCEPTED/IGNORED | Kết quả xử lý hợp lệ; conflict ghi quarantine riêng |
 
-Insert Inbox và cập nhật dữ liệu nghiệp vụ trong cùng transaction; rollback cả hai nếu xử lý lỗi. Chỉ ACK sau commit. Event trùng cùng hash được bỏ qua; khác hash bị cách ly và cảnh báo. Không đánh dấu processed trước khi tác dụng nội bộ commit. Tác dụng bên ngoài như gửi thông báo cần idempotency phía nhận; không cam kết exactly-once xuyên hệ thống.
+Insert Inbox và tạo 0..N Notification Task trong cùng local transaction; rollback cả hai nếu xử lý lỗi. processed_at đánh dấu xử lý event vào storage, không phải gửi Task thành công. Hash payload không chứa chính payloadHash; envelope hash bao gồm payloadHash đã xác minh và không chứa chính envelope_dedupe_hash. Chỉ ACK sau commit. Event trùng cùng hash được bỏ qua; khác hash bị cách ly và cảnh báo. Không đánh dấu processed trước khi tác dụng nội bộ commit. Tác dụng bên ngoài như gửi thông báo cần idempotency phía nhận; không cam kết exactly-once xuyên hệ thống.
 
 ## 8. Transaction, cạnh tranh và Idempotency
 
@@ -518,34 +536,58 @@ Với yêu cầu không hợp lệ, transaction chỉ được hoàn tất recor
 
 ### 8.2. Phân xử ba nhánh Order
 
-Các cập nhật trạng thái và kết quả cục bộ của một Order khóa cùng dòng Order trước khi sửa. Worker sử dụng `version` hoặc guard trạng thái để không ghi từ dữ liệu cũ. Lưu Order, Saga và event tương ứng trong cùng transaction; kiểm tra số dòng UPDATE trước khi ghi event.
+Mỗi đoạn cập nhật dưới đây chạy trong một local transaction riêng. Khóa Order → Saga → obligation/current Attempt → intent/evidence và các guard liên quan, dùng thứ tự cố định trong từng tập. Đọc lại hàng sau khóa; mọi writer của guard lấy cùng Order lock, kể cả khi current Attempt chưa tồn tại. Gán một lần `:db_now = clock_timestamp()` sau khi lấy đủ khóa. Các bind về evidence/quyền bên dưới lấy từ hàng đã khóa, không lấy từ request.
+
+**Confirm.** Kiểm token/generation hiện hành, lease còn hạn, branch SUCCESS được phép tiến và state cho phép T-01. Xác minh authoritative evidence đúng Order, obligation/current Attempt, Capture command, paymentId, hash, amount/currency và status SUCCEEDED; Commit evidence đúng Order, reservationId, Commit command/hash và COMMITTED. Kiểm mọi nghĩa vụ còn mở trước khi chọn Saga state theo file 09. Sau đó:
 
 ```sql
--- Chỉ xác nhận dựa trên kết quả đã xác minh lưu tại Order DB.
 UPDATE orders
-SET status = 'CONFIRMED', confirmed_at = clock_timestamp(),
-    terminal_at = clock_timestamp(), version = version + 1,
-    updated_at = clock_timestamp()
+SET status = 'CONFIRMED', confirmed_at = :db_now, terminal_at = :db_now,
+    version = version + 1, updated_at = :db_now
 WHERE order_id = :order_id AND status = 'PENDING'
-  AND version = :expected_version
-  AND expire_at > clock_timestamp()
-  AND reservation_status = 'COMMITTED' AND reservation_verified
-  AND capture_status = 'SUCCEEDED' AND capture_verified
-  AND payment_id = :verified_payment_id
-  AND captured_amount = total_amount
-  AND captured_currency = currency;
+  AND expire_at > :db_now
+  AND reservation_id = :verified_reservation_id
+  AND total_amount = :verified_amount AND currency = :verified_currency;
 
--- Sau khi khóa orders rồi sagas, lấy DB clock; sagas là nguồn quyền canonical.
-UPDATE sagas s
-SET status = 'EXPIRING', claim_token = :new_token,
-    generation = generation + 1, claimed_at = :db_now,
-    lease_until = :db_now + :lease, updated_at = :db_now
-FROM orders o
-WHERE s.order_id = o.order_id AND o.order_id = :order_id
-  AND o.status = 'PENDING' AND o.expire_at <= :db_now
-  AND s.status = 'RUNNING' AND s.capture_status <> 'UNKNOWN'
-  AND (s.claim_token IS NULL OR s.lease_until <= :db_now);
+UPDATE sagas
+SET forward_dispatch_open = false, status = :post_confirm_saga_status,
+    completed_at = CASE WHEN :post_confirm_saga_status = 'COMPLETED' THEN :db_now ELSE NULL END,
+    version = version + 1, updated_at = :db_now
+WHERE order_id = :order_id AND branch = 'SUCCESS'
+  AND claim_token = :token AND generation = :generation AND lease_until > :db_now;
+
+INSERT INTO outbox_events
+(event_id, order_id, aggregate_id, aggregate_version, event_type, schema_version,
+ producer, correlation_id, command_id, occurred_at, payload, envelope, payload_hash,
+ exchange_name, routing_key, next_attempt_at, created_at)
+VALUES (:event_id, :order_id, :order_id, :updated_order_version, 'OrderConfirmed', 1,
+ 'order-service', :correlation_id, :command_id, :db_now, :payload, :envelope, :payload_hash,
+ :exchange_name, :routing_key, :db_now, :db_now);
 ```
+
+Kiểm đúng một dòng sau mỗi UPDATE trước khi INSERT, và đúng một INSERT trước commit. Payload, envelope, occurred_at và aggregate version dùng cùng kết quả phân xử. Lỗi hoặc số dòng sai phải rollback toàn bộ rồi đọc lại. Đóng forward intents theo closure checklist; cờ thu hồi quyền gửi mới, giữ evidence của dispatch đã cấp.
+
+**TTL claim.** Từ PENDING + SUCCESS, Saga có thể ở RUNNING/RECONCILING/RECONCILIATION_REQUIRED. Dùng current Attempt và intent/evidence làm nguồn Capture status: command đã được cấp dispatch nhưng chưa có kết quả có thẩm quyền là UNKNOWN; chỉ dùng NOT_STARTED khi chưa cấp dispatch. UNKNOWN chặn claim. IN_PROGRESS cho claim nhưng giữ Saga RECONCILING và chặn bù trừ/chốt đến khi có evidence cuối. Các case cho claim còn lại chuyển COMPENSATING để xử lý closure và nghĩa vụ. Claim branch EXPIRY thu hồi generation tiến cũ theo file 09, kể cả khi worker hiện hành giữ lease; không cho worker khác chiếm lease còn hạn. Initial claim hoặc takeover đủ guard dùng cùng bước tăng generation (một lần cho lần cấp quyền này); continue/renewal đơn thuần không đổi token/generation, renewal hết hạn bị từ chối.
+
+```sql
+UPDATE orders
+SET status = 'EXPIRING', version = version + 1, updated_at = :db_now
+WHERE order_id = :order_id AND status = 'PENDING' AND expire_at <= :db_now;
+
+UPDATE sagas
+SET branch = 'EXPIRY', status = :expiry_saga_status, forward_dispatch_open = false,
+    claim_token = :new_token, generation = generation + 1,
+    claimed_at = :db_now, lease_until = :db_now + :lease,
+    version = version + 1, updated_at = :db_now
+WHERE order_id = :order_id AND branch = 'SUCCESS'
+  AND status IN ('RUNNING','RECONCILING','RECONCILIATION_REQUIRED')
+  AND generation = :observed_generation
+  AND :current_capture_status <> 'UNKNOWN'
+  AND (claim_token IS NULL OR lease_until <= :db_now
+       OR (claim_token = :current_token AND lease_until > :db_now));
+```
+
+Hai UPDATE phải tác động đúng một dòng mỗi câu; rollback cả hai và đọc lại nếu điều kiện không còn đúng. Claim EXPIRING không ghi terminal event. Gate và dispatcher đọc forward_dispatch_open dưới khóa cùng branch/generation; dispatch đã bay phải query/closure theo §14.
 
 Nhánh thất bại dùng `PENDING → COMPENSATING` khi Reserve REJECTED hoặc Capture FAILED final không-retryable đã xác minh. Capture FAILED retryable + NO_DEBIT giữ PENDING và chờ owner yêu cầu Attempt mới. Chỉ một nhánh cập nhật thành công; nhánh tác động 0 dòng phải đọc lại. Lỗi compensation vượt ngưỡng đưa Order/Saga sang `COMPENSATION_FAILED`; nhánh hết hạn giữ Order `EXPIRING` khi Saga lỗi.
 
@@ -577,7 +619,7 @@ Cancel khóa cùng guard rồi ghi dấu hủy. Nếu Reserve đã thắng trư�
 
 Khóa idempotency Attempt, khóa `payment_obligations` và unique successful debit cấp obligation cùng bảo vệ trước request đồng thời; `captures.order_id` chỉ là constraint legacy cần migration. Với mô phỏng thanh toán thuần DB, journal, debit/credit ledger và final result cùng commit. Nếu mô phỏng có bước xử lý bất đồng bộ, ghi IN_PROGRESS trước, thực hiện bằng cùng transaction ID và cập nhật có điều kiện; crash phục hồi bằng query cùng ID, không tạo giao dịch mới.
 
-Refund khóa Capture trước khi kiểm tra thành công và số tiền. Không giữ transaction DB mở trong lúc gọi service/broker ngoài. Kết quả SUCCEEDED/FAILED đã xác minh không bị ghi đè bởi timeout; trạng thái UNKNOWN được đối soát đến khi có bằng chứng cuối.
+Capture/Refund khóa account → obligation → Attempt/Refund theo §14.2. Gate HTTP ngắn là ngoại lệ giữ transaction đích qua I/O; không giữ transaction qua publish hoặc dispatch nghiệp vụ. Kết quả SUCCEEDED/FAILED đã xác minh không bị ghi đè bởi timeout; trạng thái UNKNOWN được đối soát đến khi có bằng chứng cuối.
 
 ## 9. Index và phục hồi Worker
 
@@ -587,7 +629,7 @@ Ngoài PK/UNIQUE tự tạo index, bổ sung các index theo truy vấn:
 |---|---|---|
 | product_catalog | PK `(store_id, sku)` | Lấy đồng thời toàn bộ SKU của một Order trong đúng store; không cần index riêng trùng PK |
 | orders | `(expire_at, order_id) WHERE status = 'PENDING'` | Quét Order đến hạn |
-| sagas | `(lease_until, order_id) WHERE status IN ('EXPIRING','COMPENSATING','RECONCILIATION_REQUIRED')` | Tiếp quản canonical claim hết lease |
+| sagas | `(lease_until, order_id) WHERE claim_token IS NOT NULL AND status <> 'COMPLETED'` | Tiếp quản canonical claim hết lease |
 | orders | `(terminal_at) WHERE terminal_at IS NOT NULL` | Ứng viên retention |
 | sagas | `(status, updated_at)` | Tìm Saga chưa hoàn tất |
 | saga_steps | `(next_attempt_at) WHERE next_attempt_at IS NOT NULL` | Retry đến lịch |
@@ -608,7 +650,8 @@ TTL mặc định 15 phút, scan 5 giây, lease 30 giây, gia hạn khoảng 10 
 | Công việc | Lịch lưu bền vững |
 |---|---|
 | Reserve/Capture transport | Lịch D-03 của operation; cùng key/hash; Capture UNKNOWN theo D-04 |
-| Release/Cancel/Commit/Undo/Closure/Refund | Lịch bền vững theo nghĩa vụ và lỗi tạm thời; query journal trước retry, không áp máy móc 30 query/10 phút |
+| Release/Refund | D-03 theo operation; query journal khi chưa rõ |
+| Cancel/Commit/Undo/Closure | Demo cấu hình được theo API §10.2: 5 lần gửi, backoff 1/2/4/8 giây và jitter cấu hình; cảnh báo, đối soát nền mỗi 60 giây nếu còn mở; query trước retry, đếm send/query riêng |
 | Payment UNKNOWN | 12 query mỗi 5 giây, tiếp 18 query mỗi 30 giây theo D-04 |
 | UNKNOWN hết lịch chính | Saga RECONCILIATION_REQUIRED; query nền mỗi 5 phút |
 | Release/Refund lỗi tạm thời vượt ngưỡng | Saga COMPENSATION_FAILED; retry nền mỗi 60 giây |
@@ -712,7 +755,7 @@ Các kiểm thử triển khai phải bao phủ ít nhất 10 lần gửi trùng
 
 ## 14. Physical model đồng bộ Phase 4
 
-Đây là physical model mục tiêu canonical; ERD/bảng §4–7 mô tả schema hiện hành/legacy và phải được migration theo §14.6, không tạo nguồn quyền thứ hai.
+Đây là physical model mục tiêu canonical; ERD/bảng §4–7 ghi rõ cột/constraint legacy cần migration theo §14.6. Các bảng Saga, Inbox và ràng buộc target được định nghĩa thống nhất ở §4.5–4.7, §7.3 và mục này.
 
 ```mermaid
 erDiagram
@@ -740,7 +783,7 @@ Giữ `orders` làm aggregate root nhưng tách collection có cardinality nhi�
 | `order_idempotency` | UNIQUE(owner_principal_id, idempotency_key); payload_hash | Replay snapshot ban đầu sau auth/owner check |
 | `payment_obligations` (Order view) | UNIQUE(order_id); current_attempt_id FK nullable | Một nghĩa vụ, con trỏ Attempt hiện hành |
 | `payment_attempts` (Order view) | UNIQUE(obligation_id, attempt_id), UNIQUE(obligation_id, ordinal) | Attempt status/evidence/retry authorization |
-| `saga_intents` | UNIQUE(order_id, operation, command_id); key/hash/generation | Durable intent và dispatch right |
+| `saga_intents` | UNIQUE(saga_id, operation, command_id); key/hash/generation | Durable intent và dispatch right |
 | `gate_invocations` | invocation_id PK; UNIQUE(intent_id,target_transaction_id); generation; decision immutable | Mỗi destination transaction có decision riêng; decision cũ không authorize transaction mới |
 | `verified_evidence` | UNIQUE(source_service, operation, entity_id, evidence_version) | Evidence intake chống stale overwrite |
 | `saga_obligations` | UNIQUE(order_id, type, related_entity_id) | Closure checklist trước terminal |
@@ -748,7 +791,7 @@ Giữ `orders` làm aggregate root nhưng tách collection có cardinality nhi�
 
 Saga branch/state, claimToken, generation và lease có **một nguồn chuẩn** tại `sagas`. Nếu `saga_steps` có lease để claim job con, nó phải tham chiếu saga generation và không được cấp quyền branch/terminal độc lập. Lock order: `orders → sagas → obligation → intent/attempt`; DB clock lấy bằng `clock_timestamp()` sau khi khóa đủ guard. Initial claim/takeover tăng generation; continue/renewal không đổi token/generation; renewal yêu cầu lease còn hiệu lực và affectedRows=1.
 
-Confirm transaction khóa `orders→sagas→obligations/evidence`, lấy DB clock sau lock, kiểm Saga token/generation/branch, Order PENDING trước TTL, Capture SUCCEEDED đúng Attempt và Reservation COMMITTED, rồi update Order+Saga và insert canonical Outbox trong cùng commit. TTL claim chỉ update `sagas`; takeover yêu cầu lease hết. Terminal FAILED/EXPIRED khóa cùng thứ tự, kiểm closure checklist/không UNKNOWN và commit Order+Saga+Outbox nguyên tử. `saga_steps`/cột claim trên `orders` legacy là projection; trigger/code target không được đọc chúng để cấp dispatch/terminal authority.
+Confirm transaction khóa `orders→sagas→obligations/evidence`, lấy DB clock sau lock, kiểm Saga token/generation/branch, Order PENDING trước TTL, Capture SUCCEEDED đúng Attempt và Reservation COMMITTED, rồi update Order+Saga và insert canonical Outbox trong cùng commit. TTL claim đổi Order PENDING → EXPIRING, nhánh Saga EXPIRY cùng quyền và đóng forward dispatch trong cùng transaction §8.2; takeover yêu cầu lease hết. Terminal FAILED/EXPIRED khóa cùng thứ tự, kiểm closure checklist/không UNKNOWN và commit Order+Saga+Outbox nguyên tử. `saga_steps` giữ lịch theo intent; claim legacy trên `orders` là projection. Chỉ Saga cấp dispatch/terminal authority.
 
 Compensation lưu `compensation_reason`, `manual_intervention_required`, `next_action_at`; Order chỉ FAILED khi mọi obligation đóng theo D-14. Pricing snapshot nằm ở `order_items.unit_price/currency` và `orders.total_amount`; consent/principal/method nằm trên Order. Recovery không đọc lại catalog hoặc session.
 
@@ -756,41 +799,41 @@ Compensation lưu `compensation_reason`, `manual_intervention_required`, `next_a
 
 | Bảng | Trường/ràng buộc bắt buộc |
 |---|---|
-| `payment_obligations` | obligation_id PK; order_id UNIQUE; amount/currency; successful_attempt_id nullable; version |
+| `payment_obligations` | obligation_id PK; order_id UNIQUE; owner_principal_id; account_id/amount/currency nullable cùng nhau khi GUARD_ONLY; successful_attempt_id nullable; version |
 | `payment_attempts` | attempt_id PK; obligation_id FK; ordinal; command_id; key UNIQUE; payload_hash; status; final_at; UNIQUE(obligation_id, ordinal) |
-| `payment_ledger` | ledger_id PK; obligation_id; attempt_id/refund_id; direction DEBIT/CREDIT; amount/currency; UNIQUE(obligation_id) WHERE direction=DEBIT AND status=POSTED; operation identity UNIQUE |
+| `payment_ledger` | ledger_id PK; obligation_id; attempt_id/refund_id; direction DEBIT/CREDIT; amount/currency; UNIQUE(obligation_id) WHERE direction=DEBIT; operation identity UNIQUE |
 | `refund_obligations` | refund_id PK; successful_attempt_id UNIQUE; amount/currency; status; key UNIQUE; manual flag/reason |
 | `operation_journal` | owner+operation+identity UNIQUE; request_hash; immutable response snapshot |
-| `closure_tombstones` | obligation_id+operation+attempt_id+command_id UNIQUE; closed_generation; no_effect_at; request_hash |
+| `closure_tombstones` | obligation_id+operation+attempt_id+command_id UNIQUE (Capture Attempt NOT NULL); closed_generation; no_effect_at; request_hash |
 
 Data dictionary bắt buộc:
 
 | Bảng | Cột tối thiểu và constraint |
 |---|---|
 | `users` | `principal_id varchar(128) PK`, username UNIQUE, password_hash, display_name, roles, status, created/updated; không lưu session secret dạng rõ |
-| `mock_accounts` | `account_id varchar(128) PK`, principal_id FK nội bộ/UNIQUE, currency, balance numeric CHECK >=0, version bigint |
-| `payment_obligations` | obligation_id PK, order_id UNIQUE, account_id FK, amount CHECK >0, currency, successful_attempt_id nullable, status, version; pointer chỉ tới SUCCEEDED cùng obligation |
+| `mock_accounts` | `account_id varchar(128) PK`, principal_id logical trusted/UNIQUE (không FK tới Order users), currency, balance numeric CHECK >=0, version bigint |
+| `payment_obligations` | obligation_id PK, order_id UNIQUE, owner_principal_id NOT NULL, account_id FK nội bộ, amount CHECK >0, currency, successful_attempt_id nullable, status, version; GUARD_ONLY yêu cầu account_id/amount/currency/successful_attempt_id đều NULL, ACTIVE yêu cầu account_id/amount/currency có giá trị; pointer chỉ tới SUCCEEDED cùng obligation |
 | `payment_attempts` | attempt_id PK, payment_id UNIQUE, obligation_id FK, ordinal CHECK >0, command_id, intent_id, idempotency_key UNIQUE, payload_hash, status, reason_code, retryable, debit_evidence, timestamps; UNIQUE(obligation_id,ordinal) |
-| `payment_ledger` | ledger_id PK, account_id FK, obligation_id FK, attempt_id/refund_id nullable có CHECK đúng một nguồn, direction DEBIT/CREDIT, status POSTED/REVERSED, amount/currency, operation_key UNIQUE; partial UNIQUE(obligation_id) WHERE direction='DEBIT' AND status='POSTED' |
+| `payment_ledger` | ledger_id PK, account_id FK, obligation_id FK, attempt_id/refund_id nullable có CHECK đúng một nguồn, direction DEBIT/CREDIT, status POSTED, amount/currency, operation_key UNIQUE; partial UNIQUE(obligation_id) WHERE direction='DEBIT'; debit/credit append-only, giữ khóa unique suốt đời obligation |
 | `refund_obligations` | refund_id PK, obligation_id FK, successful_attempt_id UNIQUE/FK, key UNIQUE, status/reason/manual flag, amount/currency, timestamps |
 | `operation_journal` | journal_id PK, owner_service, operation, command_id, intent_id, target_transaction_id, key UNIQUE, request_hash, response_snapshot, final_status, completed_at; UNIQUE(owner_service,operation,command_id,target_transaction_id) |
-| `closure_tombstones` | closure_id PK, obligation_id FK, operation, attempt_id nullable, command_id, request_hash, closed_generation, no_effect_at; scoped UNIQUE(operation,attempt_id,command_id) |
+| `closure_tombstones` | closure_id PK, obligation_id FK, operation CHECK CAPTURE, attempt_id NOT NULL (không FK tới Attempt chưa tồn tại), command_id NOT NULL, request_hash, closed_generation, no_effect_at; UNIQUE(obligation_id,operation,attempt_id,command_id) |
 
 Capture transaction khóa mock account→obligation theo thứ tự ID cố định, kiểm Gate invocation của chính `target_transaction_id`, tombstone và successful pointer; `balance -= amount`, insert POSTED DEBIT, final Attempt/journal và pointer cùng commit. Full Refund khóa cùng rows; `balance += amount`, insert POSTED CREDIT, final Refund/journal cùng commit. CHECK balance và unique debit là lớp bảo vệ cuối; không cập nhật balance ngoài ledger transaction.
 
-Capture/closure khóa hoặc tạo `payment_obligations` bằng upsert theo unique order/obligation rồi `SELECT FOR UPDATE`. Khi chưa có Attempt row, closure tạo minimal obligation + tombstone atomically; Capture muộn cùng identity phải thấy tombstone. Tombstone scope đúng Attempt/command, không chặn Attempt mới. Final SUCCEEDED/FAILED bất biến. Trong cùng transaction mock: Gate accepted cho transaction hiện tại → kiểm tombstone/success pointer → cập nhật account balance → ghi ledger → final Attempt/journal. Gate timeout rollback toàn bộ local transaction; decision không được tái sử dụng.
+Capture/closure khóa hoặc tạo `payment_obligations` bằng upsert theo unique order/obligation rồi `SELECT FOR UPDATE`. Khi obligation chưa có, closure tạo GUARD_ONLY với order_id/obligation_id/owner_principal_id từ Order đã xác thực, không tạo dữ liệu tài chính. Capture xác thực principal/currency qua Gate và mapping mock_accounts do Payment quản lý, không tin client và không cross-DB FK. Capture lấy account lock trước obligation lock; nếu Attempt mới hợp lệ, hydrate GUARD_ONLY sau khi kiểm ownership/Gate/tombstone. Closure chỉ cần obligation → Attempt và không lấy account lock. Closure ghi minimal obligation/tombstone atomically cho NO_EFFECT; Capture muộn cùng identity phải thấy tombstone. Tombstone chỉ chặn Attempt/command tương ứng với generation ≤ closed_generation. Gate không cấp lại quyền cho intent đã đóng. Journal theo closureId/key lưu EFFECT_FOUND hoặc NO_EFFECT bất biến; EFFECT_UNRESOLVED có thể được cập nhật khi có evidence cuối, không ghi tombstone khi Attempt còn IN_PROGRESS/UNKNOWN. Final SUCCEEDED/FAILED bất biến. Trong cùng transaction mock: Gate accepted cho transaction hiện tại → kiểm tombstone/success pointer → cập nhật account balance → ghi ledger → final Attempt/journal. Gate timeout rollback toàn bộ local transaction; decision không được tái sử dụng.
 
-Một refund logic toàn phần khóa obligation/successful Attempt; credit ledger + refund final + journal commit cùng nhau. Refund FAILED final giữ obligation/manual audit, không tạo key v2. Account mock có version/balance CHECK >=0; lock account theo thứ tự ID cố định nếu nhiều row.
+Một refund logic toàn phần khóa account → obligation → successful Attempt/Refund; credit ledger + refund final + journal commit cùng nhau. Refund FAILED final giữ obligation/manual audit, không tạo key v2. Account mock có version/balance CHECK >=0; lock account theo thứ tự ID cố định nếu nhiều row.
 
 ### 14.3. Inventory COMMITTED, journal và guard
 
 `reservations` bổ sung `commit_id`, `committed_at`, `undo_id`, `undone_at`, `generation`. `inventory_operations` không còn UNIQUE(order_id, operation) cho mọi thời đại nếu operation có identity riêng; dùng UNIQUE(order_id, operation, command_id) và unique idempotency key. Commit/Release/Cancel/undo/closure đều khóa `inventory_order_guards → reservation → inventory rows theo SKU`.
 
-Physical columns: `inventory(on_hand_quantity,reserved_quantity,sold_quantity,other_commitments)` đều integer non-negative với tổng ≤ on_hand; `reservations` có status CHECK RESERVED/COMMITTED/RELEASED/REJECTED và timestamps phù hợp status; `inventory_operations` có operation_id PK, key UNIQUE, command_id, intent_id, generation, request_hash, final status/reason/response, completed_at và UNIQUE(order_id,operation,command_id). `inventory_closure_tombstones` scope `(operation,command_id,reservation_id)` và tranh cùng guard lock. Index `(status,updated_at)`, journal command/key và guard order_id phục vụ recovery/query.
+Physical columns: `inventory(on_hand_quantity,reserved_quantity,sold_quantity,other_commitments)` đều integer non-negative với tổng ≤ on_hand; `reservations` có status CHECK RESERVED/COMMITTED/RELEASED/REJECTED và timestamps phù hợp status; `inventory_operations` có operation_id PK, key UNIQUE, command_id, intent_id, generation, request_hash, final status/reason/response, completed_at và UNIQUE(order_id,operation,command_id). `inventory_closure_tombstones` dùng UNIQUE(order_id,operation,command_id,resource_id) với resource_id NOT NULL (reservationId đã cấp hoặc orderId với Cancel), và tranh cùng guard lock. scope generation ≤ closed_generation. Closure journal query bằng closureId/key như §14.2. Index `(status,updated_at)`, journal command/key và guard order_id phục vụ recovery/query.
 
 - Commit: RESERVED→COMMITTED, giảm reserved_quantity và tăng sold_quantity (hoặc journal cam kết tương đương) trong cùng transaction; không tăng available.
 - Release/Cancel: chỉ RESERVED→RELEASED; COMMITTED trả `RESERVATION_COMMITTED`.
-- Undo: COMMITTED→RELEASED trước terminal, đúng Commit/branch/Gate; đảo sold effect đúng một lần.
+- Undo: COMMITTED→RELEASED trước terminal, đúng Commit/branch/Gate; đảo sold effect đúng một lần; key `inventory:undo-commit:{orderId}:{reservationId}:{commitId}:v1` UNIQUE (varchar(512)), lưu commit_id và undo_id cùng final journal. Query theo operation_id hoặc idempotency_key, trả UNDO_NOT_ALLOWED khi sai Commit hoặc branch/Order không cho undo.
 - Cancel guard tồn tại cả khi chưa có Reservation; Reserve muộn bị từ chối.
 - Closure journal/tombstone cạnh tranh trên cùng guard/reservation lock; GET 404 không thay thế closure.
 
@@ -802,22 +845,22 @@ Notification module sở hữu `notification_db` (hoặc schema riêng chỉ Not
 
 | Bảng | Ràng buộc |
 |---|---|
-| `inbox_messages` | inbox_id PK; UNIQUE(consumer_name,event_id); payload_hash (canonical envelope dedupe hash); event_type/version; raw_ref; received_at |
+| `inbox_messages` | inbox_id PK; UNIQUE(consumer_name,event_id); payload_hash (canonical business payload đã xác minh); envelope_dedupe_hash (canonical envelope hoàn chỉnh, không gồm AMQP metadata và chính dedupe hash); event_type/version; raw_ref; received_at/processed_at/retain_until; disposition theo §7.3 |
 | `notification_tasks` | task_id PK; stable notification_id UNIQUE; inbox_id FK (không UNIQUE); notification_type/channel; UNIQUE(inbox_id,notification_type,channel); status/next_attempt_at/claim_token/lease_until/result |
 | `notification_attempts` | UNIQUE(task_id,sequence_no); started/finished/outcome/redacted_error |
 | `notification_quarantine` | quarantine_id PK; event_id nullable; observed_hash/original_hash; reason; raw_body_ref hoặc encrypted raw bytes; AMQP metadata jsonb; fingerprint; size; audit timestamps |
 
-Inbox + Task commit cùng transaction trước ACK. Task worker claim/lease/retry độc lập broker redelivery; crash sau ACK vẫn phục hồi Task. Cùng eventId/hash replay không thêm Task; khác hash vào quarantine. Retention chỉ xóa khi dedupe window hết, Task final và không điều tra.
+Inbox + Task commit cùng transaction trước ACK. Task worker claim/lease/retry độc lập broker redelivery; crash sau ACK vẫn phục hồi Task. Cùng consumer/eventId và cả hai hash replay không thêm Task; khác hash vào quarantine. Retention chỉ xóa khi dedupe window hết, Task final và không điều tra.
 
 Quarantine inline raw bytes chỉ đến giới hạn cấu hình; lớn hơn phải ghi nguyên vẹn vào blob/object storage bền vững, mã hóa và lưu `raw_body_ref+checksum+size` trong cùng durability boundary trước ACK. Metadata AMQP cần thiết được redaction, quyền đọc theo least privilege và audit; không cắt body rồi coi là đã lưu. Nếu storage/quarantine transaction lỗi, consumer pause và không ACK.
 
 ### 14.5. Transaction SQL chuẩn
 
-Confirm không dùng một UPDATE đọc snapshot cũ. Transaction chuẩn: lock Order→Saga→evidence, lấy `clock_timestamp()` sau lock, kiểm Capture SUCCEEDED matching và Reservation COMMITTED matching, rồi update terminal + insert Outbox. Pseudocode SQL ở §8.2 dùng `reservation_status='COMMITTED'`; implementation phải kiểm affectedRows và rollback Outbox nếu 0.
+Confirm không dùng một UPDATE đọc snapshot cũ. Transaction chuẩn: lock Order→Saga→evidence, lấy `clock_timestamp()` sau lock, kiểm Capture SUCCEEDED matching và Reservation COMMITTED matching, rồi update terminal + insert Outbox. SQL §8.2 dùng authoritative Commit evidence theo đúng identity, không dựa vào status projection; kiểm affectedRows và rollback Order/Saga/Outbox nếu sai.
 
 Gate là ngoại lệ có chủ ý: Payment/Inventory giữ local transaction/lock qua HTTP Gate ngắn; Order Gate dùng transaction riêng và không callback. Gate timeout/lock timeout rollback destination transaction. Closure/compensation dùng operation Gate riêng.
 
-`saga_intents(intent_id PK,saga_id FK,operation,command_id,business_key,payload_hash,status,dispatch_generation,created_at)` có UNIQUE(saga_id,operation,command_id). `gate_invocations(invocation_id PK,intent_id FK,target_transaction_id,generation,claim_token_hash,decision,reason_code,decided_at)` có UNIQUE(intent_id,target_transaction_id); ACCEPTED chỉ hợp lệ cho đúng target transaction và generation. `verified_evidence(evidence_id PK,source_service,operation,entity_id,evidence_version,payload_hash,status,observed_at,received_at)` unique theo source/operation/entity/version. `saga_audit(audit_id PK,order_id,actor,action,reason,evidence_ids,created_at)` là append-only.
+`saga_intents(intent_id PK,saga_id FK,operation,command_id,business_key,payload_hash,status,attempt_id,dispatch_generation,dispatch_authorized_at,created_at)` có UNIQUE(saga_id,operation,command_id). `gate_invocations(invocation_id PK,intent_id FK,target_transaction_id,generation,claim_token_hash,decision,reason_code,decided_at)` có UNIQUE(intent_id,target_transaction_id); ACCEPTED chỉ hợp lệ cho đúng target transaction và generation. `verified_evidence(evidence_id PK,source_service,order_id,intent_id,operation,command_id,attempt_id,resource_id,entity_id,evidence_version,command_payload_hash,evidence_hash,status,reason_code,amount,currency,observed_at,received_at)` unique theo source/operation/entity/version. `saga_audit(audit_id PK,order_id,actor,action,reason,evidence_ids,created_at)` là append-only.
 
 ### 14.6. Migration plan bổ sung
 
