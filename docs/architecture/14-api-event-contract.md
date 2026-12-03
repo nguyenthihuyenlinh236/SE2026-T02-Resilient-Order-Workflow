@@ -507,9 +507,13 @@ Request mẫu:
 {
   "commandId": "cmd-capture-001",
   "orderId": "ORD-001",
+  "obligationId": "PO-001",
+  "attemptId": "PA-001",
   "amount": "250000.00",
   "currency": "VND",
-  "correlationId": "corr-ord-001"
+  "correlationId": "corr-ord-001",
+  "payloadHash": "sha256:7e4c...",
+  "generation": 3
 }
 ```
 
@@ -523,7 +527,7 @@ Response khi thành công:
   "amount": "250000.00",
   "currency": "VND",
   "capturedAt": "2026-10-29T10:00:05Z",
-  "idempotencyKey": "payment:capture:ORD-001:v1"
+  "idempotencyKey": "payment:capture:PO-001:PA-001:v1"
 }
 ```
 
@@ -572,7 +576,7 @@ Response mẫu:
   "status": "IN_PROGRESS",
   "amount": "250000.00",
   "currency": "VND",
-  "idempotencyKey": "payment:capture:ORD-001:v1",
+  "idempotencyKey": "payment:capture:PO-001:PA-001:v1",
   "capturedAt": null
 }
 ```
