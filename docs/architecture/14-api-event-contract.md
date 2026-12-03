@@ -74,7 +74,9 @@ Key nội bộ giữ nguyên công thức tại mục 10.1, không cắt ngắn.
 | `Idempotency-Key` | Có với POST tạo tác dụng nghiệp vụ | Key ổn định qua retry của cùng hành động |
 | `X-Correlation-Id` | Có trong luồng nội bộ | Giữ nguyên xuyên suốt một Order/Saga để truy vết |
 | `X-Command-Id` | Khuyến nghị với lệnh thay đổi trạng thái | Định danh command; giữ nguyên khi retry cùng command |
-| `Authorization` | Theo cơ chế xác thực được triển khai | Không quy định token/identity trong tài liệu này |
+| `Cookie: ROWSESSION=...` | Public API sau login | HttpOnly; Secure khi HTTPS; SameSite=Lax cho demo cùng origin; không ghi log |
+| `X-CSRF-TOKEN` | Public mutation | Bắt buộc khớp token phiên; GET không yêu cầu |
+| `Authorization` | Internal API | Service identity được xác thực qua cấu hình môi trường/TLS; không nhận identity người dùng tự khai |
 
 Quy tắc định danh:
 
@@ -127,8 +129,9 @@ Bảng này là checklist triển khai ở mức field-level cho tất cả HTTP
 
 | Endpoint / method | Input (nguồn; kiểu; bắt buộc/null; validation) | Output 2xx | HTTP error và mã lỗi |
 |---|---|---|---|
-| `POST /api/v1/orders` | Header `Idempotency-Key` bắt buộc, 1–512 ASCII ký tự hiển thị, không whitespace/control. Header `X-Correlation-Id` optional; nếu có phải là UUID hoặc mã tracing hợp lệ, tối đa 128 ký tự. Body: `customerId: Identifier`, `storeId: string` không trắng ≤100 ký tự, `items: array` 1–100 object có `sku: string` không trắng ≤128 ký tự và `quantity: integer` 1..2147483647; tất cả bắt buộc/non-null. Gộp SKU trùng, kiểm tra tổng mỗi SKU không tràn integer, phân biệt hoa/thường và không tự trim. Không nhận field lạ, item null, quantity float/chuỗi số/boolean. | `202 Accepted`: `orderId` Identifier, `status=PENDING`, `createdAt` và `expireAt` ISO-8601 UTC, `correlationId` string đều bắt buộc/non-null; `expireAt > createdAt`. | `400 VALIDATION_ERROR` (JSON, header hoặc field sai/thiếu), `409 IDEMPOTENCY_KEY_CONFLICT` (cùng key khác payload), `401/403`, `429`, `5xx`. Timeout không xác định kết quả; client GET/retry cùng key, không tạo key mới. |
-| `GET /api/v1/orders/{orderId}` | Path `orderId` Identifier bắt buộc; body và Idempotency-Key không áp dụng; `X-Correlation-Id` optional, nếu có theo quy tắc chung. | `200 OK`: `orderId` Identifier, `status` enum Order theo State Machine, `createdAt`, `expireAt` timestamp, `correlationId` string bắt buộc/non-null; `reservationStatus` optional và nếu có là `NOT_CREATED/RESERVED/RELEASED/REJECTED/UNKNOWN`; `captureStatus` optional và nếu có là `NOT_STARTED/IN_PROGRESS/SUCCEEDED/FAILED/UNKNOWN`. Field optional khi vắng mặt thì omit, không gửi null trừ khi schema cụ thể cho phép. | `400 INVALID_IDENTIFIER`, `404 ORDER_NOT_FOUND`, `401/403`, `429`, `5xx`. GET không tạo tác dụng phụ; timeout chỉ retry query. |
+| `POST /api/v1/orders` | Session + CSRF; Idempotency-Key scope `principalId + key`; body không nhận customerId/amount: `storeId`, `items`, `paymentMethod`, `paymentConsent=true`. Catalog thuộc Order xác minh SKU/giá và lưu pricing snapshot, consent, principal, reservationId trước dispatch. | `202 Accepted`: snapshot tiếp nhận ban đầu gồm orderId/status/createdAt/expireAt/correlationId; replay trả đúng snapshot này. | `400/401/403`; `409 IDEMPOTENCY_KEY_CONFLICT`; timeout retry cùng key. Không gia hạn TTL, không tin X-Client-Id/customerId/amount. |
+| `GET /api/v1/orders/{orderId}` | Session bắt buộc; principal phải là owner hoặc Operator được cấp quyền. | `200`: trạng thái hiện tại, reservation state, payment obligation/current Attempt, danh sách Attempt an toàn cho UI và `canRetryPayment/retryReason`; không lộ token, ledger/balance, claim token hay payload nội bộ. | `401 UNAUTHENTICATED`, `403 ORDER_ACCESS_DENIED`, `404 ORDER_NOT_FOUND`; GET không tạo effect. |
+| `POST /api/v1/orders/{orderId}/payment-attempts` | Session + CSRF + owner; Idempotency-Key scope principal+Order; body `paymentMethod` và consent reference, không nhận amount. | `202`: Attempt snapshot gồm attemptId, obligationId, commandId, status, reasonCode, amount/currency và acceptedAt. | `409` khi key khác payload, Attempt hiện hành UNKNOWN/IN_PROGRESS, không retryable hoặc race thua; `410 ORDER_EXPIRED`; `401/403`. |
 
 ### 3.4.2. Internal API – Inventory Service
 
@@ -146,7 +149,7 @@ Bảng này là checklist triển khai ở mức field-level cho tất cả HTTP
 
 | Endpoint / method | Input (nguồn; kiểu; bắt buộc/null; validation) | Output 2xx | HTTP error và mã lỗi |
 |---|---|---|---|
-| `POST /internal/v1/payments/captures` | Header Idempotency-Key bắt buộc `payment:capture:{orderId}:v1`. Body `commandId`, `orderId`, `correlationId` string bắt buộc/non-null; `amount` decimal string bắt buộc, >0, tối đa 2 chữ số thập phân; `currency` string bắt buộc, ISO 4217 uppercase và hiện chỉ `VND`. Không nhận amount number/float, null hoặc amount=0. | `200 OK`: `paymentId`, `orderId` Identifier; `status=IN_PROGRESS\|SUCCEEDED\|FAILED`; `idempotencyKey` string; `amount` decimal string; `currency=VND`; `capturedAt` timestamp hoặc null. Tất cả field luôn có mặt; capturedAt chỉ có giá trị khi SUCCEEDED, còn lại null. | `400 VALIDATION_ERROR`, `404 ORDER_NOT_FOUND`, `409 IDEMPOTENCY_KEY_CONFLICT`, `401/403`, `429`, `5xx`. Timeout ở caller là UNKNOWN local, không phải FAILED. |
+| `POST /internal/v1/payments/captures` | Service identity; key `payment:capture:{obligationId}:{attemptId}:v1`; body commandId, orderId, obligationId, attemptId, amount/currency từ trusted snapshot, payloadHash, generation. | `200`: paymentId/Attempt/status/reasonCode/amount/currency; final result bất biến. | `409` key/hash conflict, stale generation, obligation already debited hoặc tombstoned; timeout ở caller là UNKNOWN. |
 | `GET /internal/v1/payments/{paymentId}` | Path `paymentId` Identifier bắt buộc; không body/key. | `200 OK`: schema Capture tại mục 6.1; status query cho phép `IN_PROGRESS/SUCCEEDED/FAILED`, và `UNKNOWN` chỉ khi Payment lưu trạng thái chưa xác minh. Mọi field schema có mặt; capturedAt có thể null theo status. | `400 INVALID_IDENTIFIER`, `404 PAYMENT_NOT_FOUND`, `401/403`, `429`, `5xx`. |
 | `GET /internal/v1/payments/by-idempotency-key/{key}` | Path key bắt buộc, percent-decode rồi so sánh key nguyên gốc; 1–512 ASCII printable, không whitespace/control; không body. | `200 OK`: cùng schema GetPayment theo paymentId; trả `idempotencyKey` đúng key đã tìm thấy và status `IN_PROGRESS/SUCCEEDED/FAILED/UNKNOWN` theo quy tắc mục 6.2. | `400 INVALID_IDEMPOTENCY_KEY`, `404 PAYMENT_NOT_FOUND`, `401/403`, `429`, `5xx`. |
 | `POST /internal/v1/payments/{paymentId}/refunds` | Path `paymentId` Identifier bắt buộc. Header Idempotency-Key bắt buộc `payment:refund:{orderId}:{paymentId}:v1`. Body `commandId`, `orderId`, `correlationId` string bắt buộc/non-null; `reason` enum bắt buộc/non-null: `ORDER_FAILED/ORDER_EXPIRED/LATE_CAPTURE`. Amount/currency lấy từ Capture đã xác minh, không nhận từ client. | `200 OK`: `refundId`, `paymentId`, `orderId` Identifier; `status=IN_PROGRESS\|SUCCEEDED\|FAILED`; `idempotencyKey` string; `amount` decimal string >0; `currency=VND`; `reason` enum; `createdAt` timestamp; `refundedAt` timestamp hoặc null. Tất cả field có mặt; refundedAt chỉ có giá trị khi SUCCEEDED, còn lại null. | `400 VALIDATION_ERROR/INVALID_IDENTIFIER`, `404 PAYMENT_NOT_FOUND`, `409 IDEMPOTENCY_KEY_CONFLICT` hoặc `REFUND_NOT_ALLOWED` nếu nghiệp vụ không cho phép refund, `401/403`, `429`, `5xx`. Timeout là UNKNOWN local; query theo refund key, không tạo key mới. |
@@ -161,7 +164,7 @@ Order tạo/lưu reservationId, cửa hàng, SKU đã chuẩn hóa và payload R
 
 ### 4.1. Tạo Order
 
-**Schema request:** `customerId: Identifier`, `storeId: string` không trắng ≤100 ký tự, `items: array` 1–100 object có `sku: string` không trắng ≤128 ký tự và `quantity: integer` 1..2147483647; tất cả bắt buộc/non-null. Gộp SKU trùng, kiểm tra tổng mỗi SKU không tràn integer, phân biệt hoa/thường và không tự trim. Không nhận field lạ, item null, quantity float/chuỗi số/boolean. Header `Idempotency-Key` bắt buộc theo mục 3.1.1; `X-Correlation-Id` optional, nếu có phải theo quy ước tracing. **Response:** `orderId: Identifier`, `status: enum Order` (`PENDING` khi tạo), `createdAt/expireAt: ISO-8601 UTC` và `correlationId: string` đều bắt buộc/non-null; `expireAt > createdAt`.
+**Schema request:** session đã xác thực xác lập principal; body `storeId`, `items`, `paymentMethod` và `paymentConsent=true`, tất cả bắt buộc/non-null. Không nhận `customerId`, `amount`, `currency` hoặc `X-Client-Id` làm căn cứ quyền/giá. Order đọc catalog authoritative, lưu unit-price/total/currency snapshot, principal, consent, reservationId và payload Reserve trong transaction Create. Quy tắc items/headers giữ như mục 3.1.1. **Response:** snapshot tiếp nhận ban đầu gồm `orderId`, `status=PENDING`, `createdAt`, `expireAt`, `correlationId`; replay cùng principal/key/hash trả snapshot này, còn GET trả trạng thái hiện tại.
 
 | Thuộc tính | Đặc tả |
 |---|---|
@@ -177,8 +180,9 @@ Request mẫu:
 
 ```json
 {
-  "customerId": "CUS-001",
   "storeId": "DEMO-STORE",
+  "paymentMethod": "MOCK_BALANCE",
+  "paymentConsent": true,
   "items": [
     {
       "sku": "SKU-001",
@@ -210,7 +214,7 @@ Quy tắc:
 
 ### 4.2. Tra cứu Order
 
-**Schema request:** không có body; path `orderId: Identifier` bắt buộc/non-null. **Schema response:** `orderId: Identifier`, `status: enum Order`, `createdAt/expireAt: ISO-8601 UTC`, `correlationId: string` đều bắt buộc/non-null; `reservationStatus` optional (nếu có: `NOT_CREATED/RESERVED/RELEASED/REJECTED/UNKNOWN`); `captureStatus` optional (nếu có: `NOT_STARTED/IN_PROGRESS/SUCCEEDED/FAILED/UNKNOWN`). Field optional vắng mặt thì omit, không gửi null nếu không được schema cho phép.
+**Schema request:** không có body; session bắt buộc; path `orderId` bắt buộc; principal phải là owner hoặc Operator có quyền. **Schema response:** các trường Order/time/correlation, Reservation state, Payment Obligation, currentAttemptId, `attempts[]` với status/reasonCode an toàn cho UI và `canRetryPayment/retryReason`. Không trả claim token, generation nội bộ, ledger/balance, payload hash hoặc credential.
 
 | Thuộc tính | Đặc tả |
 |---|---|
@@ -472,7 +476,7 @@ Các API này là internal API. Payment Service sở hữu trạng thái capture
 
 ### 6.1. Capture Payment
 
-**Schema request:** `commandId`, `correlationId` là string UUID/tracing ID ≤128 ký tự bắt buộc/non-null; `orderId: Identifier` bắt buộc/non-null; `amount: decimal string` bắt buộc/non-null, >0, tối đa 2 chữ số thập phân và không vượt giới hạn 12 chữ số nguyên; `currency: string` bắt buộc/non-null, ISO 4217 uppercase, phiên bản này chỉ nhận `VND`. Header `Idempotency-Key` bắt buộc đúng `payment:capture:{orderId}:v1`. Không nhận JSON number/float cho amount.
+**Schema request:** service identity; `commandId`, `orderId`, `obligationId`, `attemptId`, `correlationId`, `payloadHash`, `generation`, `amount` và `currency` bắt buộc. Amount/currency phải khớp trusted Order snapshot; header key `payment:capture:{obligationId}:{attemptId}:v1`. Retry transport giữ nguyên toàn bộ identity/hash; Attempt nghiệp vụ mới có attemptId/commandId/key mới.
 
 **Schema response Capture (POST và GET):**
 
@@ -493,7 +497,7 @@ Không có trường optional trong response trên. Lỗi HTTP dùng error respo
 | Command | `CapturePayment` |
 | API | `POST /internal/v1/payments/captures` |
 | Bên gọi → nhận | Order Service → Payment Service |
-| Idempotency key | `payment:capture:{orderId}:v1` |
+| Idempotency key | `payment:capture:{obligationId}:{attemptId}:v1` |
 | Kết quả sau khi nhận command | `200 OK` với body `IN_PROGRESS`, `SUCCEEDED` hoặc `FAILED` |
 | Lỗi HTTP | `400 VALIDATION_ERROR`; `404 ORDER_NOT_FOUND`; `409 IDEMPOTENCY_KEY_CONFLICT`; `5xx` tạm thời. Timeout không có response được caller lưu cục bộ là `UNKNOWN`. |
 
@@ -532,7 +536,7 @@ Response khi đang xử lý trả `200 OK`:
   "status": "IN_PROGRESS",
   "amount": "250000.00",
   "currency": "VND",
-  "idempotencyKey": "payment:capture:ORD-001:v1",
+  "idempotencyKey": "payment:capture:PO-001:PA-001:v1",
   "capturedAt": null
 }
 ```
@@ -542,7 +546,7 @@ Quy tắc:
 - Timeout/mất kết nối có thể xảy ra sau khi Payment đã thực hiện capture; Order Service lưu cục bộ `UNKNOWN` và query theo paymentId hoặc capture key. Nếu Payment đã ghi nhận giao dịch đang chạy, API query trả `IN_PROGRESS`.
 - Không gửi capture mới bằng key khác để xử lý timeout.
 - Chỉ Order ở `PENDING` mới được bắt đầu lệnh tiến capture; sau khi Order rời `PENDING`, không gửi lệnh tiến mới.
-- Order chỉ được xác nhận khi capture `SUCCEEDED` đã xác minh, Reservation `RESERVED` đã xác minh, và conditional update `PENDING → CONFIRMED` hợp lệ theo D-01.
+- Order chỉ được xác nhận khi capture `SUCCEEDED` đã xác minh, Inventory Commit đã đưa Reservation sang `COMMITTED`, Gate hiện hành còn cho phép tiến, và conditional update `PENDING → CONFIRMED` hợp lệ theo D-01.
 
 ### 6.2. Tra cứu Payment
 
@@ -712,7 +716,7 @@ Các command dưới đây là hành động nghiệp vụ được gọi qua AP
 | `ReleaseInventory` | Inventory | `POST /internal/v1/reservations/{reservationId}/release` | `inventory:release:{orderId}:{reservationId}:v1` |
 | `CancelInventoryOrder` | Inventory | `POST /internal/v1/orders/{orderId}/cancel` | `inventory:cancel:{orderId}:v1` |
 | `GetInventoryOperation` | Inventory | `GET /internal/v1/operations?idempotencyKey={key}` | Không áp dụng (query) |
-| `CapturePayment` | Payment | `POST /internal/v1/payments/captures` | `payment:capture:{orderId}:v1` |
+| `CapturePayment` | Payment | `POST /internal/v1/payments/captures` | `payment:capture:{obligationId}:{attemptId}:v1` |
 | `GetPayment` | Payment | `GET /internal/v1/payments/{paymentId}` hoặc tra cứu theo key | Không áp dụng (query) |
 | `RefundPayment` | Payment | `POST /internal/v1/payments/{paymentId}/refunds` | `payment:refund:{orderId}:{paymentId}:v1` |
 | `GetRefund` | Payment | `GET /internal/v1/payments/refunds/{refundId}` hoặc `GET /internal/v1/payments/refunds/by-idempotency-key/{key}` | Không áp dụng (query) |
@@ -893,7 +897,7 @@ Các giá trị ID và timestamp trong ví dụ chỉ minh họa cấu trúc, kh
 | Create Order | Client sinh UUID; lưu cùng payload hash và Order ID |
 | Reserve | `reserve:{orderId}:v1` |
 | Cancel | `inventory:cancel:{orderId}:v1` |
-| Capture | `payment:capture:{orderId}:v1` |
+| Capture | `payment:capture:{obligationId}:{attemptId}:v1` |
 | Release | `inventory:release:{orderId}:{reservationId}:v1` |
 | Refund | `payment:refund:{orderId}:{paymentId}:v1` |
 | Outbox event | UUID `eventId` sinh một lần |
@@ -939,7 +943,7 @@ Inventory đã có handler cho validation và một số lỗi DB/transaction; a
 
 ### 11.2. Tiêu chí kiểm chứng đồng bộ
 
-- Create Order lưu customerId, storeId/SKU, reservationId và payload trước gửi mạng; restart không đổi yêu cầu.
+- Create Order lưu principal/owner, consent, payment method, pricing snapshot, storeId/SKU, reservationId và payload trước gửi mạng; restart không đổi yêu cầu.
 - Reserve hai SKU cùng cửa hàng, SKU trùng/gộp/tràn integer, ID/key tại biên và vượt giới hạn.
 - Cùng key đổi storeId/reservationId/quantity trả 409; không oversell hoặc giữ một phần.
 - Reserve/Cancel và Release/Cancel cạnh tranh không trả tồn hai lần; Cancel trước Reserve chặn tác dụng muộn.
@@ -959,3 +963,105 @@ Các mục này là tiêu chí cho contract/integration tests; lần đồng b�
 - `correlationId` phải được giữ qua các hop để có thể truy vết một luồng từ request tạo Order đến event kết thúc.
 - Issue #6 – Draft API and Event Contracts
 - Issue #20 – Hoàn thiện API Contract và Event Contract giữa các service
+
+## 13. Đồng bộ contract mục tiêu Phase 3
+
+Các contract dưới đây là **mục tiêu thiết kế**. Endpoint hiện có trong source được ghi ở mục 15; việc xuất hiện trong bảng không chứng minh đã implemented.
+
+### 13.1. Session Authentication và Authorization
+
+| Endpoint | Request | Thành công | Lỗi/quyền |
+|---|---|---|---|
+| `POST /api/v1/auth/login` | CSRF bootstrap hợp lệ; username/password qua TLS | `204`, rotate session ID, set ROWSESSION HttpOnly/SameSite; không trả password/token | `401 INVALID_CREDENTIALS`, rate limit; response không tiết lộ user có tồn tại |
+| `POST /api/v1/auth/logout` | Session + CSRF | `204`, invalidate session/cookie | Idempotent; session hết hạn vẫn không mở quyền mới |
+| `GET /api/v1/auth/me` | Session | `200 {principalId, displayName, roles}` tối thiểu | `401 UNAUTHENTICATED` |
+
+Public Create/Get/Request Attempt kiểm session và owner trước idempotency replay để không làm lộ snapshot. Key Create scope `principalId + key`; cùng key khác principal là namespace khác, nhưng mỗi principal chỉ xem Order của mình. Recovery dùng principal/consent snapshot đã commit, không phụ thuộc session còn sống. Internal API chỉ tin service identity và operation role; không chuyển cookie người dùng sang service đích.
+
+### 13.2. Payment Attempt public contract
+
+```json
+{
+  "paymentMethod": "MOCK_BALANCE",
+  "paymentConsent": true
+}
+```
+
+```json
+{
+  "orderId": "ORD-001",
+  "obligationId": "PO-001",
+  "attemptId": "ATT-002",
+  "commandId": "CMD-CAP-002",
+  "status": "NOT_STARTED",
+  "reasonCode": null,
+  "amount": "300000.00",
+  "currency": "VND",
+  "acceptedAt": "2026-12-03T08:00:00Z"
+}
+```
+
+Attempt đầu do Saga cấp sau Reserve. Attempt tiếp theo chỉ do owner yêu cầu khi current Attempt `FAILED` final, no-debit, retryable, Order PENDING, Reservation RESERVED/protected và DB clock trước TTL. Hai request cạnh tranh serialize trên obligation/current pointer; một request tạo Attempt, request còn lại replay hoặc nhận `409 ATTEMPT_ALREADY_OPEN`. UNKNOWN/IN_PROGRESS chặn Attempt mới. Session hết hạn trả 401 và không thay durable intent đã cấp trước đó. Callback cũ được lưu làm evidence cho đúng Attempt, không đổi current pointer sai. Payment DB vẫn phải enforce tối đa một successful debit trên toàn obligation.
+
+### 13.3. Inventory Commit, undo và query
+
+| Operation | Endpoint/key | Final response | Guard chính |
+|---|---|---|---|
+| Commit | `POST /internal/v1/reservations/{id}/commit`; `inventory:commit:{orderId}:{reservationId}:v1` | `COMMITTED`, commitId, committedAt | RESERVED, Gate accepted, generation/command/hash khớp |
+| Query Commit | `GET /internal/v1/reservations/{id}/commits/{commitId}` hoặc operation query | COMMITTED/FAILED/IN_PROGRESS | Authoritative journal; 404 không phải no-effect khi command đang bay |
+| Undo Commit | `POST /internal/v1/reservations/{id}/undo-commit`; stable undo key | RELEASED, undoId, undoneAt | Branch không thể Confirm; đúng Commit; không Order CONFIRMED |
+| Query undo | operation query theo undo key/ID | final/current snapshot | Không suy luận từ timeout |
+| Release/Cancel | endpoint hiện có | RELEASED/guard snapshot | Từ chối COMMITTED; Cancel guard chặn Reserve muộn |
+
+Commit, Release, Cancel và undo serialize trên cùng Inventory Order/reservation lock. Hai thứ tự cạnh tranh đều trả journal của operation thắng. COMMITTED được bổ sung vào enum Reservation; Release/Cancel thường trả `409 RESERVATION_COMMITTED`. Undo là operation service-only, không public.
+
+### 13.4. Gate, Closure và Evidence
+
+| Contract | Trường bắt buộc | Kết quả |
+|---|---|---|
+| `POST /internal/v1/saga/gates/decisions` | orderId, intentId, operation, commandId, attemptId nullable theo operation, claimToken, generation, payloadHash, destinationService | `ACCEPTED/DENIED`, decisionId, decidedAt, reasonCode |
+| `GET /internal/v1/saga/gates/decisions/{decisionId}` | service identity | Decision đã commit; không cấp quyền mới |
+| `POST /internal/v1/operations/closures` tại destination owner | obligation/resource, operation, command/Attempt, generation, payloadHash, closureKey | Final effect snapshot hoặc `NO_EFFECT` tombstone |
+| Query Closure | closure key/ID | Replay snapshot/tombstone | Duplicate trả cùng kết quả; stale closure không chặn Attempt mới |
+| `POST /internal/v1/saga/evidence` | source service, operation identity, status, amount/currency/resource snapshot, hash | `202` accepted/deduped | Chỉ evidence intake; caller stale không có quyền điều phối |
+
+Destination mở local transaction, giữ lock, gọi Gate transaction Order ngắn, rồi commit effect+journal hoặc rollback. Gate timeout/lost response rollback destination transaction; decision không được tái sử dụng ở transaction mới. Closure có thể tạo obligation row/tombstone khi record effect chưa tồn tại, dùng unique constraint và cùng lock với Capture. Closure kỹ thuật cho Capture UNKNOWN quá hạn chỉ xác minh/no-effect; không claim EXPIRING và không cấp Refund/Release.
+
+### 13.5. Refund và manual reconciliation
+
+Refund toàn phần tham chiếu `successfulPaymentId/attemptId`, amount/currency authoritative và một refund obligation. Query Capture và Refund tách biệt. `FAILED` final đặt compensation reason/manual flag, không polling như UNKNOWN, không key v2 và không báo thành công. Operator contract tối thiểu chỉ gồm GET Order/Saga/obligation/evidence, POST evidence decision có role, reason và audit; không cho sửa trực tiếp ledger/state. Late Refund chỉ áp dụng EXPIRED, mở một Saga obligation và không phát terminal event mới.
+
+### 13.6. Event envelope canonical
+
+Chỉ ba type `OrderConfirmed`, `OrderFailed`, `OrderExpired`. Envelope bắt buộc: `eventId`, `eventType`, `aggregateId=orderId`, `aggregateVersion`, `schemaVersion=1`, `occurredAt` UTC, `correlationId`, `payloadHash`, `payload`. Canonical hash dùng UTF-8 JSON canonicalized với field order/number representation thống nhất; consumer kiểm eventId + hash. Payload chỉ có dữ liệu notification cần thiết, không chứa session, payment credential, balance hoặc claim token.
+
+## 14. Ma trận cross-review Phase 3–5
+
+| Capability | BA/ADR | Architecture | API endpoint | DB/table/constraint | Event/MQ | AC/Test |
+|---|---|---|---|---|---|---|
+| Auth/ownership | ADR-SYNC-14/19 | 10 Hybrid Payment | auth + Create/Get/Attempt | users/principal, orders.owner | Không event auth | AC-12.1 |
+| Create replay | D-02, FR-01/02 | 09 T-00 | POST/GET Order | idempotency unique principal+key | — | AC-01.1–01.4 |
+| Reserve | BR-02/05/14 | 09 Reservation | Inventory Reserve/query | reservation/journal/guard | HTTP only | AC-02.1–02.3 |
+| Capture Attempt/unique debit | ADR-SYNC-13/16 | 09 §5; 10 Attempt | Request Attempt + Capture/query | obligation, attempts, unique successful debit | HTTP only | AC-04.1, AC-10.2 |
+| Gate/Closure | ADR-SYNC-02/03 | 17 Gate/Closure | Gate/closure/query/evidence | decision, intent, tombstone unique | HTTP only | AC-09.2, AC-13.3/13.4 |
+| Commit/Confirm | ADR-SYNC-01/17 | 10 option A | Commit/query; Order GET | commit journal; terminal+Outbox | OrderConfirmed | AC-03.1/03.2 |
+| TTL/Release/Cancel/undo | D-06, BR-13/21 | 09 T-04/T-08 | Inventory operations/query | guard/journal/lease | OrderExpired | AC-06.1–06.4, AC-13.5 |
+| Refund/Late Refund/manual | D-05/D-14 | 09 S-11/S-13 | Refund/query; evidence | refund obligation/ledger/audit | Không terminal mới | AC-07.1–07.4, AC-09.4 |
+| Recovery | NFR-04/05 | 17 §5–8 | Query/closure/evidence | claimToken/lease/generation/schedule | — | AC-09.1–09.4 |
+| Outbox/Inbox/Task | D-09/10 | 10 §9; SD-12 | Event contract | outbox; inbox+task tx | exchange/queue terminal | AC-08.1–08.4 |
+| Retention | NFR-09a/09b | 17 evidence checklist | Không public cleanup | không xóa obligation/journal/tombstone mở | giữ dedupe window | AC-11.3, AC-13.1 |
+
+Định danh tối đa 128, key tối đa 512, payload hash canonical, amount decimal string/currency ISO, timestamp UTC. Source of truth là owner DB; không cross-DB FK/query. Retry theo D-03, Payment UNKNOWN theo D-04, TTL/compensation theo D-06. Ma trận đã đối chiếu ADR-SYNC-01..19; không tạo quyết định nghiệp vụ mới.
+
+## 15. Implementation handoff
+
+| Issue | Có thể tái sử dụng | Phải bổ sung/sửa | Dependency | Acceptance test |
+|---|---|---|---|---|
+| #26 | Create/Get, validation, replay snapshot | Session owner, consent/pricing snapshot, principal-scoped key | Auth + DB Order | AC-01, AC-12.1 |
+| #27 | Conditional terminal + Outbox | Commit evidence, DB clock/branch/intent guards | #28–31/#45 | AC-03, AC-08.1 |
+| #28/#29 | Reserve/Release/Cancel/query | Gate, COMMITTED, Commit/undo/closure | Inventory DB/API | AC-02, AC-10.1, AC-13.5 |
+| #30/#31 | Capture/query skeleton | Obligation/multi-Attempt/ledger/Refund/closure | Payment DB + Auth | AC-04/05/07/10.2 |
+| #32/#33 | Test fixtures | Contract/race/fault/replay matrices | all contracts | AC-09/11/13 |
+| #45 | Saga persistence pieces | Orchestrator, dispatcher, recovery, evidence/closure | API + DB | AC-06/09 |
+
+Đề xuất cập nhật/tách issue sau review: Authentication; Payment Attempt+ledger; Inventory Commit+undo; Gate+Closure; Saga Orchestrator; Notification Inbox+Task. Chưa tạo/sửa issue. Milestone: HP-1 backend Create→Reserve→Capture→Commit→Confirm; HP-2 UI+Outbox+RabbitMQ+Notification; RP TTL/compensation/Refund/recovery/fault/concurrency/observability. Không bỏ guard để rút ngắn HP-1.
