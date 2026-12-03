@@ -1,0 +1,102 @@
+name: Backend Delivery
+
+on:
+  pull_request:
+    branches: [dev]
+    paths:
+      - '**/src/**'
+      - '**/pom.xml'
+      - 'pom.xml'
+      - 'docker-compose.yml'
+      - '.env.example'
+      - 'infra/**'
+      - '.github/workflows/backend-delivery.yml'
+  push:
+    branches: [dev]
+    paths:
+      - '**/src/**'
+      - '**/pom.xml'
+      - 'pom.xml'
+      - 'docker-compose.yml'
+      - '.env.example'
+      - 'infra/**'
+      - '.github/workflows/backend-delivery.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  pr-smoke:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+          cache: maven
+      - name: Build verified images and run disposable smoke deployment
+        shell: bash
+        run: |
+          export CD_IMAGE_PREFIX=app08
+          export CD_IMAGE_TAG="$(git rev-parse HEAD)"
+          bash infra/cd/verify-backend.sh
+
+  dev-delivery:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/dev'
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+          cache: maven
+      - name: Require integrated design files before publishing
+        run: |
+          test -f docs/architecture/14-api-event-contract.md
+          test -f docs/architecture/15-database-design.md
+          test -f docs/architecture/16-rabbitmq-design.md
+      - name: Set release identity
+        shell: bash
+        run: |
+          echo "CD_IMAGE_PREFIX=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_ENV"
+          echo "CD_IMAGE_TAG=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
+      - name: Build verified images and run disposable smoke deployment
+        run: bash infra/cd/verify-backend.sh
+      - name: Publish smoke-verified backend images to GHCR
+        shell: bash
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -Eeuo pipefail
+          printf '%s' "$GHCR_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+          trap 'docker logout ghcr.io >/dev/null 2>&1 || true' EXIT
+          manifest="$(mktemp "$RUNNER_TEMP/app08-release.XXXXXX")"
+          printf 'Backend snapshot %s\n' "$CD_IMAGE_TAG" > "$manifest"
+          for service in order-service inventory-service payment-service; do
+            image="$CD_IMAGE_PREFIX-$service:$CD_IMAGE_TAG"
+            output="$(mktemp "$RUNNER_TEMP/app08-push.XXXXXX")"
+            docker push "$image" | tee "$output"
+            digest="$(grep -oE 'digest: sha256:[0-9a-f]{64}' "$output" | tail -n1 | cut -d' ' -f2)"
+            printf '%s %s\n' "$image" "$digest" >> "$manifest"
+            rm -f "$output"
+          done
+          {
+            echo '### Backend delivery manifest'
+            echo 'All three image pushes succeeded. Health smoke only; not HP1/HP2 acceptance.'
+            echo '~~~text'
+            cat "$manifest"
+            echo '~~~'
+          } >> "$GITHUB_STEP_SUMMARY"
+          rm -f "$manifest"
