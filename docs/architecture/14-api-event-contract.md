@@ -129,7 +129,7 @@ Bảng này là checklist triển khai ở mức field-level cho tất cả HTTP
 
 Business mutation (Reserve/Release/Cancel/Capture/Refund/Commit/Undo) dùng service auth, `X-Correlation-Id`, `X-Command-Id`, `Idempotency-Key` và body `commandId,correlationId,intentId,claimToken,generation,payloadHash` ngoài field nghiệp vụ. Header/body tương ứng phải khớp. Business key/hash ổn định qua takeover, loại trừ claimToken/generation/Gate invocation. Destination transaction mới phải xin Gate invocation mới.
 
-Gate invocation và Closure dùng schema/fencing riêng tại §13.4. Evidence intake chỉ dùng service identity và evidence của operation đã cấp, kể cả sau khi lease của worker gửi lệnh đã hết. Manual reconciliation dùng quyền Operator và quyết định có audit theo §13.4.
+Gate invocation và Closure dùng schema/fencing riêng tại §13.4. Evidence intake dùng service identity và evidence của operation đã cấp, kể cả sau khi lease của worker gửi lệnh đã hết. Manual reconciliation dùng quyền Operator và quyết định có audit theo §13.4.
 
 ### 3.4.1. Public API – Order Service
 
@@ -1034,7 +1034,7 @@ Quy tắc:
 
 Đối chiếu nhánh Inventory tại commit eb856bc, migration V001–V005. V004 hỗ trợ key 512; V005 hỗ trợ Order/Reservation Identifier 128 ký tự. ProductId vẫn UUID nội bộ. DB Order/Payment phải theo cùng giới hạn trước khi nghiệm thu tích hợp; tài liệu thiết kế không chứng minh các service đó đã triển khai.
 
-Source hiện tại có endpoint legacy chưa kiểm tra đủ header/body. Contract mục tiêu yêu cầu mọi internal mutation có service auth, correlation, command header và body matching; mutation được Gate bảo vệ còn có intentId/claimToken/generation. Rollout phải version/expand handler và giữ replay snapshot legacy; không đổi hash record cũ. Request mới mismatch trả `HEADER_BODY_MISMATCH`, token/generation chỉ fencing và không đi vào business hash.
+Source hiện tại có endpoint legacy chưa kiểm tra đủ header/body. Contract mục tiêu yêu cầu business mutation có service auth, correlation, command header và body matching, intentId/claimToken/generation. Gate, Closure, Evidence và manual reconciliation dùng schema và quyền riêng tại §13.4. Rollout phải version/expand handler và giữ replay snapshot legacy; không đổi hash record cũ. Request mới mismatch trả `HEADER_BODY_MISMATCH`, token/generation chỉ fencing và không đi vào business hash.
 
 Request Create Order chuyển productId sang storeId/SKU và Reserve thêm caller reservationId là thay đổi phá vỡ tương thích với bản draft trước. Chốt bản này trước rollout Order; không replay payload cũ bằng key mới để né xung đột, không sửa migration/checksum hoặc snapshot lịch sử. API cũ /api/v1/inventory giữ riêng để tương thích; mọi ví dụ mới dùng /internal/v1.
 
@@ -1119,7 +1119,25 @@ Create sinh/lưu `consentReference` từ `paymentConsent=true` và trả/hiển 
 
 Commit, Release, Cancel và undo serialize trên cùng Inventory Order/reservation lock. Hai thứ tự cạnh tranh đều trả journal của operation thắng. COMMITTED được bổ sung vào enum Reservation; Release/Cancel thường trả `409 RESERVATION_COMMITTED`. Undo là operation service-only, không public.
 
-Mọi mutation Inventory dùng service identity, `X-Correlation-Id`, `X-Command-Id`, `Idempotency-Key`; body Commit/Undo bắt buộc `orderId`, `reservationId` (khớp path), `correlationId`, `commandId`, `intentId`, `claimToken`, `generation`, `payloadHash`. Commit body thêm `commitId`; undo thêm `commitId,undoId,reason`. Header/body tracing phải khớp. Business hash gồm operation/order/reservation/commit-or-undo/intent và payload nghiệp vụ, không gồm token/generation. Commit response `{operation,orderId,reservationId,commitId,status:"COMMITTED",committedAt,idempotencyKey}`; Undo response `{operation:"UNDO_COMMIT",orderId,reservationId,commitId,undoId,status:"RELEASED",undoneAt,idempotencyKey}`. Key Undo dài tối đa 412 ký tự với ba ID ≤128 ký tự; không cắt ngắn. `UNDO_NOT_ALLOWED` nếu sai Commit đã lưu hoặc Order còn quyền Confirm/đã CONFIRMED. `409` dùng `STALE_GENERATION`, `GATE_DENIED`, `RESERVATION_NOT_RESERVED`, `RESERVATION_COMMITTED`, `UNDO_NOT_ALLOWED`, `IDEMPOTENCY_KEY_CONFLICT`; `404` không chứng minh no-effect.
+Mọi mutation Inventory dùng service identity, `X-Correlation-Id`, `X-Command-Id`, `Idempotency-Key`; body Commit/Undo bắt buộc `orderId`, `reservationId` (khớp path), `correlationId`, `commandId`, `intentId`, `claimToken`, `generation`, `payloadHash`. Commit body thêm `commitId`; undo thêm `commitId,undoId,reason`. Header/body tracing phải khớp. Business hash gồm operation/order/reservation/commit-or-undo/intent và payload nghiệp vụ, không gồm token/generation. Commit response `{operation,orderId,reservationId,commitId,status:"COMMITTED",committedAt,idempotencyKey}`; Undo response `{operation:"UNDO_COMMIT",orderId,reservationId,commitId,undoId,status:"RELEASED",undoneAt,idempotencyKey}`. Key Undo dài tối đa 409 ký tự với ba ID ≤128 ký tự; không cắt ngắn. `UNDO_NOT_ALLOWED` nếu sai Commit đã lưu hoặc Order còn quyền Confirm/đã CONFIRMED. `409` dùng `STALE_GENERATION`, `GATE_DENIED`, `RESERVATION_NOT_RESERVED`, `RESERVATION_COMMITTED`, `UNDO_NOT_ALLOWED`, `IDEMPOTENCY_KEY_CONFLICT`; `404` không chứng minh no-effect.
+
+Ví dụ Undo request cho `/internal/v1/reservations/RSV-001/undo-commit`, key `inventory:undo-commit:ORD-001:RSV-001:COMMIT-001:v1`:
+
+```json
+{
+  "orderId": "ORD-001",
+  "reservationId": "RSV-001",
+  "commitId": "COMMIT-001",
+  "undoId": "UNDO-001",
+  "reason": "ORDER_EXPIRED",
+  "intentId": "INT-UNDO-001",
+  "payloadHash": "445078b5b15ef9dc4d3c04d0a537bf43413bc10dc564e4d4c6e373f760a88ded",
+  "commandId": "CMD-UNDO-001",
+  "correlationId": "corr-ord-001",
+  "claimToken": "claim-8",
+  "generation": 8
+}
+```
 
 Query chuẩn: `GET /internal/v1/inventory/operations/{operationId}` hoặc `GET /internal/v1/inventory/operations/by-idempotency-key/{key}`, service identity + correlation, trả immutable journal `{operationId,operation,commandId,intentId,orderId,reservationId,status,reasonCode,responsePayload,completedAt}`. Current Reservation GET chỉ trả resource state; Reserve/Commit/Release/Cancel/Undo journal không bị ghi đè bởi state sau.
 
@@ -1138,7 +1156,7 @@ Destination mở local transaction, giữ lock, gọi Gate transaction Order ng�
 Exact contract:
 
 - Gate mutation `POST /internal/v1/saga/gate-invocations`: service identity + tracing; body `{invocationId,orderId,intentId,operation,commandId,targetTransactionId,attemptId,payloadHash,claimToken,generation,destinationService}`. Key `gate:{intentId}:{targetTransactionId}:v1`. Response `200 {invocationId,decisionId,decision,reasonCode,decidedAt,generation}`. Mỗi destination transaction có invocation mới; replay chỉ cùng invocation/key/hash. ACCEPTED của transaction cũ không authorize transaction mới. Query `GET /internal/v1/saga/gate-invocations/{invocationId}` chỉ đọc evidence.
-- Closure mutation tại owner đích: `POST /internal/v1/operation-closures`, key `closure:{service}:{operation}:{commandId}:{attemptId-or-resource}:v1`. Body `{closureId,orderId,intentId,operation,commandId,attemptId,obligationId,resourceId,ownerPrincipalId,payloadHash,claimToken,generation}`; identity refer tới command cần đóng. Capture bắt buộc obligationId, attemptId, commandId và ownerPrincipalId từ Order snapshot đã xác thực, resourceId null. Inventory bắt buộc resourceId là reservationId đã cấp hoặc orderId đối với Cancel theo Order, còn attemptId/obligationId/ownerPrincipalId null. payloadHash là hash command gốc. Gate kiểm quyền closure riêng; tombstone khóa đúng operation/identity và chỉ chặn generation ≤ generation đóng.
+- Closure mutation tại owner đích: `POST /internal/v1/operation-closures`, key `closure:{service}:{operation}:{commandId}:{attemptId-or-resource}:v1`. Body `{closureId,orderId,intentId,operation,commandId,attemptId,obligationId,resourceId,ownerPrincipalId,payloadHash,claimToken,generation}`; identity tham chiếu command cần đóng. Capture bắt buộc obligationId, attemptId, commandId và ownerPrincipalId từ Order snapshot đã xác thực, resourceId null. Inventory bắt buộc resourceId là reservationId đã cấp hoặc orderId đối với Cancel theo Order, còn attemptId/obligationId/ownerPrincipalId null. payloadHash là hash command gốc. Gate kiểm quyền closure riêng; tombstone khóa đúng operation/identity và chỉ chặn generation ≤ generation đóng.
 - Closure trả `200 {closureId,status,effectId,reasonCode,closedAt}`. `EFFECT_FOUND` là kết quả cuối có effect, effectId bắt buộc. `EFFECT_UNRESOLVED` khi journal còn IN_PROGRESS hoặc kết quả chưa xác định, closedAt null; tiếp tục query đúng operation và closure, giữ mọi guard bù trừ/chốt. `NO_EFFECT` cần kết quả cuối chứng minh không có effect và tombstone bền vững dưới cùng lock với command. Hai kết quả cuối có closedAt và replay bất biến. Query journal closure bằng `GET /internal/v1/operation-closures/{closureId}` (closureId lưu cùng key); query Capture theo key tại §6.2, Inventory theo §13.3. 404 không chứng minh no-effect.
 - Evidence intake `POST /internal/v1/saga/evidence`, key `evidence:{sourceService}:{operation}:{evidenceId}:v1`; body `{evidenceId,sourceService,orderId,intentId,operation,commandId,attemptId,resourceId,status,reasonCode,amount,currency,resourceVersion,observedAt,commandPayloadHash,evidenceHash}`. ResourceVersion tăng theo operation journal; amount/currency bắt buộc với bằng chứng tài chính có số tiền, null với operation phi tài chính. Xác thực service nguồn có thẩm quyền với operation, đối chiếu ownership/identity và commandPayloadHash với intent; tính lại evidenceHash trên JSON canonical của evidence (loại chính evidenceHash). Dedupe theo evidence key/hash, từ chối xung đột cùng version và không ghi đè kết quả cuối bằng evidence cũ/chưa rõ. Không kiểm claim/lease của worker đã dispatch; evidence chỉ ghi nhận dữ kiện, không cấp dispatch right hoặc đổi branch. Response `202 {evidenceId,disposition:"ACCEPTED|DUPLICATE|STALE",receivedAt}`. Query `GET /internal/v1/saga/evidence/{evidenceId}`.
 - Manual reconciliation: `GET /internal/v1/reconciliation/orders/{orderId}` trả Saga/obligation/evidence/audit read model; `POST /internal/v1/reconciliation/orders/{orderId}/decisions`, key `reconciliation:{orderId}:{decisionId}:v1`, yêu cầu Operator service identity/role, body `{decisionId,action,reason,evidenceIds}`, trả `202 {decisionId,status:"RECORDED",recordedAt}`. Action chỉ thuộc tập đã được Architecture cho phép; không sửa trực tiếp ledger/state.
@@ -1189,6 +1207,25 @@ Ví dụ Gate invocation và response:
   "reasonCode": null,
   "decidedAt": "2026-12-03T08:00:05Z",
   "generation": 7
+}
+```
+
+Ví dụ Capture Closure, key `closure:payment-service:CAPTURE:cmd-capture-001:PA-001:v1`:
+
+```json
+{
+  "closureId": "CLOSE-001",
+  "orderId": "ORD-001",
+  "intentId": "INT-CAPTURE-001",
+  "operation": "CAPTURE",
+  "commandId": "cmd-capture-001",
+  "attemptId": "PA-001",
+  "obligationId": "PO-001",
+  "resourceId": null,
+  "ownerPrincipalId": "USER-001",
+  "payloadHash": "4444444444444444444444444444444444444444444444444444444444444444",
+  "claimToken": "claim-8",
+  "generation": 8
 }
 ```
 
