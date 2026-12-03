@@ -275,10 +275,10 @@ Chọn theo scope: unit, component integration, contract, cross-service, concurr
 
 **Không làm trực tiếp trên `main` hoặc `dev`.**
 
-1. Fetch origin, kiểm tra G0 và `origin/dev`.
+1. Fetch origin, kiểm tra G0 và `origin/dev`. Với implementation, hoàn thành preflight và plan theo §17 trước khi sửa source hoặc migration.
 2. Tạo branch riêng từ `origin/dev` mới nhất.
 3. Chỉ sửa scope issue; commit theo đơn vị có ý nghĩa.
-4. Chạy test liên quan, push branch và tạo PR vào `dev`.
+4. Chạy test liên quan và push branch. Với implementation, mở Draft PR vào `dev` sau commit có ý nghĩa đầu tiên theo §17.5.
 5. Link issue, chọn reviewer, xử lý review, kiểm CI và chờ merge theo quy trình.
 
 Không force-push/rebase branch dùng chung, tự approve/merge, đổi assignee, đóng issue khi chưa DoD, tạo commit rỗng/artificial hoặc ghi đè teammate. Dùng `Refs #...` cho WIP; chỉ `Closes #...` khi toàn bộ DoD đạt.
@@ -294,12 +294,16 @@ Issue chỉ hoàn thành khi scope và AC được kiểm chứng; code tuân ba
 ## 15. Daily Progress and Implementation Handoff
 
 ```text
-Issue:
+Source issue:
 Backlog ID:
 Owner:
+Checkpoint:
 Branch:
 Base SHA:
-Current HEAD:
+Current HEAD / deliverable commit SHA:
+Integrated dev SHA (nếu đã merge):
+Deliverable:
+Contract/schema version:
 Completed / In progress / Not started:
 Documents consulted:
 Acceptance Criteria covered:
@@ -307,7 +311,10 @@ Files changed:
 Migrations:
 Commits:
 Tests executed / results / not executed:
-Dependency status:
+Dependency status / deliverable đã đáp ứng:
+Known limitations:
+Downstream issues:
+Issue/checkpoint đề nghị READY:
 Blockers:
 Decisions requiring approval:
 Next steps:
@@ -319,3 +326,76 @@ Khi gần hết usage hoặc môi trường có nguy cơ restart: dừng mở r�
 ## 16. Human and AI Responsibility
 
 Owner chịu trách nhiệm implementation của mình. AI hỗ trợ phân tích/code/test/review nhưng không thay xác minh của owner và không được tạo bằng chứng test, commit hay runtime không tồn tại. Mỗi thành viên phải hiểu nghiệp vụ, transaction, concurrency, failure modes và phần code mình bàn giao.
+
+## 17. Implementation Control Policy
+
+Policy này hướng dẫn cách cấp quyền và bàn giao từng checkpoint. AGENTS.md và status label ghi nhận quyết định của nhóm. Việc cưỡng chế quyền merge trên GitHub thuộc cấu hình riêng của repository.
+
+### 17.1 Status lifecycle
+
+| Trạng thái | Ý nghĩa |
+|---|---|
+| Không có status label | BACKLOG, chưa được phép triển khai |
+| `status:ready` | Nhóm trưởng hoặc người được ủy quyền đã cho phép bắt đầu trong phạm vi xác định |
+| `status:in-progress` | Đang thực hiện checkpoint đã được duyệt |
+| `status:blocked` | Không thể tiếp tục do dependency hoặc blocker |
+| `status:review` | Có deliverable cần review |
+| `status:integrating` | Đang tích hợp hoặc kiểm thử xuyên service |
+| Closed | Toàn bộ Definition of Done đã đạt |
+
+Mỗi issue mở có tối đa một status label. Assignee không tự có quyền bắt đầu. Chỉ nhóm trưởng hoặc người được ủy quyền xác nhận READY; agent không tự gắn READY cho issue của mình. Thành viên chuyển READY sang IN-PROGRESS khi bắt đầu thực sự. Khi gặp blocker, ghi nguyên nhân và chuyển BLOCKED. Sau khi giải quyết, xác minh lại dependency và chờ xác nhận trước khi tiếp tục. Label không thay bằng chứng dependency. Nếu không truy cập được GitHub để xác minh label hoặc trạng thái issue, báo BLOCKER. Agent không tự đóng issue, approve hoặc merge PR.
+
+### 17.2 WIP theo assignee
+
+Tối đa hai issue hoạt động trên toàn bộ agent và session của cùng một assignee. Tính `status:in-progress`, `status:integrating` và `status:review` nếu assignee còn sửa hoặc kiểm thử. Issue BLOCKED hoặc đang chờ reviewer hoàn toàn vẫn phải được theo dõi nhưng không chiếm slot hoạt động.
+
+Ưu tiên một issue chính trên critical path. Issue thứ hai phải độc lập hoặc đã nhận đủ dependency cho checkpoint. Giải phóng một slot trước khi bắt đầu issue thứ ba. Không chuyển label giả hoặc chia branch để né giới hạn. Ngoại lệ do nhóm trưởng xác nhận, kèm phạm vi và lý do.
+
+### 17.3 Preflight và implementation plan
+
+Trước khi sửa source hoặc migration, xác minh repository, branch, working tree, HEAD và AGENTS.md trên `origin/dev`, G0 theo §3, issue ID, assignee, description, AC, label, quyền triển khai, WIP, dependency matrix và checkpoint thực tế, quyền sở hữu file/module, PR mở có thể xung đột và phạm vi được phép làm. Báo ngắn:
+
+```text
+ISSUE:
+ASSIGNEE:
+BASE SHA:
+G0:
+STATUS:
+WIP:
+DEPENDENCIES:
+ALLOWED CHECKPOINT:
+BLOCKERS:
+DECISION: GO / PARTIAL GO / NO-GO
+```
+
+- **GO** cho phép thực hiện checkpoint đã xác nhận.
+- **PARTIAL GO** chỉ cho phép phần độc lập đã được cho phép rõ ràng.
+- **NO-GO** dừng thay đổi source/migration, báo blocker và chờ quyết định. Không tự chuyển issue.
+
+Trước G0, chỉ chuẩn bị phần độc lập/mock có ghi nhãn và được cho phép theo §3 và §6. Merge implementation vẫn chờ G0.
+
+Trước khi code, trình bày ngắn hiện trạng code, requirement/AC, dependency đã và chưa đáp ứng, file/module, phạm vi checkpoint, tác động migration/contract, kế hoạch test, rủi ro và deliverable bàn giao. Plan cho State Machine, authentication, Durable Intent, Gate, Closure, Ledger, Capture, Orchestrator, TTL, compensation hoặc recovery cần được review trước khi triển khai. Thay đổi nhỏ đã có thiết kế và phạm vi rõ có thể dùng plan ngay trong quy trình review hiện có.
+
+### 17.4 Checkpoint, dependency và critical path
+
+Áp dụng đúng dependency matrix §6. READY có thể giới hạn ở một checkpoint trước khi đủ dependency cho toàn issue. Ghi rõ phạm vi trong issue comment hoặc quyết định bàn giao có thể truy vết. Giữ loại dependency hiện có và xét đủ điều kiện theo deliverable. Không yêu cầu đóng toàn bộ issue nguồn hay đổi thiết kế hoặc matrix để vượt blocker. Tôn trọng ownership §4 và dùng Change Request theo §13 khi hợp đồng chưa rõ.
+
+Trước khi sử dụng deliverable của thành viên khác, kiểm tra issue/PR nguồn, deliverable, commit SHA, branch hoặc merge commit, contract/schema version, test evidence, giới hạn và mức độ đáp ứng checkpoint kế tiếp. Mock/stub chỉ chứng minh phần được mô phỏng. Code chưa merge chỉ được dùng theo kế hoạch tích hợp đã thống nhất.
+
+Ưu tiên các deliverable dẫn tới HP1, HP2 và nghiệm thu resilience. Chọn từng checkpoint theo dependency thực tế, thay vì chạy lần lượt theo assignee hoặc số issue. Các ví dụ sau diễn giải §6:
+
+- O04 bàn giao Gate authority để A02/A06 nối Forward Gate. A01 bàn giao domain/schema để A02 tích hợp Gate.
+- A03 bàn giao Ledger/Obligation cho phần Capture tương ứng của A04. A04/A05 bàn giao domain checkpoint cho A06.
+- O05 chỉ nghiệm thu HP1 sau khi Forward Gate và các dependency thực tế đã đáp ứng.
+- H10 bàn giao policy decision sớm cho H06/H07. H10 có thể tiếp tục phần final evidence sau đó.
+- O10 checkpoint 1 theo dependency Compose/infra đã ghi. Checkpoint 2 chờ đúng các deliverable tại §6.
+
+### 17.5 Draft PR, review và handoff
+
+Theo §12, mở Draft PR vào `dev` sau commit có ý nghĩa đầu tiên trên branch riêng từ `origin/dev`. Ghi issue, checkpoint, dependency, phạm vi, kế hoạch test và blocker. Cập nhật description khi checkpoint thay đổi. Dùng `Refs` cho bàn giao một phần và `Closes` chỉ khi toàn bộ DoD đạt. Chuyển Ready for Review khi checkpoint đủ điều kiện review. Draft PR chưa được merge. Reviewer kiểm dependency và ownership cùng bằng chứng build/test.
+
+Dùng mẫu §15 khi bàn giao. **IMPLEMENTED** nghĩa là đã có code. **INTEGRATED** nghĩa là đã tích hợp với dependency cần thiết. **VERIFIED** nghĩa là đã có evidence đạt tiêu chí nghiệm thu. Ghi rõ mức đã đạt và chỉ đề nghị READY cho downstream checkpoint đủ điều kiện. Quyền xác nhận vẫn theo §17.1.
+
+### 17.6 Đề xuất D1 sau G0
+
+Các checkpoint đề xuất gồm #48 (O01 Authentication), #27 (O03 Migration và State Machine), #53 (A01 Commit/Undo Commit), #59 (H01 User flow/wireframe), #62 (H04 RabbitMQ topology) và #67 (H10, chỉ xác nhận policy/BA questions). Trước khi gắn READY, nhóm trưởng xác nhận G0, điều kiện từng checkpoint và WIP. Danh sách này chỉ dùng để đề nghị.
