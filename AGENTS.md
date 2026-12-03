@@ -79,7 +79,7 @@ Năm trạng thái không đồng nghĩa: nội dung được reviewer chấp nh
 
 ### Linh — Order & Saga (`nguyenthihuyenlinh236`)
 
-Authentication/authorization, Order API/migration/State Machine, Saga persistence, Durable Intent, Gate/Evidence, Orchestrator, TTL, retry/reconciliation/recovery, system resilience test, observability và runbook.
+Authentication/authorization, Order API/migration/State Machine, Saga persistence, Durable Intent, Gate/Evidence, Orchestrator, TTL, retry/reconciliation/recovery, system resilience test, observability, runbook và CI/CD delivery workflow/versioning.
 
 ### Lan Anh — Inventory & Payment (`nguyenlananh290605-sudo`)
 
@@ -89,7 +89,7 @@ Inventory, Commit/Undo, Inventory Gate/Closure, Payment, mock account, Obligatio
 
 UI/UX, frontend, RabbitMQ topology, Outbox Publisher, Notification Inbox/Task/Quarantine/worker/recovery, Happy Path integration, E2E/demo, retention/replay và Change Request evidence.
 
-Không làm thay issue của owner khác. Khi interface, schema hoặc file dùng chung thuộc owner khác, ghi dependency, đề xuất thay đổi và phối hợp trước khi sửa.
+Không làm thay issue của owner khác. Khi interface, schema hoặc file dùng chung thuộc owner khác, ghi dependency, đề xuất thay đổi và phối hợp trước khi sửa. O10 sở hữu delivery workflow và `infra/cd`; H04 vẫn sở hữu Compose/infra gốc, RabbitMQ topology, durable volume và readiness. O10 chỉ dùng overlay additive và phải phối hợp H04, không sửa hoặc chiếm ownership hạ tầng gốc.
 
 ## 5. Canonical Issue Registry
 
@@ -104,6 +104,7 @@ Không làm thay issue của owner khác. Khi interface, schema hoặc file dùn
 | O07 | [#51](https://github.com/nguyenthihuyenlinh236/SE2026-T02-Resilient-Order-Workflow/issues/51) | Linh | Retry, Reconciliation và Recovery |
 | O08 | [#33](https://github.com/nguyenthihuyenlinh236/SE2026-T02-Resilient-Order-Workflow/issues/33) | Linh | Resilience Testing |
 | O09 | [#52](https://github.com/nguyenthihuyenlinh236/SE2026-T02-Resilient-Order-Workflow/issues/52) | Linh | Observability và Recovery Runbook |
+| O10 | [#69](https://github.com/nguyenthihuyenlinh236/SE2026-T02-Resilient-Order-Workflow/issues/69) | Linh | CI/CD pipeline và quản lý phiên bản triển khai |
 | A01 | [#53](https://github.com/nguyenthihuyenlinh236/SE2026-T02-Resilient-Order-Workflow/issues/53) | Lan Anh | Commit và Undo Commit |
 | A02 | [#54](https://github.com/nguyenthihuyenlinh236/SE2026-T02-Resilient-Order-Workflow/issues/54) | Lan Anh | Inventory Gate và Closure |
 | A03 | [#55](https://github.com/nguyenthihuyenlinh236/SE2026-T02-Resilient-Order-Workflow/issues/55) | Lan Anh | Mock Account, Obligation và Ledger |
@@ -140,6 +141,7 @@ Loại: **H** hard trước tích hợp; **P** partial/checkpoint; **S** soft so
 | O07 #51 Retry/Recovery | H O03/O04; P O06; P H10 policy | Durable schedules, lease/takeover, closure và operator audit | Scheduler primitives/test profile; late refund acceptance cần A05/A06/O06 |
 | O08 #33 Resilience tests | A O05–O07; A A07; P A08 fault fixtures; A H05–H08 | 46 AC/MQ evidence, real services/DB/broker, race/restart | Nhận hooks/fixtures A08 để chạy; trả runtime evidence cho A08/O09/H09, không chờ A08 đóng issue |
 | O09 #52 Observability/Runbook | A O08 evidence; P H10 policy; P H09 demo result; S mọi owner metrics | Final SHA/evidence, policy, runbook scenarios | Bàn giao README/runbook chạy được cho H09 trước; nhận demo result để tổng hợp cuối, không chờ H09 đóng issue |
+| O10 #69 CI/CD/versioning | P H04 Compose/infra interface; checkpoint 2: H O05 HP1, H H03/H06/H07 và A H08/O08; P O09/H09 handoff | Checkpoint 1: Maven verify, image ba backend service, Docker health smoke, PR không publish; checkpoint 2: Notification/Frontend/full-stack, release manifest và evidence sau bàn giao | Checkpoint 1 được chuẩn bị độc lập trước G0 nhưng không merge implementation; checkpoint 2 chờ đúng deliverable, không chờ issue đóng và không làm thay owner |
 | A01 #53 Commit/Undo | P A02 Forward Gate wiring; schema Inventory owned A | Domain/migration/journal, stock invariant | Bàn giao pure domain/schema checkpoint trước; A02 nối Gate sau; endpoint effect fail closed đến Forward Gate, không chờ đóng chéo issue |
 | A02 #54 Inventory Gate/Closure | H O04 Gate authority checkpoint; P A01 domain checkpoint; P O01 auth | Forward Reserve/Commit Gate trước HP1; full closure trước M2/RP | Merge slice an toàn theo checkpoint; dùng `Refs` khi chưa đủ DoD, chỉ `Closes` khi toàn bộ issue hoàn tất |
 | A03 #55 Account/Obligation/Ledger | P A04/A05/A06 | Append-only Payment schema, lock order, unique debit/credit | Schema/repository/race tests độc lập; consumers phối hợp, không migration trùng |
@@ -170,6 +172,8 @@ Loại: **H** hard trước tích hợp; **P** partial/checkpoint; **S** soft so
 - H04 provision broker/role và H06 xây schema/module song song bằng interface đã thống nhất; acceptance cần chạy chung, không bên nào tự tuyên bố dependency hoàn thành.
 - Forward Inventory/Payment Gate là hard checkpoint trước HP1. Full Closure có thể bàn giao sau Forward checkpoint nhưng phải xong trước resilience/compensation acceptance.
 - O03 phải thống nhất Outbox schema trước H05 integration. Frontend được dùng mock contract trước backend nhưng phải ghi mock; mock không phải runtime evidence.
+- O10 checkpoint 1 build/test/đóng gói ba backend service và dùng overlay trên Compose gốc của H04; H04 không phụ thuộc O10 để hoàn thành hạ tầng gốc. O10 checkpoint 2 nhận HP1, Notification, Frontend và evidence O08/H08 rồi bàn giao manifest/runbook cho O09/H09; không có cạnh ngược buộc O08/O09/H04/H08/H09 chờ O10 đóng issue.
+- **Maven CI** là compile/test/verify source; **Docker smoke test** là build image và kiểm health HTTP tạm thời, không chứng minh HP1/HP2. **GHCR publishing** chỉ được xác nhận khi workflow trên `dev` thực sự push image theo SHA và lưu digest. **Continuous Delivery** tạo artifact có thể phát hành và ephemeral verification; **Continuous Deployment** tự động triển khai vào môi trường đích. Không tuyên bố GHCR đã publish hoặc production đã deploy nếu chưa có log/evidence tương ứng.
 
 ## 7. Mandatory Pre-Implementation Workflow
 
