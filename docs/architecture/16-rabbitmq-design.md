@@ -88,17 +88,20 @@ Exchange/queue phải được provision và kiểm tra binding trước khi cho
 | Publisher confirms | Bật trên channel; theo dõi từng lần publish |
 | Header schemaVersion | Nếu gửi phải bằng schemaVersion trong JSON; body là nguồn schema chính |
 
-Envelope giữ nguyên API Contract: eventId, commandId (có thể null), correlationId, schemaVersion=1, eventType, occurredAt UTC, producer=order-service và payload. Chỉ commandId nullable; validate event/status/timestamp và reasonCode của OrderFailed theo contract. `eventId`, canonical envelope, payload hash, event type, schema version và routing key được ghi cùng terminal Order trong một transaction; publisher không tái tạo payload từ trạng thái có thể đã đổi.
+Envelope giữ nguyên schema canonical tại file 14: `eventId`, `aggregateId=orderId`, `aggregateVersion`, `commandId` nullable, `correlationId`, `schemaVersion=1`, `eventType`, `occurredAt`, `producer=order-service`, `payloadHash`, `payload`. `payloadHash` là SHA-256 canonical payload, không hash field hash; Inbox tính riêng canonical envelope dedupe hash trên envelope hoàn chỉnh. Toàn identity/hash/routing được ghi cùng terminal Order và bất biến qua retry.
 
 ```json
 {
   "eventId": "evt-confirmed-001",
+  "aggregateId": "ORD-001",
+  "aggregateVersion": 7,
   "commandId": "cmd-capture-001",
   "correlationId": "corr-ord-001",
   "schemaVersion": 1,
   "eventType": "OrderConfirmed",
   "occurredAt": "2026-11-04T10:00:06Z",
   "producer": "order-service",
+  "payloadHash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
   "payload": {
     "orderId": "ORD-001",
     "status": "CONFIRMED",
@@ -123,7 +126,7 @@ Queue không có message TTL, queue expiry, auto-delete hoặc chính sách drop
 
 Bộ xử lý return/confirm phải bảo toàn thứ tự trên channel và tương quan theo messageId, không xử lý confirm độc lập làm mất cờ returned. Mandatory chỉ phát hiện không có queue nào nhận; kiểm tra đúng queue/binding và quyền thay đổi topology để tránh route nhầm queue khác.
 
-Dữ liệu Publisher ánh xạ sang schema tại [Database Design §14.1](15-database-design.md): eventId, envelope bất biến, payload_hash, exchange/routing key hoặc mapping version bất biến, status, attempt_count, next_attempt_at, claim_token, lease_until, last_error, created_at, published_at. Claim dùng conditional update và lease ngắn; index quét `(status, next_attempt_at)` và fencing token ngăn worker mất lease ghi kết quả. Các trường bổ sung thuộc issue triển khai; không khẳng định migration hiện tại đã có đủ.
+Dữ liệu Publisher ánh xạ sang schema tại [Database Design §14.1](15-database-design.md): eventId, aggregate identity/version, command/correlation, type/schema/producer/time, payload và payload_hash bất biến, exchange/routing key, status, attempt_count, next_attempt_at, claim_token, lease_until, last_error, created_at, published_at. Claim dùng conditional update/lease; retry không tái tạo envelope hoặc hash.
 
 ## 7. Consumer, ACK và chống trùng
 
@@ -139,11 +142,11 @@ Dùng manual ACK, prefetch demo=10 mỗi consumer (cấu hình được), transa
 | Crash trước commit | DB rollback | Broker giao lại |
 | Crash sau commit trước ACK | Inbox/tác vụ đã tồn tại | Giao lại và dedupe |
 
-Inbox unique (consumer_name, event_id); lưu canonical hash của toàn envelope, không tính header giao nhận như redelivered. Canonicalization phải xác định thứ tự key JSON, bảo toàn giá trị/mảng và thống nhất implementation; không so hash raw JSON chỉ vì khác whitespace. Cạnh tranh hai replica phân xử bằng unique constraint; bên thua đọc lại record đã commit rồi so hash.
+Inbox unique `(consumer_name,event_id)`; lưu `payload_hash` nhận từ envelope sau khi tự tính lại canonical payload, và `envelope_dedupe_hash` tự tính trên canonical envelope hoàn chỉnh (không gồm AMQP redelivery headers). Cùng eventId chỉ duplicate khi cả schema/identity/hash khớp; khác nội dung phải cách ly. Canonicalization xác định key order/number/string; không so raw JSON chỉ vì whitespace.
 
-Notification task unique (event_id, notification_type, channel), key notification:{eventId}:{notificationType}:{channel}. Inbox tiếp nhận và mọi task dự kiến phải cùng commit. Inbox processed_at biểu thị hoàn tất tiếp nhận/tạo task, không biểu thị đã gửi ra ngoài. Replica không dùng consumerName riêng để né dedupe.
+Một Inbox có 0..N Task (theo các notification type/channel cấu hình). Task unique `(inbox_id,notification_type,channel)` và stable identity `notification:{eventId}:{notificationType}:{channel}` UNIQUE. Inbox tiếp nhận và toàn bộ Task dự kiến commit cùng transaction. Event không cần gửi vẫn commit Inbox với disposition rõ; `processed_at` chỉ biểu thị đã lập kế hoạch, không phải đã gửi.
 
-Kho cách ly do Notification sở hữu, không phải DLQ RabbitMQ hay trạng thái DEAD_LETTER của notification. Lưu raw body (giới hạn theo chính sách kích thước), thuộc tính cần thiết, fingerprint, eventId nếu parse được, lỗi và timestamp; không chỉ ghi log rồi ACK. Raw body vượt giới hạn phải được lưu đủ vào kho bền vững có tham chiếu trước ACK hoặc dừng nhận, không cắt mất bản gốc rồi báo đã lưu. Khi kho này cũng lỗi, giữ delivery chưa ACK và pause. Sửa consumer rồi replay dữ liệu hợp lệ qua cùng đường validate/dedupe với eventId cũ; event xung đột không tự ghi đè hoặc phát lại mù.
+Kho cách ly do Notification sở hữu, không phải DLQ. Lưu raw bytes hoặc `raw_body_ref` tới object/blob storage bền vững, SHA-256/fingerprint, byte size, content type/encoding, exchange/routing key/message properties, eventId nếu parse được, lỗi và audit timestamp. Mã hóa at-rest, quyền tối thiểu, không log raw/secret. Giới hạn intake cấu hình; body vượt inline limit phải lưu nguyên vẹn ngoài dòng và commit reference+checksum trước ACK, nếu không thì pause/không ACK. Replay đi lại validate/dedupe với ID cũ.
 
 ## 8. Retry và phân loại lỗi
 
@@ -162,7 +165,7 @@ Task lưu tối thiểu: eventId, type/channel/key, payload snapshot, status, at
 
 Worker claim bằng conditional update/lease; tăng attempt trước gọi mạng, ghi kết quả sau gọi bằng token hợp lệ. Crash khi đang gửi không được coi là chưa gửi: đối soát hoặc retry cùng key. Lưu next_attempt_at theo DB UTC, restart tiếp tục từ lịch đã lưu, không reset bộ đếm hoặc phát dồn toàn bộ lượt bị lỡ. Worker mất lease không được ghi đè kết quả worker mới.
 
-Inbox unique chỉ bảo đảm một tác vụ logic nội bộ. Nếu bên nhận không hỗ trợ idempotency/tra cứu, crash sau gửi trước ghi SENT vẫn có thể tạo thông báo trùng; không tuyên bố exactly-once. Retry notification không rollback Order đã CONFIRMED/FAILED/EXPIRED.
+Inbox/Task unique chỉ bảo đảm một tác vụ cho mỗi stable notification identity. Nếu bên nhận không hỗ trợ idempotency/tra cứu, crash sau gửi trước ghi SENT vẫn có thể tạo thông báo trùng; không tuyên bố exactly-once. Retry notification không rollback Order đã CONFIRMED/FAILED/EXPIRED.
 
 ## 9. Phục hồi và vận hành
 
@@ -239,10 +242,10 @@ Order chỉ ghi terminal Outbox sau khi Gate/Closure và evidence thỏa guard c
 
 | Khái niệm | Contract/API | Database | RabbitMQ/worker |
 |---|---|---|---|
-| Terminal event | Ba event, envelope v1 và payload theo file 14 | Outbox ghi nguyên tử cùng terminal Order; envelope/hash bất biến | `message_id=eventId`, exact routing key, persistent + mandatory + confirm |
+| Terminal event | Ba event, canonical envelope v1 gồm aggregate/version/command/producer/payloadHash | Outbox ghi nguyên tử cùng terminal Order; payload hash không self-reference | `message_id=eventId`, exact routing key, persistent + mandatory + confirm |
 | Publish claim | Không lộ ra public API | status, attempt, schedule, token, lease và conditional update | Timeout/nack/return giữ event chưa publish; replay cùng `eventId` |
-| Consumer dedupe | `eventId` ổn định | unique `(consumer_name,event_id)`, canonical hash | Duplicate cùng hash ACK sau kiểm tra; khác hash cách ly |
-| Notification work | Không đổi Order | Inbox và toàn bộ Task dự kiến commit cùng transaction | ACK chỉ sau commit; worker retry từ DB, không giữ delivery mở |
+| Consumer dedupe | `eventId` + canonical payload/envelope hash ổn định | unique `(consumer_name,event_id)`, payload + envelope dedupe hash | Duplicate đúng identity/hash ACK; khác hash cách ly |
+| Notification work | Không đổi Order | Inbox 1 → 0..N Task; stable Task unique theo type/channel, cùng transaction | ACK chỉ sau commit; worker retry từ DB, không giữ delivery mở |
 | Quarantine | Không phải Saga failure | raw body/metadata/fingerprint/lý do bền vững | Chỉ ACK sau lưu; replay có audit và đi lại validate/dedupe |
 
 Việc dọn Outbox/Inbox/Task/quarantine phải tuân retention và cửa sổ replay trong file 15. Không xóa dedupe record trong khi event tương ứng còn có thể được publisher, operator hoặc backup replay.
