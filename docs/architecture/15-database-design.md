@@ -130,7 +130,7 @@ Không tạo FK hoặc JOIN sang `inventory_db`. Cặp `(store_id, sku)` phải 
 | `reservation_id` | `varchar(128)` | NOT NULL, UNIQUE | Order Service sinh một lần khi tạo Order, lưu trước khi gửi Reserve; tham chiếu logic Inventory |
 | `reservation_status` | `varchar(32)` | NOT NULL, default `NOT_CREATED`, CHECK | Bản trạng thái Reservation cục bộ |
 | `reservation_verified` | `boolean` | NOT NULL, default false | Kết quả đã được Inventory xác minh |
-| `unknown_operation` | `varchar(16)` | NULL hoặc `RESERVE`/`RELEASE`/`CANCEL` | Thao tác Reservation cần đối soát |
+| `unknown_operation` | `varchar(16)` | NULL hoặc `RESERVE`/`COMMIT`/`RELEASE`/`CANCEL`/`UNDO_COMMIT` | Thao tác Reservation cần đối soát |
 | `payment_id` | `varchar(128)` | NULL cho đến khi nhận kết quả | Tham chiếu Capture |
 | `capture_status` | `varchar(32)` | NOT NULL, default `NOT_STARTED`, CHECK | Bản trạng thái Capture cục bộ |
 | `capture_verified` | `boolean` | NOT NULL, default false | Kết quả Capture đã xác minh |
@@ -198,7 +198,7 @@ PK `(order_id, sku)` loại bỏ dòng SKU trùng trong một Order; mỗi Order
 
 Saga có các trạng thái `RUNNING`, `RECONCILING`, `RECONCILIATION_REQUIRED`, `COMPENSATING`, `COMPENSATION_FAILED`, `COMPLETED`.
 
-Migration ánh xạ branch FORWARD → SUCCESS và EXPIRATION → EXPIRY, giữ FAILURE; không dùng EXPIRING làm Saga status. Khi Capture thành công được phát hiện sau `EXPIRED`, giữ Order `EXPIRED`; dùng lại Saga để theo dõi Refund muộn, đặt branch LATE_REFUND, chuyển `COMPLETED → COMPENSATING` và xóa `completed_at` trong khi xử lý. Khi Refund hoàn tất mới đặt lại `completed_at`. Không tạo Saga thứ hai hoặc phát `OrderConfirmed`.
+Migration ánh xạ branch FORWARD → SUCCESS và EXPIRATION → EXPIRY, giữ FAILURE; không dùng EXPIRING làm Saga status. Khi Capture thành công được phát hiện sau `EXPIRED`, giữ Order `EXPIRED`; dùng lại Saga để theo dõi Refund muộn, đặt branch LATE_REFUND, chuyển `COMPLETED → COMPENSATING` và xóa `completed_at` trong khi xử lý. Khi Refund hoàn tất mới đặt lại `completed_at`. Không tạo Saga thứ hai hoặc phát thêm terminal event.
 
 ### 4.6. Bảng `saga_steps`
 
@@ -658,7 +658,7 @@ TTL mặc định 15 phút, scan 5 giây, lease 30 giây, gia hạn khoảng 10 
 | Refund FAILED đã xác minh | Can thiệp/đối soát; không tự tạo lệnh mới hoặc retry né kết quả |
 | Publish Outbox | 8 lần đầu với backoff 1, 2, 4, 8, 16, 32, 60 giây; sau đó mỗi 60 giây |
 
-Query timeout vẫn tính một lượt của đúng schedule. Sau downtime không phát dồn query; thực hiện lượt đến hạn tiếp theo. Retry, TTL, lease và lịch đối soát cấu hình được. UNKNOWN không cho phép effect bù mù hoặc gia hạn expire_at; `unknown_operation/current_operation` target lưu operation identity đầy đủ, không enum cũ thiếu COMMIT/UNDO/GATE/CLOSURE.
+Query timeout vẫn tính một lượt của đúng schedule. Sau downtime không phát dồn query; thực hiện lượt đến hạn tiếp theo. Retry, TTL, lease và lịch đối soát cấu hình được. UNKNOWN không cho phép effect bù mù hoặc gia hạn expire_at; `unknown_operation/current_operation` target lưu operation identity đầy đủ, gắn intent tương ứng; Gate invocation tra riêng theo invocation_id.
 
 ## 10. Chính sách lưu giữ dữ liệu
 
@@ -697,7 +697,7 @@ Sử dụng Flyway với migration SQL có phiên bản, mỗi service quản l�
 
 | Database | Thứ tự |
 |---|---|
-| order_db | product_catalog → orders → order_items/sagas → saga_steps → saga_attempts → idempotency/outbox/inbox → index |
+| order_db | product_catalog → orders → order_items/sagas → saga_intents → saga_steps → saga_attempts → idempotency/outbox/inbox → index |
 | inventory_db | inventory → inventory_order_guards → reservations → reservation_items → inventory_operations → index |
 | payment_db | captures → refunds → idempotency → index |
 
@@ -762,6 +762,7 @@ erDiagram
   USERS ||--o{ ORDERS : owns
   ORDERS ||--|| SAGAS : coordinates
   SAGAS ||--o{ SAGA_INTENTS : grants
+  SAGA_INTENTS ||--o| SAGA_STEPS : schedules
   SAGA_INTENTS ||--o{ GATE_INVOCATIONS : checks
   ORDERS ||--|| PAYMENT_OBLIGATIONS : requires
   PAYMENT_OBLIGATIONS ||--o{ PAYMENT_ATTEMPTS : contains
@@ -817,7 +818,8 @@ Data dictionary bắt buộc:
 | `payment_ledger` | ledger_id PK, account_id FK, obligation_id FK, attempt_id/refund_id nullable có CHECK đúng một nguồn, direction DEBIT/CREDIT, status POSTED, amount/currency, operation_key UNIQUE; partial UNIQUE(obligation_id) WHERE direction='DEBIT'; debit/credit append-only, giữ khóa unique suốt đời obligation |
 | `refund_obligations` | refund_id PK, obligation_id FK, successful_attempt_id UNIQUE/FK, key UNIQUE, status/reason/manual flag, amount/currency, timestamps |
 | `operation_journal` | journal_id PK, owner_service, operation, command_id, intent_id, target_transaction_id, key UNIQUE, request_hash, response_snapshot, final_status, completed_at; UNIQUE(owner_service,operation,command_id,target_transaction_id) |
-| `closure_tombstones` | closure_id PK, obligation_id FK, operation CHECK CAPTURE, attempt_id NOT NULL (không FK tới Attempt chưa tồn tại), command_id NOT NULL, request_hash, closed_generation, no_effect_at; UNIQUE(obligation_id,operation,attempt_id,command_id) |
+| `closure_journal` | closure_id PK, idempotency_key UNIQUE, obligation_id FK, operation, attempt_id NOT NULL, command_id, request_hash, status CHECK EFFECT_FOUND/EFFECT_UNRESOLVED/NO_EFFECT, effect_id, reason_code, closed_at nullable khi unresolved |
+| `closure_tombstones` | closure_id PK/FK → closure_journal, obligation_id FK, operation CHECK CAPTURE, attempt_id NOT NULL (không FK tới Attempt chưa tồn tại), command_id NOT NULL, request_hash, closed_generation, no_effect_at; UNIQUE(obligation_id,operation,attempt_id,command_id) |
 
 Capture transaction khóa mock account→obligation theo thứ tự ID cố định, kiểm Gate invocation của chính `target_transaction_id`, tombstone và successful pointer; `balance -= amount`, insert POSTED DEBIT, final Attempt/journal và pointer cùng commit. Full Refund khóa cùng rows; `balance += amount`, insert POSTED CREDIT, final Refund/journal cùng commit. CHECK balance và unique debit là lớp bảo vệ cuối; không cập nhật balance ngoài ledger transaction.
 
@@ -829,7 +831,7 @@ Một refund logic toàn phần khóa account → obligation → successful Atte
 
 `reservations` bổ sung `commit_id`, `committed_at`, `undo_id`, `undone_at`, `generation`. `inventory_operations` không còn UNIQUE(order_id, operation) cho mọi thời đại nếu operation có identity riêng; dùng UNIQUE(order_id, operation, command_id) và unique idempotency key. Commit/Release/Cancel/undo/closure đều khóa `inventory_order_guards → reservation → inventory rows theo SKU`.
 
-Physical columns: `inventory(on_hand_quantity,reserved_quantity,sold_quantity,other_commitments)` đều integer non-negative với tổng ≤ on_hand; `reservations` có status CHECK RESERVED/COMMITTED/RELEASED/REJECTED và timestamps phù hợp status; `inventory_operations` có operation_id PK, key UNIQUE, command_id, intent_id, generation, request_hash, final status/reason/response, completed_at và UNIQUE(order_id,operation,command_id). `inventory_closure_tombstones` dùng UNIQUE(order_id,operation,command_id,resource_id) với resource_id NOT NULL (reservationId đã cấp hoặc orderId với Cancel), và tranh cùng guard lock. scope generation ≤ closed_generation. Closure journal query bằng closureId/key như §14.2. Index `(status,updated_at)`, journal command/key và guard order_id phục vụ recovery/query.
+Physical columns: `inventory(on_hand_quantity,reserved_quantity,sold_quantity,other_commitments)` đều integer non-negative với tổng ≤ on_hand; `reservations` có status CHECK RESERVED/COMMITTED/RELEASED/REJECTED và timestamps phù hợp status; `inventory_operations` có operation_id PK, idempotency_key UNIQUE, command_id, intent_id, generation, payload_hash, final status/reason/response, completed_at và UNIQUE(order_id,operation,command_id). `inventory_closure_tombstones` dùng UNIQUE(order_id,operation,command_id,resource_id) với resource_id NOT NULL (reservationId đã cấp hoặc orderId với Cancel), và tranh cùng guard lock. Phạm vi fencing là ≤ closed_generation. Inventory closure journal theo closure_id PK/idempotency_key UNIQUE, cùng status và snapshot như §14.2, thay obligation/Attempt bằng order_id/resource_id; tombstone tham chiếu closure_id. Index `(status,updated_at)`, journal command/key và guard order_id phục vụ recovery/query.
 
 - Commit: RESERVED→COMMITTED, giảm reserved_quantity và tăng sold_quantity (hoặc journal cam kết tương đương) trong cùng transaction; không tăng available.
 - Release/Cancel: chỉ RESERVED→RELEASED; COMMITTED trả `RESERVATION_COMMITTED`.
