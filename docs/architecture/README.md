@@ -14,6 +14,7 @@ Tài liệu tập trung vào cách các thành phần phối hợp để xử l�
 | [12-acceptance-criteria.md](12-acceptance-criteria.md) | Acceptance Criteria theo Given–When–Then, liên kết với Use Case và yêu cầu |
 | [14-api-event-contract.md](14-api-event-contract.md) | API, command, domain event, request/response, lỗi, timeout, idempotency và quy tắc schema |
 | [15-database-design.md](15-database-design.md) | Thiết kế dữ liệu Order/Saga, Payment, Inventory và Notification; transaction boundary, ràng buộc, migration và recovery (#21) |
+| [16-rabbitmq-design.md](16-rabbitmq-design.md) | RabbitMQ topology, HTTP/event boundary, ACK, Outbox/Inbox, retry nền và phục hồi (#24) |
 | [phase2-content-preservation-report.md](phase2-content-preservation-report.md) | Đối chiếu toàn bộ section quan trọng của BASE và cách xử lý P2-F01–P2-F07 |
 | [phase2-legacy-id-traceability.md](phase2-legacy-id-traceability.md) | Migration mapping từng mã INV, SW, SM, P, R, V, O và N từ BASE sang thiết kế mới |
 
