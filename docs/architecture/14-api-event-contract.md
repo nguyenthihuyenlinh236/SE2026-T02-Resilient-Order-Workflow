@@ -4,6 +4,8 @@
 
 Tài liệu thống nhất cách các service trao đổi trong Resilient Order Workflow, bao gồm API đồng bộ, command nghiệp vụ, domain event, dữ liệu trao đổi, lỗi, timeout, idempotency và tương thích schema.
 
+**Thứ tự nguồn chân lý:** BA là nguồn chuẩn nghiệp vụ; State Machine, Saga Workflow và Sequence Diagram là nguồn chuẩn workflow/guard; tài liệu API Contract này là nguồn chuẩn interface, schema, header và HTTP error; Database Design là nguồn chuẩn persistence/constraint; RabbitMQ Design là nguồn chuẩn messaging topology/delivery; Acceptance Criteria là nguồn chuẩn nghiệm thu. Nếu các nguồn mâu thuẫn, xử lý bằng Change Request theo `AGENTS.md`; API Contract không tự thay đổi workflow hoặc quyết định nghiệp vụ.
+
 Các nguyên tắc bắt buộc:
 
 1. Order Service là nơi điều phối Saga và là chủ sở hữu trạng thái Order.
@@ -55,7 +57,7 @@ Order Service không phát `OrderCreated` trong contract domain event tối thi�
 |---|---|---|
 | Identifier | string | Không rỗng, tối đa 128 ký tự; dạng `^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$`; Order sinh orderId và reservationId một lần trước Reserve; Payment sinh paymentId/refundId. Inventory lưu caller reservationId, không sinh lại. |
 | Idempotency key | header string | Bắt buộc với POST có tác dụng phụ; 1–512 ký tự ASCII hiển thị được, không có khoảng trắng hoặc ký tự điều khiển; giữ nguyên khi retry cùng hành động. |
-| commandId / correlationId | string | Không trắng, tối đa 128 ký tự; header nội bộ chỉ nhận ASCII hiển thị. Body Release giữ nguyên qua retry. |
+| commandId / correlationId | string | Không trắng, tối đa 128 ký tự; header nội bộ chỉ nhận ASCII hiển thị. Stable business identity/key/hash giữ nguyên qua retry; fencing metadata chỉ đổi khi takeover hợp lệ. |
 | quantity | integer | Số nguyên dương; không chấp nhận float, chuỗi số, 0 hoặc âm; tối đa 2147483647, tổng sau gộp mỗi SKU cũng không vượt giới hạn này. |
 | amount | decimal string | Khớp toàn bộ chuỗi theo regex `^(0\|[1-9][0-9]{0,11})(\.[0-9]{1,2})?$`; giá trị lớn hơn 0; không dùng float/double. |
 | currency | string | ISO 4217 viết hoa gồm 3 chữ cái; hiện chỉ hỗ trợ `VND`. |
@@ -145,11 +147,9 @@ Gate invocation và Closure dùng schema/fencing riêng tại §13.4. Evidence i
 |---|---|---|---|
 | `POST /internal/v1/reservations` | Common mutation envelope + orderId/reservationId/storeId/items; key `reserve:{orderId}:v1`; business hash không chứa fencing. | `200`: immutable Reserve result `RESERVED/REJECTED`, identity/time/reason. | `400 VALIDATION_ERROR/HEADER_BODY_MISMATCH`, `409` key/ID/stale/Gate conflict, auth/5xx; timeout query/retry same key. |
 | `GET /internal/v1/reservations/by-order/{orderId}` | Service identity + `X-Correlation-Id`; path `orderId`; không body/key. | `200`: `reservationId`, `orderId`, current `status=RESERVED\|COMMITTED\|RELEASED\|REJECTED`, reserve key, state timestamps, nullable reasonCode. Đây là resource state, không thay immutable operation journal. | `400 INVALID_IDENTIFIER`, `404 RESERVATION_NOT_FOUND`, `401/403`, `5xx`; 404 không chứng minh no-effect hoặc command đang bay sẽ không commit. |
-| `POST /internal/v1/reservations/{reservationId}/release` | Common mutation envelope + orderId; key `inventory:release:{orderId}:{reservationId}:v1`. | `200`: immutable RELEASED snapshot/time; replay không tăng stock. | `400/404`; `409` mismatch/not-reserved/committed/stale/Gate/key conflict; timeout query journal/retry same key. |
-
-| `POST /internal/v1/orders/{orderId}/cancel` | Common mutation envelope + orderId/reason; key `inventory:cancel:{orderId}:v1`. | `200`: immutable guard snapshot; reservationId nullable khi NOT_CREATED. | `400/409` key/stale/Gate conflict/5xx; timeout chưa cho phép terminal, query/retry same key. |
-
-| `GET /internal/v1/operations?idempotencyKey={key}` | Query key bắt buộc theo mục 5.5; không body/key header. | 200; operation, idempotencyKey, responseCode, responsePayload, completedAt theo mục 5.5. | 400 VALIDATION_ERROR; 404 OPERATION_NOT_FOUND; 5xx. |
+| `POST /internal/v1/reservations/{reservationId}/release` | Service auth; `X-Correlation-Id`, `X-Command-Id`, `Idempotency-Key`; path reservationId Identifier; body bắt buộc/non-null `orderId,commandId,correlationId,intentId,claimToken,generation,payloadHash`, path/body/header phải khớp; key `inventory:release:{orderId}:{reservationId}:v1`. | `200`: `reservationId,orderId,status=RELEASED,releasedAt` đều non-null; replay cùng business identity/key/hash trả immutable snapshot, không tăng stock. | `400 VALIDATION_ERROR/HEADER_BODY_MISMATCH`; `401/403`; `404 RESERVATION_NOT_FOUND`; `409 RESERVATION_ORDER_MISMATCH/RESERVATION_NOT_RESERVED/RESERVATION_COMMITTED/STALE_GENERATION/GATE_DENIED/IDEMPOTENCY_KEY_CONFLICT`; 5xx/timeout query journal rồi retry cùng key/hash. |
+| `POST /internal/v1/orders/{orderId}/cancel` | Service auth; ba header mutation; path/body orderId khớp; body bắt buộc/non-null `orderId,reason,commandId,correlationId,intentId,claimToken,generation,payloadHash`; reason 1–255; key `inventory:cancel:{orderId}:v1`. | `200`: immutable guard snapshot theo §5.4; `reservationId` nullable duy nhất khi `reservationStatus=NOT_CREATED`, các field khác non-null. | `400 VALIDATION_ERROR/HEADER_BODY_MISMATCH`; `401/403`; `409 RESERVATION_COMMITTED/STALE_GENERATION/GATE_DENIED/IDEMPOTENCY_KEY_CONFLICT`; 5xx/timeout chưa cho phép terminal, query/retry cùng key/hash. |
+| `GET /internal/v1/operations?idempotencyKey={key}` | Service auth + `X-Correlation-Id`; query key bắt buộc, percent-decode rồi validate 1–512 ASCII hiển thị không whitespace/control; không body hoặc Idempotency-Key. | `200`: legacy-compatible snapshot `operation,idempotencyKey,responseCode,responsePayload,completedAt` theo §5.5, mọi field non-null. | `400 VALIDATION_ERROR`; `401/403`; `404 OPERATION_NOT_FOUND`; 5xx. 404 không chứng minh no-effect. |
 
 ### 3.4.3. Internal API – Payment Service
 
@@ -420,7 +420,8 @@ Quy tắc:
 - Gửi lại cùng key/cùng payload trả lại kết quả release đã lưu.
 - Timeout hoặc lỗi chưa rõ không được coi là đã release; query Reservation hoặc retry cùng key theo D-03.
 - Không release khi payment còn `UNKNOWN` hoặc khi reserve chưa được xác minh, theo D-01/D-04.
-- Hash Release nội bộ gồm RELEASE_INTERNAL_V1, orderId, reservationId trên path, commandId và correlationId trong body; retry giữ nguyên toàn bộ body. Header tracing không tham gia hash. Không diễn giải lại hash Release API cũ có reason thành schema mới.
+- **Target hash:** SHA-256 hex lowercase của canonical JSON array `["RELEASE", orderId, reservationId, intentId, commandId]` với giá trị string thực tế theo đúng thứ tự; không gồm correlationId, claimToken, generation hoặc Gate invocation. Stable intent/business identity/key/hash giữ nguyên qua retry/takeover; claimToken/generation được thay khi fencing takeover hợp lệ và destination transaction mới phải dùng Gate invocation mới.
+- **Legacy hash đã lưu:** internal handler hiện tại dùng JSON array `RELEASE_INTERNAL_V1, orderId, reservationId, commandId, correlationId`; legacy `/api/v1/inventory/.../release` dùng `RELEASE, orderId, reservationId, reason`. Hai công thức chỉ phục vụ replay record cũ. Không sửa hash/snapshot lịch sử, không diễn giải record legacy theo target và không dùng key mới để né conflict.
 - Sai Order trả 409 RESERVATION_ORDER_MISMATCH; REJECTED trả 409 RESERVATION_NOT_RESERVED; thiếu lịch sử releasedAt trả 409 RELEASE_HISTORY_UNAVAILABLE. 404/lỗi không commit guard hoặc snapshot thành công. Release đã thành công ghi guard hủy nhưng không tạo snapshot Cancel giả.
 
 ### 5.4. Cancel Inventory theo Order
@@ -464,13 +465,15 @@ Tất cả field response sau bắt buộc có mặt:
 }
 ```
 
-Cancel và Reserve/Release khóa cùng guard theo Order. Reserve thắng trước thì Cancel giải phóng trong cùng transaction; Cancel thắng trước thì Reserve mới bị từ chối mà không giữ tồn. Đã RELEASED/REJECTED không trả tồn thêm. Hash gồm CANCEL, orderId, reason. Cùng key/hash replay snapshot ban đầu, khác hash trả 409 IDEMPOTENCY_KEY_CONFLICT. Validation trả 400; lỗi hạ tầng theo mục 3.3, không báo thành công giả.
+Cancel và Reserve/Release khóa cùng guard theo Order. Reserve thắng trước thì Cancel giải phóng trong cùng transaction; Cancel thắng trước thì Reserve mới bị từ chối mà không giữ tồn. Đã RELEASED/REJECTED không trả tồn thêm.
+
+**Target hash:** SHA-256 hex lowercase của canonical JSON array `["CANCEL", orderId, reason, intentId, commandId]` với giá trị string thực tế theo đúng thứ tự; không gồm correlationId, claimToken, generation hoặc Gate invocation. Stable intent/business identity/key/hash giữ nguyên; takeover hợp lệ chỉ thay fencing metadata và transaction đích mới xin Gate invocation mới. **Legacy hash đã lưu** của handler hiện tại là JSON array `["CANCEL", orderId, reason]`; giữ nguyên để replay snapshot cũ, không backfill hoặc tính lại. Cùng key/hash theo đúng contract version replay snapshot ban đầu; khác hash trả 409 IDEMPOTENCY_KEY_CONFLICT. Validation trả 400; lỗi hạ tầng theo mục 3.3, không báo thành công giả.
 
 Cancel chưa có Reservation chỉ tạo guard; GET Reservation vẫn 404. CANCELLATION_RECORDED là kết quả command, không phải trạng thái Reservation/Order. Cancel response là bằng chứng chặn Reserve muộn sau khi đã commit; 404 của GET hoặc Release không thay thế bằng chứng này. Replay Cancel có thể vẫn NOT_CREATED dù Reserve muộn đã tạo bản ghi REJECTED. Orchestrator phải đối chiếu orderId/key, hoàn tất cả nghĩa vụ Payment/Refund trước khi kết thúc Saga.
 
 ### 5.5. Tra cứu snapshot command Inventory
 
-`GET /internal/v1/operations?idempotencyKey={key}`. Không body/Idempotency-Key header; X-Correlation-Id bắt buộc. Query key percent-encode như một query value, decode rồi validate 1–512 ASCII hiển thị không whitespace. Không tìm thấy kết quả đã commit trả 404 OPERATION_NOT_FOUND; lỗi validation 400 VALIDATION_ERROR; 5xx không có nghĩa command thất bại.
+`GET /internal/v1/operations?idempotencyKey={key}`. Service auth và `X-Correlation-Id` bắt buộc; không body/Idempotency-Key header. Query key percent-encode như một query value, decode rồi validate 1–512 ASCII hiển thị không whitespace/control. Không tìm thấy kết quả đã commit trả 404 OPERATION_NOT_FOUND; lỗi validation 400 VALIDATION_ERROR; auth trả 401/403; 5xx không có nghĩa command thất bại.
 
 | Field response | Kiểu / quy tắc |
 |---|---|
@@ -508,6 +511,8 @@ Snapshot lưu trong inventory_operations hiện dùng schema gốc, không phả
 Caller phải chọn schema theo operation, kiểm tra key và Order ID. POST Reserve nội bộ ánh xạ createdAt → reservedAt khi RESERVED, ẩn ID/thời điểm khi REJECTED và ánh xạ INSUFFICIENT_STOCK → INVENTORY_NOT_AVAILABLE, ORDER_CANCELLED → ORDER_ALREADY_RELEASED; PRODUCT_NOT_FOUND giữ nguyên. Snapshot đã commit không bị sửa khi GET resource chuyển RELEASED. Không lấy snapshot RESERVED cũ làm bằng chứng hiện vẫn giữ hàng.
 
 404 operation chỉ cho biết chưa thấy kết quả tại thời điểm query, không chứng minh lệnh đang bay đã bị hủy. Retry giữ nguyên key/body. Không dùng API cũ và mới luân phiên cho cùng key Release vì hash khác schema.
+
+Endpoint §5.5 là **legacy-compatible journal query** cho snapshot V001–V005 và chỉ trả ba operation hiện có `RESERVE/RELEASE/CANCEL`. Query mục tiêu ở §13.3 là `GET /internal/v1/inventory/operations/{operationId}` hoặc `/by-idempotency-key/{key}` với canonical immutable journal cho Reserve/Commit/Release/Cancel/Undo. Khi rollout, implementation phải cung cấp target endpoint/schema theo kế hoạch version/expand và giữ §5.5 chỉ để replay legacy; không được tùy chọn endpoint hoặc response schema theo từng request. Cùng record phải có mapping xác định giữa legacy key/snapshot và canonical journal, không sửa hash/snapshot đã lưu.
 
 ## 6. API Contract – Payment Service
 
@@ -1034,6 +1039,20 @@ Quy tắc:
 
 Đối chiếu nhánh Inventory tại commit eb856bc, migration V001–V005. V004 hỗ trợ key 512; V005 hỗ trợ Order/Reservation Identifier 128 ký tự. ProductId vẫn UUID nội bộ. DB Order/Payment phải theo cùng giới hạn trước khi nghiệm thu tích hợp; tài liệu thiết kế không chứng minh các service đó đã triển khai.
 
+Source `inventory-service` tại `eb856bc3f7825ed5f0392b2afce205c8da38d410` trùng nội dung với `origin/dev` tại thời điểm đối chiếu. Mức độ dưới đây đánh giá **so với target contract**, không chỉ theo sự tồn tại của Controller: `IMPLEMENTED` = đủ target và có test xác minh; `PARTIAL` = có luồng nhưng thiếu target field/guard/quyền; `LEGACY` = chỉ phục vụ schema/journal cũ; `NOT_IMPLEMENTED` = không tìm thấy handler/service target.
+
+| Operation / target endpoint | Controller và method thực tế | DTO / response mapping thực tế | Service method | Test hiện có đã xác minh trong source | Mức độ | Khoảng cách tới target contract | Issue hoàn thiện |
+|---|---|---|---|---|---|---|---|
+| Reserve — `POST /internal/v1/reservations` | `InventoryController.reserve` (dual prefix) | `ReserveRequest`; internal dùng `InventoryContractResponses.reserve`, legacy trả `Reservation` | `InventoryService.reserve` | `InventoryReserveIntegrationTests` reserve/replay/race; `InventoryLifecycleIntegrationTests.internalReserveAndLookupUseContractFieldsAndPreserveReplayAfterRelease` | PARTIAL | Có key/hash/atomic stock/replay nhưng thiếu common mutation envelope, service auth, header-body matching, intent/fencing và Gate | #54, #57 |
+| Reservation queries — `GET .../{reservationId}` và `/by-order/{orderId}` | `InventoryController.reservation`, `reservationByOrder`, `lookup` | `Reservation`; internal by-order ánh xạ `ReservationResponse` chỉ có 5 field | `InventoryService.reservation/lookup` | `InventoryReserveIntegrationTests.reservesCallerIdAndQueriesByIdOrderAndKey`; integration test internal lookup/404 | PARTIAL | By-order thiếu đầy đủ timestamps/nullable-field schema target; còn selector/query và `/api/v1/inventory` legacy; chưa có service auth | #54, #57 |
+| Release — `POST /internal/v1/reservations/{reservationId}/release` | `InventoryReleaseController.release`; `legacyRelease` tách route cũ | `InternalReleaseRequest(commandId,orderId,correlationId)` → `ReleaseResponse`; legacy `ReleaseRequest` → `ReleaseResult` | `InventoryLifecycleService.releaseInternal/release` | `internalReleaseUsesContractBodyAndReplaysOriginalTimestamp`, race/rollback/legacy-snapshot tests | PARTIAL | Có hai hash schema và replay, nhưng target thiếu intentId/payloadHash/fencing, mutation headers/auth, Gate, COMMITTED guard và canonical journal | #54, #57 |
+| Cancel — `POST /internal/v1/orders/{orderId}/cancel` | `InventoryController.cancel` qua dual prefix | `CancelRequest(orderId,reason)` → `CancelResult` | `InventoryLifecycleService.cancel` | cancel-before-reserve, endpoint, replay, race và rollback tests trong `InventoryLifecycleIntegrationTests` | PARTIAL | Có guard/journal legacy nhưng thiếu target envelope/header/auth/Gate/fencing; chưa từ chối COMMITTED theo target | #54, #57 |
+| GET Operation legacy — `GET /internal/v1/operations?idempotencyKey=...` | `InventoryController.operation` qua dual prefix | `OperationResult(operation,key,responseCode,responsePayload,completedAt)` | `InventoryLifecycleService.operation` → `InventoryOperations.find` | operation length/404/query snapshot tests | LEGACY | Đáp ứng §5.5 cho RESERVE/RELEASE/CANCEL; chưa có canonical `operationId`, commandId/intentId/status/reason và hai target route §13.3 | #54, #57 |
+| Commit — `POST /internal/v1/reservations/{id}/commit` | Không có | Không có | Không có | Không tìm thấy | NOT_IMPLEMENTED | Thiếu COMMITTED state/effect, Gate, generation/hash, immutable journal và query | #53, #54, #57 |
+| Undo Commit — `POST /internal/v1/reservations/{id}/undo-commit` | Không có | Không có | Không có | Không tìm thấy | NOT_IMPLEMENTED | Thiếu commit/undo identity, branch guard, Gate, stock reversal và canonical journal | #53, #54, #57 |
+| Gate — Inventory gọi `POST /internal/v1/saga/gate-invocations` | Không có Inventory Gate client trong source Inventory đối chiếu | Không có | Không có | Không tìm thấy | NOT_IMPLEMENTED | Thiếu per-target-transaction invocation, fail-closed timeout và fencing verification | #49, #54, #57 |
+| Closure — `POST/GET /internal/v1/operation-closures...` | Không có | Không có | Không có | Không tìm thấy | NOT_IMPLEMENTED | Thiếu closure journal/tombstone, same-lock race, no-effect proof và canonical query | #49, #51, #54, #57 |
+
 Source hiện tại có endpoint legacy chưa kiểm tra đủ header/body. Contract mục tiêu yêu cầu business mutation có service auth, correlation, command header và body matching, intentId/claimToken/generation. Gate, Closure, Evidence và manual reconciliation dùng schema và quyền riêng tại §13.4. Rollout phải version/expand handler và giữ replay snapshot legacy; không đổi hash record cũ. Request mới mismatch trả `HEADER_BODY_MISMATCH`, token/generation chỉ fencing và không đi vào business hash.
 
 Request Create Order chuyển productId sang storeId/SKU và Reserve thêm caller reservationId là thay đổi phá vỡ tương thích với bản draft trước. Chốt bản này trước rollout Order; không replay payload cũ bằng key mới để né xung đột, không sửa migration/checksum hoặc snapshot lịch sử. API cũ /api/v1/inventory giữ riêng để tương thích; mọi ví dụ mới dùng /internal/v1.
@@ -1049,6 +1068,20 @@ Inventory đã có handler cho validation và một số lỗi DB/transaction; a
 - GET operation giữ snapshot gốc, GET Reservation phản ánh trạng thái hiện tại; 404 không được suy thành thất bại xác định.
 - Release retry nguyên tracing body thành công; đổi body cùng key trả 409.
 - Migrate giữ dữ liệu/hash/snapshot cũ; xác minh ba event kết thúc và không phát OrderCreated.
+
+**Scenario TV-INV-TAKEOVER-01 — retry Inventory sau takeover (AC-09.1, AC-09.2, AC-09.3, AC-09.4):**
+
+| Bước | Thiết lập / hành động | Kết quả và bằng chứng bắt buộc |
+|---:|---|---|
+| 1 | Tạo Order/Saga/Inventory intent; Worker A giữ lease hợp lệ với `claimToken=A`, `generation=g`, rồi được cấp dispatch cho một command Inventory. | Lưu snapshot `intentId`, business `commandId`, operation identity/resource, `Idempotency-Key`, canonical business payload/hash, Gate invocation/target transaction và lease history. |
+| 2 | Cho A mất lease sau khi request có thể đã rời Order; không giả định request thất bại. | Intent và nghĩa vụ vẫn mở; không đổi business identity/key/hash và không phát side effect bù trừ chỉ vì lease hết. |
+| 3 | Worker B takeover bằng conditional update dưới lock sau khi lease A hết. | `claimToken=B`, `generation=g+1`; initial claim/takeover mới tăng generation. Current-claim continue/renew trước khi hết lease không đổi token/generation và không hồi sinh lease đã hết. |
+| 4 | B query Gate decision và operation journal/closure của command cũ trước khi gửi lại. | Query dùng đúng intent/command/operation/key/hash. Evidence hợp lệ từ request do A gửi vẫn được intake/dedupe theo source/identity/hash dù A stale; evidence không trao orchestration authority cho A. |
+| 5 | Nếu cần một destination transaction mới, B retry cùng business command. | Giữ nguyên `intentId`, business `commandId`, operation identity, `Idempotency-Key` và business payload/hash; dùng token/generation của B và **Gate invocation/targetTransactionId mới**. ACCEPTED cũ không authorize transaction mới. |
+| 6 | Thử để A renew, dispatch, xin authority mới hoặc ghi đè Saga sau takeover. | Mọi thao tác quyền của A bị từ chối bởi token/generation/lease guard; A chỉ có thể cung cấp evidence hợp lệ qua intake độc lập. |
+| 7 | Hoàn tất race giữa request cũ, retry B và closure/query. | Cùng operation/key/hash replay một journal/effect; unique constraint và same-lock serialization chứng minh không có side effect hoặc stock delta trùng. Conflict payload/hash không được né bằng key mới. |
+
+Traceability triển khai/kiểm thử: #27 sở hữu Saga generation/claim persistence; #49 Durable Intent/Gate/Evidence; #51 takeover/recovery; #54 Inventory Gate/Closure; #56 đối xứng Payment Gate/Closure; #57 component contract/race tests; #33 system resilience evidence. Đây là **test specification** cho implementation/integration tương lai; PR tài liệu này không chạy scenario và không báo PASS runtime.
 
 Các mục này là tiêu chí cho contract/integration tests; lần đồng bộ tài liệu không chạy hoặc tuyên bố các test runtime đã pass.
 
