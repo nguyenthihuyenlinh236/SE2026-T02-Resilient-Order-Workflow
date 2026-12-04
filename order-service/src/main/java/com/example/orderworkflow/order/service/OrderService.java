@@ -99,7 +99,7 @@ public class OrderService {
         repository.insertItems(orderId, quantities, products);
         var sagaId = sagaRepository.insertSaga(orderId);
         String inventoryRequest = reserveRequest(orderId, reservationId, request.storeId(), quantities);
-        sagaRepository.insertStep(sagaId, "RESERVE", correlationId, "reserve:" + orderId + ":v1",
+        sagaRepository.insertInitialReserveStep(sagaId, correlationId, "reserve:" + orderId + ":v1",
                 reserveSnapshot(inventoryRequest), inventoryRequest);
         var response = new OrderResponse(orderId, "PENDING", createdAt, expireAt, correlationId);
         repository.completeIdempotency(clientId, key, orderId, writeJson(response));
