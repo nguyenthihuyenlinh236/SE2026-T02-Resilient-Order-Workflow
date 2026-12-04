@@ -50,6 +50,21 @@ Theo contract, retry nghiệp vụ mới cần: principal đã xác thực là o
 | Polling/tải lại status | GET không có Idempotency-Key, không tạo effect |
 | Double-click/race hai request mới | Disable UI ngay; backend serialize và chỉ cấp tối đa một Attempt; request thua tải lại GET |
 
+## Session và pending request
+
+`principalId` lấy từ `GET /api/v1/auth/me`, không lấy từ form hoặc Order ID do client tự khai. Pending context của một POST chỉ ràng buộc `principalId`, operation, Idempotency-Key và payload ban đầu; CSRF token không nằm trong context này.
+
+| Tình huống | UI state / hành động | Identity, key và giới hạn |
+|---|---|---|
+| Trước login | Lấy CSRF bootstrap bằng `GET /api/v1/auth/csrf`, rồi mới gửi login | Không hiển thị/log/đưa token vào URL; nếu không lấy được token thì không POST |
+| Login trả 204 | Server rotate session/CSRF; lấy CSRF mới rồi `GET /api/v1/auth/me` | Không mở POST Create/Attempt/Logout trước token mới; principal hiện hành lấy từ `/auth/me` |
+| POST Create/Attempt timeout, mất response hoặc 5xx | Giữ request ở trạng thái chưa rõ, không báo thất bại | Giữ principal gốc, operation, key và payload; transport retry dùng đúng key/payload, không tạo key khác |
+| Session hết hạn khi request còn pending | Khóa pending, ẩn Order data và yêu cầu đăng nhập | Session hết hạn không chứng minh POST thất bại; không replay trước khi xác minh lại principal |
+| Đăng nhập lại đúng principal gốc | Mở recovery trong cùng identity; GET Order nếu đã biết ID hoặc replay POST được contract cho phép | Replay Create/Attempt giữ nguyên key/payload; POST dùng CSRF mới |
+| Principal hiện tại khác principal gốc (ví dụ A gửi, B đăng nhập) | Cô lập pending của A và xóa/ẩn dữ liệu A khỏi màn hình; B bắt đầu state riêng | Không gửi POST, không GET Order A bằng session B, không hiển thị snapshot A, không chuyển key/request sang B |
+| GET trạng thái Order | Chỉ truy vấn khi principal hiện tại đã được xác thực là owner hoặc có quyền contract cấp | GET không dùng Idempotency-Key và không tạo effect; 401 ẩn dữ liệu, 403 không lặp login để vượt quyền |
+| New business Attempt | Chỉ mở khi GET hiện hành trả `canRetryPayment=true` | Đây là tác dụng mới với key mới; không dùng key mới để thay thế pending Attempt chưa rõ |
+
 ## Terminal và non-terminal
 
 - Terminal Order: `CONFIRMED`, `FAILED`, `EXPIRED`; bất biến. Chỉ hiển thị kết luận sau khi API trả state đã xác minh.
@@ -69,6 +84,6 @@ Chỉ hiển thị mã Order/Attempt, snapshot giá backend, thời điểm, sta
 | Attempt `UNKNOWN` | “Chưa xác định được kết quả thanh toán. Vui lòng chờ.” | Không kèm chi tiết reason nội bộ; không có nút retry nghiệp vụ. |
 | Attempt `IN_PROGRESS` | “Thanh toán đang được xử lý.” | Không kết luận thành công/thất bại; không có nút retry nghiệp vụ. |
 | Order `COMPENSATION_FAILED` | “Việc xử lý đơn chưa hoàn tất. Vui lòng liên hệ hỗ trợ.” | Chỉ khi Order state đúng; không hiển thị reason nội bộ, không tạo Attempt mới. |
-| `reasonCode`/`retryReason` chưa có mapping được duyệt | “Chưa thể cập nhật kết quả lúc này. Vui lòng kiểm tra lại sau.” | Fallback an toàn; không render enum thô. Cần O02/O05 và Inventory/Payment owners duyệt bảng code → câu chữ trước triển khai. |
+| `reasonCode`/`retryReason` chưa có mapping được duyệt | “Chưa thể cập nhật kết quả lúc này. Vui lòng kiểm tra lại sau.” | Fallback an toàn; không render enum thô. Cần chủ sở hữu Issue #26, Issue #45 và đại diện Inventory/Payment duyệt bảng code → câu chữ trước triển khai. |
 
 Các câu trên là đề xuất nội dung giao diện, không phải chuỗi response hoặc enum contract mới. Bảng mapping cụ thể giữa mọi `reasonCode`/`retryReason` và tiếng Việt vẫn **NEEDS OWNER CONFIRMATION**.

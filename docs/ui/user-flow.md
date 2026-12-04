@@ -1,4 +1,4 @@
-# User flow H01
+# User flow Issue #59
 
 ## Nguyên tắc
 
@@ -6,6 +6,8 @@
 - Giá trong Catalog/Cart chỉ để tham khảo. Create Order gửi cửa hàng, SKU, số lượng, phương thức và consent; Order Service đọc giá authoritative và lưu snapshot. UI không quyết định hoặc gửi amount/currency.
 - `202 Accepted` chỉ xác nhận request Create đã được tiếp nhận theo contract. UI chuyển sang theo dõi Order, không báo thanh toán thành công.
 - Timeout, mất mạng, HTTP 5xx, `UNKNOWN` hoặc `IN_PROGRESS` không phải kết luận thất bại. Cùng một request được gửi lại kỹ thuật phải giữ nguyên Idempotency-Key.
+- Mỗi POST Create/Attempt chưa rõ kết quả được gắn với `principalId` từ `GET /api/v1/auth/me`, operation, key và payload ban đầu. Không chuyển request sang principal khác; chỉ recovery sau khi session hiện tại xác nhận đúng principal.
+- CSRF bootstrap được lấy trước login. Login thành công rotate session/CSRF theo contract; client phải lấy token mới trước POST tiếp theo. Không có token mới thì không gửi POST.
 - Chỉ hiển thị CTA thử lại khi response GET Order có `canRetryPayment=true`; backend vẫn phân xử lại quyền, owner, consent, trạng thái Attempt, Reservation và TTL khi nhận yêu cầu.
 
 ## Luồng chính và nhánh thay thế
@@ -13,12 +15,21 @@
 ```mermaid
 flowchart TD
     A[Truy cập hệ thống] --> B{GET /api/v1/auth/me}
-    B -->|200: session hợp lệ| C[Chọn cửa hàng]
+    B -->|200: session hợp lệ| E1
     B -->|401: chưa đăng nhập hoặc hết phiên| D[Đăng nhập]
-    D --> E[POST /api/v1/auth/login với CSRF]
-    E -->|204| C
-    E -->|401 hoặc lỗi mạng| D1[Hiện lỗi đăng nhập thân thiện]
-    D1 --> D
+    D --> D0[GET /api/v1/auth/csrf lấy token bootstrap]
+    D0 -->|200| E[POST /api/v1/auth/login với token bootstrap]
+    D0 -->|429 / 5xx| D1[Không gửi POST; báo lỗi và cho lấy token lại]
+    D1 --> D0
+    E -->|204: session và CSRF đã rotate| E0[GET /api/v1/auth/csrf lấy token mới]
+    E0 -->|200| E1[GET /api/v1/auth/me xác nhận principalId hiện hành]
+    E0 -->|429 / 5xx| E2[Chặn POST; giữ màn hình an toàn và thử lấy token lại]
+    E2 --> E0
+    E1 -->|Không có pending request| C
+    E1 -->|Principal trùng pending| E3[Chỉ mở recovery của đúng principal]
+    E1 -->|Principal khác pending| E4[Ẩn dữ liệu cũ; cô lập pending; không GET hoặc POST bằng tài khoản mới]
+    E -->|401 hoặc lỗi mạng| D2[Hiện lỗi đăng nhập thân thiện]
+    D2 --> D0
     C --> F[Tải danh mục từ Order Service]
     F -->|200, có sản phẩm| G[Chọn sản phẩm và số lượng]
     F -->|rỗng| F1[Empty state: chưa có sản phẩm]
@@ -32,14 +43,19 @@ flowchart TD
     J --> K[POST /api/v1/orders; cùng key khi retry kỹ thuật]
     K -->|202 Accepted| L[Order Accepted: đang tiếp nhận]
     K -->|400 / 409 xác định| K1[Hiện lỗi phù hợp, giữ giỏ để sửa]
-    K -->|401| D
-    K -->|mất phản hồi / 5xx| K2[Chưa rõ request đã được tiếp nhận chưa]
-    K2 --> K3[Gửi lại cùng logical request và cùng key]
-    K3 --> K
+    K -->|401 session hết hạn| K2[Khóa pending Create của principal A; ẩn dữ liệu riêng tư; yêu cầu đăng nhập]
+    K -->|mất phản hồi / 5xx| K3[Pending Create của A: giữ principal, operation, key và payload; không kết luận thất bại]
+    K2 --> D
+    K3 --> E1
+    E3 -->|Create, cùng principal| K4[Replay đúng POST Create, cùng key/payload và CSRF mới]
+    K4 --> K
+    E3 -->|Order ID đã biết| M
+    E4 --> C
     L --> M[GET /api/v1/orders/{orderId}; kiểm owner]
-    M -->|401| D
-    M -->|403| M1[Không hiển thị dữ liệu Order]
-    M -->|404| M2[Không suy ra request không có tác dụng; hiển thị không tìm thấy theo contract]
+    M -->|401| M1[Ẩn dữ liệu Order và yêu cầu đăng nhập]
+    M1 --> D
+    M -->|403 hoặc principal khác| M2[Không truy cập hoặc hiển thị snapshot Order]
+    M -->|404| M3[Không suy ra request không có tác dụng; hiển thị theo contract]
     M -->|Order PENDING / Payment đang xử lý| N[Theo dõi trạng thái hiện tại]
     M -->|CONFIRMED / FAILED / EXPIRED đã xác minh; FAILED có thể do không đủ hàng| O[Hiển thị kết quả terminal tương ứng]
     N --> P{Response canRetryPayment?}
@@ -49,16 +65,21 @@ flowchart TD
     S -->|202| M
     S -->|409 hoặc race thua| M
     S -->|410 ORDER_EXPIRED| M
-    S -->|401| D
-    S -->|mất phản hồi / 5xx| S1[Retry kỹ thuật cùng key của request này]
-    S1 --> S
+    S -->|401 session hết hạn| S1[Khóa pending Attempt của A; ẩn Order; yêu cầu đăng nhập]
+    S -->|mất phản hồi / 5xx| S2[Pending Attempt của A: giữ principal, operation, key và payload; chưa kết luận]
+    S1 --> D
+    S2 --> E1
+    E3 -->|Attempt, cùng principal| S3[Replay đúng POST Attempt, cùng key/payload và CSRF mới]
+    S3 --> S
     N --> T{Order state EXPIRING?}
     T -->|Có| T1[Thông báo đang xử lý hết hạn; không báo EXPIRED]
     T1 --> M
     N --> U{COMPENSATING / COMPENSATION_FAILED?}
     U -->|Có| U1[Đang xử lý / cần hỗ trợ; không tạo Attempt]
     U1 --> M
-    O --> V[Đăng xuất: POST /api/v1/auth/logout với CSRF]
+    O --> V[Đăng xuất: POST /api/v1/auth/logout với CSRF hiện hành]
+    V --> V1[Xóa dữ liệu Order khỏi màn hình; khóa pending theo principal gốc]
+    V1 --> D
 ```
 
 ## Nhánh nghiệp vụ
@@ -83,8 +104,12 @@ Hiển thị “Chưa xác định được kết quả thanh toán, vui lòng c
 
 ### Session hết hạn và logout
 
-`401` chuyển tới màn hình đăng nhập. Sau khi đăng nhập lại, tải lại Order qua GET và xác thực owner trước khi hiển thị. Order/intent đã commit không bị hủy vì session hết hạn. `403` không được xử lý như session hết hạn: không lặp đăng nhập để thử truy cập dữ liệu ngoài quyền. Logout gửi CSRF theo contract và xóa trạng thái UI nhạy cảm khỏi màn hình.
+Trước login, lấy CSRF bootstrap từ `GET /api/v1/auth/csrf`; gửi `POST /api/v1/auth/login` với token đó. Login thành công rotate session và CSRF; client phải gọi lại `GET /api/v1/auth/csrf` rồi `GET /api/v1/auth/me` để lấy principal hiện hành. Token không được hiển thị, đưa vào URL hoặc log. Nếu không lấy được token mới, khóa mọi POST cho tới khi lấy thành công.
+
+Khi POST Create/Attempt timeout, mất response, trả 5xx hoặc session hết hạn, giữ request ở trạng thái chưa rõ và gắn với `principalId` ban đầu, operation, Idempotency-Key và payload đã gửi. Không tạo key mới cho lần transport retry này. Nếu nhận `401`, ẩn dữ liệu Order và chuyển tới login; sau login chỉ mở recovery khi `GET /api/v1/auth/me` trả đúng principal ban đầu. Create hoặc Attempt được replay phải giữ nguyên key và payload, dùng CSRF mới. Nếu đã biết `orderId`, GET trạng thái chỉ được gửi sau khi owner đã xác thực.
+
+Nếu tài khoản B đăng nhập trên cùng trình duyệt/client, pending request của A bị khóa và cô lập: không gửi lại, không dùng session B để GET Order của A, không hiển thị snapshot của A và không chuyển request sang B. B bắt đầu với UI state riêng. Session hết hạn không chứng minh request A thất bại và không hủy Order/intent đã commit. A đăng nhập lại mới có thể recovery theo đúng principal/key/payload nếu client còn giữ pending context; nếu không còn context thì không tự tạo key mới. `403` không được xử lý như session hết hạn. Logout dùng CSRF token hiện hành rồi xóa token/session và dữ liệu Order đang hiển thị; pending request chưa rõ vẫn bị khóa theo principal gốc.
 
 ### Notification
 
-H01 không thêm endpoint/read model notification. Chỉ có thể thiết kế vùng thông báo khi có nguồn contract/read model được duyệt; việc giao/hiển thị notification không đổi Order state. Trong phiên bản mapping này, GET Order là nguồn trạng thái hiển thị.
+Issue #59 không thêm endpoint/read model notification. Chỉ có thể thiết kế vùng thông báo khi có nguồn contract/read model được duyệt; việc giao/hiển thị notification không đổi Order state. Trong phiên bản mapping này, GET Order là nguồn trạng thái hiển thị.
