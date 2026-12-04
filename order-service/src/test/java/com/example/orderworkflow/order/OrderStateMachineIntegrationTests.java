@@ -235,6 +235,8 @@ class OrderStateMachineIntegrationTests {
         String id = order(Instant.now().plusSeconds(300));
         var owner = claim(id);
         var command = fixtureIntent(id, "RELEASE", "send-concurrency");
+        jdbc.update("UPDATE orders SET status='COMPENSATING' WHERE order_id=?", id);
+        jdbc.update("UPDATE sagas SET branch='FAILURE',status='COMPENSATING' WHERE order_id=?", id);
         jdbc.update("UPDATE saga_intents SET status='DISPATCH_AUTHORIZED',dispatch_authorized_at=clock_timestamp(),"
                 + "issued_generation=? WHERE intent_id=?", owner.generation(), command.id());
         UUID step = jdbc.queryForObject("SELECT step_id FROM saga_steps WHERE intent_id=?", UUID.class, command.id());
@@ -242,7 +244,9 @@ class OrderStateMachineIntegrationTests {
                 + "BEGIN RAISE EXCEPTION 'attempt failure'; END $$");
         jdbc.execute("CREATE TRIGGER fail_attempt_trigger BEFORE INSERT ON saga_attempts "
                 + "FOR EACH ROW EXECUTE FUNCTION fail_attempt_insert()");
-        org.assertj.core.api.Assertions.assertThatThrownBy(() -> sagas.insertAttempt(step, "SEND", owner.token(), owner.generation()));
+        org.assertj.core.api.Assertions.assertThatThrownBy(() ->
+                sagas.insertAttempt(step, "SEND", owner.token(), owner.generation()))
+                .hasMessageContaining("attempt failure");
         assertThat(jdbc.queryForObject("SELECT attempt_count FROM saga_steps WHERE step_id=?", Integer.class, step)).isZero();
         jdbc.execute("DROP TRIGGER fail_attempt_trigger ON saga_attempts");
         jdbc.execute("DROP FUNCTION fail_attempt_insert()");
@@ -256,8 +260,11 @@ class OrderStateMachineIntegrationTests {
                 start.await(); return sagas.insertAttempt(step, "SEND", owner.token(), owner.generation());
             }));
             start.countDown();
-            for (var future : futures) assertThat(future.get()).isNotNull();
-        } finally { pool.shutdownNow(); }
+            for (var future : futures) assertThat(future.get(10, TimeUnit.SECONDS)).isNotNull();
+        } finally {
+            pool.shutdownNow();
+            assertThat(pool.awaitTermination(10, TimeUnit.SECONDS)).isTrue();
+        }
         assertThat(jdbc.queryForObject("SELECT attempt_count FROM saga_steps WHERE step_id=?", Integer.class, step))
                 .isEqualTo(workers);
         assertThat(jdbc.queryForList("SELECT sequence_no FROM saga_attempts WHERE step_id=? ORDER BY sequence_no",
@@ -551,28 +558,36 @@ class OrderStateMachineIntegrationTests {
     @Test
     void evidenceCanArriveAfterTakeoverButStaleClaimCannotCloseChecklist() {
         String id = order(Instant.now().plusSeconds(300));
+        String resource = reservationId(id);
         var old = persistence.initialClaim(id, Duration.ofSeconds(30)).orElseThrow();
         var intent = intent("RELEASE", "release-a");
         assertThat(persistence.insertIntent(id, old.token(), old.generation(), intent)).isTrue();
-        var obligation = new Obligation(UUID.randomUUID(), "INVENTORY_RELEASE", "inventory-service", "RES-1");
+        var obligation = new Obligation(UUID.randomUUID(), "INVENTORY_RELEASE", "inventory-service", resource);
         assertThat(persistence.openObligation(id, old.token(), old.generation(), obligation)).isTrue();
         jdbc.update("""
                 UPDATE sagas SET claimed_at=clock_timestamp()-interval '2 seconds',
                     lease_until=clock_timestamp()-interval '1 second' WHERE order_id=?
                 """, id);
         var current = persistence.takeoverExpiredLease(id, old.generation(), Duration.ofSeconds(30)).orElseThrow();
-        var e = new Evidence(UUID.randomUUID(), intent.id(), intent.commandId(), null, "RES-1",
-                "inventory-service", "RELEASE", "RES-1", "1", "RELEASED", "{}", intent.hash(),
+        var e = new Evidence(UUID.randomUUID(), intent.id(), intent.commandId(), null, resource,
+                "inventory-service", "RELEASE", resource, "1", "RELEASED", "{}", intent.hash(),
                 "b".repeat(64), "canonical-v1", null, null, null, Instant.now());
         assertThat(persistence.recordVerifiedEvidence(id, e)).isTrue();
         assertThat(persistence.recordVerifiedEvidence(id, e)).isFalse();
-        var wrong = inventoryEvidence(id, "UNDO_COMMIT", "RELEASED", "RES-1", "{}");
+        var undo = fixtureIntent(id, "UNDO_COMMIT", "undo:" + id,
+                "{\"reservationId\":\"" + resource + "\",\"commitId\":\"COMMIT-1\"}");
+        var wrong = storeEvidence(id, new Evidence(UUID.randomUUID(), undo.id(), undo.commandId(), null, resource,
+                "inventory-service", "UNDO_COMMIT", resource, "1", "RELEASED", "{\"commitId\":\"COMMIT-1\"}",
+                undo.hash(), "e".repeat(64), "canonical-v1", null, null, null, Instant.now()));
         assertThat(persistence.closeObligation(id, current.token(), current.generation(), obligation.id(), wrong.id()))
                 .isFalse();
-        var wrongType = new Obligation(UUID.randomUUID(), "INVENTORY_UNDO_COMMIT", "inventory-service", "RES-1");
+        var wrongType = new Obligation(UUID.randomUUID(), "INVENTORY_UNDO_COMMIT", "inventory-service", resource);
         assertThat(persistence.openObligation(id, current.token(), current.generation(), wrongType)).isTrue();
         assertThat(persistence.closeObligation(id, current.token(), current.generation(), wrongType.id(), e.id()))
                 .isFalse();
+        assertThat(persistence.closeObligation(id, current.token(), current.generation(), wrongType.id(), wrong.id()))
+                .isFalse();
+        commitInventory(id);
         assertThat(persistence.closeObligation(id, current.token(), current.generation(), wrongType.id(), wrong.id()))
                 .isTrue();
         assertThat(persistence.closeObligation(id, old.token(), old.generation(), obligation.id(), e.id())).isFalse();

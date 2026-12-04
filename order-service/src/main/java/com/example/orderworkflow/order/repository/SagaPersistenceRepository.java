@@ -349,13 +349,24 @@ public class SagaPersistenceRepository {
                 jdbc.update("""
                         UPDATE saga_obligations o SET status='CLOSED',closed_at=? WHERE o.obligation_id=?
                         AND o.saga_id=? AND o.order_id=? AND o.status='OPEN' AND EXISTS (
-                            SELECT 1 FROM verified_evidence e WHERE e.evidence_id=? AND e.order_id=o.order_id
+                            SELECT 1 FROM verified_evidence e JOIN saga_intents i ON i.intent_id=e.intent_id
+                            WHERE e.evidence_id=? AND e.order_id=o.order_id AND i.saga_id=o.saga_id
+                              AND e.operation=i.operation AND e.command_id=i.command_id
+                              AND e.command_payload_hash=i.payload_hash
                               AND e.source_service=o.owner_service AND (o.type='PAYMENT_REFUND' OR e.entity_id=o.related_entity_id)
                               AND e.evidence_hash IS NOT NULL AND (
                                 (o.type='INVENTORY_RELEASE' AND e.source_service='inventory-service'
                                     AND e.operation='RELEASE' AND e.status='RELEASED' AND e.resource_id=o.related_entity_id)
                                 OR (o.type='INVENTORY_UNDO_COMMIT' AND e.source_service='inventory-service'
-                                    AND e.operation='UNDO_COMMIT' AND e.status='RELEASED' AND e.resource_id=o.related_entity_id)
+                                    AND e.operation='UNDO_COMMIT' AND e.status='RELEASED' AND e.resource_id=o.related_entity_id
+                                    AND i.request_payload->>'commitId'=e.payload->>'commitId'
+                                    AND EXISTS (SELECT 1 FROM verified_evidence c JOIN saga_intents ci ON ci.intent_id=c.intent_id
+                                        WHERE c.order_id=o.order_id AND ci.saga_id=o.saga_id AND ci.operation='COMMIT'
+                                          AND c.operation=ci.operation AND c.command_id=ci.command_id
+                                          AND c.command_payload_hash=ci.payload_hash AND c.evidence_hash IS NOT NULL
+                                          AND c.source_service='inventory-service' AND c.status='COMMITTED'
+                                          AND c.resource_id=o.related_entity_id AND c.entity_id=o.related_entity_id
+                                          AND c.payload->>'commitId'=e.payload->>'commitId'))
                                 OR (o.type='INVENTORY_CANCEL' AND e.source_service='inventory-service'
                                     AND e.operation='CANCEL' AND e.status='CANCELLATION_RECORDED' AND e.resource_id=o.order_id)
                                 OR (o.type='PAYMENT_REFUND' AND e.source_service='payment-service'
