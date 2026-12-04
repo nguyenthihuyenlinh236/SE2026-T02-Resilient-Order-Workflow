@@ -293,9 +293,11 @@ class OrderMigrationIntegrationTests {
                     + "'payment_consent_at','payment_consent_reference','consent_status')) "
                     + "OR (table_name='sagas' AND column_name IN ('claim_token','lease_until','generation',"
                     + "'forward_dispatch_open')) OR (table_name='saga_steps' AND column_name IN "
-                    + "('intent_id','hash_schema_version','policy_version','saga_generation')))")) {
+                    + "('intent_id','hash_schema_version','policy_version','saga_generation')) "
+                    + "OR (table_name='verified_evidence' AND column_name IN "
+                    + "('closure_id','closure_key','closure_generation','closure_closed_at','closure_effect_id')))")) {
                 assertThat(row.next()).isTrue();
-                assertThat(row.getInt(1)).isEqualTo(13);
+                assertThat(row.getInt(1)).isEqualTo(18);
             }
         }
     }

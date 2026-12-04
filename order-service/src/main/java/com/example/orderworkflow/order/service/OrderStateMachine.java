@@ -41,6 +41,11 @@ public class OrderStateMachine {
     }
 
     @Transactional
+    public boolean applyReservationEvidence(String orderId, UUID token, long generation, UUID evidenceId) {
+        return repository.applyReservationEvidence(orderId, token, generation, evidenceId);
+    }
+
+    @Transactional
     public void recordCapture(String orderId, UUID token, long generation, String resultOrderId, String paymentId, String status,
             boolean verified, BigDecimal amount, String currency) {
         require(status, "NOT_STARTED", "IN_PROGRESS", "SUCCEEDED", "FAILED", "UNKNOWN");

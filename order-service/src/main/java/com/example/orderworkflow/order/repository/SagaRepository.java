@@ -122,12 +122,9 @@ public class SagaRepository {
                          OR (i.operation IN ('RELEASE','CANCEL','UNDO_COMMIT','REFUND')
                              AND (s.branch IN ('FAILURE','EXPIRY')
                                   OR s.branch='LATE_REFUND' AND i.operation='REFUND')
-                             AND o.capture_status NOT IN ('UNKNOWN','IN_PROGRESS')
-                             AND NOT EXISTS (SELECT 1 FROM payment_obligations p JOIN payment_attempts a
-                                ON a.obligation_id=p.obligation_id AND a.attempt_id=p.current_attempt_id
-                                WHERE p.order_id=o.order_id AND a.status IN ('UNKNOWN','IN_PROGRESS')))
+                             AND NOT ?)
                          OR (i.operation='CLOSURE' AND s.branch IN ('SUCCESS','FAILURE','EXPIRY'))))
-                """, Boolean.class, stepId, generation, now))) {
+                """, Boolean.class, stepId, generation, now, persistence.captureResolution(guard.get().id()).unresolved()))) {
             throw new IllegalStateException("Intent has no current dispatch right");
         }
         UUID id = UUID.randomUUID();

@@ -30,12 +30,14 @@ public class OrderStateRepository {
         var guard = persistence.lock(orderId).filter(s -> s.claimable() && s.owns(token, generation));
         if (guard.isEmpty()) return 0;
         var now = guard.get().now();
+        if ("COMMITTED".equals(status)
+                || inventoryProof(orderId, facts(orderId).reservation(), "COMMIT", "COMMITTED").isPresent()) return 0;
         int changed = jdbc.update("UPDATE orders SET reservation_status=?,reservation_verified=?,unknown_operation=?,"
                 + "updated_at=?,version=version+1 WHERE order_id=? "
-                + "AND status NOT IN ('CONFIRMED','FAILED','EXPIRED') "
+                + "AND status NOT IN ('CONFIRMED','FAILED','EXPIRED') AND reservation_status<>'COMMITTED' "
                 + "AND (NOT reservation_verified "
                 + "OR (reservation_status=? AND reservation_verified=? AND unknown_operation IS NOT DISTINCT FROM ?) "
-                + "OR (reservation_status='RESERVED' AND ? IN ('COMMITTED','RELEASED') AND ?))",
+                + "OR (reservation_status='RESERVED' AND ?='RELEASED' AND ?))",
                 status, verified, unknownOperation, now, orderId, status, verified, unknownOperation, status, verified);
         if (changed == 1) return 1;
         return jdbc.queryForObject("SELECT count(*) FROM orders WHERE order_id=? AND reservation_status=? "
@@ -52,6 +54,8 @@ public class OrderStateRepository {
         int changed = jdbc.update("UPDATE orders SET payment_id=?,capture_status=?,capture_verified=?,captured_amount=?,"
                 + "captured_currency=?,updated_at=?,version=version+1 WHERE order_id=? "
                 + "AND status NOT IN ('CONFIRMED','FAILED','EXPIRED') "
+                + "AND NOT EXISTS (SELECT 1 FROM payment_obligations p WHERE p.order_id=orders.order_id "
+                + "AND p.current_attempt_id IS NOT NULL) "
                 + "AND (NOT (capture_verified AND capture_status IN ('SUCCEEDED','FAILED')) "
                 + "OR (payment_id IS NOT DISTINCT FROM ? AND capture_status=? AND capture_verified=? "
                 + "AND captured_amount IS NOT DISTINCT FROM ? AND captured_currency IS NOT DISTINCT FROM ?))",
@@ -84,7 +88,7 @@ public class OrderStateRepository {
         if (guard.isEmpty()) return 0;
         var saga = guard.get();
         var facts = facts(orderId);
-        if (!"PENDING".equals(facts.status()) || captureUnresolved(facts, saga.id())
+        if (!"PENDING".equals(facts.status()) || persistence.captureResolution(saga.id()).unresolved()
                 || (!facts.expiry().after(saga.now()))) return 0;
         boolean authorized = switch (reasonCode) {
             case "INVENTORY_REJECTED" -> inventoryProof(orderId, facts.reservation(), "RESERVE", "REJECTED").isPresent()
@@ -120,7 +124,7 @@ public class OrderStateRepository {
         boolean lateRefund = "LATE_REFUND".equals(saga.branch()) && "EXPIRED".equals(facts.status());
         if ((!lateRefund && !("FAILURE".equals(saga.branch()) && previous.equals(facts.status())
                 || "EXPIRY".equals(saga.branch()) && "EXPIRING".equals(facts.status())))
-                || captureUnresolved(facts, saga.id())) return 0;
+                || persistence.captureResolution(saga.id()).unresolved()) return 0;
         boolean due = Boolean.TRUE.equals(jdbc.queryForObject("""
                 SELECT EXISTS(SELECT 1 FROM saga_steps st WHERE st.saga_id=? AND st.operation IN ('RELEASE','REFUND')
                     AND (NOT ? OR st.operation='REFUND')
@@ -141,8 +145,9 @@ public class OrderStateRepository {
         if (locked.isEmpty()) return null;
         var saga = locked.get();
         var facts = facts(orderId);
+        var capture = persistence.captureResolution(saga.id());
         if (!saga.claimable() || !"SUCCESS".equals(saga.branch()) || !"PENDING".equals(facts.status())
-                || facts.expiry().after(saga.now()) || captureUnknown(facts, saga.id())) return null;
+                || facts.expiry().after(saga.now()) || capture == SagaPersistenceRepository.CaptureResolution.UNKNOWN) return null;
         boolean continuing = generation != null && saga.owns(token, generation);
         boolean occupied = saga.claim().token() != null && saga.claim().leaseUntil().isAfter(saga.now().toInstant());
         if (!continuing && (generation != null || occupied)) return null;
@@ -150,7 +155,7 @@ public class OrderStateRepository {
                 UPDATE orders SET status='EXPIRING',updated_at=?,version=version+1 WHERE order_id=? AND status='PENDING'
                 """, saga.now(), orderId));
         UUID winner = continuing ? token : persistence.replaceClaim(saga, UUID.randomUUID(), lease).token();
-        updateSagaBranch(saga, captureUnresolved(facts, saga.id()) ? "RECONCILING" : "COMPENSATING", "EXPIRY");
+        updateSagaBranch(saga, capture.unresolved() ? "RECONCILING" : "COMPENSATING", "EXPIRY");
         return winner;
     }
 
@@ -173,7 +178,7 @@ public class OrderStateRepository {
 
     public List<String> findPendingExpired(int limit) {
         return jdbc.query("SELECT order_id FROM orders WHERE status='PENDING' AND expire_at<=clock_timestamp() "
-                + "AND capture_status<>'UNKNOWN' ORDER BY expire_at,order_id LIMIT ?", (rs, n) -> rs.getString(1), limit);
+                + "ORDER BY expire_at,order_id LIMIT ?", (rs, n) -> rs.getString(1), limit);
     }
 
     public List<String> findExpiredClaims(int limit) {
@@ -193,7 +198,8 @@ public class OrderStateRepository {
         if (rows != 1) throw new IllegalStateException("Locked transition did not affect exactly one row");
     }
 
-    private record Facts(String orderId, String status, Timestamp expiry, String reservation, String legacyCapture,
+    private record Facts(String orderId, String status, Timestamp expiry, String reservation,
+            String reservationStatus, String legacyCapture,
             String legacyRefund, BigDecimal amount, String currency, UUID attempt, UUID successfulAttempt,
             String attemptStatus, String paymentId, String failureReason, String correlationId, long version) { }
 
@@ -204,51 +210,18 @@ public class OrderStateRepository {
                 LEFT JOIN payment_attempts a ON a.obligation_id=p.obligation_id AND a.attempt_id=p.current_attempt_id
                 WHERE o.order_id=?
                 """, (rs, n) -> new Facts(orderId, rs.getString("status"), rs.getTimestamp("expire_at"),
-                rs.getString("reservation_id"), rs.getString("capture_status"), rs.getString("refund_status"),
+                rs.getString("reservation_id"), rs.getString("reservation_status"), rs.getString("capture_status"), rs.getString("refund_status"),
                 rs.getBigDecimal("total_amount"), rs.getString("currency"), rs.getObject("current_attempt_id", UUID.class),
                 rs.getObject("successful_attempt_id", UUID.class), rs.getString("attempt_status"),
                 rs.getString("canonical_payment"), rs.getString("failure_reason_code"),
                 rs.getString("correlation_id"), rs.getLong("version")), orderId);
     }
 
-    private boolean captureNoEffect(Facts facts) {
-        if (facts.attempt() == null || facts.successfulAttempt() != null
-                || "SUCCEEDED".equals(facts.attemptStatus()) || "SUCCEEDED".equals(facts.legacyCapture())) return false;
-        return Boolean.TRUE.equals(jdbc.queryForObject("""
-                SELECT EXISTS (SELECT 1 FROM payment_attempts a JOIN verified_evidence e
-                    ON e.intent_id=a.intent_id AND e.payment_attempt_id=a.attempt_id
-                    WHERE a.attempt_id=? AND e.order_id=? AND e.operation='CAPTURE' AND e.status='NO_EFFECT'
-                      AND e.source_service='payment-service' AND e.entity_id=a.attempt_id::text
-                      AND e.command_id=a.command_id AND e.command_payload_hash=a.payload_hash
-                      AND e.evidence_hash IS NOT NULL
-                      AND NOT EXISTS (SELECT 1 FROM verified_evidence success WHERE success.intent_id=a.intent_id
-                        AND success.source_service='payment-service' AND success.operation='CAPTURE'
-                        AND success.status='SUCCEEDED' AND success.evidence_hash IS NOT NULL))
-                """, Boolean.class, facts.attempt(), facts.orderId()));
-    }
-
-    private boolean captureUnknown(Facts facts, UUID sagaId) {
-        boolean closedWithoutEffect = captureNoEffect(facts);
-        return (!closedWithoutEffect && ("UNKNOWN".equals(facts.legacyCapture()) || "UNKNOWN".equals(facts.attemptStatus())))
-                || Boolean.TRUE.equals(jdbc.queryForObject("""
-                        SELECT EXISTS(SELECT 1 FROM saga_intents i
-                            LEFT JOIN payment_attempts a ON a.attempt_id=i.payment_attempt_id
-                            WHERE i.saga_id=? AND i.operation='CAPTURE' AND i.status='DISPATCH_AUTHORIZED'
-                              AND (a.attempt_id IS NULL OR a.status='NOT_STARTED')
-                              AND NOT (COALESCE(a.attempt_id=?,false) AND ?))
-                        """, Boolean.class, sagaId, facts.attempt(), closedWithoutEffect));
-    }
-
-    private boolean captureUnresolved(Facts facts, UUID sagaId) {
-        return captureUnknown(facts, sagaId) || "IN_PROGRESS".equals(facts.legacyCapture())
-                || "IN_PROGRESS".equals(facts.attemptStatus());
-    }
-
-    private record Proof(UUID command, String debit, String retryable, String commitId) { }
+    private record Proof(UUID command, String debit, String retryable, String commitId, UUID evidenceId) { }
 
     private Optional<Proof> inventoryProof(String orderId, String resource, String operation, String status) {
         return jdbc.query("""
-                SELECT e.command_id,e.payload->>'commitId' FROM verified_evidence e
+                SELECT e.command_id,e.payload->>'commitId',e.evidence_id FROM verified_evidence e
                 JOIN saga_intents i ON i.intent_id=e.intent_id JOIN sagas s ON s.saga_id=i.saga_id
                 WHERE e.order_id=? AND s.order_id=e.order_id AND e.source_service='inventory-service'
                   AND e.command_id=i.command_id AND e.command_payload_hash=i.payload_hash
@@ -259,8 +232,37 @@ public class OrderStateRepository {
                     AND (e.operation='COMMIT' OR i.request_payload->>'commitId'=e.payload->>'commitId')))
                   AND (e.operation<>'CANCEL' OR e.payload->>'reservationStatus' IN ('RELEASED','REJECTED','NOT_CREATED'))
                 ORDER BY e.verified_at DESC,e.evidence_id LIMIT 1
-                """, (rs, n) -> new Proof(rs.getObject(1, UUID.class), null, null, rs.getString(2)),
+                """, (rs, n) -> new Proof(rs.getObject(1, UUID.class), null, null, rs.getString(2), rs.getObject(3, UUID.class)),
                 orderId, resource, resource, operation, status).stream().findFirst();
+    }
+
+    public boolean applyReservationEvidence(String orderId, UUID token, long generation, UUID evidenceId) {
+        var lock = persistence.lock(orderId).filter(s -> s.claimable() && s.owns(token, generation));
+        if (lock.isEmpty()) return false;
+        var saga = lock.get();
+        var facts = facts(orderId);
+        var commit = inventoryProof(orderId, facts.reservation(), "COMMIT", "COMMITTED");
+        if (commit.isEmpty()) return false;
+        if ("SUCCESS".equals(saga.branch()) && "PENDING".equals(facts.status())
+                && evidenceId.equals(commit.get().evidenceId())) {
+            return writeReservationProjection(orderId, saga.now(), "RESERVED", "COMMITTED");
+        }
+        if (!("EXPIRY".equals(saga.branch()) && "EXPIRING".equals(facts.status())
+                || "FAILURE".equals(saga.branch()) && List.of("COMPENSATING","COMPENSATION_FAILED").contains(facts.status()))
+                || persistence.captureResolution(saga.id()).unresolved()) return false;
+        return inventoryProof(orderId, facts.reservation(), "UNDO_COMMIT", "RELEASED")
+                .filter(p -> evidenceId.equals(p.evidenceId()) && commit.get().commitId().equals(p.commitId()))
+                .map(p -> writeReservationProjection(orderId, saga.now(), "COMMITTED", "RELEASED")).orElse(false);
+    }
+
+    private boolean writeReservationProjection(String orderId, Timestamp now, String from, String to) {
+        int changed = jdbc.update("""
+                UPDATE orders SET reservation_status=?,reservation_verified=true,unknown_operation=NULL,
+                    updated_at=?,version=version+1 WHERE order_id=? AND reservation_status=?
+                """, to, now, orderId, from);
+        return changed == 1 || Boolean.TRUE.equals(jdbc.queryForObject("""
+                SELECT EXISTS(SELECT 1 FROM orders WHERE order_id=? AND reservation_status=? AND reservation_verified)
+                """, Boolean.class, orderId, to));
     }
 
     private Optional<Proof> captureProof(String orderId, Facts facts, String status) {
@@ -276,14 +278,14 @@ public class OrderStateRepository {
                     AND a.payment_id IS NOT NULL AND e.payload->>'paymentId'=a.payment_id
                     AND a.debit_evidence='POSTED' AND e.payload->>'debitEvidence'='POSTED'))
                 ORDER BY e.verified_at DESC,e.evidence_id LIMIT 1
-                """, (rs, n) -> new Proof(rs.getObject(1, UUID.class), rs.getString(2), rs.getString(3), null), orderId, facts.attempt(), status, status, facts.amount(),
+                """, (rs, n) -> new Proof(rs.getObject(1, UUID.class), rs.getString(2), rs.getString(3), null, null), orderId, facts.attempt(), status, status, facts.amount(),
                 facts.currency()).stream().findFirst();
     }
 
     private Optional<Proof> refundProof(String orderId, Facts facts) {
         if (facts.paymentId() == null) return Optional.empty();
         return jdbc.query("""
-                SELECT e.command_id,e.payload->>'commitId' FROM verified_evidence e JOIN saga_intents i ON i.intent_id=e.intent_id
+                SELECT e.command_id,e.payload->>'commitId',e.evidence_id FROM verified_evidence e JOIN saga_intents i ON i.intent_id=e.intent_id
                 JOIN sagas s ON s.saga_id=i.saga_id WHERE e.order_id=? AND s.order_id=e.order_id
                   AND e.source_service='payment-service' AND e.operation='REFUND' AND i.operation=e.operation
                   AND e.command_id=i.command_id AND e.command_payload_hash=i.payload_hash AND e.evidence_hash IS NOT NULL
@@ -291,7 +293,7 @@ public class OrderStateRepository {
                   AND e.payload->>'refundId'=e.entity_id AND e.resource_id=?
                   AND i.idempotency_key=?
                 ORDER BY e.verified_at DESC,e.evidence_id LIMIT 1
-                """, (rs, n) -> new Proof(rs.getObject(1, UUID.class), null, null, rs.getString(2)),
+                """, (rs, n) -> new Proof(rs.getObject(1, UUID.class), null, null, rs.getString(2), rs.getObject(3, UUID.class)),
                 orderId, facts.amount(), facts.currency(), facts.paymentId(), facts.paymentId(),
                 "payment:refund:" + orderId + ":" + facts.paymentId() + ":v1").stream().findFirst();
     }
@@ -310,7 +312,8 @@ public class OrderStateRepository {
                        OR i.status='CLOSED' AND i.dispatch_authorized_at IS NOT NULL)
                   AND NOT EXISTS (SELECT 1 FROM verified_evidence e WHERE e.intent_id=i.intent_id AND e.order_id=o.order_id
                     AND e.command_id=i.command_id AND e.command_payload_hash=i.payload_hash
-                    AND e.evidence_hash IS NOT NULL AND e.operation=i.operation AND (
+                    AND e.evidence_hash IS NOT NULL AND e.operation=i.operation
+                    AND (e.status<>'NO_EFFECT' OR (e.closure_closed_at IS NOT NULL AND e.closure_generation>=i.issued_generation)) AND (
                       (i.operation='RESERVE' AND e.resource_id=o.reservation_id AND e.entity_id=o.reservation_id AND e.source_service='inventory-service' AND e.status IN ('RESERVED','REJECTED','NO_EFFECT'))
                       OR (i.operation='COMMIT' AND e.resource_id=o.reservation_id AND e.entity_id=o.reservation_id AND e.source_service='inventory-service' AND e.status IN ('COMMITTED','NO_EFFECT'))
                       OR (i.operation IN ('RELEASE','UNDO_COMMIT') AND e.resource_id=o.reservation_id AND e.entity_id=o.reservation_id AND e.source_service='inventory-service' AND e.status='RELEASED')
@@ -336,7 +339,11 @@ public class OrderStateRepository {
     private Optional<Proof> inventoryClosure(String orderId, Facts facts) {
         var commit = inventoryProof(orderId, facts.reservation(), "COMMIT", "COMMITTED");
         var undone = inventoryProof(orderId, facts.reservation(), "UNDO_COMMIT", "RELEASED");
-        if (commit.isPresent()) return undone.filter(u -> commit.get().commitId().equals(u.commitId()));
+        if (commit.isPresent()) {
+            if (!"RELEASED".equals(facts.reservationStatus())) return Optional.empty();
+            return undone.filter(u -> commit.get().commitId().equals(u.commitId()));
+        }
+        if ("COMMITTED".equals(facts.reservationStatus())) return Optional.empty();
         var released = inventoryProof(orderId, facts.reservation(), "RELEASE", "RELEASED");
         var cancelled = inventoryProof(orderId, orderId, "CANCEL", "CANCELLATION_RECORDED");
         var rejected = inventoryProof(orderId, facts.reservation(), "RESERVE", "REJECTED");
@@ -348,7 +355,8 @@ public class OrderStateRepository {
         if (lock.isEmpty()) return Optional.empty();
         var saga = lock.get();
         var facts = facts(orderId);
-        if (captureUnresolved(facts, saga.id()) || hasOpenObligations(orderId)
+        var captureResolution = persistence.captureResolution(saga.id());
+        if (captureResolution.unresolved() || hasOpenObligations(orderId)
                 || hasUnresolvedDispatch(saga.id()) || hasOtherCaptureSuccess(facts)) {
             return Optional.empty();
         }
@@ -371,7 +379,7 @@ public class OrderStateRepository {
             if (facts.successfulAttempt() != null || "SUCCEEDED".equals(facts.legacyCapture()) || capture.isPresent()) {
                 if (capture.isEmpty() || refundProof(orderId, facts).isEmpty()) return Optional.empty();
             } else if (facts.attempt() != null && !"NOT_STARTED".equals(facts.attemptStatus())
-                    && !captureNoEffect(facts)
+                    && captureResolution != SagaPersistenceRepository.CaptureResolution.NO_EFFECT
                     && captureProof(orderId, facts, "FAILED").filter(p -> "NO_DEBIT".equals(p.debit())).isEmpty()) {
                 return Optional.empty();
             }
