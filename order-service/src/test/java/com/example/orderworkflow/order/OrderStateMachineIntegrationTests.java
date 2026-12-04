@@ -52,7 +52,9 @@ class OrderStateMachineIntegrationTests {
         jdbc.execute("DROP FUNCTION IF EXISTS fail_outbox_insert()");
         jdbc.execute("DROP TRIGGER IF EXISTS fail_attempt_trigger ON saga_attempts");
         jdbc.execute("DROP FUNCTION IF EXISTS fail_attempt_insert()");
-        jdbc.execute("TRUNCATE saga_attempts,saga_steps,sagas,outbox_events,order_items,idempotency_records,orders,product_catalog");
+        jdbc.execute("TRUNCATE saga_audit,saga_obligations,verified_evidence,gate_invocations,"
+                + "saga_attempts,saga_steps,saga_intents,payment_attempts,payment_obligations,"
+                + "sagas,outbox_events,order_items,idempotency_records,orders,users,product_catalog");
     }
 
     @Test
@@ -281,11 +283,11 @@ class OrderStateMachineIntegrationTests {
         assertThat(machine.compensationFailed(id)).isEqualTo(Transition.APPLIED);
         assertThat(status(id)).isEqualTo("EXPIRING");
         assertThat(sagaStatus(id)).isEqualTo("COMPENSATION_FAILED");
-        assertThat(sagaBranch(id)).isEqualTo("EXPIRATION");
+        assertThat(sagaBranch(id)).isEqualTo("EXPIRY");
         assertThat(machine.retryCompensation(id)).isEqualTo(Transition.APPLIED);
         assertThat(status(id)).isEqualTo("EXPIRING");
         assertThat(sagaStatus(id)).isEqualTo("COMPENSATING");
-        assertThat(sagaBranch(id)).isEqualTo("EXPIRATION");
+        assertThat(sagaBranch(id)).isEqualTo("EXPIRY");
     }
 
     @Test
