@@ -154,12 +154,13 @@ public class OrderStateRepository {
         return winner;
     }
 
-    public int takeOverExpired(String orderId, UUID oldToken, UUID newToken, Duration lease) {
+    public int takeOverExpired(String orderId, UUID oldToken, long observedGeneration, UUID newToken, Duration lease) {
         var locked = persistence.lock(orderId);
         if (locked.isEmpty()) return 0;
         var saga = locked.get();
         if (!saga.claimable() || !"EXPIRY".equals(saga.branch()) || oldToken == null
-                || !oldToken.equals(saga.claim().token()) || saga.claim().leaseUntil().isAfter(saga.now().toInstant())
+                || saga.claim().generation() != observedGeneration || !oldToken.equals(saga.claim().token())
+                || saga.claim().leaseUntil().isAfter(saga.now().toInstant())
                 || status(orderId).filter("EXPIRING"::equals).isEmpty()) return 0;
         persistence.replaceClaim(saga, newToken, lease);
         return 1;
@@ -287,11 +288,11 @@ public class OrderStateRepository {
                   AND e.source_service='payment-service' AND e.operation='REFUND' AND i.operation=e.operation
                   AND e.command_id=i.command_id AND e.command_payload_hash=i.payload_hash AND e.evidence_hash IS NOT NULL
                   AND e.status='SUCCEEDED' AND e.amount=? AND e.currency=? AND e.payload->>'paymentId'=?
-                  AND e.payload->>'refundId'=e.entity_id
+                  AND e.payload->>'refundId'=e.entity_id AND e.resource_id=?
                   AND i.idempotency_key=?
                 ORDER BY e.verified_at DESC,e.evidence_id LIMIT 1
                 """, (rs, n) -> new Proof(rs.getObject(1, UUID.class), null, null, rs.getString(2)),
-                orderId, facts.amount(), facts.currency(), facts.paymentId(),
+                orderId, facts.amount(), facts.currency(), facts.paymentId(), facts.paymentId(),
                 "payment:refund:" + orderId + ":" + facts.paymentId() + ":v1").stream().findFirst();
     }
 

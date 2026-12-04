@@ -338,7 +338,9 @@ class OrderStateMachineIntegrationTests {
         UUID old = first != null ? first : second;
         jdbc.update("UPDATE sagas SET claimed_at=clock_timestamp()-interval '2 seconds',"
                 + "lease_until=clock_timestamp()-interval '1 second' WHERE order_id=?", id);
-        UUID replacement = machine.takeOverExpired(id, old);
+        long observed = currentClaim(id).orElseThrow().generation();
+        assertThat(machine.takeOverExpired(id, old, observed - 1)).isNull();
+        UUID replacement = machine.takeOverExpired(id, old, observed);
         assertThat(replacement).isNotNull().isNotEqualTo(old);
         assertThat(expire(id, old)).isEqualTo(Transition.REJECTED);
     }

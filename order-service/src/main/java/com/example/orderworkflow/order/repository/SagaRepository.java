@@ -8,6 +8,7 @@ import java.util.UUID;
 
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Repository;
+import org.springframework.transaction.annotation.Propagation;
 import org.springframework.transaction.annotation.Transactional;
 
 import com.example.orderworkflow.order.repository.SagaRecords.Attempt;
@@ -32,13 +33,27 @@ public class SagaRepository {
         return id;
     }
 
-    public UUID insertStep(UUID sagaId, String operation, String correlationId, String key,
+    // Bootstrap belongs to the originating Create Order transaction. Subsequent
+    // steps are inserted with their canonical intent, under Saga fencing.
+    @Transactional(propagation = Propagation.MANDATORY)
+    public UUID insertInitialReserveStep(UUID sagaId, String correlationId, String key,
             String sagaPayload, String requestPayload) {
+        var saga = findById(sagaId).flatMap(row -> persistence.lock(row.orderId()))
+                .filter(row -> row.id().equals(sagaId) && row.claim().generation() == 0)
+                .orElseThrow(() -> new IllegalStateException("Reserve bootstrap is no longer available"));
         UUID id = UUID.randomUUID();
-        jdbc.update("INSERT INTO saga_steps(step_id,saga_id,operation,command_id,correlation_id,idempotency_key,"
-                + "saga_payload,request_payload,payload_hash,status) VALUES (?,?,?,?,?,?,CAST(? AS jsonb),"
-                + "CAST(? AS jsonb),encode(sha256(convert_to(CAST(? AS jsonb)::text,'UTF8')),'hex'),'NOT_STARTED')",
-                id, sagaId, operation, UUID.randomUUID(), correlationId, key, sagaPayload, requestPayload, requestPayload);
+        int inserted = jdbc.update("""
+                INSERT INTO saga_steps(step_id,saga_id,operation,command_id,correlation_id,idempotency_key,
+                    saga_payload,request_payload,payload_hash,status)
+                SELECT ?,s.saga_id,'RESERVE',?,?,?,CAST(? AS jsonb),CAST(? AS jsonb),
+                    encode(sha256(convert_to(CAST(? AS jsonb)::text,'UTF8')),'hex'),'NOT_STARTED'
+                FROM sagas s JOIN orders o ON o.order_id=s.order_id
+                WHERE s.saga_id=? AND s.status='RUNNING' AND s.branch='SUCCESS'
+                    AND s.generation=0 AND s.claim_token IS NULL AND o.status='PENDING'
+                    AND NOT EXISTS (SELECT 1 FROM saga_intents i WHERE i.saga_id=s.saga_id)
+                """, id, UUID.randomUUID(),
+                correlationId, key, sagaPayload, requestPayload, requestPayload, saga.id());
+        if (inserted != 1) throw new IllegalStateException("Reserve bootstrap is no longer available");
         return id;
     }
 
@@ -102,8 +117,16 @@ public class SagaRepository {
                 SELECT EXISTS(SELECT 1 FROM saga_steps st JOIN saga_intents i ON i.intent_id=st.intent_id
                     JOIN sagas s ON s.saga_id=st.saga_id JOIN orders o ON o.order_id=s.order_id
                     WHERE st.step_id=? AND i.status='DISPATCH_AUTHORIZED' AND i.issued_generation=?
-                    AND (i.operation NOT IN ('RESERVE','CAPTURE','COMMIT')
-                         OR (s.forward_dispatch_open AND s.branch='SUCCESS' AND o.status='PENDING' AND o.expire_at>?)))
+                    AND ((i.operation IN ('RESERVE','CAPTURE','COMMIT') AND s.forward_dispatch_open
+                          AND s.branch='SUCCESS' AND o.status='PENDING' AND o.expire_at>?)
+                         OR (i.operation IN ('RELEASE','CANCEL','UNDO_COMMIT','REFUND')
+                             AND (s.branch IN ('FAILURE','EXPIRY')
+                                  OR s.branch='LATE_REFUND' AND i.operation='REFUND')
+                             AND o.capture_status NOT IN ('UNKNOWN','IN_PROGRESS')
+                             AND NOT EXISTS (SELECT 1 FROM payment_obligations p JOIN payment_attempts a
+                                ON a.obligation_id=p.obligation_id AND a.attempt_id=p.current_attempt_id
+                                WHERE p.order_id=o.order_id AND a.status IN ('UNKNOWN','IN_PROGRESS')))
+                         OR (i.operation='CLOSURE' AND s.branch IN ('SUCCESS','FAILURE','EXPIRY'))))
                 """, Boolean.class, stepId, generation, now))) {
             throw new IllegalStateException("Intent has no current dispatch right");
         }

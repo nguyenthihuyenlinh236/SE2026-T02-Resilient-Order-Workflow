@@ -104,9 +104,9 @@ public class OrderStateMachine {
     }
 
     @Transactional
-    public UUID takeOverExpired(String orderId, UUID oldToken) {
+    public UUID takeOverExpired(String orderId, UUID oldToken, long observedGeneration) {
         UUID token = UUID.randomUUID();
-        return repository.takeOverExpired(orderId, oldToken, token, Duration.ofSeconds(30)) == 1 ? token : null;
+        return repository.takeOverExpired(orderId, oldToken, observedGeneration, token, Duration.ofSeconds(30)) == 1 ? token : null;
     }
 
     @Transactional

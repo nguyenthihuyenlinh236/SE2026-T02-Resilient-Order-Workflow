@@ -127,7 +127,8 @@ public class SagaPersistenceRepository {
         if ("CAPTURE".equals(intent.operation())) {
             throw new IllegalArgumentException("Capture intent must be persisted with its Attempt");
         }
-        return lock(orderId).filter(s -> s.claimable() && s.owns(token, generation)).map(s -> {
+        return lock(orderId).filter(s -> s.claimable() && s.owns(token, generation)
+                && (!"LATE_REFUND".equals(s.branch()) || "REFUND".equals(intent.operation()))).map(s -> {
             insertIntent(s, intent);
             return true;
         }).orElse(false);
@@ -283,7 +284,11 @@ public class SagaPersistenceRepository {
                   AND (? AND o.status='EXPIRED' AND e.status='SUCCEEDED'
                        OR NOT ? AND o.status IN ('PENDING','COMPENSATING','COMPENSATION_FAILED','EXPIRING'))
                   AND (p.successful_attempt_id IS NULL OR p.successful_attempt_id=a.attempt_id AND e.status='SUCCEEDED')
-                  AND (a.status NOT IN ('SUCCEEDED','FAILED') OR a.status=e.status)
+                  AND (a.status NOT IN ('SUCCEEDED','FAILED') OR (a.status=e.status
+                    AND a.payment_id IS NOT DISTINCT FROM e.payload->>'paymentId'
+                    AND a.debit_evidence IS NOT DISTINCT FROM e.payload->>'debitEvidence'
+                    AND a.retryable=COALESCE(e.payload->>'retryable'='true',false)
+                    AND a.reason_code IS NOT DISTINCT FROM e.reason_code))
                   AND (a.payment_id IS NULL OR a.payment_id=e.payload->>'paymentId')
                   AND ((e.status='SUCCEEDED' AND e.payload->>'debitEvidence'='POSTED'
                         AND e.amount=a.amount AND e.currency=a.currency AND e.payload->>'paymentId' IS NOT NULL)
@@ -355,7 +360,8 @@ public class SagaPersistenceRepository {
                                     AND e.operation='CANCEL' AND e.status='CANCELLATION_RECORDED' AND e.resource_id=o.order_id)
                                 OR (o.type='PAYMENT_REFUND' AND e.source_service='payment-service'
                                     AND e.operation='REFUND' AND e.status='SUCCEEDED'
-                                    AND e.payload->>'paymentId'=o.related_entity_id AND e.payload->>'refundId'=e.entity_id
+                                    AND e.payload->>'paymentId'=o.related_entity_id AND e.resource_id=o.related_entity_id
+                                    AND e.payload->>'refundId'=e.entity_id
                                     AND EXISTS (SELECT 1 FROM payment_attempts a JOIN payment_obligations p USING(obligation_id)
                                         WHERE p.order_id=o.order_id AND a.payment_id=o.related_entity_id
                                           AND a.status='SUCCEEDED' AND a.amount=e.amount AND a.currency=e.currency))
