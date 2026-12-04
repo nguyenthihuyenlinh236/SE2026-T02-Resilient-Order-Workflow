@@ -13,6 +13,8 @@ import java.util.concurrent.Executors;
 
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.jdbc.core.JdbcTemplate;
@@ -798,6 +800,61 @@ class OrderStateMachineIntegrationTests {
                 .isEqualTo("RELEASED");
         assertThat(expire(id, holder.token())).isEqualTo(Transition.APPLIED);
         assertEvent(id, "OrderExpired", "EXPIRED", "expiredAt", null);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"COMMIT-1", "COMMIT-OTHER", ""})
+    void lateCommitAfterTtlRequiresMatchingUndoAndRefund(String undoCommitId) {
+        String id = order(Instant.now().plusSeconds(300));
+        var holder = claim(id);
+        recordReservation(id, "RESERVED", true, null);
+        recordCapture(id, id, "PAY-1", "SUCCEEDED", true, new BigDecimal("100.00"), "VND");
+
+        String reservation = reservationId(id);
+        var intent = fixtureIntent(id, "COMMIT", "fixture:" + id + ":COMMIT:" + reservation,
+                "{\"reservationId\":\"" + reservation + "\"}");
+        // Seed authorization from the Gate boundary, then exercise the real SEND guard.
+        jdbc.update("UPDATE sagas SET forward_dispatch_open=true WHERE order_id=?", id);
+        jdbc.update("""
+                UPDATE saga_intents SET status='DISPATCH_AUTHORIZED',dispatch_authorized_at=clock_timestamp()
+                WHERE intent_id=?
+                """, intent.id());
+        UUID step = jdbc.queryForObject("SELECT step_id FROM saga_steps WHERE intent_id=?", UUID.class, intent.id());
+        assertThat(sagas.insertAttempt(step, "SEND", holder.token(), holder.generation())).isNotNull();
+        jdbc.update("UPDATE orders SET expire_at=clock_timestamp() WHERE order_id=?", id);
+        assertThat(claimExpired(id)).isEqualTo(holder.token());
+        assertThat(status(id)).isEqualTo("EXPIRING");
+        assertThat(expire(id, holder.token())).isEqualTo(Transition.REJECTED);
+
+        var commit = commitInventory(id);
+        assertThat(commit.intentId()).isEqualTo(intent.id());
+        assertThat(machine.applyReservationEvidence(id, holder.token(), holder.generation() - 1, commit.id())).isFalse();
+        assertThat(machine.applyReservationEvidence(id, holder.token(), holder.generation(), commit.id())).isTrue();
+        assertThat(jdbc.queryForMap("SELECT reservation_status,reservation_verified FROM orders WHERE order_id=?", id))
+                .containsEntry("reservation_status", "COMMITTED").containsEntry("reservation_verified", true);
+        assertThat(sagaBranch(id)).isEqualTo("EXPIRY");
+        assertThat(jdbc.queryForObject("SELECT forward_dispatch_open FROM sagas WHERE order_id=?", Boolean.class, id))
+                .isFalse();
+        org.assertj.core.api.Assertions.assertThatThrownBy(() ->
+                sagas.insertAttempt(step, "SEND", holder.token(), holder.generation()))
+                .hasMessageContaining("no current dispatch right");
+        assertThat(confirm(id)).isEqualTo(Transition.REJECTED);
+
+        boolean matchingUndo = "COMMIT-1".equals(undoCommitId);
+        if (!undoCommitId.isEmpty()) {
+            var undo = undoEvidence(id, undoCommitId);
+            assertThat(machine.applyReservationEvidence(id, holder.token(), holder.generation(), undo.id()))
+                    .isEqualTo(matchingUndo);
+        }
+        assertThat(expire(id, holder.token())).isEqualTo(Transition.REJECTED);
+        recordRefund(id, "REF-1", "SUCCEEDED", true);
+        assertThat(expire(id, holder.token())).isEqualTo(matchingUndo ? Transition.APPLIED : Transition.REJECTED);
+        if (matchingUndo) {
+            assertEvent(id, "OrderExpired", "EXPIRED", "expiredAt", null);
+        } else {
+            assertThat(status(id)).isEqualTo("EXPIRING");
+            assertThat(jdbc.queryForObject("SELECT count(*) FROM outbox_events", Integer.class)).isZero();
+        }
     }
 
     private Evidence undoEvidence(String id, String commitId) {

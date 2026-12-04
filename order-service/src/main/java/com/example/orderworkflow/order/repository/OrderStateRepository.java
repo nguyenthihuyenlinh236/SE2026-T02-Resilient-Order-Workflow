@@ -243,13 +243,14 @@ public class OrderStateRepository {
         var facts = facts(orderId);
         var commit = inventoryProof(orderId, facts.reservation(), "COMMIT", "COMMITTED");
         if (commit.isEmpty()) return false;
-        if ("SUCCESS".equals(saga.branch()) && "PENDING".equals(facts.status())
-                && evidenceId.equals(commit.get().evidenceId())) {
+        boolean compensating = "EXPIRY".equals(saga.branch()) && "EXPIRING".equals(facts.status())
+                || "FAILURE".equals(saga.branch()) && List.of("COMPENSATING","COMPENSATION_FAILED").contains(facts.status());
+        boolean forward = "SUCCESS".equals(saga.branch()) && "PENDING".equals(facts.status());
+        if ((forward || compensating) && evidenceId.equals(commit.get().evidenceId())) {
+            // Project the verified Inventory effect so compensation can Undo it under the current claim.
             return writeReservationProjection(orderId, saga.now(), "RESERVED", "COMMITTED");
         }
-        if (!("EXPIRY".equals(saga.branch()) && "EXPIRING".equals(facts.status())
-                || "FAILURE".equals(saga.branch()) && List.of("COMPENSATING","COMPENSATION_FAILED").contains(facts.status()))
-                || persistence.captureResolution(saga.id()).unresolved()) return false;
+        if (!compensating || persistence.captureResolution(saga.id()).unresolved()) return false;
         return inventoryProof(orderId, facts.reservation(), "UNDO_COMMIT", "RELEASED")
                 .filter(p -> evidenceId.equals(p.evidenceId()) && commit.get().commitId().equals(p.commitId()))
                 .map(p -> writeReservationProjection(orderId, saga.now(), "COMMITTED", "RELEASED")).orElse(false);
