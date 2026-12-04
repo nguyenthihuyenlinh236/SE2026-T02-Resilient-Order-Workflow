@@ -255,12 +255,24 @@ WHERE i.saga_id = st.saga_id AND i.operation = st.operation AND i.command_id = s
 -- canonical intent; no evidence or dispatch success is inferred.
 CREATE FUNCTION materialize_legacy_step_intent() RETURNS trigger AS $$
 DECLARE
-    canonical_intent_id UUID := gen_random_uuid();
+    canonical_intent_id UUID;
     current_generation BIGINT;
 BEGIN
     IF NEW.intent_id IS NOT NULL THEN
         RETURN NEW;
     END IF;
+    -- Preserve the legacy ON CONFLICT(saga_id,operation) replay path during the
+    -- expand phase without creating an orphan/duplicate intent in BEFORE INSERT.
+    SELECT st.intent_id, st.saga_generation
+    INTO canonical_intent_id, current_generation
+    FROM saga_steps st
+    WHERE st.saga_id = NEW.saga_id AND st.operation = NEW.operation;
+    IF canonical_intent_id IS NOT NULL THEN
+        NEW.intent_id := canonical_intent_id;
+        NEW.saga_generation := current_generation;
+        RETURN NEW;
+    END IF;
+    canonical_intent_id := gen_random_uuid();
     SELECT generation INTO current_generation FROM sagas WHERE saga_id = NEW.saga_id;
     INSERT INTO saga_intents(intent_id, saga_id, operation, command_id, idempotency_key,
                              request_payload, saga_payload, payload_hash, hash_schema_version,
@@ -380,6 +392,21 @@ ALTER TABLE outbox_events
     ADD CONSTRAINT outbox_publish_claim_valid CHECK
         ((claim_token IS NULL AND lease_until IS NULL)
          OR (claim_token IS NOT NULL AND lease_until IS NOT NULL));
+
+-- Expand-phase adapter for the existing terminal writer. It copies only fields
+-- already present in the same immutable event; unverifiable canonical metadata
+-- such as aggregate_version/envelope/routing remains NULL.
+CREATE FUNCTION map_legacy_outbox_fields() RETURNS trigger AS $$
+BEGIN
+    IF NEW.order_id IS NULL THEN NEW.order_id := NEW.aggregate_id; END IF;
+    IF NEW.created_at IS NULL THEN NEW.created_at := NEW.occurred_at; END IF;
+    RETURN NEW;
+END;
+$$ LANGUAGE plpgsql;
+
+CREATE TRIGGER outbox_map_legacy_fields
+BEFORE INSERT ON outbox_events
+FOR EACH ROW EXECUTE FUNCTION map_legacy_outbox_fields();
 
 CREATE UNIQUE INDEX outbox_canonical_terminal_unique
     ON outbox_events(order_id, aggregate_version, event_type)
