@@ -18,7 +18,12 @@ import com.example.orderworkflow.order.repository.SagaRecords.SagaStep;
 public class SagaRepository {
     private final JdbcTemplate jdbc;
 
-    public SagaRepository(JdbcTemplate jdbc) { this.jdbc = jdbc; }
+    private final SagaPersistenceRepository persistence;
+
+    public SagaRepository(JdbcTemplate jdbc, SagaPersistenceRepository persistence) {
+        this.jdbc = jdbc;
+        this.persistence = persistence;
+    }
 
     public UUID insertSaga(String orderId) {
         UUID id = UUID.randomUUID();
@@ -89,26 +94,38 @@ public class SagaRepository {
     }
 
     @Transactional
-    public UUID insertAttempt(UUID stepId, String kind) {
+    public UUID insertAttempt(UUID stepId, String kind, UUID token, long generation) {
+        var guard = lockStepOwner(stepId, token, generation);
+        if (guard.isEmpty()) throw new IllegalStateException("Stale Saga claim");
+        Timestamp now = guard.get().now();
+        if ("SEND".equals(kind) && !Boolean.TRUE.equals(jdbc.queryForObject("""
+                SELECT EXISTS(SELECT 1 FROM saga_steps st JOIN saga_intents i ON i.intent_id=st.intent_id
+                    JOIN sagas s ON s.saga_id=st.saga_id JOIN orders o ON o.order_id=s.order_id
+                    WHERE st.step_id=? AND i.status='DISPATCH_AUTHORIZED' AND i.issued_generation=?
+                    AND (i.operation NOT IN ('RESERVE','CAPTURE','COMMIT')
+                         OR (s.forward_dispatch_open AND s.branch='SUCCESS' AND o.status='PENDING' AND o.expire_at>?)))
+                """, Boolean.class, stepId, generation, now))) {
+            throw new IllegalStateException("Intent has no current dispatch right");
+        }
         UUID id = UUID.randomUUID();
         Integer sequenceNo;
         if ("SEND".equals(kind)) {
             sequenceNo = jdbc.queryForObject("UPDATE saga_steps SET attempt_count=attempt_count+1,"
-                    + "updated_at=clock_timestamp() WHERE step_id=? AND status NOT IN ('SUCCEEDED','FAILED') "
-                    + "RETURNING attempt_count", Integer.class, stepId);
+                    + "updated_at=? WHERE step_id=? AND status NOT IN ('SUCCEEDED','FAILED') "
+                    + "RETURNING attempt_count", Integer.class, now, stepId);
         } else if ("QUERY".equals(kind)) {
             sequenceNo = jdbc.queryForObject("UPDATE saga_steps SET query_count=query_count+1,"
-                    + "updated_at=clock_timestamp() WHERE step_id=? AND status IN ('UNKNOWN','IN_PROGRESS') "
-                    + "AND query_count<30 RETURNING query_count", Integer.class, stepId);
+                    + "updated_at=? WHERE step_id=? AND status IN ('UNKNOWN','IN_PROGRESS') "
+                    + "AND query_count<30 RETURNING query_count", Integer.class, now, stepId);
         } else if ("BACKGROUND_QUERY".equals(kind)) {
             sequenceNo = jdbc.queryForObject("UPDATE saga_steps SET background_query_count=background_query_count+1,"
-                    + "updated_at=clock_timestamp() WHERE step_id=? AND status='UNKNOWN' "
-                    + "RETURNING background_query_count", Integer.class, stepId);
+                    + "updated_at=? WHERE step_id=? AND status='UNKNOWN' "
+                    + "RETURNING background_query_count", Integer.class, now, stepId);
         } else {
             throw new IllegalArgumentException("Unsupported attempt kind: " + kind);
         }
-        jdbc.update("INSERT INTO saga_attempts(attempt_id,step_id,kind,sequence_no) VALUES (?,?,?,?)",
-                id, stepId, kind, sequenceNo);
+        jdbc.update("INSERT INTO saga_attempts(attempt_id,step_id,kind,sequence_no,started_at) VALUES (?,?,?,?,?)",
+                id, stepId, kind, sequenceNo, now);
         return id;
     }
 
@@ -125,13 +142,23 @@ public class SagaRepository {
                         rs.getString("outcome"), rs.getString("error_code"), rs.getString("error_message")), stepId);
     }
 
+    @Transactional
     public int updateStep(UUID stepId, String expected, String target, String failureClass, String resultPayload,
-            Instant nextAttemptAt, Instant unknownSince, Instant nextQueryAt, String error) {
+            Instant nextAttemptAt, Instant unknownSince, Instant nextQueryAt, String error, UUID token, long generation) {
+        var guard = lockStepOwner(stepId, token, generation);
+        if (guard.isEmpty()) return 0;
+        Timestamp now = guard.get().now();
         return jdbc.update("UPDATE saga_steps SET status=?,result_payload=CAST(? AS jsonb),next_attempt_at=?,"
-                + "unknown_since=?,next_query_at=?,failure_class=?,last_error=?,updated_at=clock_timestamp(),"
-                + "completed_at=CASE WHEN ? IN ('SUCCEEDED','FAILED') THEN clock_timestamp() ELSE NULL END "
+                + "unknown_since=?,next_query_at=?,failure_class=?,last_error=?,updated_at=?,"
+                + "completed_at=? "
                 + "WHERE step_id=? AND status=? AND status NOT IN ('SUCCEEDED','FAILED')", target, resultPayload, ts(nextAttemptAt), ts(unknownSince),
-                ts(nextQueryAt), failureClass, error, target, stepId, expected);
+                ts(nextQueryAt), failureClass, error, now, List.of("SUCCEEDED", "FAILED").contains(target) ? now : null, stepId, expected);
+    }
+
+    private Optional<SagaPersistenceRepository.LockedSaga> lockStepOwner(UUID stepId, UUID token, long generation) {
+        return jdbc.query("SELECT s.order_id FROM saga_steps st JOIN sagas s USING(saga_id) WHERE st.step_id=?",
+                (rs, n) -> rs.getString(1), stepId).stream().findFirst().flatMap(persistence::lock)
+                .filter(s -> s.claimable() && s.owns(token, generation));
     }
 
     private static Saga saga(java.sql.ResultSet rs) throws java.sql.SQLException {
