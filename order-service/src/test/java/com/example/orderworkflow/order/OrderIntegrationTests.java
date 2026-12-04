@@ -65,7 +65,7 @@ class OrderIntegrationTests {
         jdbc.execute("DROP FUNCTION IF EXISTS fail_saga_step_insert()");
         jdbc.execute("TRUNCATE saga_audit, saga_obligations, verified_evidence, gate_invocations, "
                 + "saga_attempts, saga_steps, saga_intents, payment_attempts, payment_obligations, "
-                + "sagas, outbox_events, order_items, idempotency_records, orders, users, product_catalog");
+                + "sagas, outbox_events, order_items, order_idempotency, idempotency_records, orders, users, product_catalog");
         jdbc.update("""
                 INSERT INTO product_catalog(store_id, sku, product_name, unit_price, currency, active)
                 VALUES ('STORE-001','SKU-001','Product 1',125000.00,'VND',true),
