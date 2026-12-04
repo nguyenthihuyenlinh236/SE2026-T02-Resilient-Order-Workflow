@@ -205,13 +205,32 @@ class OrderMigrationIntegrationTests {
                     """)).isZero();
             assertThatThrownBy(() -> statement.executeUpdate("""
                     INSERT INTO order_idempotency(owner_principal_id,idempotency_key,payload_hash,
-                        hash_schema_version,order_id,response_payload,completed_at)
-                    VALUES ('CUSTOMER-1','owned-replay',repeat('a',64),'test','ORD-legacy','{}',clock_timestamp())
+                        hash_schema_version,order_id,response_code,response_payload,completed_at)
+                    VALUES ('CUSTOMER-1','owned-replay',repeat('a',64),'test','ORD-legacy',202,'{}',clock_timestamp())
                     """)).isInstanceOfSatisfying(SQLException.class, ex -> assertThat(ex.getSQLState()).isEqualTo("23503"));
             assertThat(count(statement, """
                     SELECT count(*) FROM order_items WHERE order_id='ORD-legacy'
                       AND unit_price=50.00 AND currency='VND'
                     """)).isOne();
+            statement.executeUpdate("""
+                    INSERT INTO order_idempotency(owner_principal_id,idempotency_key,payload_hash,
+                        hash_schema_version,response_code,response_payload,completed_at)
+                    VALUES ('CUSTOMER-1','deterministic-reject',repeat('a',64),'test',409,
+                            '{"error":"CONFLICT"}',clock_timestamp())
+                    """);
+            assertThat(count(statement, """
+                    SELECT count(*) FROM order_idempotency WHERE idempotency_key='deterministic-reject'
+                      AND order_id IS NULL AND response_code=409 AND response_payload->>'error'='CONFLICT'
+                    """)).isOne();
+            assertThatThrownBy(() -> statement.executeUpdate("""
+                    INSERT INTO order_idempotency(owner_principal_id,idempotency_key,payload_hash,
+                        hash_schema_version,response_code,response_payload,completed_at)
+                    VALUES ('CUSTOMER-1','transient',repeat('a',64),'test',503,'{}',clock_timestamp())
+                    """)).isInstanceOfSatisfying(SQLException.class, ex -> assertThat(ex.getSQLState()).isEqualTo("23514"));
+            assertThatThrownBy(() -> statement.executeUpdate("""
+                    UPDATE order_idempotency SET response_payload='{"changed":true}'
+                    WHERE idempotency_key='deterministic-reject'
+                    """)).isInstanceOfSatisfying(SQLException.class, ex -> assertThat(ex.getSQLState()).isEqualTo("23514"));
             assertThatThrownBy(() -> statement.executeUpdate("""
                     UPDATE payment_obligations SET current_attempt_id=
                         (SELECT current_attempt_id FROM payment_obligations WHERE order_id='ORD-unknown')
@@ -229,7 +248,10 @@ class OrderMigrationIntegrationTests {
                         request_payload,saga_payload,payload_hash,hash_schema_version,issued_generation
                     FROM saga_intents WHERE idempotency_key='capture-legacy'
                     """)).isInstanceOfSatisfying(SQLException.class, ex -> assertThat(ex.getSQLState()).isEqualTo("23505"));
-            statement.executeUpdate("UPDATE sagas SET branch='FORWARD' WHERE order_id='ORD-legacy'");
+            assertThatThrownBy(() -> statement.executeUpdate(
+                    "UPDATE sagas SET branch='FORWARD' WHERE order_id='ORD-legacy'"))
+                    .isInstanceOfSatisfying(SQLException.class, ex -> assertThat(ex.getSQLState()).isEqualTo("23514"));
+            statement.executeUpdate("UPDATE sagas SET branch='SUCCESS' WHERE order_id='ORD-legacy'");
             try (var row = statement.executeQuery("SELECT branch FROM sagas WHERE order_id='ORD-legacy'")) {
                 assertThat(row.next()).isTrue();
                 assertThat(row.getString(1)).isEqualTo("SUCCESS");
@@ -245,7 +267,7 @@ class OrderMigrationIntegrationTests {
     }
 
     @Test
-    void freshMigrationCreatesCanonicalSchemaAndNormalizesLegacyBranchInput() throws Exception {
+    void freshMigrationCreatesCanonicalSchema() throws Exception {
         var schema = "fresh_" + UUID.randomUUID().toString().replace("-", "");
         Flyway.configure()
                 .dataSource(POSTGRES.getJdbcUrl(), POSTGRES.getUsername(), POSTGRES.getPassword())

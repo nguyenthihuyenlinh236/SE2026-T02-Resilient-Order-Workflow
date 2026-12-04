@@ -4,6 +4,8 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 import java.math.BigDecimal;
 import java.time.Instant;
+import java.time.Duration;
+import java.util.concurrent.TimeUnit;
 import java.sql.Timestamp;
 import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
@@ -26,6 +28,10 @@ import org.testcontainers.junit.jupiter.Testcontainers;
 import com.example.orderworkflow.order.service.OrderStateMachine;
 import com.example.orderworkflow.order.service.OrderStateMachine.Transition;
 import com.example.orderworkflow.order.repository.SagaRepository;
+import com.example.orderworkflow.order.repository.SagaPersistenceRepository;
+import com.example.orderworkflow.order.repository.SagaPersistenceRepository.Intent;
+import com.example.orderworkflow.order.repository.SagaPersistenceRepository.Evidence;
+import com.example.orderworkflow.order.repository.SagaPersistenceRepository.Obligation;
 
 @Testcontainers
 @SpringBootTest(properties = {"spring.flyway.enabled=true", "spring.sql.init.mode=never",
@@ -43,6 +49,7 @@ class OrderStateMachineIntegrationTests {
     @Autowired JdbcTemplate jdbc;
     @Autowired OrderStateMachine machine;
     @Autowired SagaRepository sagas;
+    @Autowired SagaPersistenceRepository persistence;
     @Autowired PlatformTransactionManager transactions;
     @Autowired ObjectMapper json;
 
@@ -304,7 +311,7 @@ class OrderStateMachineIntegrationTests {
         } finally { pool.shutdownNow(); }
         assertThat((first == null ? 0 : 1) + (second == null ? 0 : 1)).isOne();
         UUID old = first != null ? first : second;
-        jdbc.update("UPDATE orders SET claimed_at=clock_timestamp()-interval '2 seconds',"
+        jdbc.update("UPDATE sagas SET claimed_at=clock_timestamp()-interval '2 seconds',"
                 + "lease_until=clock_timestamp()-interval '1 second' WHERE order_id=?", id);
         UUID replacement = machine.takeOverExpired(id, old);
         assertThat(replacement).isNotNull().isNotEqualTo(old);
@@ -412,6 +419,164 @@ class OrderStateMachineIntegrationTests {
                 Integer.class, id)).isZero();
     }
 
+    @Test
+    void renewalReadsClockAfterLockAndNeverRevivesExpiredLease() throws Exception {
+        String id = order(Instant.now().plusSeconds(300));
+        var claim = persistence.initialClaim(id, Duration.ofSeconds(30)).orElseThrow();
+        assertThat(persistence.initialClaim(id, Duration.ofSeconds(30))).isEmpty();
+        assertThat(persistence.continueWithCurrentClaim(id, claim.token(), claim.generation())).contains(claim);
+        var renewed = persistence.renewLease(id, claim.token(), claim.generation(), Duration.ofSeconds(45)).orElseThrow();
+        assertThat(renewed.token()).isEqualTo(claim.token());
+        assertThat(renewed.generation()).isEqualTo(claim.generation());
+        assertThat(renewed.leaseUntil()).isAfter(claim.leaseUntil());
+
+        var pool = Executors.newSingleThreadExecutor();
+        try {
+            var waiting = new CountDownLatch(1);
+            var worker = new TransactionTemplate(transactions).execute(tx -> {
+                // Make the expiry visible only after the worker has begun waiting.
+                jdbc.queryForList("SELECT order_id FROM orders WHERE order_id=? FOR UPDATE", id);
+                jdbc.update("""
+                        UPDATE sagas SET claimed_at=clock_timestamp()-interval '1 second',
+                            lease_until=clock_timestamp()+interval '100 milliseconds' WHERE order_id=?
+                        """, id);
+                var result = pool.submit(() -> {
+                    waiting.countDown();
+                    return persistence.renewLease(id, claim.token(), claim.generation(), Duration.ofSeconds(30));
+                });
+                org.assertj.core.api.Assertions.assertThatCode(() -> {
+                    assertThat(waiting.await(5, TimeUnit.SECONDS)).isTrue();
+                    jdbc.execute("SELECT pg_sleep(0.25)");
+                }).doesNotThrowAnyException();
+                assertThat(result.isDone()).isFalse();
+                return result;
+            });
+            assertThat(worker.get(5, TimeUnit.SECONDS)).isEmpty();
+        } finally {
+            pool.shutdownNow();
+        }
+
+        assertThat(persistence.takeoverExpiredLease(id, claim.generation() - 1, Duration.ofSeconds(10))).isEmpty();
+        var replacement = persistence.takeoverExpiredLease(id, claim.generation(), Duration.ofSeconds(10)).orElseThrow();
+        assertThat(replacement.generation()).isEqualTo(claim.generation() + 1);
+        assertThat(replacement.token()).isNotEqualTo(claim.token());
+        assertThat(persistence.continueWithCurrentClaim(id, claim.token(), claim.generation())).isEmpty();
+        assertThat(persistence.renewLease(id, claim.token(), claim.generation(), Duration.ofSeconds(30))).isEmpty();
+    }
+
+    @Test
+    void canonicalAttemptsUseSeparateStepsAndRollbackDuplicateIdentity() {
+        String id = order(Instant.now().plusSeconds(300));
+        jdbc.update("""
+                INSERT INTO users(principal_id,username,password_hash,status)
+                VALUES ('customer-verified','customer','fixture','ACTIVE')
+                """);
+        jdbc.update("""
+                UPDATE orders SET owner_principal_id='customer-verified', consent_status='VERIFIED',
+                    payment_method='MOCK_ACCOUNT', payment_consent_at=clock_timestamp(),
+                    payment_consent_reference='CONSENT-1', reservation_status='RESERVED', reservation_verified=true
+                WHERE order_id=?
+                """, id);
+        jdbc.update("UPDATE payment_obligations SET owner_principal_id='customer-verified' WHERE order_id=?", id);
+        var claim = persistence.initialClaim(id, Duration.ofSeconds(30)).orElseThrow();
+        UUID obligation = persistence.findCurrentAttempt(id).orElseThrow().obligationId();
+        UUID first = UUID.randomUUID();
+        var firstIntent = intent("CAPTURE", "capture-a");
+        assertThat(persistence.insertCaptureAttempt(id, claim.token(), claim.generation(),
+                obligation, null, first, firstIntent)).isTrue();
+        assertThat(persistence.insertCaptureAttempt(id, claim.token(), claim.generation(),
+                obligation, first, UUID.randomUUID(), intent("CAPTURE", "too-early"))).isFalse();
+        jdbc.update("""
+                UPDATE payment_attempts SET status='FAILED',retryable=true,debit_evidence='NO_DEBIT',
+                    final_at=clock_timestamp() WHERE attempt_id=?
+                """, first);
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> persistence.insertCaptureAttempt(
+                id, claim.token(), claim.generation(), obligation, first, UUID.randomUUID(), firstIntent))
+                .isInstanceOf(org.springframework.dao.DuplicateKeyException.class);
+        assertThat(persistence.findCurrentAttempt(id).orElseThrow().attemptId()).isEqualTo(first);
+
+        UUID second = UUID.randomUUID();
+        assertThat(persistence.insertCaptureAttempt(id, claim.token(), claim.generation(),
+                obligation, first, second, intent("CAPTURE", "capture-b"))).isTrue();
+        assertThat(persistence.findCurrentAttempt(id).orElseThrow().attemptId()).isEqualTo(second);
+        assertThat(jdbc.queryForList("""
+                SELECT idempotency_key FROM saga_steps WHERE operation='CAPTURE' ORDER BY idempotency_key
+                """, String.class)).containsExactly("capture-a", "capture-b");
+    }
+
+    @Test
+    void evidenceCanArriveAfterTakeoverButStaleClaimCannotCloseChecklist() {
+        String id = order(Instant.now().plusSeconds(300));
+        var old = persistence.initialClaim(id, Duration.ofSeconds(30)).orElseThrow();
+        var intent = intent("RELEASE", "release-a");
+        assertThat(persistence.insertIntent(id, old.token(), old.generation(), intent)).isTrue();
+        var obligation = new Obligation(UUID.randomUUID(), "INVENTORY_RELEASE", "inventory-service", "RES-1");
+        assertThat(persistence.openObligation(id, old.token(), old.generation(), obligation)).isTrue();
+        jdbc.update("""
+                UPDATE sagas SET claimed_at=clock_timestamp()-interval '2 seconds',
+                    lease_until=clock_timestamp()-interval '1 second' WHERE order_id=?
+                """, id);
+        var current = persistence.takeoverExpiredLease(id, old.generation(), Duration.ofSeconds(30)).orElseThrow();
+        var e = new Evidence(UUID.randomUUID(), intent.id(), intent.commandId(), null, "RES-1",
+                "inventory-service", "RELEASE", "RES-1", "1", "RELEASED", "{}", intent.hash(),
+                "b".repeat(64), "canonical-v1", null, null, null, Instant.now());
+        assertThat(persistence.recordVerifiedEvidence(id, e)).isTrue();
+        assertThat(persistence.recordVerifiedEvidence(id, e)).isFalse();
+        assertThat(persistence.closeObligation(id, old.token(), old.generation(), obligation.id(), e.id())).isFalse();
+        assertThat(persistence.findOpenObligations(id)).containsExactly(obligation);
+        assertThat(persistence.closeObligation(id, current.token(), current.generation(), obligation.id(), e.id())).isTrue();
+        assertThat(persistence.findOpenObligations(id)).isEmpty();
+        assertThat(persistence.insertIntent(id, old.token(), old.generation(), intent("RELEASE", "stale"))).isFalse();
+    }
+
+    @Test
+    void failedSagaClaimRollsBackOrderAndInProgressNeedsReconciliation() {
+        String id = order(Instant.now().minusSeconds(1));
+        machine.recordCapture(id, id, "CAPTURE-IN-FLIGHT", "IN_PROGRESS", false, null, null);
+        jdbc.execute("""
+                CREATE FUNCTION reject_expiry_branch() RETURNS trigger LANGUAGE plpgsql AS $$
+                BEGIN RAISE EXCEPTION 'expiry branch write failed'; END $$
+                """);
+        jdbc.execute("""
+                CREATE TRIGGER reject_expiry_branch BEFORE UPDATE OF branch ON sagas
+                FOR EACH ROW EXECUTE FUNCTION reject_expiry_branch()
+                """);
+        try {
+            org.assertj.core.api.Assertions.assertThatThrownBy(() -> machine.claimExpired(id))
+                    .isInstanceOf(org.springframework.dao.DataAccessException.class);
+            assertThat(status(id)).isEqualTo("PENDING");
+            assertThat(jdbc.queryForObject("SELECT generation FROM sagas WHERE order_id=?", Long.class, id)).isZero();
+        } finally {
+            jdbc.execute("DROP TRIGGER reject_expiry_branch ON sagas");
+            jdbc.execute("DROP FUNCTION reject_expiry_branch()");
+        }
+        var token = machine.claimExpired(id);
+        assertThat(token).isNotNull();
+        assertThat(sagaStatus(id)).isEqualTo("RECONCILING");
+        assertThat(machine.expire(id, token)).isEqualTo(Transition.REJECTED);
+        assertThat(count("outbox_events")).isZero();
+    }
+
+    @Test
+    void legacyIntentCannotBecomeDispatchCandidateByClaimingSaga() {
+        String id = order(Instant.now().plusSeconds(300));
+        var step = compensationStep(id, "RELEASE", "IN_PROGRESS", 0, Instant.now().minusSeconds(1));
+        assertThat(persistence.initialClaim(id, Duration.ofSeconds(30))).isPresent();
+        assertThat(jdbc.queryForObject("""
+                SELECT i.status FROM saga_intents i JOIN saga_steps st ON st.intent_id=i.intent_id
+                WHERE st.step_id=?
+                """, String.class, step)).isEqualTo("LEGACY_UNVERIFIED");
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> jdbc.update("""
+                UPDATE saga_intents SET status='DISPATCH_AUTHORIZED',dispatch_authorized_at=clock_timestamp()
+                WHERE intent_id=(SELECT intent_id FROM saga_steps WHERE step_id=?)
+                """, step)).isInstanceOf(org.springframework.dao.DataIntegrityViolationException.class);
+        assertThat(sagas.findRetryable(10)).isEmpty();
+    }
+
+    private static Intent intent(String operation, String key) {
+        return new Intent(UUID.randomUUID(), operation, UUID.randomUUID(), key, "{}", "a".repeat(64), "canonical-v1");
+    }
+
     private String order(Instant expiry) {
         String id = "ORD-" + UUID.randomUUID().toString().replace("-", "");
         Instant created = expiry.minusSeconds(900);
@@ -419,7 +584,7 @@ class OrderStateMachineIntegrationTests {
                 + "correlation_id,created_at,updated_at,expire_at) VALUES (?,?,?,?,100.00,'VND',?,?,?,?,?)",
                 id, "CUSTOMER-1", "CLIENT-1", "STORE-1", "RES-" + id.substring(4), "corr",
                 Timestamp.from(created), Timestamp.from(created), Timestamp.from(expiry));
-        jdbc.update("INSERT INTO sagas(saga_id,order_id,status,branch,current_operation) VALUES (?,?,'RUNNING','FORWARD','RESERVE')",
+        jdbc.update("INSERT INTO sagas(saga_id,order_id,status,branch,current_operation) VALUES (?,?,'RUNNING','SUCCESS','RESERVE')",
                 UUID.randomUUID(), id);
         return id;
     }

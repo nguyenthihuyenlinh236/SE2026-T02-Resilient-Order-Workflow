@@ -23,7 +23,7 @@ public class SagaRepository {
     public UUID insertSaga(String orderId) {
         UUID id = UUID.randomUUID();
         jdbc.update("INSERT INTO sagas(saga_id,order_id,status,branch,current_operation) "
-                + "VALUES (?,?,'RUNNING','FORWARD','RESERVE')", id, orderId);
+                + "VALUES (?,?,'RUNNING','SUCCESS','RESERVE')", id, orderId);
         return id;
     }
 
@@ -63,9 +63,16 @@ public class SagaRepository {
     }
 
     public List<SagaStep> findRetryable(int limit) {
-        return jdbc.query("SELECT * FROM saga_steps WHERE status IN ('NOT_STARTED','IN_PROGRESS') "
-                + "AND (next_attempt_at IS NULL OR next_attempt_at<=clock_timestamp()) "
-                + "ORDER BY next_attempt_at NULLS FIRST,created_at LIMIT ?", (rs, n) -> step(rs), limit);
+        return jdbc.query("""
+                SELECT st.* FROM saga_steps st JOIN saga_intents i ON i.intent_id=st.intent_id
+                JOIN sagas s ON s.saga_id=st.saga_id
+                WHERE st.status IN ('NOT_STARTED','IN_PROGRESS')
+                  AND (st.next_attempt_at IS NULL OR st.next_attempt_at<=clock_timestamp())
+                  AND i.status='DISPATCH_AUTHORIZED' AND i.issued_generation=s.generation
+                  AND s.lease_until>clock_timestamp() AND s.status<>'COMPLETED'
+                  AND (i.operation NOT IN ('RESERVE','CAPTURE','COMMIT') OR s.forward_dispatch_open)
+                ORDER BY st.next_attempt_at NULLS FIRST,st.created_at LIMIT ?
+                """, (rs, n) -> step(rs), limit);
     }
 
     public List<SagaStep> findReconciliationDue(int limit) {
@@ -75,8 +82,9 @@ public class SagaRepository {
     }
 
     public List<SagaStep> findExpiredLeases(int limit) {
-        return jdbc.query("SELECT * FROM saga_steps WHERE claim_token IS NOT NULL "
-                + "AND lease_until<=clock_timestamp() ORDER BY lease_until LIMIT ?",
+        return jdbc.query("SELECT st.* FROM saga_steps st JOIN sagas s USING(saga_id) "
+                + "WHERE s.claim_token IS NOT NULL AND s.status<>'COMPLETED' "
+                + "AND s.lease_until<=clock_timestamp() ORDER BY s.lease_until,st.step_id LIMIT ?",
                 (rs, n) -> step(rs), limit);
     }
 

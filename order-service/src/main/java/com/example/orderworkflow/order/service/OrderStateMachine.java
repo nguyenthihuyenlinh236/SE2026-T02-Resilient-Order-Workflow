@@ -103,7 +103,6 @@ public class OrderStateMachine {
             rejected(orderId);
             return null;
         }
-        repository.updateSagaBranch(orderId, "COMPENSATING", "EXPIRATION");
         return token;
     }
 

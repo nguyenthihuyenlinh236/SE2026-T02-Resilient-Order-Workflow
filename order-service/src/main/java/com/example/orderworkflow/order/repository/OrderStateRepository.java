@@ -13,7 +13,12 @@ import org.springframework.stereotype.Repository;
 public class OrderStateRepository {
     private final JdbcTemplate jdbc;
 
-    public OrderStateRepository(JdbcTemplate jdbc) { this.jdbc = jdbc; }
+    private final SagaPersistenceRepository persistence;
+
+    public OrderStateRepository(JdbcTemplate jdbc, SagaPersistenceRepository persistence) {
+        this.jdbc = jdbc;
+        this.persistence = persistence;
+    }
 
     public int saveReservation(String orderId, String status, boolean verified, String unknownOperation) {
         int changed = jdbc.update("UPDATE orders SET reservation_status=?,reservation_verified=?,unknown_operation=?,"
@@ -57,12 +62,14 @@ public class OrderStateRepository {
     }
 
     public int confirm(String orderId) {
-        return jdbc.update("UPDATE orders SET status='CONFIRMED',confirmed_at=clock_timestamp(),"
-                + "terminal_at=clock_timestamp(),updated_at=clock_timestamp(),version=version+1 "
-                + "WHERE order_id=? AND status='PENDING' AND expire_at>clock_timestamp() "
+        var locked = persistence.lock(orderId);
+        if (locked.isEmpty()) return 0;
+        var now = locked.get().now();
+        return jdbc.update("UPDATE orders SET status='CONFIRMED',confirmed_at=?,terminal_at=?,updated_at=?,version=version+1 "
+                + "WHERE order_id=? AND status='PENDING' AND expire_at>? "
                 + "AND reservation_status='RESERVED' AND reservation_verified "
                 + "AND capture_status='SUCCEEDED' AND capture_verified AND payment_id IS NOT NULL "
-                + "AND captured_amount=total_amount AND captured_currency=currency", orderId);
+                + "AND captured_amount=total_amount AND captured_currency=currency", now, now, now, orderId, now);
     }
 
     public int startCompensation(String orderId, String reasonCode) {
@@ -104,27 +111,64 @@ public class OrderStateRepository {
     }
 
     public int claimExpired(String orderId, UUID token, Duration lease) {
-        return jdbc.update("UPDATE orders SET status='EXPIRING',claim_token=?,claimed_at=clock_timestamp(),"
-                + "lease_until=clock_timestamp()+(? * interval '1 millisecond'),updated_at=clock_timestamp(),version=version+1 "
-                + "WHERE order_id=? AND status='PENDING' AND expire_at<=clock_timestamp() AND capture_status<>'UNKNOWN'",
-                token, lease.toMillis(), orderId);
+        var locked = persistence.lock(orderId);
+        if (locked.isEmpty()) return 0;
+        var saga = locked.get();
+        if (!saga.claimable() || !"SUCCESS".equals(saga.branch())
+                || (saga.claim().token() != null && saga.claim().leaseUntil().isAfter(saga.now().toInstant()))) return 0;
+        int changed = jdbc.update("""
+                UPDATE orders o SET status='EXPIRING',updated_at=?,version=version+1
+                WHERE o.order_id=? AND o.status='PENDING' AND o.expire_at<=? AND o.capture_status<>'UNKNOWN'
+                  AND NOT EXISTS (SELECT 1 FROM payment_obligations p JOIN payment_attempts a
+                    ON a.obligation_id=p.obligation_id AND a.attempt_id=p.current_attempt_id
+                    LEFT JOIN saga_intents i ON i.intent_id=a.intent_id
+                    WHERE p.order_id=o.order_id AND (a.status='UNKNOWN'
+                      OR (a.status='NOT_STARTED' AND i.status='DISPATCH_AUTHORIZED')))
+                """, saga.now(), orderId, saga.now());
+        if (changed == 0) return 0;
+        persistence.replaceClaim(saga, token, lease);
+        int branchChanged = jdbc.update("""
+                UPDATE sagas s SET status=CASE WHEN EXISTS (
+                    SELECT 1 FROM orders o WHERE o.order_id=s.order_id AND o.capture_status='IN_PROGRESS'
+                ) OR EXISTS (
+                    SELECT 1 FROM payment_obligations p JOIN payment_attempts a
+                    ON a.obligation_id=p.obligation_id AND a.attempt_id=p.current_attempt_id
+                    WHERE p.order_id=s.order_id AND a.status='IN_PROGRESS'
+                ) THEN 'RECONCILING' ELSE 'COMPENSATING' END,
+                branch='EXPIRY',forward_dispatch_open=false
+                WHERE saga_id=? AND branch='SUCCESS'
+                """, saga.id());
+        if (branchChanged != 1) throw new IllegalStateException("Expiry branch could not be claimed");
+        return 1;
     }
 
     public int takeOverExpired(String orderId, UUID oldToken, UUID newToken, Duration lease) {
-        return jdbc.update("UPDATE orders SET claim_token=?,claimed_at=clock_timestamp(),"
-                + "lease_until=clock_timestamp()+(? * interval '1 millisecond'),updated_at=clock_timestamp(),version=version+1 "
-                + "WHERE order_id=? AND status='EXPIRING' AND claim_token=? AND lease_until<=clock_timestamp()",
-                newToken, lease.toMillis(), orderId, oldToken);
+        var locked = persistence.lock(orderId);
+        if (locked.isEmpty()) return 0;
+        var saga = locked.get();
+        if (!saga.claimable() || !"EXPIRY".equals(saga.branch()) || oldToken == null
+                || !oldToken.equals(saga.claim().token()) || saga.claim().leaseUntil().isAfter(saga.now().toInstant())
+                || status(orderId).filter("EXPIRING"::equals).isEmpty()) return 0;
+        persistence.replaceClaim(saga, newToken, lease);
+        return 1;
     }
 
     public int expire(String orderId, UUID token) {
-        return jdbc.update("UPDATE orders SET status='EXPIRED',expired_at=clock_timestamp(),terminal_at=clock_timestamp(),"
-                + "updated_at=clock_timestamp(),version=version+1 WHERE order_id=? AND status='EXPIRING' "
-                + "AND claim_token=? AND lease_until>clock_timestamp() "
-                + "AND capture_status NOT IN ('UNKNOWN','IN_PROGRESS') "
-                + "AND refund_status NOT IN ('UNKNOWN','IN_PROGRESS') "
-                + "AND reservation_verified AND reservation_status IN ('RELEASED','NOT_CREATED','REJECTED') "
-                + "AND (capture_status<>'SUCCEEDED' OR (refund_status='SUCCEEDED' AND refund_verified))", orderId, token);
+        var locked = persistence.lock(orderId);
+        if (locked.isEmpty()) return 0;
+        var saga = locked.get();
+        if (!saga.claimable() || !"EXPIRY".equals(saga.branch()) || !saga.owns(token, saga.claim().generation())) return 0;
+        return jdbc.update("""
+                UPDATE orders o SET status='EXPIRED',expired_at=?,terminal_at=?,updated_at=?,version=version+1
+                WHERE order_id=? AND status='EXPIRING'
+                  AND capture_status NOT IN ('UNKNOWN','IN_PROGRESS') AND refund_status NOT IN ('UNKNOWN','IN_PROGRESS')
+                  AND reservation_verified AND reservation_status IN ('RELEASED','NOT_CREATED','REJECTED')
+                  AND (capture_status<>'SUCCEEDED' OR (refund_status='SUCCEEDED' AND refund_verified))
+                  AND NOT EXISTS (SELECT 1 FROM payment_obligations p JOIN payment_attempts a
+                    ON a.obligation_id=p.obligation_id AND a.attempt_id=p.current_attempt_id
+                    WHERE p.order_id=o.order_id AND a.status IN ('UNKNOWN','IN_PROGRESS'))
+                  AND NOT EXISTS (SELECT 1 FROM saga_obligations c WHERE c.order_id=o.order_id AND c.status='OPEN')
+                """, saga.now(), saga.now(), saga.now(), orderId);
     }
 
     public Optional<String> status(String orderId) {
@@ -138,18 +182,19 @@ public class OrderStateRepository {
     }
 
     public List<String> findExpiredClaims(int limit) {
-        return jdbc.query("SELECT order_id FROM orders WHERE status='EXPIRING' AND lease_until<=clock_timestamp() "
-                + "ORDER BY lease_until,order_id LIMIT ?", (rs, n) -> rs.getString(1), limit);
+        return jdbc.query("SELECT o.order_id FROM orders o JOIN sagas s USING(order_id) "
+                + "WHERE o.status='EXPIRING' AND s.branch='EXPIRY' AND s.lease_until<=clock_timestamp() "
+                + "ORDER BY s.lease_until,o.order_id LIMIT ?", (rs, n) -> rs.getString(1), limit);
     }
 
     public void completeSaga(String orderId) {
-        int changed = jdbc.update("UPDATE sagas SET status='COMPLETED',current_operation=NULL,completed_at=clock_timestamp(),"
+        int changed = jdbc.update("UPDATE sagas SET status='COMPLETED',current_operation=NULL,forward_dispatch_open=false,claim_token=NULL,claimed_at=NULL,lease_until=NULL,completed_at=clock_timestamp(),"
                 + "updated_at=clock_timestamp(),version=version+1 WHERE order_id=? AND status<>'COMPLETED'", orderId);
         if (changed != 1) throw new IllegalStateException("Saga could not be completed");
     }
 
     public void updateSagaBranch(String orderId, String status, String branch) {
-        int changed = jdbc.update("UPDATE sagas SET status=?,branch=?,updated_at=clock_timestamp(),version=version+1 "
+        int changed = jdbc.update("UPDATE sagas SET status=?,branch=?,forward_dispatch_open=false,updated_at=clock_timestamp(),version=version+1 "
                 + "WHERE order_id=? AND status<>'COMPLETED'", status, branch, orderId);
         if (changed != 1) throw new IllegalStateException("Saga branch could not be updated");
     }
@@ -180,30 +225,31 @@ public class OrderStateRepository {
     }
 
     public void reopenForLateCapture(String orderId) {
-        jdbc.update("UPDATE sagas s SET status='COMPENSATING',branch='EXPIRATION',current_operation='REFUND',"
-                + "completed_at=NULL,updated_at=clock_timestamp(),version=s.version+1 FROM orders o "
+        jdbc.update("UPDATE sagas s SET status='COMPENSATING',branch='LATE_REFUND',current_operation='REFUND',"
+                + "claim_token=NULL,claimed_at=NULL,lease_until=NULL,forward_dispatch_open=false,completed_at=NULL,updated_at=clock_timestamp(),version=s.version+1 FROM orders o "
                 + "WHERE s.order_id=o.order_id AND o.order_id=? AND o.status='EXPIRED' "
                 + "AND o.capture_status='SUCCEEDED' AND o.capture_verified "
                 + "AND NOT (o.refund_status='SUCCEEDED' AND o.refund_verified) AND s.status='COMPLETED'", orderId);
         jdbc.update("WITH source AS (SELECT s.saga_id,o.order_id,o.payment_id,o.correlation_id,gen_random_uuid() command_id "
                 + "FROM sagas s JOIN orders o ON o.order_id=s.order_id WHERE o.order_id=? AND o.status='EXPIRED' "
-                + "AND o.capture_status='SUCCEEDED' AND o.capture_verified AND s.status='COMPENSATING'), prepared AS ("
+                + "AND o.capture_status='SUCCEEDED' AND o.capture_verified AND s.status='COMPENSATING' "
+                + "AND s.branch='LATE_REFUND' AND NOT EXISTS (SELECT 1 FROM saga_steps st WHERE "
+                + "st.idempotency_key='payment:refund:'||o.order_id||':'||o.payment_id||':v1')), prepared AS ("
                 + "SELECT source.*,jsonb_build_object('commandId',command_id::text,'orderId',order_id,"
                 + "'reason','LATE_CAPTURE','correlationId',correlation_id) body FROM source) "
                 + "INSERT INTO saga_steps(step_id,saga_id,operation,command_id,correlation_id,idempotency_key,"
                 + "saga_payload,request_payload,payload_hash,status) SELECT gen_random_uuid(),saga_id,'REFUND',command_id,"
                 + "correlation_id,'payment:refund:'||order_id||':'||payment_id||':v1',"
                 + "jsonb_build_object('schemaVersion',1,'paymentRequest',body),body,"
-                + "encode(sha256(convert_to(body::text,'UTF8')),'hex'),'NOT_STARTED' FROM prepared "
-                + "ON CONFLICT (saga_id,operation) DO NOTHING", orderId);
+                + "encode(sha256(convert_to(body::text,'UTF8')),'hex'),'NOT_STARTED' FROM prepared", orderId);
     }
 
     public void completeLateRefund(String orderId) {
         jdbc.update("UPDATE saga_steps st SET status='SUCCEEDED',failure_class='NONE',last_error=NULL,"
                 + "completed_at=COALESCE(st.completed_at,clock_timestamp()),updated_at=clock_timestamp() FROM sagas s,orders o "
                 + "WHERE st.saga_id=s.saga_id AND s.order_id=o.order_id AND o.order_id=? AND o.status='EXPIRED' "
-                + "AND st.operation='REFUND' AND o.refund_status='SUCCEEDED' AND o.refund_verified ", orderId);
-        jdbc.update("UPDATE sagas s SET status='COMPLETED',current_operation=NULL,completed_at=clock_timestamp(),"
+                + "AND st.operation='REFUND' AND st.idempotency_key='payment:refund:'||o.order_id||':'||o.payment_id||':v1' AND o.refund_status='SUCCEEDED' AND o.refund_verified ", orderId);
+        jdbc.update("UPDATE sagas s SET status='COMPLETED',current_operation=NULL,forward_dispatch_open=false,claim_token=NULL,claimed_at=NULL,lease_until=NULL,completed_at=clock_timestamp(),"
                 + "updated_at=clock_timestamp(),version=s.version+1 FROM orders o WHERE s.order_id=o.order_id "
                 + "AND o.order_id=? AND o.status='EXPIRED' AND o.refund_status='SUCCEEDED' AND o.refund_verified "
                 + "AND s.status<>'COMPLETED'", orderId);
