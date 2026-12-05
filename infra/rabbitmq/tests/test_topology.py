@@ -51,8 +51,10 @@ def correct_snapshot() -> dict:
             "definition": {"max-length-bytes": cfg.queue_max_length_bytes, "overflow": "reject-publish"},
             "priority": 10,
         }],
-        "bindings": [{"source": EXCHANGE, "destination_type": "queue", "destination": QUEUE, "routing_key": key}
-                     for key in ROUTING_KEYS],
+        "bindings": [
+            {"source": EXCHANGE, "destination_type": "queue", "destination": QUEUE, "routing_key": key}
+            for key in ROUTING_KEYS
+        ] + [{"source": "", "destination_type": "queue", "destination": QUEUE, "routing_key": QUEUE}],
         "permissions": [
             {"user": PUBLISHER_DEFAULT, "vhost": "/", "configure": "^$", "write": "^row\\.events\\.v1$", "read": "^$"},
             {"user": CONSUMER_DEFAULT, "vhost": "/", "configure": "^$", "write": "^$", "read": "^row\\.notification\\.order-events\\.v1$"},
@@ -112,10 +114,15 @@ class TopologyTests(unittest.TestCase):
 
     def test_missing_or_extra_binding_fails_readiness(self):
         snapshot = correct_snapshot()
-        snapshot["bindings"].pop()
+        snapshot["bindings"].pop(0)
         self.assertTrue(any("bindings" in item for item in check(FakeAPI(snapshot), settings())))
         snapshot = correct_snapshot()
         snapshot["bindings"].append({"source": EXCHANGE, "destination_type": "queue", "destination": QUEUE, "routing_key": "order.*"})
+        self.assertTrue(any("bindings" in item for item in check(FakeAPI(snapshot), settings())))
+
+    def test_unexpected_default_exchange_binding_still_fails_readiness(self):
+        snapshot = correct_snapshot()
+        snapshot["bindings"].append({"source": "", "destination_type": "queue", "destination": QUEUE, "routing_key": "unexpected"})
         self.assertTrue(any("bindings" in item for item in check(FakeAPI(snapshot), settings())))
 
     def test_wrong_exchange_queue_arguments_and_permissions_fail_closed(self):

@@ -233,16 +233,28 @@ def check(api: ManagementAPI, settings: Settings) -> list[str]:
     if not isinstance(bindings, list):
         problems.append("binding list is unavailable")
     else:
-        relevant = {
-            (binding.get("source"), binding.get("destination_type"), binding.get("destination"), binding.get("routing_key"))
-            for binding in bindings
-            if binding.get("source") == EXCHANGE or binding.get("destination") == QUEUE
-        }
         expected = {(EXCHANGE, "queue", QUEUE, key) for key in ROUTING_KEYS}
         relevant_records = [
             binding for binding in bindings
             if binding.get("source") == EXCHANGE or binding.get("destination") == QUEUE
         ]
+        # RabbitMQ reports each queue's implicit default-exchange binding. It
+        # cannot be removed or changed through topology provisioning; publisher
+        # permissions still prevent the service principal from using it.
+        relevant_records = [
+            binding for binding in relevant_records
+            if not (
+                binding.get("source") == ""
+                and binding.get("destination_type") == "queue"
+                and binding.get("destination") == QUEUE
+                and binding.get("routing_key") == QUEUE
+                and binding.get("arguments", {}) == {}
+            )
+        ]
+        relevant = {
+            (binding.get("source"), binding.get("destination_type"), binding.get("destination"), binding.get("routing_key"))
+            for binding in relevant_records
+        }
         if relevant != expected or len(relevant_records) != len(expected) or any(item.get("arguments", {}) for item in relevant_records):
             observed = sorted(relevant)
             problems.append(f"live bindings must be exactly the three approved routing keys; observed {observed!r}")
