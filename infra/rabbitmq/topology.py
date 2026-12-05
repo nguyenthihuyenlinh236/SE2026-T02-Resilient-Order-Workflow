@@ -244,7 +244,8 @@ def check(api: ManagementAPI, settings: Settings) -> list[str]:
             if binding.get("source") == EXCHANGE or binding.get("destination") == QUEUE
         ]
         if relevant != expected or len(relevant_records) != len(expected) or any(item.get("arguments", {}) for item in relevant_records):
-            problems.append("live bindings must be exactly the three approved routing keys")
+            observed = sorted(relevant)
+            problems.append(f"live bindings must be exactly the three approved routing keys; observed {observed!r}")
 
     # RabbitMQ exposes cluster-wide permission listing at /permissions. Scope
     # readiness explicitly to the default vhost instead of calling the
