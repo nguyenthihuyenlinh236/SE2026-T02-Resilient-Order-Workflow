@@ -338,12 +338,15 @@ public class SagaPersistenceRepository {
         boolean matches = Boolean.TRUE.equals(jdbc.queryForObject("""
                 SELECT EXISTS(SELECT 1 FROM saga_intents i JOIN sagas s ON s.saga_id=i.saga_id
                     JOIN orders o ON o.order_id=s.order_id WHERE i.intent_id=? AND s.order_id=?
-                      AND COALESCE(i.dispatch_generation, CASE WHEN i.dispatch_authorized_at IS NULL
-                                         AND i.hash_schema_version<>'legacy-pre-v006' THEN i.issued_generation END)<=?
+                      AND i.hash_schema_version<>'legacy-pre-v006'
+                      AND (CASE WHEN ? THEN COALESCE(i.dispatch_generation,
+                            CASE WHEN i.dispatch_authorized_at IS NULL THEN i.issued_generation END)
+                          ELSE i.issued_generation END)<=?
                       AND (i.operation='CAPTURE' OR (i.operation='CANCEL' AND o.order_id=?)
                            OR (i.operation IN ('RESERVE','COMMIT') AND o.reservation_id=?
                              AND i.request_payload->>'reservationId'=o.reservation_id)))
-                """, Boolean.class, e.intentId(), orderId, journal.generation(), scope, scope));
+                """, Boolean.class, e.intentId(), orderId, "NO_EFFECT".equals(e.status()), journal.generation(),
+                scope, scope));
         if (!matches) throw new IllegalArgumentException("Closure does not cover the original dispatch identity");
         return insertEvidenceLocked(orderId, e, journal, saga);
     }

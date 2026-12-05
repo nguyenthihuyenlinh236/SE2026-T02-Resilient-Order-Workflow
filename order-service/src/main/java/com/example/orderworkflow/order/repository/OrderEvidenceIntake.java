@@ -19,6 +19,8 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
 import java.util.regex.Pattern;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.dao.DuplicateKeyException;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
@@ -31,6 +33,7 @@ import org.springframework.transaction.support.TransactionTemplate;
 /** Independent Order boundary. A future authenticated adapter supplies an owner journal reader. */
 @Service
 public class OrderEvidenceIntake {
+    private static final Logger log = LoggerFactory.getLogger(OrderEvidenceIntake.class);
     private static final Pattern ID = Pattern.compile("[A-Za-z0-9][A-Za-z0-9_-]{0,127}");
     private static final Pattern SHA256 = Pattern.compile("[0-9a-f]{64}");
     private static final Pattern AMOUNT = Pattern.compile("[0-9]{1,17}(\\.[0-9]{1,2})?");
@@ -134,6 +137,8 @@ public class OrderEvidenceIntake {
         var stream = readStream(f, entity);
         boolean newerVersionExists = false;
         boolean finalExists = false;
+        boolean noEffectExists = false;
+        boolean effectFoundExists = false;
         for (var previous : stream) {
             BigInteger version;
             try {
@@ -143,19 +148,26 @@ public class OrderEvidenceIntake {
             }
             int order = version.compareTo(f.resourceVersion());
             if (!f.intentId().equals(previous.intentId()) || !entity.equals(previous.entity()) || order == 0) {
-                throw conflict();
+                throw journalConflict(f, "IDENTITY_OR_VERSION_REUSED");
             }
             if ("CAPTURE".equals(f.operation()) && journal.closure() == null && previous.paymentId() != null
                     && !previous.paymentId().equals(journal.result().path("paymentId").asText())) throw conflict();
             newerVersionExists |= order > 0;
             finalExists |= !NON_FINAL.contains(previous.status());
+            noEffectExists |= "NO_EFFECT".equals(previous.status());
+            effectFoundExists |= "EFFECT_FOUND".equals(previous.status());
         }
-        if (newerVersionExists) {
+        boolean finalIncoming = !NON_FINAL.contains(f.status());
+        boolean effectFound = "EFFECT_FOUND".equals(f.status());
+        boolean noEffect = "NO_EFFECT".equals(f.status());
+        if ((finalIncoming && finalExists) || (effectFound && noEffectExists)
+                || (noEffect && (effectFoundExists || newerVersionExists))) {
+            throw journalConflict(f, "INCONSISTENT_JOURNAL_OUTCOME");
+        }
+        // A newer observation cannot erase the first authoritative final result
+        // or a historical EFFECT_FOUND. Such facts are appended for reconciliation.
+        if (!finalIncoming && !effectFound && (newerVersionExists || finalExists)) {
             return new Receipt(request.evidenceId(), Disposition.STALE, saga.now().toInstant());
-        }
-        if (finalExists) {
-            if (NON_FINAL.contains(f.status())) return new Receipt(request.evidenceId(), Disposition.STALE, saga.now().toInstant());
-            throw conflict();
         }
         var payload = resultPayload(request, journal);
         var evidence = new Evidence(request.storageId(), f.intentId(), f.commandId(), f.attemptId(), f.resourceId(),
@@ -172,7 +184,24 @@ public class OrderEvidenceIntake {
         } catch (IllegalArgumentException invalidClosure) {
             throw invalid("Closure journal does not match persisted dispatch authority");
         }
+        if (newerVersionExists) {
+            jdbc.update("""
+                    INSERT INTO saga_audit(audit_id,saga_id,order_id,actor_type,actor_id,action,new_state,reason_code,
+                        correlation_id,happened_at)
+                    SELECT gen_random_uuid(),?,o.order_id,'SYSTEM',?,'EVIDENCE_OUT_OF_SEQUENCE',
+                        jsonb_build_object('intentId',?::text,'evidenceId',?::text,'version',?::text,'status',?::text),
+                        'NEWER_JOURNAL_VERSION_PRESENT',o.correlation_id,?
+                    FROM orders o WHERE o.order_id=?
+                    """, saga.id(), f.sourceService(), f.intentId(), request.evidenceId(),
+                    f.resourceVersion().toString(), f.status(), saga.now(), f.orderId());
+        }
         return new Receipt(request.evidenceId(), Disposition.ACCEPTED, saga.now().toInstant());
+    }
+
+    private static OrderException journalConflict(Facts f, String reason) {
+        log.warn("Evidence journal conflict reason={} source={} orderId={} intentId={} operation={} version={}",
+                reason, f.sourceService(), f.orderId(), f.intentId(), f.operation(), f.resourceVersion());
+        return conflict();
     }
 
     private void validateBinding(Facts f, JournalSnapshot journal, Binding b) {
@@ -208,7 +237,7 @@ public class OrderEvidenceIntake {
                 throw invalid("Inventory journal Commit ID does not match the intent");
             }
         }
-        if (journal.closure() != null && journal.closure().generation() < b.dispatchGeneration()) {
+        if ("NO_EFFECT".equals(f.status()) && journal.closure().generation() < b.dispatchGeneration()) {
             throw invalid("Closure does not cover latest dispatch generation");
         }
     }

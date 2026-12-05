@@ -34,6 +34,8 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.jdbc.core.JdbcTemplate;
@@ -400,6 +402,88 @@ class OrderGateAuthorityIntegrationTests {
         assertThat(evidence.query(PAYMENT, "proof")).isEmpty();
     }
 
+    @ParameterizedTest
+    @CsvSource({"UNKNOWN,SUCCEEDED,POSTED,false", "IN_PROGRESS,FAILED,NO_DEBIT,true"})
+    void retainsLateAuthoritativeFinalAfterNewerObservation(String observation, String result, String debit,
+            boolean retryable) throws Exception {
+        var f = order();
+        var capture = capture(f, true);
+        send(step(capture.intent()), f.claim());
+        var current = takeover(f);
+        var newer = envelope(f, capture.intent(), "newer-" + f.orderId(), PAYMENT, capture.attempt(), null, observation, 11);
+        String paymentId = "PAY-" + f.orderId();
+        var finalId = UUID.randomUUID();
+        var older = envelope(f, capture.intent(), finalId.toString(), PAYMENT, capture.attempt(), null, result, 10);
+        assertThat(intake(newer, capture.intent(), captureResult(null, false).put("paymentId", paymentId)).disposition()).isEqualTo(Disposition.ACCEPTED);
+        assertThat(intake(older, capture.intent(), captureResult(debit, retryable).put("paymentId", paymentId)).disposition()).isEqualTo(Disposition.ACCEPTED);
+        assertThat(evidence.query(PAYMENT, finalId.toString()).orElseThrow().envelope().path("status").asText())
+                .isEqualTo(result);
+        assertThat(evidence.query(PAYMENT, newer.path("evidenceId").asText()).orElseThrow().envelope().path("status").asText())
+                .isEqualTo(observation);
+        assertThat(jdbc.queryForObject("""
+                SELECT count(*) FROM saga_audit WHERE order_id=? AND action='EVIDENCE_OUT_OF_SEQUENCE'
+                  AND new_state->>'evidenceId'=? AND new_state->>'version'='10'
+                """, Integer.class, f.orderId(), finalId.toString())).isOne();
+        var contradictory = envelope(f, capture.intent(), "conflict-" + f.orderId(), PAYMENT, capture.attempt(), null,
+                "SUCCEEDED".equals(result) ? "FAILED" : "SUCCEEDED", 12);
+        assertThatThrownBy(() -> intake(contradictory, capture.intent(),
+                captureResult("SUCCEEDED".equals(result) ? "NO_DEBIT" : "POSTED", false).put("paymentId", paymentId)))
+                .isInstanceOfSatisfying(OrderException.class, error -> assertThat(error.status()).isEqualTo(409));
+        assertUnchangedIntakeAuthority(f, capture, current, 7L, "NOT_STARTED");
+        assertThat(persistence.applyCaptureEvidence(f.orderId(), current.token(), current.generation(), finalId)).isTrue();
+        assertThat(persistence.findCurrentAttempt(f.orderId()).orElseThrow().status()).isEqualTo(result);
+    }
+
+    @Test
+    void retainsOlderGenerationEffectFoundWithoutClosingCapture() throws Exception {
+        var f = order();
+        var capture = capture(f, true);
+        send(step(capture.intent()), f.claim());
+        var current = takeover(f);
+        scheduleRetry(step(capture.intent()), current);
+        send(step(capture.intent()), current);
+        jdbc.update("UPDATE payment_attempts SET status='UNKNOWN' WHERE attempt_id=?", capture.attempt());
+        jdbc.update("UPDATE orders SET expire_at=clock_timestamp() WHERE order_id=?", f.orderId());
+        String key = "closure:payment-service:CAPTURE:" + capture.intent().commandId() + ":" + capture.attempt() + ":v1";
+        var observation = envelope(f, capture.intent(), "unknown-" + f.orderId(), PAYMENT, capture.attempt(),
+                null, "UNKNOWN", 11);
+        assertThat(intake(observation, capture.intent(), captureResult(null, false)).disposition())
+                .isEqualTo(Disposition.ACCEPTED);
+        String id = "found-" + f.orderId();
+        var found = envelope(f, capture.intent(), id, PAYMENT, capture.attempt(), null, "EFFECT_FOUND", 10);
+        var oldJournal = new ClosureJournal("closure-found", key, 7, Instant.now(), "PAY-FIXTURE");
+        assertThat(evidence.intake(PAYMENT, evidenceKey(found), wire(found), facts ->
+                Optional.of(new JournalSnapshot(facts, capture.intent().key(), null, oldJournal, null))).disposition())
+                .isEqualTo(Disposition.ACCEPTED);
+        assertThat(evidence.query(PAYMENT, id).orElseThrow().envelope().path("status").asText()).isEqualTo("EFFECT_FOUND");
+        assertThat(jdbc.queryForMap("""
+                SELECT closure_generation,closure_effect_id FROM verified_evidence
+                WHERE order_id=? AND status='EFFECT_FOUND'
+                """, f.orderId())).containsEntry("closure_generation", 7L).containsEntry("closure_effect_id", "PAY-FIXTURE");
+        assertThat(machine.claimExpired(f.orderId(), current.token(), current.generation())).isNull();
+        assertUnchangedIntakeAuthority(f, capture, current, 8L, "UNKNOWN");
+        var noEffect = envelope(f, capture.intent(), "contradicts-found-" + f.orderId(), PAYMENT, capture.attempt(),
+                null, "NO_EFFECT", 12);
+        var currentJournal = new ClosureJournal("closure-conflict", key, 8, Instant.now(), null);
+        assertThatThrownBy(() -> evidence.intake(PAYMENT, evidenceKey(noEffect), wire(noEffect), facts ->
+                Optional.of(new JournalSnapshot(facts, capture.intent().key(), null, currentJournal, tombstone(capture, 8)))))
+                .isInstanceOfSatisfying(OrderException.class, error -> assertThat(error.status()).isEqualTo(409));
+        assertThat(machine.claimExpired(f.orderId(), current.token(), current.generation())).isNull();
+    }
+
+    private void assertUnchangedIntakeAuthority(Fixture f, Capture capture, Claim claim, long dispatchGeneration,
+            String attemptStatus) {
+        assertThat(jdbc.queryForMap("SELECT branch,generation,claim_token,forward_dispatch_open FROM sagas WHERE order_id=?",
+                f.orderId())).containsEntry("branch", "SUCCESS").containsEntry("generation", claim.generation())
+                .containsEntry("claim_token", claim.token()).containsEntry("forward_dispatch_open", true);
+        var attempt = persistence.findCurrentAttempt(f.orderId()).orElseThrow();
+        assertThat(attempt.attemptId()).isEqualTo(capture.attempt());
+        assertThat(attempt.status()).isEqualTo(attemptStatus);
+        assertThat(jdbc.queryForMap("SELECT dispatch_generation,status FROM saga_intents WHERE intent_id=?",
+                capture.intent().id())).containsEntry("dispatch_generation", dispatchGeneration)
+                .containsEntry("status", "DISPATCH_AUTHORIZED");
+    }
+
     @Test
     void closureIntakeRequiresMatchingTombstoneAtLatestDispatchGeneration() throws Exception {
         var f = order();
@@ -426,6 +510,8 @@ class OrderGateAuthorityIntegrationTests {
         assertThatThrownBy(() -> evidence.intake(PAYMENT, evidenceKey(closed), wire(closed), facts ->
                 Optional.of(new JournalSnapshot(facts, capture.intent().key(), null, old, tombstone(capture, 7)))))
                 .hasMessageContaining("latest dispatch generation");
+        assertThat(machine.claimExpired(f.orderId(), current.token(), current.generation())).isNull();
+        assertUnchangedIntakeAuthority(f, capture, current, 8L, "UNKNOWN");
         assertThat(evidence.intake(PAYMENT, evidenceKey(closed), wire(closed), facts ->
                 Optional.of(new JournalSnapshot(facts, capture.intent().key(), null, journal,
                         tombstone(capture, 8)))).disposition()).isEqualTo(Disposition.ACCEPTED);
@@ -444,7 +530,7 @@ class OrderGateAuthorityIntegrationTests {
                 .put("resourceVersion", version).put("observedAt", "2026-12-05T06:00:00Z")
                 .put("commandPayloadHash", intent.hash());
         body.put("attemptId", attempt == null ? null : attempt.toString()).put("resourceId", resource);
-        boolean financial = PAYMENT.equals(source) && !java.util.Set.of("NO_EFFECT", "EFFECT_UNRESOLVED").contains(status);
+        boolean financial = PAYMENT.equals(source) && !java.util.Set.of("NO_EFFECT", "EFFECT_UNRESOLVED", "EFFECT_FOUND").contains(status);
         body.put("reasonCode", "FAILED".equals(status) ? "DECLINED" : null)
                 .put("amount", financial ? "100.00" : null).put("currency", financial ? "VND" : null);
         return body;
