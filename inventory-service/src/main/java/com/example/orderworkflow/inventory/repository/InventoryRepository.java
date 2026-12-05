@@ -28,13 +28,13 @@ public class InventoryRepository {
     }
 
     public Optional<Stock> stock(UUID productId, boolean lock) {
-        return jdbc.query("SELECT *, on_hand_quantity - reserved_quantity - other_commitments AS available "
+        return jdbc.query("SELECT *, on_hand_quantity - reserved_quantity - sold_quantity - other_commitments AS available "
                 + "FROM inventory WHERE product_id = ?" + (lock ? " FOR UPDATE" : ""),
                 (rs, row) -> mapStock(rs), productId).stream().findFirst();
     }
 
     public Optional<Stock> stock(String storeId, String sku, boolean lock) {
-        return jdbc.query("SELECT *, on_hand_quantity - reserved_quantity - other_commitments AS available "
+        return jdbc.query("SELECT *, on_hand_quantity - reserved_quantity - sold_quantity - other_commitments AS available "
                         + "FROM inventory WHERE store_id = ? AND sku = ?" + (lock ? " FOR UPDATE" : ""),
                 (rs, row) -> mapStock(rs), storeId, sku).stream().findFirst();
     }
@@ -48,7 +48,7 @@ public class InventoryRepository {
     public void allocate(String storeId, Item item) {
         int changed = jdbc.update("UPDATE inventory SET reserved_quantity = reserved_quantity + ?, "
                 + "updated_at = clock_timestamp() WHERE store_id = ? AND sku = ? "
-                + "AND on_hand_quantity - reserved_quantity - other_commitments >= ?",
+                + "AND on_hand_quantity - reserved_quantity - sold_quantity - other_commitments >= ?",
                 item.quantity(), storeId, item.sku(), item.quantity());
         if (changed != 1) { throw new IllegalStateException("Stock allocation lost its locked precondition"); }
     }

@@ -94,6 +94,22 @@ class InventoryReserveIntegrationTests {
     }
 
     @Test
+    void soldStockIsExcludedFromAvailableAndCannotBeReserved() {
+        jdbc.update("UPDATE inventory SET sold_quantity = 3, other_commitments = 1 WHERE store_id = ? AND sku = ?",
+                "STORE-A", "ITEM");
+
+        assertThat(service.stock("STORE-A", "ITEM").availableQuantity()).isEqualTo(4);
+        var rejected = post(request("STORE-A", "ITEM", 5));
+        assertThat(rejected.getStatusCode()).isEqualTo(HttpStatus.OK);
+        assertThat(rejected.getBody().rejectionReason()).isEqualTo("INSUFFICIENT_STOCK");
+
+        var reserved = post(request("STORE-A", "ITEM", 4));
+        assertThat(reserved.getStatusCode()).isEqualTo(HttpStatus.OK);
+        assertThat(reserved.getBody().status()).isEqualTo("RESERVED");
+        assertThat(service.stock("STORE-A", "ITEM").availableQuantity()).isZero();
+    }
+
+    @Test
     void multiItemRejectionDoesNotAllocatePartialStock() {
         var request = new ReserveRequest(UUID.randomUUID().toString(), UUID.randomUUID().toString(), "STORE-A",
                 List.of(new Item("ITEM", 2), new Item("EMPTY", 1)));
