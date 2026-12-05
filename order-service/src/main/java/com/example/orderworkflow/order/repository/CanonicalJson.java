@@ -15,10 +15,10 @@ import java.util.Collections;
 import java.util.HexFormat;
 
 /** API §3.1.2: JCS strings/object ordering, with exact decimal JSON integers. */
-final class CanonicalJson {
+public final class CanonicalJson {
     private CanonicalJson() {}
 
-    static ObjectNode object(ObjectMapper mapper, byte[] wire) throws IOException {
+    public static ObjectNode object(ObjectMapper mapper, byte[] wire) throws IOException {
         var text = StandardCharsets.UTF_8.newDecoder().decode(ByteBuffer.wrap(wire)).toString();
         JsonNode node = mapper.reader().with(JsonParser.Feature.STRICT_DUPLICATE_DETECTION)
                 .with(DeserializationFeature.FAIL_ON_TRAILING_TOKENS).readTree(text);

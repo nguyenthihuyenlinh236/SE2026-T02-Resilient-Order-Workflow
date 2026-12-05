@@ -677,7 +677,7 @@ class OrderGateAuthorityIntegrationTests {
     }
 
     private OrderGateAuthority.Decision decide(Invocation invocation) {
-        return gate.decide(invocation.destinationService(), key(invocation), "corr", invocation);
+        return gate.decide(invocation.destinationService(), key(invocation), "order:123/Trace+!", invocation);
     }
 
     private static String key(Invocation invocation) {

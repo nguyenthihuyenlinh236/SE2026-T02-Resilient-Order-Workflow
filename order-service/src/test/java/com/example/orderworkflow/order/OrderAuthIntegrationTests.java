@@ -23,13 +23,13 @@ import javax.net.ssl.TrustManagerFactory;
 import com.example.orderworkflow.order.api.OrderDtos.CreateOrderRequest;
 import com.example.orderworkflow.order.api.OrderDtos.ItemRequest;
 import com.example.orderworkflow.order.service.OrderService;
+import com.example.orderworkflow.order.repository.OrderGateAuthority;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.springframework.boot.test.system.CapturedOutput;
 import org.springframework.boot.test.system.OutputCaptureExtension;
-import org.springframework.context.annotation.Import;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.test.context.bean.override.mockito.MockitoBean;
@@ -42,10 +42,11 @@ import org.testcontainers.containers.PostgreSQLContainer;
 import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
 
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.when;
 
 @Testcontainers
-@Import(InternalAuthHttpFixture.class)
 @ExtendWith(OutputCaptureExtension.class)
 @SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT, properties = {
         "spring.flyway.enabled=true", "management.health.rabbit.enabled=false",
@@ -56,6 +57,7 @@ class OrderAuthIntegrationTests {
     private static final String CUSTOMER = "auth-customer";
     private static final String PASSWORD = UUID.randomUUID().toString();
     private static final String GATE = "/internal/v1/saga/gate-invocations";
+    private static final UUID GATE_ID = UUID.fromString("10000000-0000-0000-0000-000000000001");
     private static final String INVENTORY_TOKEN = randomBearer();
     private static final String PAYMENT_TOKEN = randomBearer();
     private static final String TLS_PASSWORD = UUID.randomUUID().toString();
@@ -82,6 +84,7 @@ class OrderAuthIntegrationTests {
     @Autowired PasswordEncoder encoder;
     @Autowired OrderService orders;
     @MockitoBean(name = "orderAuthClock") Clock clock;
+    @MockitoBean OrderGateAuthority gate;
     @LocalServerPort int port;
     private final AtomicReference<Instant> now = new AtomicReference<>();
 
@@ -89,6 +92,11 @@ class OrderAuthIntegrationTests {
     void seedUsers() {
         now.set(Instant.now().plusSeconds(3600L * TEST_WINDOWS.incrementAndGet()));
         when(clock.instant()).thenAnswer(invocation -> now.get());
+        var decision = new OrderGateAuthority.Decision(GATE_ID,
+                UUID.fromString("20000000-0000-0000-0000-000000000001"), "ACCEPTED", null,
+                Instant.parse("2026-12-05T00:00:00Z"), 1);
+        when(gate.query(anyString(), any(UUID.class))).thenReturn(java.util.Optional.of(decision));
+        when(gate.decide(anyString(), anyString(), anyString(), any())).thenReturn(decision);
         String hash = encoder.encode(PASSWORD);
         jdbc.update("""
                 INSERT INTO users(principal_id, username, password_hash, display_name, roles, status)
@@ -236,16 +244,15 @@ class OrderAuthIntegrationTests {
     @Test
     void serviceCredentialsAreVerifiedAndNeverBecomePublicSessions(CapturedOutput output) throws Exception {
         String wrong = randomBearer();
-        expect(internal("GET", GATE + "/inv-1", null, "corr-1", null, null), 401);
-        expect(internal("GET", GATE + "/inv-1", wrong, "corr-1", null, null), 401);
-        var inventory = internal("GET", GATE + "/inv-1", INVENTORY_TOKEN, "corr-1", null, null);
+        expect(internal("GET", GATE + "/" + GATE_ID, null, "corr-1", null, null), 401);
+        expect(internal("GET", GATE + "/" + GATE_ID, wrong, "corr-1", null, null), 401);
+        var inventory = internal("GET", GATE + "/" + GATE_ID, INVENTORY_TOKEN, "corr-1", null, null);
         expect(inventory, 200);
-        assertThat(json.readTree(inventory.body()).path("caller").asText()).isEqualTo("inventory-service");
+        assertThat(json.readTree(inventory.body()).path("decision").asText()).isEqualTo("ACCEPTED");
         assertThat(inventory.headers().allValues("Set-Cookie")).isEmpty();
         assertThat(inventory.headers().firstValue("X-Correlation-Id")).contains("corr-1");
-        var payment = internal("GET", GATE + "/inv-1", PAYMENT_TOKEN, "corr-1", null, null);
+        var payment = internal("GET", GATE + "/" + GATE_ID, PAYMENT_TOKEN, "corr-1", null, null);
         expect(payment, 200);
-        assertThat(json.readTree(payment.body()).path("caller").asText()).isEqualTo("payment-service");
 
         var bearerOnPublic = HttpRequest.newBuilder(uri(AUTH + "/me"))
                 .header("Authorization", "Bearer " + PAYMENT_TOKEN).build();
@@ -253,7 +260,7 @@ class OrderAuthIntegrationTests {
         var login = login(bootstrap(null), CUSTOMER, PASSWORD);
         expect(login, 204);
         String session = cookieValue(cookie(login, "ROWSESSION"));
-        var browserOnInternal = HttpRequest.newBuilder(uri(GATE + "/inv-1"))
+        var browserOnInternal = HttpRequest.newBuilder(uri(GATE + "/" + GATE_ID))
                 .header("Cookie", "ROWSESSION=" + session).header("X-Correlation-Id", "corr-1").build();
         expect(HTTP.send(browserOnInternal, HttpResponse.BodyHandlers.ofString()), 401);
         assertThat(output.getAll()).contains("Order login accepted", "internal authentication rejected",
@@ -269,7 +276,7 @@ class OrderAuthIntegrationTests {
         expect(internal("POST", "/internal/v1/reconciliation/orders/order-1/decisions",
                 INVENTORY_TOKEN, "corr-2", "cmd-1", "{}"), 403);
         expect(internal("GET", GATE, INVENTORY_TOKEN, "corr-2", null, null), 403);
-        expect(internal("DELETE", GATE + "/inv-1", PAYMENT_TOKEN, "corr-2", "cmd-1", null), 403);
+        expect(internal("DELETE", GATE + "/" + GATE_ID, PAYMENT_TOKEN, "corr-2", "cmd-1", null), 403);
         expect(internal("GET", "/api/v1/saga/gate-invocations/inv-1", INVENTORY_TOKEN, "corr-2", null, null), 401);
         var unimplemented = internal("GET", "/internal/v1/saga/evidence/e-1", PAYMENT_TOKEN, "corr-2", null, null);
         expect(unimplemented, 404);
@@ -279,8 +286,8 @@ class OrderAuthIntegrationTests {
 
     @Test
     void validatesTracingBeforeCallingProbeHandler() throws Exception {
-        expect(internal("GET", GATE + "/inv-1", PAYMENT_TOKEN, null, null, null), 400);
-        expect(internal("GET", GATE + "/inv-1", PAYMENT_TOKEN, "invalid correlation", null, null), 400);
+        expect(internal("GET", GATE + "/" + GATE_ID, PAYMENT_TOKEN, null, null, null), 400);
+        expect(internal("GET", GATE + "/" + GATE_ID, PAYMENT_TOKEN, "invalid correlation", null, null), 400);
         expect(internal("POST", GATE, PAYMENT_TOKEN, "corr-1", null, "{}"), 400);
         var duplicate = HttpRequest.newBuilder(uri(GATE + "/inv-1"))
                 .header("Authorization", "Bearer " + PAYMENT_TOKEN)
@@ -296,22 +303,20 @@ class OrderAuthIntegrationTests {
             expect(rejected, 400);
             assertThat(json.readTree(rejected.body()).at("/error/code").asText()).isEqualTo("HEADER_BODY_MISMATCH");
         }
-        expect(internal("POST", GATE, PAYMENT_TOKEN, "corr-1", "cmd-1",
-                "{\"commandId\":\"cmd-1\",\"correlationId\":\"corr-1\"}"), 200);
-        expect(internal("POST", GATE, PAYMENT_TOKEN, "corr-1", "cmd-1",
-                "{\"commandId\":\"cmd-1\"}"), 200);
+        String command = "30000000-0000-0000-0000-000000000001";
+        expect(internal("POST", GATE, PAYMENT_TOKEN, "corr-1", command, validGateBody(command)), 200);
     }
 
     @Test
     void preservesPrintableTracingIdsAcrossAuthenticatedHeadersAndBody() throws Exception {
         String correlation = "order:123/Trace+!";
-        String command = "capture:123-@_.".repeat(10).substring(0, 128);
-        String payload = json.writeValueAsString(Map.of("commandId", command, "correlationId", correlation));
+        String command = "30000000-0000-0000-0000-000000000001";
+        String payload = validGateBody(command);
         var accepted = internal("POST", GATE, PAYMENT_TOKEN, correlation, command, payload);
         expect(accepted, 200);
         assertThat(accepted.headers().firstValue("X-Correlation-Id")).contains(correlation);
-        expect(internal("GET", GATE + "/inv-1", PAYMENT_TOKEN, "c".repeat(128), null, null), 200);
-        expect(internal("GET", GATE + "/inv-1", PAYMENT_TOKEN, "c".repeat(129), null, null), 400);
+        expect(internal("GET", GATE + "/" + GATE_ID, PAYMENT_TOKEN, "c".repeat(128), null, null), 200);
+        expect(internal("GET", GATE + "/" + GATE_ID, PAYMENT_TOKEN, "c".repeat(129), null, null), 400);
         expect(internal("POST", GATE, PAYMENT_TOKEN, correlation, "d".repeat(129), "{}"), 400);
         expect(internal("POST", GATE, PAYMENT_TOKEN, correlation, "", "{}"), 400);
         expect(internal("POST", GATE, PAYMENT_TOKEN, correlation, "cmd with space", "{}"), 400);
@@ -329,15 +334,58 @@ class OrderAuthIntegrationTests {
         expect(HTTP.send(duplicateCommand, HttpResponse.BodyHandlers.ofString()), 400);
     }
 
+    @Test
+    void gateHttpContractRejectsNonCanonicalJsonAndReturnsExactDecisionSchema() throws Exception {
+        String command = "30000000-0000-0000-0000-000000000001";
+        String valid = validGateBody(command);
+        var accepted = internal("POST", GATE, PAYMENT_TOKEN, "corr-contract", command, valid);
+        expect(accepted, 200);
+        assertThat(json.readTree(accepted.body()).fieldNames()).toIterable().containsExactlyInAnyOrder(
+                "invocationId", "decisionId", "decision", "reasonCode", "decidedAt", "generation");
+        assertThat(accepted.body()).doesNotContain("claimToken", "payloadHash", "destinationService");
+
+        for (String invalid : List.of(
+                valid + " {}",
+                valid.replaceFirst("\\{", "{\"unknown\":1,"),
+                valid.replace("\"generation\":1", "\"generation\":1.0"),
+                valid.replace("\"generation\":1", "\"generation\":0"),
+                valid.replace("\"payloadHash\":\"" + "a".repeat(64) + "\"",
+                        "\"payloadHash\":\"" + "A".repeat(64) + "\""),
+                valid.replace("\"attemptId\":\"50000000-0000-0000-0000-000000000001\"",
+                        "\"attemptId\":null"),
+                valid.replace("\"orderId\":\"ORD-AUTH\",", ""),
+                valid.replace("\"commandId\":\"" + command + "\"",
+                        "\"commandId\":\"" + command + "\",\"commandId\":\"" + command + "\""))) {
+            var rejected = internal("POST", GATE, PAYMENT_TOKEN, "corr-contract", command, invalid);
+            expect(rejected, 400);
+            assertThat(json.readTree(rejected.body()).at("/error/code").asText()).isEqualTo("VALIDATION_ERROR");
+        }
+        expect(internal("GET", GATE + "/not-a-uuid", PAYMENT_TOKEN, "corr-contract", null, null), 400);
+    }
+
     private HttpResponse<String> internal(String method, String path, String credential,
             String correlation, String command, String body) throws Exception {
         var request = HttpRequest.newBuilder(uri(path));
         if (credential != null) request.header("Authorization", "Bearer " + credential);
         if (correlation != null) request.header("X-Correlation-Id", correlation);
         if (command != null) request.header("X-Command-Id", command);
+        if ("POST".equals(method) && GATE.equals(path)) request.header("Idempotency-Key",
+                "gate:40000000-0000-0000-0000-000000000001:TX-AUTH:v1");
         if (body != null) request.header("Content-Type", "application/json");
         return HTTP.send(request.method(method, body == null ? HttpRequest.BodyPublishers.noBody()
                 : HttpRequest.BodyPublishers.ofString(body)).build(), HttpResponse.BodyHandlers.ofString());
+    }
+
+    private String validGateBody(String command) throws Exception {
+        return json.writeValueAsString(Map.ofEntries(
+                Map.entry("invocationId", GATE_ID.toString()), Map.entry("orderId", "ORD-AUTH"),
+                Map.entry("intentId", "40000000-0000-0000-0000-000000000001"),
+                Map.entry("operation", "CAPTURE"), Map.entry("commandId", command),
+                Map.entry("targetTransactionId", "TX-AUTH"),
+                Map.entry("attemptId", "50000000-0000-0000-0000-000000000001"),
+                Map.entry("payloadHash", "a".repeat(64)),
+                Map.entry("claimToken", "60000000-0000-0000-0000-000000000001"),
+                Map.entry("generation", 1), Map.entry("destinationService", "payment-service")));
     }
 
     private static String randomBearer() {

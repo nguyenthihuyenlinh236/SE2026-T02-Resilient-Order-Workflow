@@ -24,6 +24,7 @@ import org.springframework.transaction.interceptor.TransactionAspectSupport;
 @Service
 public class OrderGateAuthority {
     private static final Pattern IDENTIFIER = Pattern.compile("[A-Za-z0-9][A-Za-z0-9_-]{0,127}");
+    private static final Pattern CORRELATION = Pattern.compile("[\\x21-\\x7E]{1,128}");
     private static final Pattern HASH = Pattern.compile("[0-9a-f]{64}");
     private static final List<String> OPERATIONS = List.of(
             "RESERVE", "COMMIT", "RELEASE", "CANCEL", "UNDO_COMMIT", "CAPTURE", "REFUND", "CLOSURE");
@@ -130,7 +131,8 @@ public class OrderGateAuthority {
         if (r == null || r.invocationId() == null || r.intentId() == null || r.commandId() == null
                 || r.claimToken() == null || r.operation() == null || !OPERATIONS.contains(r.operation())
                 || r.generation() < 1
-                || !identifier(r.orderId()) || !identifier(r.targetTransactionId()) || !identifier(correlationId)) {
+                || !identifier(r.orderId()) || !identifier(r.targetTransactionId())
+                || correlationId == null || !CORRELATION.matcher(correlationId).matches()) {
             throw new OrderException(400, "VALIDATION_ERROR", "Invalid Gate identity or fencing fields");
         }
         if (r.payloadHash() == null || !HASH.matcher(r.payloadHash()).matches()) throw invalidHash();

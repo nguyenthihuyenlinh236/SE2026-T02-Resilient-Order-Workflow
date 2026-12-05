@@ -27,7 +27,7 @@ class InternalTracingBodyAdvice extends RequestBodyAdviceAdapter {
     public boolean supports(MethodParameter parameter, Type targetType,
             Class<? extends HttpMessageConverter<?>> converterType) {
         var request = RequestContextHolder.getRequestAttributes();
-        return request != null && request.getAttribute(InternalOrderSecurity.TRACING_ATTRIBUTE,
+        return targetType != byte[].class && request != null && request.getAttribute(InternalOrderSecurity.TRACING_ATTRIBUTE,
                 RequestAttributes.SCOPE_REQUEST) != null;
     }
 
