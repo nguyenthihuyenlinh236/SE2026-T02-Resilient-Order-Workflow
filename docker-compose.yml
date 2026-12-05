@@ -22,6 +22,31 @@ services:
       retries: 20
       start_period: 10s
 
+  notification-db-bootstrap:
+    image: postgres:16
+    command: ["sh", "-ec", "/app/bootstrap-notification.sh provision && exec sleep infinity"]
+    environment:
+      PGHOST: postgres
+      PGPORT: "5432"
+      PGUSER: ${POSTGRES_USER:-workflow}
+      PGPASSWORD: ${POSTGRES_PASSWORD:-workflow_local}
+      NOTIFICATION_DB_USER: ${NOTIFICATION_DB_USER:-notification_app}
+      NOTIFICATION_DB_PASSWORD: ${NOTIFICATION_DB_PASSWORD:?Set NOTIFICATION_DB_PASSWORD in .env}
+      NOTIFICATION_MIGRATION_USER: ${NOTIFICATION_MIGRATION_USER:-notification_migrator}
+      NOTIFICATION_MIGRATION_PASSWORD: ${NOTIFICATION_MIGRATION_PASSWORD:?Set NOTIFICATION_MIGRATION_PASSWORD in .env}
+    volumes:
+      - ./infra/postgres/bootstrap-notification.sh:/app/bootstrap-notification.sh:ro
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "sh", "/app/bootstrap-notification.sh", "check"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+
   rabbitmq:
     image: rabbitmq:4.4.1-management@sha256:096d7dbf919aa460f19c26ae553e2fd970cc3f468710402a4a980a8944de6173
     hostname: ${RABBITMQ_NODE_HOSTNAME:?Set the RabbitMQ data-directory hostname in .env}

@@ -54,16 +54,19 @@ Nếu có thay đổi chưa commit hoặc Git báo không thể chuyển/cập n
 
 ## Chạy và kiểm tra
 
-Tại thư mục gốc repository, khai báo thông tin RabbitMQ cho môi trường cục bộ rồi khởi động PostgreSQL, RabbitMQ và topology provisioner:
+Tại thư mục gốc repository, khai báo credentials cho môi trường cục bộ rồi khởi động PostgreSQL, bootstrap DB/role Notification, RabbitMQ và topology provisioner:
 
 ```powershell
 if (-not (Test-Path .env)) { Copy-Item .env.example .env }
-# Điền password RabbitMQ và capacity đã duyệt trong .env trước khi chạy.
+# Điền password Notification, RabbitMQ và capacity đã duyệt trong .env trước khi chạy.
+# Nếu .env đã tồn tại, bổ sung hai biến Notification password mà không đổi credentials cũ.
 docker compose up -d --wait
 docker compose ps
 ```
 
-Compose tự đọc `.env`; file này không được commit. Dùng password riêng cho admin, publisher và consumer. `RABBITMQ_QUEUE_MAX_LENGTH_BYTES` phải được đặt theo capacity đã duyệt cho môi trường; repository không đặt ngưỡng mặc định. `docker compose ps` cần hiển thị `postgres`, `rabbitmq` và `rabbitmq-topology` ở trạng thái `healthy`.
+Compose tự đọc `.env`; file này không được commit. Dùng password riêng cho Notification runtime, Notification migration, RabbitMQ admin, publisher và consumer. `RABBITMQ_QUEUE_MAX_LENGTH_BYTES` phải được đặt theo capacity đã duyệt cho môi trường; repository không đặt ngưỡng mặc định. `docker compose ps` cần hiển thị `postgres`, `notification-db-bootstrap`, `rabbitmq` và `rabbitmq-topology` ở trạng thái `healthy`.
+
+`notification-db-bootstrap` tạo hoặc kiểm tra `notification_db`, `notification_app` và `notification_migrator` khi Compose khởi động, kể cả với PostgreSQL volume đã tồn tại. Bootstrap chỉ quản lý quyền cấp database: runtime được `CONNECT`; migration được `CONNECT` và `CREATE`. Quyền trên schema, bảng và sequence thuộc Notification/H06 và không được bootstrap thay đổi. Nếu bootstrap gặp role Notification hiện hữu có membership hoặc ownership ngoài phạm vi dự kiến, nó fail closed để cần review thủ công; không xóa hay reset database/volume.
 
 Nếu đang dùng volume RabbitMQ cũ, trước khi cập nhật hãy giữ nguyên hostname và thông tin admin hiện tại. Lấy hostname bằng `docker inspect (docker compose ps -aq rabbitmq) --format '{{.Config.Hostname}}'` rồi đặt vào `RABBITMQ_NODE_HOSTNAME` trong `.env`. Giá trị mẫu `rabbitmq` chỉ dành cho volume mới; đổi hostname sẽ khiến RabbitMQ mở data directory khác.
 
