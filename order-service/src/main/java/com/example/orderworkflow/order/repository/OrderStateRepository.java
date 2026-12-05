@@ -8,6 +8,7 @@ import java.util.Optional;
 import java.util.UUID;
 
 import org.springframework.jdbc.core.JdbcTemplate;
+import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.SerializationFeature;
 import org.springframework.stereotype.Repository;
@@ -234,6 +235,112 @@ public class OrderStateRepository {
                 ORDER BY e.verified_at DESC,e.evidence_id LIMIT 1
                 """, (rs, n) -> new Proof(rs.getObject(1, UUID.class), null, null, rs.getString(2), rs.getObject(3, UUID.class)),
                 orderId, resource, resource, operation, status).stream().findFirst();
+    }
+
+    // Used after the canonical lock and clock by both SEND authorization and a new Gate decision.
+    boolean permitsDispatch(String orderId, SagaPersistenceRepository.LockedSaga saga,
+            String operation, UUID intentId, UUID attemptId, JsonNode payload) {
+        var order = facts(orderId);
+        var capture = persistence.captureResolution(saga.id());
+        if (List.of("RESERVE", "CAPTURE", "COMMIT").contains(operation)) {
+            boolean open = Boolean.TRUE.equals(jdbc.queryForObject("""
+                    SELECT EXISTS(SELECT 1 FROM orders o JOIN sagas s USING(order_id)
+                        WHERE o.order_id=? AND s.forward_dispatch_open
+                          AND o.owner_principal_id IS NOT NULL AND o.consent_status='VERIFIED')
+                    """, Boolean.class, orderId));
+            if (!open || !"SUCCESS".equals(saga.branch()) || !"PENDING".equals(order.status())
+                    || !order.expiry().after(saga.now()) || !orderId.equals(payload.path("orderId").asText())) return false;
+            if (List.of("RESERVE", "COMMIT").contains(operation)
+                    && !order.reservation().equals(payload.path("reservationId").asText())) return false;
+            return switch (operation) {
+                case "RESERVE" -> true;
+                case "CAPTURE" -> attemptId != null && attemptId.equals(order.attempt())
+                        && order.successfulAttempt() == null
+                        && inventoryProof(orderId, order.reservation(), "RESERVE", "RESERVED").isPresent()
+                        && captureIntentMatches(orderId, intentId, attemptId, payload);
+                case "COMMIT" -> order.attempt() != null && order.attempt().equals(order.successfulAttempt())
+                        && captureProof(orderId, order, "SUCCEEDED").isPresent()
+                        && inventoryProof(orderId, order.reservation(), "RESERVE", "RESERVED").isPresent();
+                default -> false;
+            };
+        }
+        boolean compensation = "EXPIRY".equals(saga.branch()) && "EXPIRING".equals(order.status())
+                || "FAILURE".equals(saga.branch()) && "COMPENSATING".equals(order.status());
+        if ("CLOSURE".equals(operation)) {
+            boolean technical = "SUCCESS".equals(saga.branch()) && "PENDING".equals(order.status())
+                    && !order.expiry().after(saga.now()) && capture == SagaPersistenceRepository.CaptureResolution.UNKNOWN
+                    && "CAPTURE".equals(payload.path("operation").asText()) && order.attempt() != null
+                    && order.attempt().toString().equals(payload.path("attemptId").asText());
+            return (compensation || technical) && closureTargetMatches(order, payload);
+        }
+        boolean lateRefund = "LATE_REFUND".equals(saga.branch()) && "EXPIRED".equals(order.status())
+                && "REFUND".equals(operation);
+        if ((!compensation && !lateRefund) || capture.unresolved()
+                || !orderId.equals(payload.path("orderId").asText())) return false;
+        var commit = inventoryProof(orderId, order.reservation(), "COMMIT", "COMMITTED");
+        return switch (operation) {
+            case "CANCEL" -> commit.isEmpty() && !"COMMITTED".equals(order.reservationStatus())
+                    && !unresolvedCommit(saga.id());
+            case "RELEASE" -> commit.isEmpty() && !"COMMITTED".equals(order.reservationStatus())
+                    && order.reservation().equals(payload.path("reservationId").asText())
+                    && !unresolvedCommit(saga.id());
+            case "UNDO_COMMIT" -> order.reservation().equals(payload.path("reservationId").asText())
+                    && commit.filter(proof -> proof.commitId().equals(payload.path("commitId").asText())).isPresent();
+            case "REFUND" -> order.paymentId() != null && order.paymentId().equals(payload.path("paymentId").asText())
+                    && captureProof(orderId, order, "SUCCEEDED").isPresent();
+            default -> false;
+        };
+    }
+
+    private boolean unresolvedCommit(UUID sagaId) {
+        return Boolean.TRUE.equals(jdbc.queryForObject("""
+                SELECT EXISTS(SELECT 1 FROM saga_intents i WHERE i.saga_id=? AND i.operation='COMMIT'
+                  AND (i.status='LEGACY_UNVERIFIED' OR i.dispatch_authorized_at IS NOT NULL)
+                  AND NOT EXISTS (SELECT 1 FROM verified_evidence e JOIN sagas s ON s.saga_id=i.saga_id
+                    JOIN orders o ON o.order_id=s.order_id WHERE e.intent_id=i.intent_id
+                      AND e.order_id=o.order_id AND e.command_id=i.command_id AND e.command_payload_hash=i.payload_hash
+                      AND e.operation='COMMIT' AND e.source_service='inventory-service'
+                      AND e.resource_id=o.reservation_id AND e.entity_id=o.reservation_id
+                      AND e.evidence_hash IS NOT NULL AND e.status='NO_EFFECT'
+                      AND e.closure_closed_at IS NOT NULL AND e.closure_generation>=i.dispatch_generation))
+                """, Boolean.class, sagaId));
+    }
+
+    private boolean captureIntentMatches(String orderId, UUID intentId, UUID attemptId,
+            JsonNode payload) {
+        var amount = payload.path("amount");
+        if (!amount.isTextual() || !amount.asText().matches("[0-9]+(\\.[0-9]+)?")) return false;
+        return Boolean.TRUE.equals(jdbc.queryForObject("""
+                SELECT EXISTS(SELECT 1 FROM orders o JOIN payment_obligations p USING(order_id)
+                    JOIN payment_attempts a ON a.obligation_id=p.obligation_id AND a.attempt_id=p.current_attempt_id
+                    WHERE o.order_id=? AND a.intent_id=? AND a.attempt_id=? AND a.status='NOT_STARTED'
+                      AND a.attempt_id::text=? AND a.obligation_id::text=? AND a.amount=o.total_amount AND a.amount=?
+                      AND a.currency=o.currency AND a.currency=? AND o.owner_principal_id=?)
+                """, Boolean.class, orderId, intentId, attemptId, payload.path("attemptId").asText(),
+                payload.path("obligationId").asText(), new BigDecimal(amount.asText()),
+                payload.path("currency").asText(), payload.path("ownerPrincipalId").asText()));
+    }
+
+    private boolean closureTargetMatches(Facts order, JsonNode payload) {
+        if (!order.orderId().equals(payload.path("orderId").asText())) return false;
+        return Boolean.TRUE.equals(jdbc.queryForObject("""
+                SELECT EXISTS(SELECT 1 FROM saga_intents i JOIN sagas s USING(saga_id)
+                    JOIN orders o USING(order_id)
+                    LEFT JOIN payment_attempts a ON a.intent_id=i.intent_id
+                    LEFT JOIN payment_obligations p ON p.obligation_id=a.obligation_id AND p.order_id=o.order_id
+                    WHERE o.order_id=? AND i.intent_id::text=? AND i.operation=?
+                      AND i.command_id::text=? AND i.payload_hash=? AND i.dispatch_generation IS NOT NULL
+                      AND i.status='DISPATCH_AUTHORIZED'
+                      AND (i.operation='CAPTURE' AND a.attempt_id::text=? AND p.obligation_id::text=?
+                           AND o.owner_principal_id=? AND ?='' AND o.consent_status='VERIFIED'
+                        OR i.operation IN ('RESERVE','COMMIT') AND o.reservation_id=?
+                        OR i.operation='CANCEL' AND o.order_id=?))
+                """, Boolean.class, order.orderId(), payload.path("intentId").asText(),
+                payload.path("operation").asText(), payload.path("commandId").asText(),
+                payload.path("payloadHash").asText(), payload.path("attemptId").asText(),
+                payload.path("obligationId").asText(), payload.path("ownerPrincipalId").asText(),
+                payload.path("resourceId").asText(""), payload.path("resourceId").asText(),
+                payload.path("resourceId").asText()));
     }
 
     public boolean applyReservationEvidence(String orderId, UUID token, long generation, UUID evidenceId) {

@@ -267,6 +267,67 @@ class OrderMigrationIntegrationTests {
     }
 
     @Test
+    void upgradesV009WithoutInferringDispatchGenerationOrGateDestination() throws Exception {
+        String schema = "upgrade_" + UUID.randomUUID().toString().replace("-", "");
+        var configuration = Flyway.configure()
+                .dataSource(POSTGRES.getJdbcUrl(), POSTGRES.getUsername(), POSTGRES.getPassword())
+                .schemas(schema).createSchemas(true);
+        configuration.target(MigrationVersion.fromVersion("9")).load().migrate();
+        try (var connection = DriverManager.getConnection(
+                POSTGRES.getJdbcUrl(), POSTGRES.getUsername(), POSTGRES.getPassword());
+             var statement = connection.createStatement()) {
+            statement.execute("SET search_path TO " + schema);
+            statement.executeUpdate("""
+                    INSERT INTO orders(order_id,customer_id,client_id,store_id,total_amount,currency,
+                        reservation_id,correlation_id,created_at,updated_at,expire_at)
+                    VALUES ('old','customer','client','store',100,'VND','res','corr',
+                        clock_timestamp(),clock_timestamp(),clock_timestamp()+interval '15 minutes')
+                    """);
+            statement.executeUpdate("""
+                    INSERT INTO sagas(saga_id,order_id,status,branch,current_operation)
+                    VALUES (gen_random_uuid(),'old','RUNNING','SUCCESS','RESERVE')
+                    """);
+            statement.executeUpdate("""
+                    INSERT INTO saga_intents(intent_id,saga_id,operation,command_id,idempotency_key,request_payload,
+                        saga_payload,payload_hash,hash_schema_version,issued_generation,status,dispatch_authorized_at)
+                    SELECT gen_random_uuid(),saga_id,'RESERVE',gen_random_uuid(),'old-key','{}','{}',repeat('a',64),
+                        'canonical-v1',7,'DISPATCH_AUTHORIZED',clock_timestamp() FROM sagas
+                    """);
+            statement.executeUpdate("""
+                    INSERT INTO saga_intents(intent_id,saga_id,operation,command_id,idempotency_key,request_payload,
+                        saga_payload,payload_hash,hash_schema_version,issued_generation,status)
+                    SELECT gen_random_uuid(),saga_id,'RELEASE',gen_random_uuid(),'legacy-key','{}','{}',repeat('b',64),
+                        'legacy-pre-v006',0,'LEGACY_UNVERIFIED' FROM sagas
+                    """);
+            statement.executeUpdate("""
+                    INSERT INTO gate_invocations(invocation_id,intent_id,target_transaction_id,generation,decision,
+                        request_hash,claim_token_hash)
+                    SELECT gen_random_uuid(),intent_id,'old-tx',7,'ACCEPTED',repeat('b',64),repeat('c',64)
+                    FROM saga_intents WHERE idempotency_key='old-key'
+                    """);
+            configuration.target(MigrationVersion.LATEST).load().migrate();
+            try (var rows = statement.executeQuery("""
+                    SELECT idempotency_key,issued_generation,dispatch_generation,status FROM saga_intents
+                    ORDER BY idempotency_key
+                    """)) {
+                assertThat(rows.next()).isTrue();
+                assertThat(rows.getString("status")).isEqualTo("LEGACY_UNVERIFIED");
+                assertThat(rows.getObject("dispatch_generation")).isNull();
+                assertThat(rows.next()).isTrue();
+                assertThat(rows.getLong("issued_generation")).isEqualTo(7L);
+                assertThat(rows.getString("status")).isEqualTo("DISPATCH_AUTHORIZED");
+                assertThat(rows.getObject("dispatch_generation")).isNull();
+            }
+            try (var rows = statement.executeQuery("SELECT decision_id,destination_service,decision FROM gate_invocations")) {
+                assertThat(rows.next()).isTrue();
+                assertThat(rows.getObject("decision_id")).isInstanceOf(UUID.class);
+                assertThat(rows.getObject("destination_service")).isNull();
+                assertThat(rows.getString("decision")).isEqualTo("ACCEPTED");
+            }
+        }
+    }
+
+    @Test
     void freshMigrationCreatesCanonicalSchema() throws Exception {
         var schema = "fresh_" + UUID.randomUUID().toString().replace("-", "");
         Flyway.configure()

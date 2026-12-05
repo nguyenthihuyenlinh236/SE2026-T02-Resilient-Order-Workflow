@@ -1,0 +1,375 @@
+package com.example.orderworkflow.order;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+
+import com.example.orderworkflow.order.repository.OrderGateAuthority;
+import com.example.orderworkflow.order.repository.OrderGateAuthority.Invocation;
+import com.example.orderworkflow.order.repository.SagaPersistenceRepository;
+import com.example.orderworkflow.order.repository.SagaPersistenceRepository.Claim;
+import com.example.orderworkflow.order.repository.SagaPersistenceRepository.ClosureJournal;
+import com.example.orderworkflow.order.repository.SagaPersistenceRepository.Evidence;
+import com.example.orderworkflow.order.repository.SagaPersistenceRepository.Intent;
+import com.example.orderworkflow.order.repository.SagaRepository;
+import com.example.orderworkflow.order.service.OrderException;
+import com.example.orderworkflow.order.service.OrderStateMachine;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import java.time.Duration;
+import java.time.Instant;
+import java.util.HashMap;
+import java.util.Map;
+import java.util.UUID;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
+import org.junit.jupiter.api.Test;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.test.context.DynamicPropertyRegistry;
+import org.springframework.test.context.DynamicPropertySource;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.support.TransactionTemplate;
+import org.testcontainers.containers.PostgreSQLContainer;
+import org.testcontainers.junit.jupiter.Container;
+import org.testcontainers.junit.jupiter.Testcontainers;
+
+@Testcontainers
+@SpringBootTest(properties = {"spring.flyway.enabled=true", "spring.sql.init.mode=never",
+        "management.health.rabbit.enabled=false", "order.dispatch.lock-timeout=3s",
+        "order.gate.lock-timeout=3s", "order.dispatch.send-budget=2"})
+class OrderGateAuthorityIntegrationTests {
+    @Container static final PostgreSQLContainer<?> POSTGRES = new PostgreSQLContainer<>("postgres:16-alpine");
+    private static final String HASH = "a".repeat(64);
+    private static final String INVENTORY = "inventory-service";
+    private static final String PAYMENT = "payment-service";
+
+    @DynamicPropertySource
+    static void database(DynamicPropertyRegistry properties) {
+        properties.add("spring.datasource.url", POSTGRES::getJdbcUrl);
+        properties.add("spring.datasource.username", POSTGRES::getUsername);
+        properties.add("spring.datasource.password", POSTGRES::getPassword);
+    }
+
+    @Autowired JdbcTemplate jdbc;
+    @Autowired SagaPersistenceRepository persistence;
+    @Autowired SagaRepository sagas;
+    @Autowired OrderGateAuthority gate;
+    @Autowired OrderStateMachine machine;
+    @Autowired PlatformTransactionManager transactions;
+    @Autowired ObjectMapper json;
+
+    @Test
+    void takeoverReauthorizesSameIntentWithoutRewritingIssueGeneration() throws Exception {
+        var f = order();
+        var reserve = intent(f, f.claim(), "RESERVE", Map.of("reservationId", f.reservation()));
+        var step = step(reserve);
+        var first = send(step, f.claim());
+        var old = invocation(f, reserve, f.claim(), "tx-old", INVENTORY, null);
+        assertThat(decide(old).decision()).isEqualTo("ACCEPTED");
+
+        var current = takeover(f);
+        assertThat(current.generation()).isEqualTo(8);
+        scheduleRetry(step, current);
+        assertThatThrownBy(() -> send(step, f.claim())).hasMessageContaining("Stale Saga claim");
+        var stale = invocation(f, reserve, f.claim(), "tx-stale", INVENTORY, null);
+        assertThat(decide(stale).reasonCode()).isEqualTo("STALE_GENERATION");
+
+        var second = send(step, current);
+        assertThat(second).isNotEqualTo(first);
+        assertThat(jdbc.queryForMap("""
+                SELECT issued_generation,dispatch_generation,command_id,idempotency_key,payload_hash
+                FROM saga_intents WHERE intent_id=?
+                """, reserve.id())).containsEntry("issued_generation", 7L).containsEntry("dispatch_generation", 8L)
+                .containsEntry("command_id", reserve.commandId()).containsEntry("idempotency_key", reserve.key())
+                .containsEntry("payload_hash", HASH);
+        assertThat(jdbc.queryForList("""
+                SELECT (new_state->>'generation')::bigint FROM saga_audit
+                WHERE order_id=? AND action='SEND_AUTHORIZED' ORDER BY happened_at
+                """, Long.class, f.orderId())).containsExactly(7L, 8L);
+        assertThat(decide(invocation(f, reserve, current, "tx-current", INVENTORY, null)).decision())
+                .isEqualTo("ACCEPTED");
+    }
+
+    @Test
+    void gateReplayIsImmutableAndNewTargetTransactionRequiresNewInvocation() throws Exception {
+        var f = order();
+        var reserve = intent(f, f.claim(), "RESERVE", Map.of("reservationId", f.reservation()));
+        send(step(reserve), f.claim());
+        var first = invocation(f, reserve, f.claim(), "tx-1", INVENTORY, null);
+        var second = invocation(f, reserve, f.claim(), "tx-2", INVENTORY, null);
+        var snapshot = decide(first);
+        assertThat(snapshot.decision()).isEqualTo("ACCEPTED");
+        assertThat(decide(first)).isEqualTo(snapshot);
+        assertThat(decide(second).decisionId()).isNotEqualTo(snapshot.decisionId());
+        assertThat(gate.query(INVENTORY, first.invocationId())).contains(snapshot);
+        assertThat(gate.query(PAYMENT, first.invocationId())).isEmpty();
+        assertThatThrownBy(() -> jdbc.update("UPDATE gate_invocations SET decision_id=? WHERE invocation_id=?",
+                UUID.randomUUID(), first.invocationId())).hasMessageContaining("snapshot is immutable");
+        assertThatThrownBy(() -> gate.decide(INVENTORY, "wrong-key", "corr", first))
+                .isInstanceOfSatisfying(OrderException.class, error ->
+                        assertThat(error.code()).isEqualTo("IDEMPOTENCY_KEY_CONFLICT"));
+        var duplicateTarget = invocation(f, reserve, f.claim(), "tx-1", INVENTORY, null);
+        assertThatThrownBy(() -> decide(duplicateTarget))
+                .isInstanceOfSatisfying(OrderException.class, error ->
+                        assertThat(error.code()).isEqualTo("IDEMPOTENCY_KEY_CONFLICT"));
+        var changedFencing = new Invocation(first.invocationId(), first.orderId(), first.intentId(), first.operation(),
+                first.commandId(), first.targetTransactionId(), null, HASH, UUID.randomUUID(), 7, INVENTORY);
+        assertThatThrownBy(() -> decide(changedFencing)).isInstanceOfSatisfying(OrderException.class,
+                error -> assertThat(error.code()).isEqualTo("IDEMPOTENCY_KEY_CONFLICT"));
+        var changedHash = new Invocation(first.invocationId(), first.orderId(), first.intentId(), first.operation(),
+                first.commandId(), first.targetTransactionId(), null, "b".repeat(64), first.claimToken(), 7, INVENTORY);
+        assertThatThrownBy(() -> decide(changedHash)).isInstanceOfSatisfying(OrderException.class,
+                error -> assertThat(error.code()).isEqualTo("INVALID_PAYLOAD_HASH"));
+        assertThatThrownBy(() -> gate.decide(PAYMENT, key(first), "corr", first))
+                .isInstanceOfSatisfying(OrderException.class, error -> assertThat(error.status()).isEqualTo(403));
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM saga_audit WHERE order_id=? AND action='GATE_DECISION'",
+                Integer.class, f.orderId())).isEqualTo(2);
+        assertThat(jdbc.queryForObject("SELECT request_hash FROM gate_invocations WHERE invocation_id=?",
+                String.class, first.invocationId())).isNotEqualTo(HASH);
+        takeover(f);
+        assertThat(decide(first)).isEqualTo(snapshot);
+    }
+
+    @Test
+    void authorizationIsAtomicWithSendTraceAndSingleWinner() throws Exception {
+        var f = order();
+        var reserve = intent(f, f.claim(), "RESERVE", Map.of("reservationId", f.reservation()));
+        var step = step(reserve);
+        jdbc.execute("""
+                CREATE FUNCTION reject_gate_test_send() RETURNS trigger LANGUAGE plpgsql AS $$
+                BEGIN RAISE EXCEPTION 'send trace rejected'; END $$
+                """);
+        jdbc.execute("""
+                CREATE TRIGGER reject_gate_test_send BEFORE INSERT ON saga_attempts
+                FOR EACH ROW EXECUTE FUNCTION reject_gate_test_send()
+                """);
+        try {
+            assertThatThrownBy(() -> send(step, f.claim())).hasMessageContaining("send trace rejected");
+            assertThat(jdbc.queryForMap("SELECT status,dispatch_generation FROM saga_intents WHERE intent_id=?", reserve.id()))
+                    .containsEntry("status", "AUTHORIZED").containsEntry("dispatch_generation", null);
+            assertThat(sendCount(step)).isZero();
+        } finally {
+            jdbc.execute("DROP TRIGGER reject_gate_test_send ON saga_attempts");
+            jdbc.execute("DROP FUNCTION reject_gate_test_send()");
+        }
+        var start = new CountDownLatch(1);
+        var pool = Executors.newFixedThreadPool(2);
+        try {
+            var first = pool.submit(() -> trySend(start, step, f.claim()));
+            var second = pool.submit(() -> trySend(start, step, f.claim()));
+            start.countDown();
+            assertThat(first.get(5, TimeUnit.SECONDS)).isNotEqualTo(second.get(5, TimeUnit.SECONDS));
+        } finally {
+            pool.shutdownNow();
+        }
+        assertThat(sendCount(step)).isOne();
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM saga_attempts WHERE step_id=? AND kind='SEND'",
+                Integer.class, step)).isOne();
+        assertThatThrownBy(() -> new TransactionTemplate(transactions).execute(status -> send(step, f.claim())))
+                .hasMessageContaining("must commit before returning");
+    }
+
+    @Test
+    void sendRequiresDueScheduleAndCannotExceedBudget() throws Exception {
+        var f = order();
+        var reserve = intent(f, f.claim(), "RESERVE", Map.of("reservationId", f.reservation()));
+        var step = step(reserve);
+        assertThat(decide(invocation(f, reserve, f.claim(), "tx-ungranted", INVENTORY, null)).decision())
+                .isEqualTo("DENIED");
+        send(step, f.claim());
+        assertThat(sagas.updateStep(step, "NOT_STARTED", "IN_PROGRESS", "TRANSIENT", "{}",
+                Instant.now().plusSeconds(60), null, null, "retry", f.claim().token(), f.claim().generation())).isOne();
+        assertThatThrownBy(() -> send(step, f.claim())).hasMessageContaining("no current dispatch right");
+        jdbc.update("UPDATE saga_steps SET next_attempt_at=clock_timestamp() WHERE step_id=?", step);
+        send(step, f.claim());
+        jdbc.update("UPDATE saga_steps SET next_attempt_at=clock_timestamp() WHERE step_id=?", step);
+        assertThatThrownBy(() -> send(step, f.claim())).hasMessageContaining("no current dispatch right");
+        assertThat(sendCount(step)).isEqualTo(2);
+    }
+
+    @Test
+    void gateUsesClockAfterLockAndDeniesPreviouslyDispatchedForwardAtTtl() throws Exception {
+        var f = order();
+        var reserve = intent(f, f.claim(), "RESERVE", Map.of("reservationId", f.reservation()));
+        send(step(reserve), f.claim());
+        jdbc.update("UPDATE orders SET expire_at=clock_timestamp()+interval '600 milliseconds' WHERE order_id=?", f.orderId());
+        var invocation = invocation(f, reserve, f.claim(), "tx-lock-wait", INVENTORY, null);
+        var pool = Executors.newSingleThreadExecutor();
+        try {
+            var pending = new TransactionTemplate(transactions).execute(status -> {
+                jdbc.queryForList("SELECT order_id FROM orders WHERE order_id=? FOR UPDATE", f.orderId());
+                var result = pool.submit(() -> decide(invocation));
+                jdbc.execute("SELECT pg_sleep(0.9)");
+                assertThat(result.isDone()).isFalse();
+                return result;
+            });
+            assertThat(pending.get(5, TimeUnit.SECONDS).decision()).isEqualTo("DENIED");
+        } finally {
+            pool.shutdownNow();
+        }
+    }
+
+    @Test
+    void lockWaitAcrossTtlCannotAuthorizeForwardSend() throws Exception {
+        var f = order();
+        var reserve = intent(f, f.claim(), "RESERVE", Map.of("reservationId", f.reservation()));
+        var step = step(reserve);
+        jdbc.update("UPDATE orders SET expire_at=clock_timestamp()+interval '600 milliseconds' WHERE order_id=?", f.orderId());
+        var start = new CountDownLatch(1);
+        var pool = Executors.newSingleThreadExecutor();
+        try {
+            var result = new TransactionTemplate(transactions).execute(status -> {
+                jdbc.queryForList("SELECT order_id FROM orders WHERE order_id=? FOR UPDATE", f.orderId());
+                var pending = pool.submit(() -> trySend(start, step, f.claim()));
+                start.countDown();
+                jdbc.execute("SELECT pg_sleep(0.9)");
+                assertThat(pending.isDone()).isFalse();
+                return pending;
+            });
+            assertThat(result.get(5, TimeUnit.SECONDS)).isFalse();
+        } finally {
+            pool.shutdownNow();
+        }
+        assertThat(sendCount(step)).isZero();
+        assertThat(decide(invocation(f, reserve, f.claim(), "tx-expired", INVENTORY, null)).decision())
+                .isEqualTo("DENIED");
+    }
+
+    @Test
+    void expiredUnknownCaptureAllowsOnlyTechnicalClosure() throws Exception {
+        var f = order();
+        var capture = capture(f);
+        send(step(capture.intent()), f.claim());
+        var current = takeover(f);
+        scheduleRetry(step(capture.intent()), current);
+        send(step(capture.intent()), current);
+
+        UUID attempt = capture.attempt();
+        UUID obligation = capture.obligation();
+        var observation = new Evidence(UUID.randomUUID(), capture.intent().id(), capture.intent().commandId(),
+                attempt, null, PAYMENT, "CAPTURE", attempt.toString(), "1", "NO_EFFECT", "{}", HASH,
+                "b".repeat(64), "canonical-v1", null, null, null, Instant.now());
+        var closeKey = "closure:payment-service:CAPTURE:" + capture.intent().commandId() + ":" + attempt + ":v1";
+        assertThatThrownBy(() -> persistence.recordClosureEvidence(f.orderId(), observation,
+                new ClosureJournal("old-closure", closeKey, 7L, Instant.now(), null)))
+                .hasMessageContaining("does not cover");
+        jdbc.update("UPDATE payment_attempts SET status='UNKNOWN' WHERE attempt_id=?", attempt);
+        jdbc.update("UPDATE orders SET expire_at=clock_timestamp() WHERE order_id=?", f.orderId());
+        var closure = intent(f, current, "CLOSURE", Map.of("operation", "CAPTURE",
+                "intentId", capture.intent().id().toString(), "commandId", capture.intent().commandId().toString(),
+                "attemptId", attempt.toString(), "obligationId", obligation.toString(),
+                "ownerPrincipalId", f.owner(), "payloadHash", HASH));
+        send(step(closure), current);
+        assertThat(decide(invocation(f, closure, current, "tx-closure", PAYMENT, attempt)).decision())
+                .isEqualTo("ACCEPTED");
+        assertThat(machine.claimExpired(f.orderId(), current.token(), current.generation())).isNull();
+        assertThat(jdbc.queryForObject("SELECT branch FROM sagas WHERE order_id=?", String.class, f.orderId()))
+                .isEqualTo("SUCCESS");
+        var refund = intent(f, current, "REFUND", Map.of());
+        var release = intent(f, current, "RELEASE", Map.of("reservationId", f.reservation()));
+        assertThatThrownBy(() -> send(step(refund), current)).hasMessageContaining("no current dispatch right");
+        assertThatThrownBy(() -> send(step(release), current)).hasMessageContaining("no current dispatch right");
+        assertThat(decide(invocation(f, refund, current, "tx-refund", PAYMENT, null)).decision()).isEqualTo("DENIED");
+        assertThat(decide(invocation(f, release, current, "tx-release", INVENTORY, null)).decision()).isEqualTo("DENIED");
+    }
+
+    private record Fixture(String orderId, String reservation, String owner, Claim claim) {}
+    private record Capture(Intent intent, UUID attempt, UUID obligation) {}
+
+    private Fixture order() {
+        String id = "ord-" + UUID.randomUUID();
+        String owner = "user-" + UUID.randomUUID();
+        String reservation = "res-" + UUID.randomUUID();
+        jdbc.update("INSERT INTO users(principal_id,username,password_hash,status) VALUES (?,?,?,'ACTIVE')",
+                owner, owner, "unused-fixture-hash");
+        jdbc.update("""
+                INSERT INTO orders(order_id,customer_id,client_id,store_id,total_amount,currency,reservation_id,
+                    correlation_id,created_at,updated_at,expire_at,owner_principal_id,consent_status,
+                    payment_method,payment_consent_at,payment_consent_reference)
+                VALUES (?,?,?,'store',100,'VND',?,'corr',clock_timestamp(),clock_timestamp(),
+                    clock_timestamp()+interval '5 minutes',?,'VERIFIED','MOCK_ACCOUNT',clock_timestamp(),'consent')
+                """, id, owner, owner, reservation, owner);
+        jdbc.update("""
+                INSERT INTO sagas(saga_id,order_id,status,branch,current_operation,generation,forward_dispatch_open)
+                VALUES (?,?,'RUNNING','SUCCESS','RESERVE',6,true)
+                """, UUID.randomUUID(), id);
+        return new Fixture(id, reservation, owner, persistence.initialClaim(id, Duration.ofSeconds(30)).orElseThrow());
+    }
+
+    private Capture capture(Fixture f) throws Exception {
+        var reserve = intent(f, f.claim(), "RESERVE", Map.of("reservationId", f.reservation()));
+        assertThat(persistence.recordVerifiedEvidence(f.orderId(), new Evidence(UUID.randomUUID(), reserve.id(),
+                reserve.commandId(), null, f.reservation(), INVENTORY, "RESERVE", f.reservation(), "1", "RESERVED",
+                "{}", HASH, "c".repeat(64), "canonical-v1", null, null, null, Instant.now()))).isTrue();
+        UUID attempt = UUID.randomUUID();
+        UUID obligation = persistence.findCurrentAttempt(f.orderId()).orElseThrow().obligationId();
+        var capture = newIntent(f, "CAPTURE", Map.of("attemptId", attempt.toString(),
+                "obligationId", obligation.toString(), "ownerPrincipalId", f.owner(), "amount", "100.00", "currency", "VND"));
+        assertThat(persistence.insertCaptureAttempt(f.orderId(), f.claim().token(), f.claim().generation(),
+                obligation, null, attempt, capture)).isTrue();
+        return new Capture(capture, attempt, obligation);
+    }
+
+    private Intent intent(Fixture f, Claim claim, String operation, Map<String, String> fields) throws Exception {
+        var intent = newIntent(f, operation, fields);
+        assertThat(persistence.insertIntent(f.orderId(), claim.token(), claim.generation(), intent)).isTrue();
+        return intent;
+    }
+
+    private Intent newIntent(Fixture f, String operation, Map<String, String> fields) throws Exception {
+        var payload = new HashMap<>(fields);
+        payload.put("orderId", f.orderId());
+        return new Intent(UUID.randomUUID(), operation, UUID.randomUUID(), "key-" + UUID.randomUUID(),
+                json.writeValueAsString(payload), HASH, "canonical-v1");
+    }
+
+    private Claim takeover(Fixture f) {
+        jdbc.update("""
+                UPDATE sagas SET claimed_at=clock_timestamp()-interval '2 seconds',
+                    lease_until=clock_timestamp()-interval '1 second' WHERE order_id=?
+                """, f.orderId());
+        return persistence.takeoverExpiredLease(f.orderId(), f.claim().generation(), Duration.ofSeconds(30)).orElseThrow();
+    }
+
+    private void scheduleRetry(UUID step, Claim claim) {
+        assertThat(sagas.updateStep(step, "NOT_STARTED", "IN_PROGRESS", "TRANSIENT", "{}",
+                Instant.now().minusSeconds(2), null, null, "retry", claim.token(), claim.generation())).isOne();
+    }
+
+    private UUID step(Intent intent) {
+        return jdbc.queryForObject("SELECT step_id FROM saga_steps WHERE intent_id=?", UUID.class, intent.id());
+    }
+
+    private UUID send(UUID step, Claim claim) {
+        return sagas.insertAttempt(step, "SEND", claim.token(), claim.generation());
+    }
+
+    private boolean trySend(CountDownLatch start, UUID step, Claim claim) throws InterruptedException {
+        start.await();
+        try {
+            send(step, claim);
+            return true;
+        } catch (IllegalStateException denied) {
+            assertThat(denied).hasMessageContaining("no current dispatch right");
+            return false;
+        }
+    }
+
+    private int sendCount(UUID step) {
+        return jdbc.queryForObject("SELECT attempt_count FROM saga_steps WHERE step_id=?", Integer.class, step);
+    }
+
+    private Invocation invocation(Fixture f, Intent intent, Claim claim, String transaction, String caller, UUID attempt) {
+        return new Invocation(UUID.randomUUID(), f.orderId(), intent.id(), intent.operation(), intent.commandId(),
+                transaction, attempt, HASH, claim.token(), claim.generation(), caller);
+    }
+
+    private OrderGateAuthority.Decision decide(Invocation invocation) {
+        return gate.decide(invocation.destinationService(), key(invocation), "corr", invocation);
+    }
+
+    private static String key(Invocation invocation) {
+        return "gate:" + invocation.intentId() + ":" + invocation.targetTransactionId() + ":v1";
+    }
+}
