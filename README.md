@@ -54,15 +54,20 @@ Nếu có thay đổi chưa commit hoặc Git báo không thể chuyển/cập n
 
 ## Chạy và kiểm tra
 
-Tại thư mục gốc repository, khởi động PostgreSQL và RabbitMQ:
+Tại thư mục gốc repository, khai báo thông tin RabbitMQ cho môi trường cục bộ rồi khởi động PostgreSQL, RabbitMQ và topology provisioner:
 
 ```powershell
 if (-not (Test-Path .env)) { Copy-Item .env.example .env }
+# Điền password RabbitMQ và capacity đã duyệt trong .env trước khi chạy.
 docker compose up -d --wait
 docker compose ps
 ```
 
-Có thể bỏ qua bước tạo `.env` nếu dùng giá trị mặc định. Lệnh trên giữ nguyên `.env` đã có. Compose tự đọc `.env`; các giá trị trong `.env.example` chỉ dành cho phát triển cục bộ, không dùng trong production. `docker compose ps` cần hiển thị cả hai container ở trạng thái `healthy`.
+Compose tự đọc `.env`; file này không được commit. Dùng password riêng cho admin, publisher và consumer. `RABBITMQ_QUEUE_MAX_LENGTH_BYTES` phải được đặt theo capacity đã duyệt cho môi trường; repository không đặt ngưỡng mặc định. `docker compose ps` cần hiển thị `postgres`, `rabbitmq` và `rabbitmq-topology` ở trạng thái `healthy`.
+
+Nếu đang dùng volume RabbitMQ cũ, trước khi cập nhật hãy giữ nguyên hostname và thông tin admin hiện tại. Lấy hostname bằng `docker inspect (docker compose ps -aq rabbitmq) --format '{{.Config.Hostname}}'` rồi đặt vào `RABBITMQ_NODE_HOSTNAME` trong `.env`. Giá trị mẫu `rabbitmq` chỉ dành cho volume mới; đổi hostname sẽ khiến RabbitMQ mở data directory khác.
+
+`rabbitmq-topology` khai báo topology còn thiếu theo cách idempotent và chỉ healthy khi live exchange, quorum queue, đúng ba binding và service permissions khớp contract. Broker health riêng chỉ xác nhận node đang chạy. Publisher/consumer chỉ nên kết nối sau khi `rabbitmq-topology` healthy; xem [hướng dẫn RabbitMQ](infra/rabbitmq/README.md) để kiểm tra và giữ volume.
 
 Biên dịch và chạy smoke test ứng dụng/HTTP:
 
@@ -130,7 +135,7 @@ Mở Docker Desktop, kiểm tra `docker info`, rồi xem trạng thái và log:
 
 ```powershell
 docker compose ps -a
-docker compose logs --tail 100 postgres rabbitmq
+docker compose logs --tail 100 postgres rabbitmq rabbitmq-topology
 ```
 
 ### Cổng đang được sử dụng
