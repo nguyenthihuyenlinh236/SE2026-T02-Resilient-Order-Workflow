@@ -1,6 +1,10 @@
 package com.example.orderworkflow.order.repository;
 
 import java.sql.Timestamp;
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.transaction.interceptor.TransactionAspectSupport;
 import java.time.Instant;
 import java.util.List;
 import java.util.Optional;
@@ -21,9 +25,22 @@ public class SagaRepository {
 
     private final SagaPersistenceRepository persistence;
 
-    public SagaRepository(JdbcTemplate jdbc, SagaPersistenceRepository persistence) {
+    private final OrderStateRepository orders;
+    private final ObjectMapper json;
+    private final int sendBudget;
+    private final long lockTimeoutMillis;
+
+    public SagaRepository(JdbcTemplate jdbc, SagaPersistenceRepository persistence, OrderStateRepository orders,
+            ObjectMapper json, @Value("${order.dispatch.send-budget:5}") int sendBudget,
+            @Value("${order.dispatch.lock-timeout:1s}") java.time.Duration lockTimeout) {
         this.jdbc = jdbc;
         this.persistence = persistence;
+        this.orders = orders;
+        this.json = json;
+        if (sendBudget < 1) throw new IllegalArgumentException("Dispatch send budget must be positive");
+        this.sendBudget = sendBudget;
+        this.lockTimeoutMillis = lockTimeout.toMillis();
+        if (lockTimeoutMillis < 1) throw new IllegalArgumentException("Dispatch lock timeout must be positive");
     }
 
     public UUID insertSaga(String orderId) {
@@ -88,11 +105,14 @@ public class SagaRepository {
                 JOIN sagas s ON s.saga_id=st.saga_id
                 WHERE st.status IN ('NOT_STARTED','IN_PROGRESS')
                   AND (st.next_attempt_at IS NULL OR st.next_attempt_at<=clock_timestamp())
-                  AND i.status='DISPATCH_AUTHORIZED' AND i.issued_generation=s.generation
+                  AND (st.attempt_count=0 OR (st.failure_class='TRANSIENT' AND st.next_attempt_at IS NOT NULL))
+                  AND st.attempt_count<?
+                  AND (i.status='AUTHORIZED' OR
+                       (i.status='DISPATCH_AUTHORIZED' AND i.dispatch_generation<=s.generation))
                   AND s.lease_until>clock_timestamp() AND s.status<>'COMPLETED'
                   AND (i.operation NOT IN ('RESERVE','CAPTURE','COMMIT') OR s.forward_dispatch_open)
                 ORDER BY st.next_attempt_at NULLS FIRST,st.created_at LIMIT ?
-                """, (rs, n) -> step(rs), limit);
+                """, (rs, n) -> step(rs), sendBudget, limit);
     }
 
     public List<SagaStep> findReconciliationDue(int limit) {
@@ -108,31 +128,38 @@ public class SagaRepository {
                 (rs, n) -> step(rs), limit);
     }
 
-    @Transactional
+    @Transactional(timeoutString = "${order.dispatch.transaction-timeout-seconds:5}")
     public UUID insertAttempt(UUID stepId, String kind, UUID token, long generation) {
+        boolean send = "SEND".equals(kind);
+        if (send) {
+            if (!TransactionAspectSupport.currentTransactionStatus().isNewTransaction()) {
+                throw new IllegalStateException("SEND authorization must commit before returning to the caller");
+            }
+            applyLockTimeout();
+        }
         var guard = lockStepOwner(stepId, token, generation);
         if (guard.isEmpty()) throw new IllegalStateException("Stale Saga claim");
-        Timestamp now = guard.get().now();
-        if ("SEND".equals(kind) && !Boolean.TRUE.equals(jdbc.queryForObject("""
-                SELECT EXISTS(SELECT 1 FROM saga_steps st JOIN saga_intents i ON i.intent_id=st.intent_id
-                    JOIN sagas s ON s.saga_id=st.saga_id JOIN orders o ON o.order_id=s.order_id
-                    WHERE st.step_id=? AND i.status='DISPATCH_AUTHORIZED' AND i.issued_generation=?
-                    AND ((i.operation IN ('RESERVE','CAPTURE','COMMIT') AND s.forward_dispatch_open
-                          AND s.branch='SUCCESS' AND o.status='PENDING' AND o.expire_at>?)
-                         OR (i.operation IN ('RELEASE','CANCEL','UNDO_COMMIT','REFUND')
-                             AND (s.branch IN ('FAILURE','EXPIRY')
-                                  OR s.branch='LATE_REFUND' AND i.operation='REFUND')
-                             AND NOT ?)
-                         OR (i.operation='CLOSURE' AND s.branch IN ('SUCCESS','FAILURE','EXPIRY'))))
-                """, Boolean.class, stepId, generation, now, persistence.captureResolution(guard.get().id()).unresolved()))) {
-            throw new IllegalStateException("Intent has no current dispatch right");
-        }
+        var saga = guard.get();
+        Timestamp now = saga.now();
         UUID id = UUID.randomUUID();
         Integer sequenceNo;
-        if ("SEND".equals(kind)) {
-            sequenceNo = jdbc.queryForObject("UPDATE saga_steps SET attempt_count=attempt_count+1,"
-                    + "updated_at=? WHERE step_id=? AND status NOT IN ('SUCCEEDED','FAILED') "
-                    + "RETURNING attempt_count", Integer.class, now, stepId);
+        Dispatch dispatch = null;
+        if (send) {
+            dispatch = findDispatch(stepId, saga).orElseThrow(() ->
+                    new IllegalStateException("Intent has no current dispatch right"));
+            if (!orders.permitsDispatch(dispatch.orderId(), saga, dispatch.operation(), dispatch.intentId(),
+                    dispatch.attemptId(), dispatch.payload())) {
+                throw new IllegalStateException("Intent has no current dispatch right");
+            }
+            int updated = jdbc.update("""
+                    UPDATE saga_intents SET dispatch_generation=?,status='DISPATCH_AUTHORIZED',
+                        dispatch_authorized_at=?,updated_at=? WHERE intent_id=?
+                    """, generation, now, now, dispatch.intentId());
+            if (updated != 1) throw new IllegalStateException("Dispatch intent disappeared");
+            sequenceNo = jdbc.queryForObject("""
+                    UPDATE saga_steps SET attempt_count=attempt_count+1,saga_generation=?,next_attempt_at=NULL,
+                        updated_at=? WHERE step_id=? RETURNING attempt_count
+                    """, Integer.class, generation, now, stepId);
         } else if ("QUERY".equals(kind)) {
             sequenceNo = jdbc.queryForObject("UPDATE saga_steps SET query_count=query_count+1,"
                     + "updated_at=? WHERE step_id=? AND status IN ('UNKNOWN','IN_PROGRESS') "
@@ -146,7 +173,49 @@ public class SagaRepository {
         }
         jdbc.update("INSERT INTO saga_attempts(attempt_id,step_id,kind,sequence_no,started_at) VALUES (?,?,?,?,?)",
                 id, stepId, kind, sequenceNo, now);
+        if (dispatch != null) {
+            jdbc.update("""
+                    INSERT INTO saga_audit(audit_id,saga_id,order_id,actor_type,action,new_state,correlation_id,happened_at)
+                    SELECT gen_random_uuid(),st.saga_id,?,'WORKER','SEND_AUTHORIZED',
+                        jsonb_build_object('intentId',?::text,'sendAttemptId',?::text,
+                            'operation',st.operation,'generation',?::bigint,'sequenceNo',?::integer),
+                        st.correlation_id,?
+                    FROM saga_steps st WHERE st.step_id=?
+                    """, dispatch.orderId(), dispatch.intentId(), id, generation, sequenceNo, now, stepId);
+        }
         return id;
+    }
+
+    private record Dispatch(String orderId, UUID intentId, String operation, UUID attemptId, JsonNode payload) {}
+
+    private Optional<Dispatch> findDispatch(UUID stepId, SagaPersistenceRepository.LockedSaga saga) {
+        return jdbc.query("""
+                SELECT s.order_id,i.intent_id,i.operation,i.payment_attempt_id,i.request_payload
+                FROM saga_steps st JOIN saga_intents i ON i.intent_id=st.intent_id JOIN sagas s ON st.saga_id=s.saga_id
+                WHERE st.step_id=? AND st.saga_id=? AND i.saga_id=st.saga_id AND i.hash_schema_version='canonical-v1'
+                  AND (i.status='AUTHORIZED' OR (i.status='DISPATCH_AUTHORIZED' AND i.dispatch_generation<=s.generation))
+                  AND st.status IN ('NOT_STARTED','IN_PROGRESS') AND st.attempt_count<?
+                  AND (st.next_attempt_at IS NULL OR st.next_attempt_at<=?)
+                  AND (st.attempt_count=0 OR (st.failure_class='TRANSIENT' AND st.next_attempt_at IS NOT NULL))
+                  AND NOT EXISTS (SELECT 1 FROM verified_evidence e WHERE e.intent_id=i.intent_id
+                    AND e.command_id=i.command_id AND e.command_payload_hash=i.payload_hash
+                    AND e.evidence_hash IS NOT NULL AND e.status NOT IN ('UNKNOWN','IN_PROGRESS','EFFECT_UNRESOLVED'))
+                """, (rs, row) -> new Dispatch(rs.getString("order_id"), rs.getObject("intent_id", UUID.class),
+                rs.getString("operation"), rs.getObject("payment_attempt_id", UUID.class),
+                readPayload(rs.getString("request_payload"))), stepId, saga.id(), sendBudget, saga.now())
+                .stream().findFirst();
+    }
+
+    private JsonNode readPayload(String payload) {
+        try {
+            return json.readTree(payload);
+        } catch (com.fasterxml.jackson.core.JsonProcessingException invalid) {
+            throw new IllegalStateException("Persisted dispatch payload is invalid", invalid);
+        }
+    }
+
+    private void applyLockTimeout() {
+        jdbc.queryForObject("SELECT set_config('lock_timeout', ?, true)", String.class, lockTimeoutMillis + "ms");
     }
 
     public void finishAttempt(UUID attemptId, String outcome, String errorCode, String errorMessage) {

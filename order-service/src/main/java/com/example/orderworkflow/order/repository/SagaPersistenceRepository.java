@@ -183,7 +183,9 @@ public class SagaPersistenceRepository {
                         AND e.payment_attempt_id=i.payment_attempt_id AND e.entity_id=i.payment_attempt_id::text
                         AND e.source_service='payment-service' AND e.evidence_hash IS NOT NULL
                         AND e.status='NO_EFFECT' AND e.closure_closed_at IS NOT NULL
-                        AND e.closure_generation>=i.issued_generation
+                        AND e.closure_generation>=COALESCE(i.dispatch_generation,
+                                        CASE WHEN i.dispatch_authorized_at IS NULL
+                                          AND i.hash_schema_version<>'legacy-pre-v006' THEN i.issued_generation END)
                         AND NOT EXISTS (SELECT 1 FROM verified_evidence success WHERE success.intent_id=i.intent_id
                             AND success.operation='CAPTURE' AND success.source_service='payment-service'
                             AND success.evidence_hash IS NOT NULL AND success.status='SUCCEEDED')
@@ -292,11 +294,15 @@ public class SagaPersistenceRepository {
     // Evidence can arrive after takeover; append/dedupe without changing claim or pointer.
     @Transactional
     public boolean recordVerifiedEvidence(String orderId, Evidence e) {
+        return recordVerifiedEvidenceLocked(orderId, e,
+                lock(orderId).orElseThrow(() -> new IllegalArgumentException("Unknown Order Saga")));
+    }
+
+    boolean recordVerifiedEvidenceLocked(String orderId, Evidence e, LockedSaga saga) {
         if (List.of("NO_EFFECT", "EFFECT_FOUND", "EFFECT_UNRESOLVED").contains(e.status())) {
             throw new IllegalArgumentException("Closure status requires a verified destination journal");
         }
-        return insertEvidenceLocked(orderId, e, null,
-                lock(orderId).orElseThrow(() -> new IllegalArgumentException("Unknown Order Saga")));
+        return insertEvidenceLocked(orderId, e, null, saga);
     }
 
     public record ClosureJournal(String id, String key, long generation, Instant closedAt, String effectId) { }
@@ -306,7 +312,11 @@ public class SagaPersistenceRepository {
     // under API §13.4; local checks bind those facts to the persisted intent.
     @Transactional
     public boolean recordClosureEvidence(String orderId, Evidence e, ClosureJournal journal) {
-        var saga = lock(orderId).orElseThrow(() -> new IllegalArgumentException("Unknown Order Saga"));
+        return recordClosureEvidenceLocked(orderId, e, journal,
+                lock(orderId).orElseThrow(() -> new IllegalArgumentException("Unknown Order Saga")));
+    }
+
+    boolean recordClosureEvidenceLocked(String orderId, Evidence e, ClosureJournal journal, LockedSaga saga) {
         boolean capture = "CAPTURE".equals(e.operation());
         boolean inventory = List.of("RESERVE", "COMMIT", "CANCEL").contains(e.operation());
         String scope = capture && e.attemptId() != null ? e.attemptId().toString() : e.resourceId();
@@ -328,11 +338,15 @@ public class SagaPersistenceRepository {
         boolean matches = Boolean.TRUE.equals(jdbc.queryForObject("""
                 SELECT EXISTS(SELECT 1 FROM saga_intents i JOIN sagas s ON s.saga_id=i.saga_id
                     JOIN orders o ON o.order_id=s.order_id WHERE i.intent_id=? AND s.order_id=?
-                      AND i.issued_generation<=?
+                      AND i.hash_schema_version<>'legacy-pre-v006'
+                      AND (CASE WHEN ? THEN COALESCE(i.dispatch_generation,
+                            CASE WHEN i.dispatch_authorized_at IS NULL THEN i.issued_generation END)
+                          ELSE i.issued_generation END)<=?
                       AND (i.operation='CAPTURE' OR (i.operation='CANCEL' AND o.order_id=?)
                            OR (i.operation IN ('RESERVE','COMMIT') AND o.reservation_id=?
                              AND i.request_payload->>'reservationId'=o.reservation_id)))
-                """, Boolean.class, e.intentId(), orderId, journal.generation(), scope, scope));
+                """, Boolean.class, e.intentId(), orderId, "NO_EFFECT".equals(e.status()), journal.generation(),
+                scope, scope));
         if (!matches) throw new IllegalArgumentException("Closure does not cover the original dispatch identity");
         return insertEvidenceLocked(orderId, e, journal, saga);
     }
@@ -369,8 +383,14 @@ public class SagaPersistenceRepository {
                 journal == null ? null : journal.generation(),
                 journal == null || journal.closedAt() == null ? null : Timestamp.from(journal.closedAt()),
                 journal == null ? null : journal.effectId()));
-        if (!replay) throw new IllegalArgumentException("Evidence identity or hash conflicts with persisted data");
+        if (!replay) throw new EvidenceConflictException();
         return false;
+    }
+
+    static final class EvidenceConflictException extends IllegalArgumentException {
+        EvidenceConflictException() {
+            super("Evidence identity or hash conflicts with persisted data");
+        }
     }
 
     record CaptureResult(UUID attemptId, String status, String paymentId, BigDecimal amount, String currency) { }
@@ -501,14 +521,20 @@ public class SagaPersistenceRepository {
                                           AND a.status='SUCCEEDED' AND a.amount=e.amount AND a.currency=e.currency))
                                 OR (o.type='CAPTURE_CLOSURE' AND e.source_service='payment-service'
                                     AND e.operation='CAPTURE' AND e.status='NO_EFFECT' AND e.closure_closed_at IS NOT NULL
-                                    AND e.closure_generation>=i.issued_generation
+                                    AND e.closure_generation>=COALESCE(i.dispatch_generation,
+                                        CASE WHEN i.dispatch_authorized_at IS NULL
+                                          AND i.hash_schema_version<>'legacy-pre-v006' THEN i.issued_generation END)
                                     AND e.payment_attempt_id::text=o.related_entity_id)
                                 OR (o.type='RESERVE_CLOSURE' AND e.source_service='inventory-service'
                                     AND e.operation='RESERVE' AND e.status='NO_EFFECT' AND e.closure_closed_at IS NOT NULL
-                                    AND e.closure_generation>=i.issued_generation AND e.resource_id=o.related_entity_id)
+                                    AND e.closure_generation>=COALESCE(i.dispatch_generation,
+                                        CASE WHEN i.dispatch_authorized_at IS NULL
+                                          AND i.hash_schema_version<>'legacy-pre-v006' THEN i.issued_generation END) AND e.resource_id=o.related_entity_id)
                                 OR (o.type='COMMIT_CLOSURE' AND e.source_service='inventory-service'
                                     AND e.operation='COMMIT' AND e.status='NO_EFFECT' AND e.closure_closed_at IS NOT NULL
-                                    AND e.closure_generation>=i.issued_generation AND e.resource_id=o.related_entity_id)
+                                    AND e.closure_generation>=COALESCE(i.dispatch_generation,
+                                        CASE WHEN i.dispatch_authorized_at IS NULL
+                                          AND i.hash_schema_version<>'legacy-pre-v006' THEN i.issued_generation END) AND e.resource_id=o.related_entity_id)
                               ))
                         """, s.now(), obligationId, s.id(), orderId, captureResolution(s.id()).unresolved(), evidenceId) == 1).orElse(false);
     }

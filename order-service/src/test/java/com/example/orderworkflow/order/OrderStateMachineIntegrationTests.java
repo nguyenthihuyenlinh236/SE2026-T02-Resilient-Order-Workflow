@@ -237,11 +237,10 @@ class OrderStateMachineIntegrationTests {
     void attemptInsertAndCounterAreAtomicOnRollbackAndUnderConcurrency() throws Exception {
         String id = order(Instant.now().plusSeconds(300));
         var owner = claim(id);
-        var command = fixtureIntent(id, "RELEASE", "send-concurrency");
+        var command = fixtureIntent(id, "RELEASE", "send-concurrency",
+                "{\"orderId\":\"%s\",\"reservationId\":\"%s\"}".formatted(id, reservationId(id)));
         jdbc.update("UPDATE orders SET status='COMPENSATING' WHERE order_id=?", id);
         jdbc.update("UPDATE sagas SET branch='FAILURE',status='COMPENSATING' WHERE order_id=?", id);
-        jdbc.update("UPDATE saga_intents SET status='DISPATCH_AUTHORIZED',dispatch_authorized_at=clock_timestamp(),"
-                + "issued_generation=? WHERE intent_id=?", owner.generation(), command.id());
         UUID step = jdbc.queryForObject("SELECT step_id FROM saga_steps WHERE intent_id=?", UUID.class, command.id());
         jdbc.execute("CREATE FUNCTION fail_attempt_insert() RETURNS trigger LANGUAGE plpgsql AS $$ "
                 + "BEGIN RAISE EXCEPTION 'attempt failure'; END $$");
@@ -260,18 +259,26 @@ class OrderStateMachineIntegrationTests {
         try {
             var futures = new java.util.ArrayList<java.util.concurrent.Future<UUID>>();
             for (int i = 0; i < workers; i++) futures.add(pool.submit(() -> {
-                start.await(); return sagas.insertAttempt(step, "SEND", owner.token(), owner.generation());
+                start.await();
+                try {
+                    return sagas.insertAttempt(step, "SEND", owner.token(), owner.generation());
+                } catch (IllegalStateException rejected) {
+                    assertThat(rejected).hasMessageContaining("no current dispatch right");
+                    return null;
+                }
             }));
             start.countDown();
-            for (var future : futures) assertThat(future.get(10, TimeUnit.SECONDS)).isNotNull();
+            int granted = 0;
+            for (var future : futures) if (future.get(10, TimeUnit.SECONDS) != null) granted++;
+            assertThat(granted).isOne();
         } finally {
             pool.shutdownNow();
             assertThat(pool.awaitTermination(10, TimeUnit.SECONDS)).isTrue();
         }
         assertThat(jdbc.queryForObject("SELECT attempt_count FROM saga_steps WHERE step_id=?", Integer.class, step))
-                .isEqualTo(workers);
+                .isOne();
         assertThat(jdbc.queryForList("SELECT sequence_no FROM saga_attempts WHERE step_id=? ORDER BY sequence_no",
-                Integer.class, step)).containsExactly(1, 2, 3, 4, 5, 6, 7, 8);
+                Integer.class, step)).containsExactly(1);
         jdbc.update("""
                 UPDATE sagas SET claimed_at=clock_timestamp()-interval '2 seconds',
                     lease_until=clock_timestamp()-interval '1 second' WHERE order_id=?
@@ -283,7 +290,7 @@ class OrderStateMachineIntegrationTests {
         assertThat(sagas.updateStep(step, "NOT_STARTED", "UNKNOWN", "UNKNOWN", "{}", null,
                 Instant.now(), Instant.now(), "stale", owner.token(), owner.generation())).isZero();
         assertThat(jdbc.queryForObject("SELECT attempt_count FROM saga_steps WHERE step_id=?", Integer.class, step))
-                .isEqualTo(workers);
+                .isOne();
         assertThat(sagas.updateStep(step, "NOT_STARTED", "UNKNOWN", "UNKNOWN", "{}", null,
                 Instant.now(), Instant.now(), "current", current.token(), current.generation())).isOne();
     }
@@ -648,11 +655,7 @@ class OrderStateMachineIntegrationTests {
         assertThat(token).isNotNull();
         assertThat(sagaStatus(id)).isEqualTo("RECONCILING");
         var owner = currentClaim(id).orElseThrow();
-        var cancel = fixtureIntent(id, "CANCEL", "cancel-in-progress");
-        jdbc.update("""
-                UPDATE saga_intents SET status='DISPATCH_AUTHORIZED',dispatch_authorized_at=clock_timestamp()
-                WHERE intent_id=?
-                """, cancel.id());
+        var cancel = fixtureIntent(id, "CANCEL", "cancel-in-progress", "{\"orderId\":\"" + id + "\"}");
         UUID step = jdbc.queryForObject("SELECT step_id FROM saga_steps WHERE intent_id=?", UUID.class, cancel.id());
         org.assertj.core.api.Assertions.assertThatThrownBy(() ->
                 sagas.insertAttempt(step, "SEND", token, owner.generation()))
@@ -756,11 +759,8 @@ class OrderStateMachineIntegrationTests {
         assertThat(sagaBranch(id)).isEqualTo("EXPIRY");
         assertThat(sagaStatus(id)).isEqualTo("COMPENSATING");
 
-        var cancel = fixtureIntent(id, "CANCEL", "fixture:" + id + ":CANCEL:" + id);
-        jdbc.update("""
-                UPDATE saga_intents SET status='DISPATCH_AUTHORIZED',dispatch_authorized_at=clock_timestamp()
-                WHERE intent_id=?
-                """, cancel.id());
+        var cancel = fixtureIntent(id, "CANCEL", "fixture:" + id + ":CANCEL:" + id,
+                "{\"orderId\":\"" + id + "\"}");
         UUID step = jdbc.queryForObject("SELECT step_id FROM saga_steps WHERE intent_id=?", UUID.class, cancel.id());
         assertThat(sagas.insertAttempt(step, "SEND", token, holder.generation())).isNotNull();
         recordReservation(id, "NOT_CREATED", true, null);
@@ -812,13 +812,14 @@ class OrderStateMachineIntegrationTests {
 
         String reservation = reservationId(id);
         var intent = fixtureIntent(id, "COMMIT", "fixture:" + id + ":COMMIT:" + reservation,
-                "{\"reservationId\":\"" + reservation + "\"}");
-        // Seed authorization from the Gate boundary, then exercise the real SEND guard.
-        jdbc.update("UPDATE sagas SET forward_dispatch_open=true WHERE order_id=?", id);
+                "{\"orderId\":\"%s\",\"reservationId\":\"%s\"}".formatted(id, reservation));
+        jdbc.update("INSERT INTO users(principal_id,status) VALUES ('TEST-OWNER','LEGACY_PENDING') ON CONFLICT DO NOTHING");
         jdbc.update("""
-                UPDATE saga_intents SET status='DISPATCH_AUTHORIZED',dispatch_authorized_at=clock_timestamp()
-                WHERE intent_id=?
-                """, intent.id());
+                UPDATE orders SET owner_principal_id='TEST-OWNER',consent_status='VERIFIED',
+                    payment_method='MOCK_ACCOUNT',payment_consent_at=clock_timestamp(),payment_consent_reference='test-consent'
+                WHERE order_id=?
+                """, id);
+        jdbc.update("UPDATE sagas SET forward_dispatch_open=true WHERE order_id=?", id);
         UUID step = jdbc.queryForObject("SELECT step_id FROM saga_steps WHERE intent_id=?", UUID.class, intent.id());
         assertThat(sagas.insertAttempt(step, "SEND", holder.token(), holder.generation())).isNotNull();
         jdbc.update("UPDATE orders SET expire_at=clock_timestamp() WHERE order_id=?", id);
