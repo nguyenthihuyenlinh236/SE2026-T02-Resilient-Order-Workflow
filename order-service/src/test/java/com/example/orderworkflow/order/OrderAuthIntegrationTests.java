@@ -349,8 +349,6 @@ class OrderAuthIntegrationTests {
                 valid.replaceFirst("\\{", "{\"unknown\":1,"),
                 valid.replace("\"generation\":1", "\"generation\":1.0"),
                 valid.replace("\"generation\":1", "\"generation\":0"),
-                valid.replace("\"payloadHash\":\"" + "a".repeat(64) + "\"",
-                        "\"payloadHash\":\"" + "A".repeat(64) + "\""),
                 valid.replace("\"attemptId\":\"50000000-0000-0000-0000-000000000001\"",
                         "\"attemptId\":null"),
                 valid.replace("\"orderId\":\"ORD-AUTH\",", ""),
@@ -359,6 +357,13 @@ class OrderAuthIntegrationTests {
             var rejected = internal("POST", GATE, PAYMENT_TOKEN, "corr-contract", command, invalid);
             expect(rejected, 400);
             assertThat(json.readTree(rejected.body()).at("/error/code").asText()).isEqualTo("VALIDATION_ERROR");
+        }
+        for (String invalidHash : List.of("A".repeat(64), "a".repeat(63), "g".repeat(64))) {
+            var rejected = internal("POST", GATE, PAYMENT_TOKEN, "corr-contract", command,
+                    valid.replace("a".repeat(64), invalidHash));
+            expect(rejected, 400);
+            assertThat(json.readTree(rejected.body()).at("/error/code").asText())
+                    .isEqualTo("INVALID_PAYLOAD_HASH");
         }
         expect(internal("GET", GATE + "/not-a-uuid", PAYMENT_TOKEN, "corr-contract", null, null), 400);
     }

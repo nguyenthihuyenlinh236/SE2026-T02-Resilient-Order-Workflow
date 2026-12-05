@@ -8,6 +8,7 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import java.io.IOException;
+import java.util.List;
 import java.util.Set;
 import java.util.UUID;
 import java.util.regex.Pattern;
@@ -44,8 +45,10 @@ public class OrderGateController {
     public OrderGateAuthority.Decision decide(@AuthenticationPrincipal ServicePrincipal principal,
             @RequestHeader("X-Correlation-Id") String correlationId,
             @RequestHeader("X-Command-Id") String commandHeader,
-            @RequestHeader("Idempotency-Key") String key,
+            @RequestHeader("Idempotency-Key") List<String> keys,
             @RequestBody byte[] wire) {
+        if (keys.size() != 1) invalid();
+        String key = keys.get(0);
         ObjectNode body = object(wire);
         JsonNode commandNode = body.get("commandId");
         JsonNode correlationNode = body.get("correlationId");
@@ -61,10 +64,11 @@ public class OrderGateController {
         String operation = text(body, "operation", false);
         String target = text(body, "targetTransactionId", false);
         String payloadHash = text(body, "payloadHash", false);
+        if (!HASH.matcher(payloadHash).matches()) invalidHash();
         String destination = text(body, "destinationService", false);
         UUID attemptId = nullableUuid(body, "attemptId");
         if (!IDENTIFIER.matcher(orderId).matches() || !IDENTIFIER.matcher(target).matches()
-                || !OPERATIONS.contains(operation) || !HASH.matcher(payloadHash).matches()
+                || !OPERATIONS.contains(operation)
                 || !Set.of("inventory-service", "payment-service").contains(destination)
                 || (Set.of("CAPTURE", "REFUND").contains(operation) && attemptId == null)
                 || (!Set.of("CAPTURE", "REFUND", "CLOSURE").contains(operation) && attemptId != null)) invalid();
@@ -126,6 +130,9 @@ public class OrderGateController {
         JsonNode value = body.get(name);
         if (value == null || !value.isIntegralNumber() || !value.canConvertToLong() || value.longValue() < 1) invalid();
         return value.longValue();
+    }
+    private static void invalidHash() {
+        throw new OrderException(400, "INVALID_PAYLOAD_HASH", "Gate payload hash is invalid");
     }
     private static void invalid() { throw new OrderException(400, "VALIDATION_ERROR", "Invalid Gate request"); }
 }

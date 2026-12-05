@@ -17,10 +17,20 @@ import com.example.orderworkflow.order.repository.SagaPersistenceRepository.Inte
 import com.example.orderworkflow.order.repository.SagaRepository;
 import com.example.orderworkflow.order.service.OrderException;
 import com.example.orderworkflow.order.service.OrderStateMachine;
+import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.net.URI;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
+import java.security.KeyStore;
 import java.security.MessageDigest;
+import java.security.SecureRandom;
+import java.util.Base64;
 import java.util.HexFormat;
 import java.util.Optional;
 import java.util.TreeMap;
@@ -33,11 +43,14 @@ import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import javax.net.ssl.SSLContext;
+import javax.net.ssl.TrustManagerFactory;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.boot.test.web.server.LocalServerPort;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
@@ -48,7 +61,8 @@ import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
 
 @Testcontainers
-@SpringBootTest(properties = {"spring.flyway.enabled=true", "spring.sql.init.mode=never",
+@SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT,
+        properties = {"spring.flyway.enabled=true", "spring.sql.init.mode=never",
         "management.health.rabbit.enabled=false", "order.dispatch.lock-timeout=3s",
         "order.gate.lock-timeout=3s", "order.dispatch.send-budget=2"})
 class OrderGateAuthorityIntegrationTests {
@@ -56,12 +70,23 @@ class OrderGateAuthorityIntegrationTests {
     private static final String HASH = "a".repeat(64);
     private static final String INVENTORY = "inventory-service";
     private static final String PAYMENT = "payment-service";
+    private static final String INVENTORY_TOKEN = randomBearer();
+    private static final String PAYMENT_TOKEN = randomBearer();
+    private static final String TLS_PASSWORD = UUID.randomUUID().toString();
+    private static final Path KEYSTORE = makeKeyStore();
+    private static final HttpClient HTTP = makeClient();
 
     @DynamicPropertySource
     static void database(DynamicPropertyRegistry properties) {
         properties.add("spring.datasource.url", POSTGRES::getJdbcUrl);
         properties.add("spring.datasource.username", POSTGRES::getUsername);
         properties.add("spring.datasource.password", POSTGRES::getPassword);
+        properties.add("ORDER_INTERNAL_INVENTORY_TOKEN", () -> INVENTORY_TOKEN);
+        properties.add("ORDER_INTERNAL_PAYMENT_TOKEN", () -> PAYMENT_TOKEN);
+        properties.add("server.ssl.enabled", () -> true);
+        properties.add("server.ssl.key-store", KEYSTORE::toUri);
+        properties.add("server.ssl.key-store-password", () -> TLS_PASSWORD);
+        properties.add("server.ssl.key-store-type", () -> "PKCS12");
     }
 
     @Autowired JdbcTemplate jdbc;
@@ -72,6 +97,7 @@ class OrderGateAuthorityIntegrationTests {
     @Autowired OrderStateMachine machine;
     @Autowired PlatformTransactionManager transactions;
     @Autowired ObjectMapper json;
+    @LocalServerPort int port;
 
     @Test
     void takeoverReauthorizesSameIntentWithoutRewritingIssueGeneration() throws Exception {
@@ -332,6 +358,116 @@ class OrderGateAuthorityIntegrationTests {
     }
 
     @Test
+    void authenticatedHttpsCommitsCaptureAndCommitAndScopesImmutableReplay() throws Exception {
+        var f = order();
+        var capture = capture(f, true);
+        send(step(capture.intent()), f.claim());
+        var first = invocation(f, capture.intent(), f.claim(), "https-capture-1", PAYMENT, capture.attempt());
+
+        var accepted = post(first, PAYMENT_TOKEN, key(first), wire(first));
+        expect(accepted, 200, "ACCEPTED");
+        var snapshot = json.readTree(accepted.body());
+        assertThat(post(first, PAYMENT_TOKEN, key(first), wire(first)).body()).isEqualTo(accepted.body());
+        assertThat(get(first.invocationId(), PAYMENT_TOKEN).body()).isEqualTo(accepted.body());
+        assertThat(get(first.invocationId(), INVENTORY_TOKEN).statusCode()).isEqualTo(404);
+        assertThat(jdbc.queryForObject("SELECT decision FROM gate_invocations WHERE invocation_id=?",
+                String.class, first.invocationId())).isEqualTo("ACCEPTED");
+
+        var next = invocation(f, capture.intent(), f.claim(), "https-capture-2", PAYMENT, capture.attempt());
+        expect(post(next, PAYMENT_TOKEN, key(next), wire(next)), 200, "ACCEPTED");
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM gate_invocations WHERE intent_id=?",
+                Integer.class, capture.intent().id())).isEqualTo(2);
+        assertThat(json.readTree(get(first.invocationId(), PAYMENT_TOKEN).body())).isEqualTo(snapshot);
+
+        var wrongDestination = new Invocation(UUID.randomUUID(), first.orderId(), first.intentId(), first.operation(),
+                first.commandId(), "https-wrong-destination", first.attemptId(), first.payloadHash(),
+                first.claimToken(), first.generation(), INVENTORY);
+        assertError(post(wrongDestination, INVENTORY_TOKEN, key(wrongDestination), wire(wrongDestination)), 403,
+                "FORBIDDEN");
+        var wrongOperation = new Invocation(UUID.randomUUID(), first.orderId(), first.intentId(), "COMMIT",
+                first.commandId(), "https-wrong-operation", null, first.payloadHash(),
+                first.claimToken(), first.generation(), PAYMENT);
+        assertError(post(wrongOperation, PAYMENT_TOKEN, key(wrongOperation), wire(wrongOperation)), 404,
+                "INTENT_OR_RESOURCE_NOT_FOUND");
+
+        UUID receiptId = UUID.randomUUID();
+        var evidenceBody = envelope(f, capture.intent(), receiptId.toString(), PAYMENT, capture.attempt(), null,
+                "SUCCEEDED", 10);
+        assertThat(intake(evidenceBody, capture.intent(), captureResult("POSTED", false)
+                .put("paymentId", "PAY-" + receiptId)).disposition())
+                .isEqualTo(Disposition.ACCEPTED);
+        assertThat(persistence.applyCaptureEvidence(f.orderId(), f.claim().token(), f.claim().generation(), receiptId))
+                .isTrue();
+        var commit = canonicalIntent(f, "COMMIT", Map.of("reservationId", f.reservation(), "commitId", "https-commit"));
+        assertThat(persistence.insertIntent(f.orderId(), f.claim().token(), f.claim().generation(), commit)).isTrue();
+        send(step(commit), f.claim());
+        var commitGate = invocation(f, commit, f.claim(), "https-commit-1", INVENTORY, null);
+        expect(post(commitGate, INVENTORY_TOKEN, key(commitGate), wire(commitGate)), 200, "ACCEPTED");
+    }
+
+    @Test
+    void invalidHttpsRequestsNeverCreateDecisionOrChangeAuthority() throws Exception {
+        var f = order();
+        var capture = capture(f, true);
+        send(step(capture.intent()), f.claim());
+        var request = invocation(f, capture.intent(), f.claim(), "https-invalid", PAYMENT, capture.attempt());
+        var before = authoritySnapshot(f, capture);
+
+        assertError(post(request, PAYMENT_TOKEN, null, wire(request)), 400, "VALIDATION_ERROR");
+        assertError(post(request, PAYMENT_TOKEN, "bad key", wire(request)), 400, "VALIDATION_ERROR");
+        assertError(postWithDuplicateKey(request, wire(request)), 400, "VALIDATION_ERROR");
+        assertError(post(request, PAYMENT_TOKEN, key(request), "{"), 400, "VALIDATION_ERROR");
+        var mismatch = wire(request).put("commandId", UUID.randomUUID().toString());
+        assertError(post(request, PAYMENT_TOKEN, key(request), mismatch), 400, "HEADER_BODY_MISMATCH");
+        for (String malformed : java.util.List.of("A".repeat(64), "a".repeat(63), "g".repeat(64))) {
+            assertError(post(request, PAYMENT_TOKEN, key(request), wire(request).put("payloadHash", malformed)),
+                    400, "INVALID_PAYLOAD_HASH");
+        }
+        assertError(post(request, PAYMENT_TOKEN, key(request), wire(request).put("payloadHash", "b".repeat(64))),
+                400, "INVALID_PAYLOAD_HASH");
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM gate_invocations WHERE intent_id=?",
+                Integer.class, capture.intent().id())).isZero();
+        assertThat(authoritySnapshot(f, capture)).isEqualTo(before);
+    }
+
+    @Test
+    void httpsDenialsAndLockFailureFailClosedWithoutMutatingAuthority() throws Exception {
+        var f = order();
+        var capture = capture(f, true);
+        send(step(capture.intent()), f.claim());
+        var current = takeover(f);
+        var stale = invocation(f, capture.intent(), f.claim(), "https-stale", PAYMENT, capture.attempt());
+        expect(post(stale, PAYMENT_TOKEN, key(stale), wire(stale)), 200, "DENIED");
+        assertThat(json.readTree(get(stale.invocationId(), PAYMENT_TOKEN).body()).path("reasonCode").asText())
+                .isEqualTo("STALE_GENERATION");
+
+        scheduleRetry(step(capture.intent()), current);
+        send(step(capture.intent()), current);
+        jdbc.update("UPDATE orders SET expire_at=clock_timestamp() WHERE order_id=?", f.orderId());
+        var expired = invocation(f, capture.intent(), current, "https-expired", PAYMENT, capture.attempt());
+        expect(post(expired, PAYMENT_TOKEN, key(expired), wire(expired)), 200, "DENIED");
+
+        var beforeFailure = authoritySnapshot(f, capture);
+        var lockFailure = invocation(f, capture.intent(), current, "https-lock-failure", PAYMENT, capture.attempt());
+        var pool = Executors.newSingleThreadExecutor();
+        try {
+            HttpResponse<String> response = new TransactionTemplate(transactions).execute(status -> {
+                jdbc.queryForList("SELECT order_id FROM orders WHERE order_id=? FOR UPDATE", f.orderId());
+                var pending = pool.submit(() -> post(lockFailure, PAYMENT_TOKEN, key(lockFailure), wire(lockFailure)));
+                jdbc.execute("SELECT pg_sleep(3.2)");
+                try { return pending.get(5, TimeUnit.SECONDS); }
+                catch (Exception error) { throw new IllegalStateException(error); }
+            });
+            assertThat(response.statusCode()).isIn(500, 503);
+        } finally {
+            pool.shutdownNow();
+        }
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM gate_invocations WHERE invocation_id=?",
+                Integer.class, lockFailure.invocationId())).isZero();
+        assertThat(authoritySnapshot(f, capture)).isEqualTo(beforeFailure);
+    }
+
+    @Test
     void evidenceIntakeComparesNumericVersionsAndLeavesSagaAuthorityUntouched() throws Exception {
         var f = order();
         var capture = capture(f, true);
@@ -469,6 +605,125 @@ class OrderGateAuthorityIntegrationTests {
                 Optional.of(new JournalSnapshot(facts, capture.intent().key(), null, currentJournal, tombstone(capture, 8)))))
                 .isInstanceOfSatisfying(OrderException.class, error -> assertThat(error.status()).isEqualTo(409));
         assertThat(machine.claimExpired(f.orderId(), current.token(), current.generation())).isNull();
+    }
+
+    private ObjectNode wire(Invocation invocation) {
+        var body = json.createObjectNode()
+                .put("invocationId", invocation.invocationId().toString())
+                .put("orderId", invocation.orderId())
+                .put("intentId", invocation.intentId().toString())
+                .put("operation", invocation.operation())
+                .put("commandId", invocation.commandId().toString())
+                .put("targetTransactionId", invocation.targetTransactionId())
+                .put("payloadHash", invocation.payloadHash())
+                .put("claimToken", invocation.claimToken().toString())
+                .put("generation", invocation.generation())
+                .put("destinationService", invocation.destinationService());
+        if (invocation.attemptId() == null) body.putNull("attemptId");
+        else body.put("attemptId", invocation.attemptId().toString());
+        return body;
+    }
+
+    private HttpResponse<String> post(Invocation invocation, String token, String key, JsonNode body) throws Exception {
+        var request = HttpRequest.newBuilder(uri("/internal/v1/saga/gate-invocations"))
+                .header("Authorization", "Bearer " + token)
+                .header("X-Correlation-Id", "https-gate-test")
+                .header("X-Command-Id", invocation.commandId().toString())
+                .header("Content-Type", "application/json");
+        if (key != null) request.header("Idempotency-Key", key);
+        return HTTP.send(request.POST(HttpRequest.BodyPublishers.ofString(json.writeValueAsString(body))).build(),
+                HttpResponse.BodyHandlers.ofString());
+    }
+
+    private HttpResponse<String> post(Invocation invocation, String token, String key, String body) throws Exception {
+        var request = HttpRequest.newBuilder(uri("/internal/v1/saga/gate-invocations"))
+                .header("Authorization", "Bearer " + token)
+                .header("X-Correlation-Id", "https-gate-test")
+                .header("X-Command-Id", invocation.commandId().toString())
+                .header("Content-Type", "application/json");
+        if (key != null) request.header("Idempotency-Key", key);
+        return HTTP.send(request.POST(HttpRequest.BodyPublishers.ofString(body)).build(),
+                HttpResponse.BodyHandlers.ofString());
+    }
+
+    private HttpResponse<String> postWithDuplicateKey(Invocation invocation, JsonNode body) throws Exception {
+        var request = HttpRequest.newBuilder(uri("/internal/v1/saga/gate-invocations"))
+                .header("Authorization", "Bearer " + PAYMENT_TOKEN)
+                .header("X-Correlation-Id", "https-gate-test")
+                .header("X-Command-Id", invocation.commandId().toString())
+                .header("Idempotency-Key", key(invocation))
+                .header("Idempotency-Key", key(invocation) + "-duplicate")
+                .header("Content-Type", "application/json")
+                .POST(HttpRequest.BodyPublishers.ofString(json.writeValueAsString(body))).build();
+        return HTTP.send(request, HttpResponse.BodyHandlers.ofString());
+    }
+
+    private HttpResponse<String> get(UUID invocationId, String token) throws Exception {
+        var request = HttpRequest.newBuilder(uri("/internal/v1/saga/gate-invocations/" + invocationId))
+                .header("Authorization", "Bearer " + token)
+                .header("X-Correlation-Id", "https-gate-query").GET().build();
+        return HTTP.send(request, HttpResponse.BodyHandlers.ofString());
+    }
+
+    private void expect(HttpResponse<String> response, int status, String decision) throws Exception {
+        assertThat(response.statusCode()).isEqualTo(status);
+        assertThat(json.readTree(response.body()).path("decision").asText()).isEqualTo(decision);
+    }
+
+    private void assertError(HttpResponse<String> response, int status, String code) throws Exception {
+        assertThat(response.statusCode()).isEqualTo(status);
+        assertThat(json.readTree(response.body()).at("/error/code").asText()).isEqualTo(code);
+    }
+
+    private Map<String, Object> authoritySnapshot(Fixture f, Capture capture) {
+        var snapshot = new HashMap<String, Object>();
+        snapshot.putAll(jdbc.queryForMap("SELECT branch,generation,claim_token,forward_dispatch_open FROM sagas WHERE order_id=?",
+                f.orderId()));
+        snapshot.put("attemptId", persistence.findCurrentAttempt(f.orderId()).orElseThrow().attemptId());
+        snapshot.putAll(jdbc.queryForMap("SELECT status,dispatch_generation FROM saga_intents WHERE intent_id=?",
+                capture.intent().id()));
+        return snapshot;
+    }
+
+    private URI uri(String path) { return URI.create("https://localhost:" + port + path); }
+
+    private static String randomBearer() {
+        byte[] secret = new byte[32];
+        new SecureRandom().nextBytes(secret);
+        return Base64.getUrlEncoder().withoutPadding().encodeToString(secret);
+    }
+
+    private static Path makeKeyStore() {
+        try {
+            Path dir = Files.createTempDirectory("order-gate-tls");
+            Path store = dir.resolve("localhost.p12");
+            dir.toFile().deleteOnExit();
+            store.toFile().deleteOnExit();
+            var keytool = Path.of(System.getProperty("java.home"), "bin", "keytool");
+            var process = new ProcessBuilder(keytool.toString(), "-genkeypair", "-alias", "localhost",
+                    "-keyalg", "RSA", "-dname", "CN=localhost", "-ext", "SAN=dns:localhost",
+                    "-keystore", store.toString(), "-storetype", "PKCS12", "-storepass", TLS_PASSWORD,
+                    "-validity", "2", "-noprompt").redirectErrorStream(true).start();
+            process.getInputStream().readAllBytes();
+            if (process.waitFor() != 0) throw new IllegalStateException("Could not create Gate test certificate");
+            return store;
+        } catch (Exception error) {
+            throw new IllegalStateException("Could not set up Gate HTTPS test", error);
+        }
+    }
+
+    private static HttpClient makeClient() {
+        try (var stream = Files.newInputStream(KEYSTORE)) {
+            var store = KeyStore.getInstance("PKCS12");
+            store.load(stream, TLS_PASSWORD.toCharArray());
+            var trust = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm());
+            trust.init(store);
+            var tls = SSLContext.getInstance("TLS");
+            tls.init(null, trust.getTrustManagers(), null);
+            return HttpClient.newBuilder().sslContext(tls).build();
+        } catch (Exception error) {
+            throw new IllegalStateException("Could not trust Gate HTTPS test certificate", error);
+        }
     }
 
     private void assertUnchangedIntakeAuthority(Fixture f, Capture capture, Claim claim, long dispatchGeneration,
