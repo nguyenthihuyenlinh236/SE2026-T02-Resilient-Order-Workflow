@@ -162,10 +162,16 @@ public class OrderEvidenceIntake {
                 f.sourceService(), f.operation(), entity, f.resourceVersion().toString(), f.status(), payload.toString(),
                 f.commandPayloadHash(), request.evidenceHash(), binding.hashVersion(), f.reasonCode(), f.amount(),
                 f.currency(), request.observedAt());
-        boolean inserted = journal.closure() == null
-                ? persistence.recordVerifiedEvidenceLocked(f.orderId(), evidence, saga)
-                : persistence.recordClosureEvidenceLocked(f.orderId(), evidence, journal.closure(), saga);
-        if (!inserted) throw conflict();
+        try {
+            boolean inserted = journal.closure() == null
+                    ? persistence.recordVerifiedEvidenceLocked(f.orderId(), evidence, saga)
+                    : persistence.recordClosureEvidenceLocked(f.orderId(), evidence, journal.closure(), saga);
+            if (!inserted) throw conflict();
+        } catch (SagaPersistenceRepository.EvidenceConflictException racedVersion) {
+            throw conflict();
+        } catch (IllegalArgumentException invalidClosure) {
+            throw invalid("Closure journal does not match persisted dispatch authority");
+        }
         return new Receipt(request.evidenceId(), Disposition.ACCEPTED, saga.now().toInstant());
     }
 

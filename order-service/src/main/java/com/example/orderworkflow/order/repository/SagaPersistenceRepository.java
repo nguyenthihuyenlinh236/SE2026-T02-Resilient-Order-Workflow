@@ -380,8 +380,14 @@ public class SagaPersistenceRepository {
                 journal == null ? null : journal.generation(),
                 journal == null || journal.closedAt() == null ? null : Timestamp.from(journal.closedAt()),
                 journal == null ? null : journal.effectId()));
-        if (!replay) throw new IllegalArgumentException("Evidence identity or hash conflicts with persisted data");
+        if (!replay) throw new EvidenceConflictException();
         return false;
+    }
+
+    static final class EvidenceConflictException extends IllegalArgumentException {
+        EvidenceConflictException() {
+            super("Evidence identity or hash conflicts with persisted data");
+        }
     }
 
     record CaptureResult(UUID attemptId, String status, String paymentId, BigDecimal amount, String currency) { }
