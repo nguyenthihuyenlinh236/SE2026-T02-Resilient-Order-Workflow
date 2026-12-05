@@ -24,7 +24,7 @@ services:
 
   notification-db-bootstrap:
     image: postgres:16
-    command: ["sh", "-ec", "/app/bootstrap-notification.sh provision && exec sleep infinity"]
+    command: ["sh", "-ec", "sh /app/bootstrap-notification.sh provision && exec sleep infinity"]
     environment:
       PGHOST: postgres
       PGPORT: "5432"

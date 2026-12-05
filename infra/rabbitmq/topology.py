@@ -176,6 +176,17 @@ def provision(api: ManagementAPI, settings: Settings) -> None:
     )
 
 
+def provision_with_retry(api: ManagementAPI, settings: Settings, retry_delay: int = 2) -> None:
+    """Keep startup alive until a temporarily unavailable Management API recovers."""
+    while True:
+        try:
+            provision(api, settings)
+            return
+        except RuntimeError as exc:
+            print(f"NOT READY: {exc}; retrying topology provisioning", file=sys.stderr, flush=True)
+            time.sleep(retry_delay)
+
+
 def check(api: ManagementAPI, settings: Settings) -> list[str]:
     """Return readiness errors after inspecting live broker state."""
     problems: list[str] = []
@@ -303,13 +314,21 @@ def main() -> int:
             print("RabbitMQ topology and service permissions are ready")
             return 0
         elif mode == "serve":
-            provision(api, settings)
+            # RabbitMQ's node health can become ready before the management API accepts requests.
+            # Keep retrying bootstrap during startup instead of exiting on a transient API outage.
+            provision_with_retry(api, settings)
             while True:
-                problems = check(api, settings)
+                try:
+                    problems = check(api, settings)
+                except RuntimeError as exc:
+                    print(f"NOT READY: {exc}", file=sys.stderr, flush=True)
+                    time.sleep(15)
+                    continue
                 if problems:
                     for problem in problems:
                         print(f"NOT READY: {problem}", file=sys.stderr, flush=True)
-                    return 1
+                    time.sleep(15)
+                    continue
                 time.sleep(15)
         elif mode == "publish-marker":
             publish_persistent_marker(settings)

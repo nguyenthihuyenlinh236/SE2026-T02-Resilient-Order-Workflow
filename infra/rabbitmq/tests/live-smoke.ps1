@@ -83,6 +83,7 @@ finally {
             $composeLogs = & docker compose --project-name $project --env-file .env logs --no-color 2>&1
             $logsExitCode = $LASTEXITCODE
             $composeLogs | Set-Content -LiteralPath $logPath -Encoding UTF8
+            Write-Host ($composeLogs -join [Environment]::NewLine)
             if ($logsExitCode -eq 0) {
                 Write-Host "Saved isolated Compose logs to $logPath"
             } else {

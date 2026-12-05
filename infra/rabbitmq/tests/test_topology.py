@@ -1,7 +1,7 @@
 import unittest
 import os
 import sys
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 if __package__ in (None, ""):
     sys.path.insert(0, os.path.dirname(os.path.dirname(__file__)))
@@ -16,6 +16,7 @@ if __package__ in (None, ""):
         check,
         expected_queue_arguments,
         provision,
+        provision_with_retry,
     )
 else:
     from infra.rabbitmq.topology import (
@@ -29,6 +30,7 @@ else:
         check,
         expected_queue_arguments,
         provision,
+        provision_with_retry,
     )
 
 
@@ -81,6 +83,18 @@ class FakeAPI:
         return None
 
 
+class TemporarilyUnavailableAPI(FakeAPI):
+    def __init__(self, snapshot: dict):
+        super().__init__(snapshot)
+        self.unavailable = True
+
+    def request(self, method, path, body=None):
+        if self.unavailable:
+            self.unavailable = False
+            raise RuntimeError("Management API is unavailable: URLError")
+        return super().request(method, path, body)
+
+
 class TopologyTests(unittest.TestCase):
     def test_expected_quorum_queue_arguments_have_no_expiry_or_dead_lettering(self):
         args = expected_queue_arguments(settings())
@@ -121,6 +135,13 @@ class TopologyTests(unittest.TestCase):
         provision(api, cfg)
         self.assertEqual(api.request.call_count, first_count * 2)
         self.assertFalse(any("DELETE" in call.args for call in api.request.call_args_list))
+
+    def test_startup_provision_retries_when_management_api_is_temporarily_unavailable(self):
+        api = TemporarilyUnavailableAPI(correct_snapshot())
+        with patch("time.sleep") as sleep:
+            provision_with_retry(api, settings())
+        sleep.assert_called_once_with(2)
+        self.assertGreater(len(api.calls), 0)
 
 
 if __name__ == "__main__":
