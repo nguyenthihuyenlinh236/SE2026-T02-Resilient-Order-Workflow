@@ -28,7 +28,7 @@ def main() -> int:
     try:
         channel = connection.channel()
         channel.confirm_delivery()
-        confirmed = channel.basic_publish(
+        channel.basic_publish(
             exchange="row.events.v1",
             routing_key="order.confirmed.v1",
             body=json.dumps({"test": "rabbitmq-volume-restart", "id": marker_id}),
@@ -39,8 +39,6 @@ def main() -> int:
             ),
             mandatory=True,
         )
-        if confirmed is not True:
-            raise RuntimeError("broker did not confirm the persistent marker")
         print(f"Persistent AMQP marker confirmed by publisher identity: {marker_id}")
     finally:
         if connection.is_open:
