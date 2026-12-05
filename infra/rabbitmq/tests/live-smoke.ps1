@@ -75,6 +75,8 @@ try {
         python:3.13-alpine@sha256:2d9aefe2fef018a7eb2c13064c89c71929800fd2e5dccdbf52ea5da5bb8d929a `
         sh -ec 'pip install --no-cache-dir -r /app/requirements-live.txt && python /app/publish_marker.py'
     if ($LASTEXITCODE -ne 0) { throw 'Publisher could not route a persistent marker.' }
+    docker compose --project-name $project --env-file .env exec -T rabbitmq-topology python /app/topology.py assert-persistent-message
+    if ($LASTEXITCODE -ne 0) { throw 'Publisher confirmation was received but the marker was not visible in the queue before restart.' }
     docker compose --project-name $project --env-file .env restart rabbitmq
     if ($LASTEXITCODE -ne 0) { throw 'RabbitMQ restart failed.' }
     docker compose --project-name $project --env-file .env up -d --wait --wait-timeout 180 rabbitmq rabbitmq-topology

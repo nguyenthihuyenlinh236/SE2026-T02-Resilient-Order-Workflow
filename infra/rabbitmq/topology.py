@@ -290,9 +290,15 @@ def check(api: ManagementAPI, settings: Settings) -> list[str]:
     return problems
 
 
-def queue_has_ready_message(api: ManagementAPI) -> bool:
+def queue_message_counts(api: ManagementAPI) -> tuple[int, int, int]:
     queue = api.request("GET", f"/queues/%2F/{encoded(QUEUE)}")
-    return isinstance(queue, dict) and int(queue.get("messages_ready", 0)) > 0
+    if not isinstance(queue, dict):
+        raise RuntimeError("notification queue metrics are unavailable")
+    return (
+        int(queue.get("messages_ready", 0)),
+        int(queue.get("messages_unacknowledged", 0)),
+        int(queue.get("messages", 0)),
+    )
 
 
 def main() -> int:
@@ -328,9 +334,13 @@ def main() -> int:
                     continue
                 time.sleep(15)
         elif mode == "assert-persistent-message":
-            if not queue_has_ready_message(api):
-                raise RuntimeError("the durable queue has no ready marker message")
-            print("A persistent message remains ready in the durable queue")
+            ready, unacknowledged, total = queue_message_counts(api)
+            if ready < 1:
+                raise RuntimeError(
+                    "the durable queue has no ready marker message "
+                    f"(ready={ready}, unacknowledged={unacknowledged}, total={total})"
+                )
+            print(f"A persistent message remains ready in the durable queue (ready={ready}, total={total})")
             return 0
         elif mode == "inject-unexpected-binding":
             if os.environ.get("RABBITMQ_ALLOW_TEST_MUTATIONS") != "1":
