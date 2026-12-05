@@ -562,7 +562,7 @@ class InventoryLifecycleIntegrationTests {
     }
 
     @Test
-    void v004UpgradePreservesUuidDataSnapshotsAndForeignKeysThroughV006() throws Exception {
+    void v004UpgradePreservesUuidDataSnapshotsAndForeignKeysThroughV007() throws Exception {
         String schema = "upgrade_v4_identifiers";
         var config = org.flywaydb.core.Flyway.configure()
                 .dataSource(POSTGRES.getJdbcUrl(), POSTGRES.getUsername(), POSTGRES.getPassword())
@@ -609,6 +609,37 @@ class InventoryLifecycleIntegrationTests {
         assertThatThrownBy(() -> legacy.update("UPDATE inventory SET sold_quantity = 9"))
                 .isInstanceOf(DataIntegrityViolationException.class);
 
+        String historicalReleaseKey = "legacy-release-key";
+        legacy.update("""
+                INSERT INTO inventory_operations
+                    (idempotency_key, order_id, operation, payload_hash, response_code, response_payload)
+                VALUES (?, ?, 'RELEASE', ?, 200, '{"status":"RELEASED"}'::jsonb)
+                """, historicalReleaseKey, order.toString(), hash);
+        var historicalRows = legacy.queryForList("""
+                SELECT idempotency_key, payload_hash, response_payload::text, completed_at
+                FROM inventory_operations ORDER BY idempotency_key
+                """);
+
+        config.target("7").load().migrate();
+
+        assertThat(legacy.queryForList("""
+                SELECT idempotency_key, payload_hash, response_payload::text, completed_at
+                FROM inventory_operations ORDER BY idempotency_key
+                """)).isEqualTo(historicalRows);
+        assertThat(legacy.queryForObject("SELECT hash_schema_version FROM inventory_operations WHERE idempotency_key = ?",
+                String.class, key)).isEqualTo("legacy-reserve-v1");
+        assertThat(legacy.queryForObject("SELECT hash_schema_version FROM inventory_operations WHERE idempotency_key = ?",
+                String.class, historicalReleaseKey)).isNull();
+        assertThat(legacy.queryForObject("""
+                SELECT count(*) FROM inventory_operations
+                WHERE operation_id IS NOT NULL AND command_id IS NULL AND intent_id IS NULL AND generation IS NULL
+                """, Long.class)).isEqualTo(2L);
+        assertThatThrownBy(() -> legacy.update("""
+                INSERT INTO inventory_operations
+                    (idempotency_key, order_id, operation, payload_hash, response_code, response_payload)
+                VALUES ('duplicate-legacy-release', ?, 'RELEASE', ?, 200, '{}'::jsonb)
+                """, order.toString(), hash)).isInstanceOf(DataIntegrityViolationException.class);
+
         var repository = new com.example.orderworkflow.inventory.repository.InventoryRepository(legacy);
         var operations = new com.example.orderworkflow.inventory.repository.InventoryOperations(legacy, mapper);
         var service = new InventoryService(repository, operations);
@@ -635,6 +666,51 @@ class InventoryLifecycleIntegrationTests {
                 .isInstanceOf(DataIntegrityViolationException.class);
         assertThatThrownBy(() -> legacy.update("INSERT INTO inventory_order_guards(order_id) VALUES (?)", "x".repeat(129)))
                 .isInstanceOf(DataIntegrityViolationException.class);
+    }
+
+    @Test
+    void freshCommitUndoSchemaSeparatesCommandUniquenessFromLegacyKeys() {
+        var request = reserveRequest();
+        inventory.reserve(request, reserveKey(request));
+        String reservationId = request.reservationId();
+
+        assertThatThrownBy(() -> jdbc.update("UPDATE reservations SET status = 'COMMITTED' WHERE reservation_id = ?",
+                reservationId)).isInstanceOf(DataIntegrityViolationException.class);
+        assertThat(jdbc.update("""
+                UPDATE reservations
+                SET status = 'COMMITTED', commit_id = 'COMMIT-1', committed_at = clock_timestamp(), generation = 1
+                WHERE reservation_id = ?
+                """, reservationId)).isEqualTo(1);
+        assertThatThrownBy(() -> jdbc.update("""
+                UPDATE reservations SET status = 'RELEASED', released_at = clock_timestamp() WHERE reservation_id = ?
+                """, reservationId)).isInstanceOf(DataIntegrityViolationException.class);
+        assertThat(jdbc.update("""
+                UPDATE reservations
+                SET status = 'RELEASED', undo_id = 'UNDO-1', undone_at = clock_timestamp(),
+                    released_at = clock_timestamp(), generation = 2
+                WHERE reservation_id = ?
+                """, reservationId)).isEqualTo(1);
+
+        String insert = """
+                INSERT INTO inventory_operations
+                    (idempotency_key, order_id, operation, command_id, intent_id, reservation_id, generation,
+                     hash_schema_version, status, commit_id, undo_id, payload_hash, response_code, response_payload)
+                VALUES (?, ?, ?, ?, 'INTENT-1', ?, 2, 'canonical-v1', ?, 'COMMIT-1', ?, ?, 200, '{}'::jsonb)
+                """;
+        String orderId = request.orderId();
+        String hash = "a".repeat(64);
+        assertThat(jdbc.update(insert, "commit-key", orderId, "COMMIT", "CMD-1", reservationId,
+                "COMMITTED", null, hash)).isEqualTo(1);
+        assertThat(jdbc.update(insert, "another-commit-key", orderId, "COMMIT", "CMD-2", reservationId,
+                "FAILED", null, hash)).isEqualTo(1);
+        assertThat(jdbc.update(insert, "undo-key", orderId, "UNDO_COMMIT", "CMD-3", reservationId,
+                "RELEASED", "UNDO-1", hash)).isEqualTo(1);
+        assertThatThrownBy(() -> jdbc.update(insert, "undo-without-command", orderId, "UNDO_COMMIT",
+                null, reservationId, "RELEASED", "UNDO-1", hash)).isInstanceOf(DataIntegrityViolationException.class);
+        assertThatThrownBy(() -> jdbc.update(insert, "duplicate-command", orderId, "COMMIT", "CMD-1",
+                reservationId, "COMMITTED", null, hash)).isInstanceOf(DataIntegrityViolationException.class);
+        assertThatThrownBy(() -> jdbc.update(insert, "commit-key", orderId, "COMMIT", "CMD-4",
+                reservationId, "COMMITTED", null, hash)).isInstanceOf(DataIntegrityViolationException.class);
     }
 
     @ParameterizedTest
