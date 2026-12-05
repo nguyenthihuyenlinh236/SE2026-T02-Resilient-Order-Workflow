@@ -314,7 +314,9 @@ public class OrderStateRepository {
                   AND NOT EXISTS (SELECT 1 FROM verified_evidence e WHERE e.intent_id=i.intent_id AND e.order_id=o.order_id
                     AND e.command_id=i.command_id AND e.command_payload_hash=i.payload_hash
                     AND e.evidence_hash IS NOT NULL AND e.operation=i.operation
-                    AND (e.status<>'NO_EFFECT' OR (e.closure_closed_at IS NOT NULL AND e.closure_generation>=i.issued_generation)) AND (
+                    AND (e.status<>'NO_EFFECT' OR (e.closure_closed_at IS NOT NULL AND e.closure_generation>=COALESCE(i.dispatch_generation,
+                                        CASE WHEN i.dispatch_authorized_at IS NULL
+                                          AND i.hash_schema_version<>'legacy-pre-v006' THEN i.issued_generation END))) AND (
                       (i.operation='RESERVE' AND e.resource_id=o.reservation_id AND e.entity_id=o.reservation_id AND e.source_service='inventory-service' AND e.status IN ('RESERVED','REJECTED','NO_EFFECT'))
                       OR (i.operation='COMMIT' AND e.resource_id=o.reservation_id AND e.entity_id=o.reservation_id AND e.source_service='inventory-service' AND e.status IN ('COMMITTED','NO_EFFECT'))
                       OR (i.operation IN ('RELEASE','UNDO_COMMIT') AND e.resource_id=o.reservation_id AND e.entity_id=o.reservation_id AND e.source_service='inventory-service' AND e.status='RELEASED')

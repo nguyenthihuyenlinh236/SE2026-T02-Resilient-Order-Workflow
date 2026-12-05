@@ -183,7 +183,9 @@ public class SagaPersistenceRepository {
                         AND e.payment_attempt_id=i.payment_attempt_id AND e.entity_id=i.payment_attempt_id::text
                         AND e.source_service='payment-service' AND e.evidence_hash IS NOT NULL
                         AND e.status='NO_EFFECT' AND e.closure_closed_at IS NOT NULL
-                        AND e.closure_generation>=i.issued_generation
+                        AND e.closure_generation>=COALESCE(i.dispatch_generation,
+                                        CASE WHEN i.dispatch_authorized_at IS NULL
+                                          AND i.hash_schema_version<>'legacy-pre-v006' THEN i.issued_generation END)
                         AND NOT EXISTS (SELECT 1 FROM verified_evidence success WHERE success.intent_id=i.intent_id
                             AND success.operation='CAPTURE' AND success.source_service='payment-service'
                             AND success.evidence_hash IS NOT NULL AND success.status='SUCCEEDED')
@@ -328,7 +330,8 @@ public class SagaPersistenceRepository {
         boolean matches = Boolean.TRUE.equals(jdbc.queryForObject("""
                 SELECT EXISTS(SELECT 1 FROM saga_intents i JOIN sagas s ON s.saga_id=i.saga_id
                     JOIN orders o ON o.order_id=s.order_id WHERE i.intent_id=? AND s.order_id=?
-                      AND i.issued_generation<=?
+                      AND COALESCE(i.dispatch_generation, CASE WHEN i.dispatch_authorized_at IS NULL
+                                         AND i.hash_schema_version<>'legacy-pre-v006' THEN i.issued_generation END)<=?
                       AND (i.operation='CAPTURE' OR (i.operation='CANCEL' AND o.order_id=?)
                            OR (i.operation IN ('RESERVE','COMMIT') AND o.reservation_id=?
                              AND i.request_payload->>'reservationId'=o.reservation_id)))
@@ -501,14 +504,20 @@ public class SagaPersistenceRepository {
                                           AND a.status='SUCCEEDED' AND a.amount=e.amount AND a.currency=e.currency))
                                 OR (o.type='CAPTURE_CLOSURE' AND e.source_service='payment-service'
                                     AND e.operation='CAPTURE' AND e.status='NO_EFFECT' AND e.closure_closed_at IS NOT NULL
-                                    AND e.closure_generation>=i.issued_generation
+                                    AND e.closure_generation>=COALESCE(i.dispatch_generation,
+                                        CASE WHEN i.dispatch_authorized_at IS NULL
+                                          AND i.hash_schema_version<>'legacy-pre-v006' THEN i.issued_generation END)
                                     AND e.payment_attempt_id::text=o.related_entity_id)
                                 OR (o.type='RESERVE_CLOSURE' AND e.source_service='inventory-service'
                                     AND e.operation='RESERVE' AND e.status='NO_EFFECT' AND e.closure_closed_at IS NOT NULL
-                                    AND e.closure_generation>=i.issued_generation AND e.resource_id=o.related_entity_id)
+                                    AND e.closure_generation>=COALESCE(i.dispatch_generation,
+                                        CASE WHEN i.dispatch_authorized_at IS NULL
+                                          AND i.hash_schema_version<>'legacy-pre-v006' THEN i.issued_generation END) AND e.resource_id=o.related_entity_id)
                                 OR (o.type='COMMIT_CLOSURE' AND e.source_service='inventory-service'
                                     AND e.operation='COMMIT' AND e.status='NO_EFFECT' AND e.closure_closed_at IS NOT NULL
-                                    AND e.closure_generation>=i.issued_generation AND e.resource_id=o.related_entity_id)
+                                    AND e.closure_generation>=COALESCE(i.dispatch_generation,
+                                        CASE WHEN i.dispatch_authorized_at IS NULL
+                                          AND i.hash_schema_version<>'legacy-pre-v006' THEN i.issued_generation END) AND e.resource_id=o.related_entity_id)
                               ))
                         """, s.now(), obligationId, s.id(), orderId, captureResolution(s.id()).unresolved(), evidenceId) == 1).orElse(false);
     }
