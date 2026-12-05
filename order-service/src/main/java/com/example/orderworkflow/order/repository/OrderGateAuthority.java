@@ -4,9 +4,6 @@ import com.example.orderworkflow.order.service.OrderException;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
-import java.nio.charset.StandardCharsets;
-import java.security.MessageDigest;
-import java.security.NoSuchAlgorithmException;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.time.Duration;
@@ -71,7 +68,7 @@ public class OrderGateAuthority {
             throw new IllegalStateException("Gate must commit its decision in a standalone Order transaction");
         }
         validate(caller, key, correlationId, request);
-        String requestHash = hash(canonicalRequest(request));
+        String requestHash = requestHash(request);
         jdbc.queryForObject("SELECT set_config('lock_timeout', ?, true)", String.class, lockTimeoutMillis + "ms");
         var saga = persistence.lock(request.orderId()).orElseThrow(OrderGateAuthority::notFound);
         var intent = findIntent(request.intentId(), saga.id()).orElseThrow(OrderGateAuthority::notFound);
@@ -199,7 +196,7 @@ public class OrderGateAuthority {
 
     // This fixed schema has only ASCII strings, null and an exact decimal integer. Natural
     // key order and Jackson's compact JSON therefore produce the JCS preimage.
-    private String canonicalRequest(Invocation r) {
+    String requestHash(Invocation r) {
         var fields = new TreeMap<String, Object>();
         fields.put("attemptId", r.attemptId());
         fields.put("claimToken", r.claimToken());
@@ -212,12 +209,7 @@ public class OrderGateAuthority {
         fields.put("orderId", r.orderId());
         fields.put("payloadHash", r.payloadHash());
         fields.put("targetTransactionId", r.targetTransactionId());
-        try {
-            return json.writer().without(com.fasterxml.jackson.databind.SerializationFeature.INDENT_OUTPUT)
-                    .writeValueAsString(fields);
-        } catch (JsonProcessingException error) {
-            throw new IllegalStateException("Cannot serialize Gate request", error);
-        }
+        return CanonicalJson.sha256(json.valueToTree(fields));
     }
 
     private JsonNode parsePayload(String payload) {
@@ -229,12 +221,7 @@ public class OrderGateAuthority {
     }
 
     private static String hash(String value) {
-        try {
-            return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256")
-                    .digest(value.getBytes(StandardCharsets.UTF_8)));
-        } catch (NoSuchAlgorithmException unavailable) {
-            throw new IllegalStateException("SHA-256 unavailable", unavailable);
-        }
+        return HexFormat.of().formatHex(CanonicalJson.digest(value));
     }
 
     private static boolean identifier(String value) {
