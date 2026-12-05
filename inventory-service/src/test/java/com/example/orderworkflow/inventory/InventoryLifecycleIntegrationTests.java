@@ -562,7 +562,7 @@ class InventoryLifecycleIntegrationTests {
     }
 
     @Test
-    void v005PreservesUuidDataSnapshotsAndForeignKeys() throws Exception {
+    void v004UpgradePreservesUuidDataSnapshotsAndForeignKeysThroughV006() throws Exception {
         String schema = "upgrade_v4_identifiers";
         var config = org.flywaydb.core.Flyway.configure()
                 .dataSource(POSTGRES.getJdbcUrl(), POSTGRES.getUsername(), POSTGRES.getPassword())
@@ -594,6 +594,20 @@ class InventoryLifecycleIntegrationTests {
         String storedSnapshot = legacy.queryForObject("SELECT response_payload::text FROM inventory_operations", String.class);
 
         config.target("5").load().migrate();
+
+        assertThat(legacy.queryForObject("SELECT reservation_id FROM reservations", String.class))
+                .isEqualTo(reservation.toString());
+        assertThat(legacy.queryForObject("SELECT response_payload::text FROM inventory_operations", String.class))
+                .isEqualTo(storedSnapshot);
+
+        config.target("6").load().migrate();
+
+        assertThat(legacy.queryForObject("SELECT sold_quantity FROM inventory", Integer.class)).isZero();
+        assertThat(legacy.queryForObject("SELECT reserved_quantity FROM inventory", Integer.class)).isEqualTo(2);
+        assertThatThrownBy(() -> legacy.update("UPDATE inventory SET sold_quantity = -1"))
+                .isInstanceOf(DataIntegrityViolationException.class);
+        assertThatThrownBy(() -> legacy.update("UPDATE inventory SET sold_quantity = 9"))
+                .isInstanceOf(DataIntegrityViolationException.class);
 
         var repository = new com.example.orderworkflow.inventory.repository.InventoryRepository(legacy);
         var operations = new com.example.orderworkflow.inventory.repository.InventoryOperations(legacy, mapper);
