@@ -16,6 +16,7 @@ import org.springframework.web.bind.MethodArgumentNotValidException;
 import org.springframework.web.bind.MissingRequestHeaderException;
 import org.springframework.web.bind.annotation.ExceptionHandler;
 import org.springframework.web.bind.annotation.RestControllerAdvice;
+import org.springframework.web.servlet.resource.NoResourceFoundException;
 
 import com.example.orderworkflow.order.api.OrderDtos.ErrorBody;
 import com.example.orderworkflow.order.api.OrderDtos.ErrorDetail;
@@ -58,6 +59,11 @@ public class OrderErrorHandler {
                 retryable ? "SERVICE_UNAVAILABLE" : "INTERNAL_SERVER_ERROR",
                 "Order Service could not complete the request; retry with the same Idempotency-Key",
                 List.of(), request, retryable);
+    }
+
+    @ExceptionHandler(NoResourceFoundException.class)
+    ResponseEntity<ErrorResponse> noResource(NoResourceFoundException exception, HttpServletRequest request) {
+        return response(404, "NOT_FOUND", "Endpoint not found", List.of(), request, false);
     }
 
     @ExceptionHandler(Exception.class)

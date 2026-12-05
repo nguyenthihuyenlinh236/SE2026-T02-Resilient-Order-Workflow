@@ -18,6 +18,7 @@ import java.util.HexFormat;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.context.annotation.Import;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.test.web.client.TestRestTemplate;
 import org.springframework.http.HttpEntity;
@@ -37,6 +38,7 @@ import com.example.orderworkflow.order.api.OrderDtos.OrderResponse;
 import com.example.orderworkflow.order.repository.SagaRepository;
 
 @Testcontainers
+@Import(LegacyOrderHttpFixture.class)
 @SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT, properties = {
         "spring.flyway.enabled=true", "spring.sql.init.mode=never",
         "management.health.rabbit.enabled=false", "order.ttl=15m"})
@@ -63,8 +65,9 @@ class OrderIntegrationTests {
         jdbc.execute("DROP FUNCTION IF EXISTS fail_saga_insert()");
         jdbc.execute("DROP TRIGGER IF EXISTS fail_saga_step_trigger ON saga_steps");
         jdbc.execute("DROP FUNCTION IF EXISTS fail_saga_step_insert()");
-        jdbc.execute("TRUNCATE saga_attempts, saga_steps, sagas, outbox_events, order_items, "
-                + "idempotency_records, orders, product_catalog");
+        jdbc.execute("TRUNCATE saga_audit, saga_obligations, verified_evidence, gate_invocations, "
+                + "saga_attempts, saga_steps, saga_intents, payment_attempts, payment_obligations, "
+                + "sagas, outbox_events, order_items, order_idempotency, idempotency_records, orders, users, product_catalog");
         jdbc.update("""
                 INSERT INTO product_catalog(store_id, sku, product_name, unit_price, currency, active)
                 VALUES ('STORE-001','SKU-001','Product 1',125000.00,'VND',true),
@@ -122,7 +125,7 @@ class OrderIntegrationTests {
         assertThat(missing.getStatusCode()).isEqualTo(HttpStatus.NOT_FOUND);
         assertThat(missing.getBody().error().code()).isEqualTo("ORDER_NOT_FOUND");
 
-        var invalid = http.getForEntity("/api/v1/orders/bad%20id", ErrorResponse.class);
+        var invalid = http.getForEntity("/api/v1/orders/bad.id", ErrorResponse.class);
         assertThat(invalid.getStatusCode()).isEqualTo(HttpStatus.BAD_REQUEST);
         assertThat(invalid.getBody().error().code()).isEqualTo("INVALID_IDENTIFIER");
     }
