@@ -1,0 +1,158 @@
+name: Issue 62 infrastructure verification
+
+on:
+  pull_request:
+    branches: [dev]
+    paths:
+      - '.github/workflows/issue62-verification.yml'
+      - '.env.example'
+      - 'docker-compose.yml'
+      - 'infra/postgres/**'
+      - 'infra/rabbitmq/**'
+  push:
+    branches: [feature/62-rabbitmq-topology]
+    paths:
+      - '.github/workflows/issue62-verification.yml'
+      - '.env.example'
+      - 'docker-compose.yml'
+      - 'infra/postgres/**'
+      - 'infra/rabbitmq/**'
+
+permissions:
+  contents: read
+
+jobs:
+  python-unit-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - name: Run RabbitMQ topology unit tests in pinned Python image
+        run: |
+          mkdir -p artifacts
+          docker run --rm \
+            -v "$PWD:/workspace" -w /workspace \
+            python:3.13-alpine@sha256:2d9aefe2fef018a7eb2c13064c89c71929800fd2e5dccdbf52ea5da5bb8d929a \
+            python -m unittest discover -s infra/rabbitmq/tests -v 2>&1 | tee artifacts/python-unittest.log
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: issue62-python-tests
+          path: artifacts/
+
+  compose-validation:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - name: Validate Compose configuration with non-secret test credentials
+        run: |
+          cat > "$RUNNER_TEMP/issue62.env" <<'EOF'
+          POSTGRES_USER=workflow
+          POSTGRES_PASSWORD=workflow_ci_only
+          NOTIFICATION_DB_USER=notification_app
+          NOTIFICATION_DB_PASSWORD=notification_ci_only
+          NOTIFICATION_MIGRATION_USER=notification_migrator
+          NOTIFICATION_MIGRATION_PASSWORD=migration_ci_only
+          RABBITMQ_NODE_HOSTNAME=issue62-ci
+          RABBITMQ_ADMIN_USERNAME=workflow
+          RABBITMQ_ADMIN_PASSWORD=rabbit_ci_only
+          RABBITMQ_PUBLISHER_PASSWORD=publisher_ci_only
+          RABBITMQ_CONSUMER_PASSWORD=consumer_ci_only
+          RABBITMQ_QUEUE_MAX_LENGTH_BYTES=1048576
+          EOF
+          docker compose --env-file "$RUNNER_TEMP/issue62.env" config --quiet
+          grep -F 'rabbitmq:4.4.1-management@sha256:096d7dbf919aa460f19c26ae553e2fd970cc3f468710402a4a980a8944de6173' docker-compose.yml
+          grep -F 'python:3.13-alpine@sha256:2d9aefe2fef018a7eb2c13064c89c71929800fd2e5dccdbf52ea5da5bb8d929a' docker-compose.yml
+
+  postgres-bootstrap-runtime:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - name: Start isolated PostgreSQL and provision Notification roles
+        run: |
+          set -euo pipefail
+          mkdir -p artifacts
+          project="issue62-pg-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          cat > "$RUNNER_TEMP/issue62.env" <<'EOF'
+          POSTGRES_USER=workflow
+          POSTGRES_PASSWORD=workflow_ci_only
+          NOTIFICATION_DB_USER=notification_app
+          NOTIFICATION_DB_PASSWORD=notification_ci_only
+          NOTIFICATION_MIGRATION_USER=notification_migrator
+          NOTIFICATION_MIGRATION_PASSWORD=migration_ci_only
+          RABBITMQ_NODE_HOSTNAME=issue62-ci
+          RABBITMQ_ADMIN_USERNAME=workflow
+          RABBITMQ_ADMIN_PASSWORD=rabbit_ci_only
+          RABBITMQ_PUBLISHER_PASSWORD=publisher_ci_only
+          RABBITMQ_CONSUMER_PASSWORD=consumer_ci_only
+          RABBITMQ_QUEUE_MAX_LENGTH_BYTES=1048576
+          EOF
+          compose=(docker compose --project-name "$project" --env-file "$RUNNER_TEMP/issue62.env")
+          cleanup() {
+            "${compose[@]}" logs --no-color > artifacts/postgres-compose.log 2>&1 || true
+            cat artifacts/postgres-compose.log || true
+            "${compose[@]}" down --volumes --remove-orphans --timeout 30 || true
+          }
+          trap cleanup EXIT
+          "${compose[@]}" up -d --wait postgres notification-db-bootstrap
+          "${compose[@]}" exec -T notification-db-bootstrap sh /app/bootstrap-notification.sh provision
+          "${compose[@]}" exec -T notification-db-bootstrap sh /app/bootstrap-notification.sh check
+          # Verify both credentials can log in, and app cannot create or read service tables.
+          "${compose[@]}" exec -T -e PGPASSWORD=notification_ci_only postgres \
+            psql -h localhost -U notification_app -d notification_db -v ON_ERROR_STOP=1 -c 'SELECT 1'
+          "${compose[@]}" exec -T -e PGPASSWORD=migration_ci_only postgres \
+            psql -h localhost -U notification_migrator -d notification_db -v ON_ERROR_STOP=1 -c 'SELECT 1'
+          "${compose[@]}" exec -T postgres psql -U workflow -d order_db -v ON_ERROR_STOP=1 \
+            -c 'CREATE TABLE IF NOT EXISTS public.issue62_isolation_probe (id integer PRIMARY KEY)'
+          "${compose[@]}" exec -T postgres psql -U workflow -d notification_db -v ON_ERROR_STOP=1 \
+            -c 'CREATE TABLE IF NOT EXISTS public.issue62_volume_probe (id integer PRIMARY KEY); INSERT INTO public.issue62_volume_probe VALUES (62) ON CONFLICT DO NOTHING'
+          if "${compose[@]}" exec -T -e PGPASSWORD=notification_ci_only postgres \
+            psql -h localhost -U notification_app -d order_db -v ON_ERROR_STOP=1 \
+            -c 'SELECT * FROM public.issue62_isolation_probe'; then
+            echo 'Runtime role unexpectedly accessed an order_db table.' >&2
+            exit 1
+          fi
+          # Restart against the already initialized named volume and verify provisioning remains safe.
+          "${compose[@]}" restart postgres
+          "${compose[@]}" up -d --wait postgres notification-db-bootstrap
+          "${compose[@]}" exec -T notification-db-bootstrap sh /app/bootstrap-notification.sh provision
+          "${compose[@]}" exec -T notification-db-bootstrap sh /app/bootstrap-notification.sh check
+          "${compose[@]}" exec -T postgres psql -U workflow -d notification_db -v ON_ERROR_STOP=1 \
+            -c 'SELECT 1 FROM public.issue62_volume_probe WHERE id = 62'
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: issue62-postgres-runtime
+          path: artifacts/
+
+  rabbitmq-live-smoke:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - name: Create isolated non-secret smoke environment
+        shell: pwsh
+        run: |
+          @'
+          POSTGRES_USER=workflow
+          POSTGRES_PASSWORD=workflow_ci_only
+          NOTIFICATION_DB_USER=notification_app
+          NOTIFICATION_DB_PASSWORD=notification_ci_only
+          NOTIFICATION_MIGRATION_USER=notification_migrator
+          NOTIFICATION_MIGRATION_PASSWORD=migration_ci_only
+          RABBITMQ_NODE_HOSTNAME=issue62-ci
+          RABBITMQ_ADMIN_USERNAME=workflow
+          RABBITMQ_ADMIN_PASSWORD=rabbit_ci_only
+          RABBITMQ_PUBLISHER_PASSWORD=publisher_ci_only
+          RABBITMQ_CONSUMER_PASSWORD=consumer_ci_only
+          RABBITMQ_QUEUE_MAX_LENGTH_BYTES=1048576
+          '@ | Set-Content -LiteralPath .env -Encoding ascii
+          New-Item -ItemType Directory -Force artifacts | Out-Null
+      - name: Run isolated RabbitMQ live smoke
+        shell: pwsh
+        env:
+          ISSUE62_SMOKE_LOG_DIR: ${{ github.workspace }}/artifacts
+        run: ./infra/rabbitmq/tests/live-smoke.ps1
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: issue62-rabbitmq-live-smoke
+          path: artifacts/
