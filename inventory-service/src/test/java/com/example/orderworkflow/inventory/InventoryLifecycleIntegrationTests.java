@@ -26,10 +26,12 @@ import org.testcontainers.junit.jupiter.Testcontainers;
 
 import com.example.orderworkflow.inventory.api.InventoryDtos.*;
 import com.example.orderworkflow.inventory.service.InventoryException;
+import com.example.orderworkflow.inventory.service.InventoryCommitService;
 import com.example.orderworkflow.inventory.service.InventoryLifecycleService;
 import com.example.orderworkflow.inventory.service.InventoryService;
 
 import static org.assertj.core.api.Assertions.*;
+import static org.mockito.Mockito.*;
 
 @Testcontainers
 @SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT, properties = {
@@ -46,6 +48,9 @@ class InventoryLifecycleIntegrationTests {
     }
 
     @Autowired InventoryService inventory;
+    @Autowired InventoryCommitService commitService;
+    @org.springframework.test.context.bean.override.mockito.MockitoBean
+    InventoryCommitService.EffectAuthority effectAuthority;
     @Autowired InventoryLifecycleService lifecycle;
     @Autowired JdbcTemplate jdbc;
     @Autowired TestRestTemplate http;
@@ -62,6 +67,94 @@ class InventoryLifecycleIntegrationTests {
         for (String sku : List.of("A", "B")) {
             jdbc.update("INSERT INTO inventory(product_id, sku, store_id, product_name, on_hand_quantity) VALUES (?, ?, 'STORE', ?, 10)",
                     UUID.randomUUID(), sku, sku);
+        }
+    }
+
+    @Test
+    void commitAndUndoMoveStockOnceAndKeepTheirOriginalJournalSnapshots() {
+        var request = new ReserveRequest("ORD-53", "RES-53", "STORE", List.of(new Item("A", 3)));
+        inventory.reserve(request, reserveKey(request));
+        var commit = commitCommand("CMD-COMMIT");
+        var committed = commitService.commit(commit, "COMMIT-53");
+        assertThat(inventory.stock("STORE", "A").availableQuantity()).isEqualTo(7);
+        assertThat(inventory.stock("STORE", "A").reservedQuantity()).isZero();
+        assertThat(jdbc.queryForObject("SELECT sold_quantity FROM inventory WHERE sku = 'A'", Integer.class)).isEqualTo(3);
+        assertThatThrownBy(() -> release(request)).isInstanceOfSatisfying(InventoryException.class,
+                error -> assertThat(error.code()).isEqualTo("RESERVATION_COMMITTED"));
+        assertThatThrownBy(() -> cancel(request.orderId())).isInstanceOfSatisfying(InventoryException.class,
+                error -> assertThat(error.code()).isEqualTo("RESERVATION_COMMITTED"));
+        assertThat(jdbc.queryForObject("SELECT cancellation_recorded FROM inventory_order_guards WHERE order_id = ?",
+                Boolean.class, request.orderId())).isFalse();
+        assertThat(count("inventory_operations")).isEqualTo(2);
+
+        assertThatThrownBy(() -> commitService.commit(commitCommand("OTHER-COMMAND"), "COMMIT-53"))
+                .isInstanceOfSatisfying(InventoryException.class,
+                        error -> assertThat(error.code()).isEqualTo("IDEMPOTENCY_KEY_CONFLICT"));
+        var undo = undoCommand("COMMIT-53", "expiry");
+        doThrow(new InventoryException(409, "UNDO_NOT_ALLOWED", "Compensation branch required"))
+                .when(effectAuthority).require("UNDO_COMMIT", undo);
+        assertThatThrownBy(() -> commitService.undo(undo, "COMMIT-53", "UNDO-53", "expiry"))
+                .isInstanceOfSatisfying(InventoryException.class, error -> assertThat(error.code()).isEqualTo("UNDO_NOT_ALLOWED"));
+        assertThat(inventory.stock("STORE", "A").availableQuantity()).isEqualTo(7);
+        assertThatThrownBy(() -> commitService.undo(undoCommand("WRONG-COMMIT", "expiry"), "WRONG-COMMIT",
+                "UNDO-53", "expiry")).isInstanceOfSatisfying(InventoryException.class,
+                        error -> assertThat(error.code()).isEqualTo("UNDO_NOT_ALLOWED"));
+
+        doNothing().when(effectAuthority).require("UNDO_COMMIT", undo);
+        var undone = commitService.undo(undo, "COMMIT-53", "UNDO-53", "expiry");
+        assertThat(inventory.stock("STORE", "A").availableQuantity()).isEqualTo(10);
+        assertThat(inventory.reservation(request.reservationId()).status()).isEqualTo("RELEASED");
+        assertThat(commitService.commit(commit, "COMMIT-53")).isEqualTo(committed);
+        assertThat(commitService.undo(undo, "COMMIT-53", "UNDO-53", "expiry")).isEqualTo(undone);
+        assertThatThrownBy(() -> lifecycle.operation(undo.idempotencyKey()))
+                .isInstanceOfSatisfying(InventoryException.class,
+                        error -> assertThat(error.code()).isEqualTo("OPERATION_NOT_FOUND"));
+        assertThatThrownBy(() -> commitService.undo(undoCommand("COMMIT-53", "another reason"), "COMMIT-53",
+                "UNDO-53", "another reason")).isInstanceOfSatisfying(InventoryException.class,
+                        error -> assertThat(error.code()).isEqualTo("IDEMPOTENCY_KEY_CONFLICT"));
+        assertThat(count("inventory_operations")).isEqualTo(3);
+        verify(effectAuthority).require("COMMIT", commit);
+        verify(effectAuthority, times(2)).require("UNDO_COMMIT", undo);
+    }
+
+    @Test
+    void commitRollsBackEarlierSkuWhenLaterStockCannotBeMoved() {
+        var request = new ReserveRequest("ORD-53", "RES-53", "STORE", List.of(new Item("B", 2), new Item("A", 3)));
+        inventory.reserve(request, reserveKey(request));
+        jdbc.update("UPDATE inventory SET reserved_quantity = 0 WHERE sku = 'B'");
+
+        var command = commitCommand("CMD-COMMIT");
+        assertThatThrownBy(() -> commitService.commit(command, "COMMIT-53"))
+                .isInstanceOf(IllegalStateException.class).hasMessage("Reserved quantity is inconsistent");
+
+        assertThat(inventory.stock("STORE", "A").reservedQuantity()).isEqualTo(3);
+        assertThat(jdbc.queryForObject("SELECT sold_quantity FROM inventory WHERE sku = 'A'", Integer.class)).isZero();
+        assertThat(inventory.reservation(request.reservationId()).status()).isEqualTo("RESERVED");
+        assertThat(count("inventory_operations")).isEqualTo(1);
+    }
+
+    private static InventoryCommitService.Command commitCommand(String commandId) {
+        String preimage = """
+                {"commitId":"COMMIT-53","intentId":"INTENT-COMMIT","operation":"COMMIT","orderId":"ORD-53","reservationId":"RES-53"}
+                """.strip();
+        return new InventoryCommitService.Command("ORD-53", "RES-53", commandId, "trace:53", "INTENT-COMMIT",
+                "claim-1", 1, hashFixture(preimage), "inventory:commit:ORD-53:RES-53:v1");
+    }
+
+    private static InventoryCommitService.Command undoCommand(String commitId, String reason) {
+        String preimage = """
+                {"commitId":"%s","intentId":"INTENT-UNDO","operation":"UNDO_COMMIT","orderId":"ORD-53","reason":"%s","reservationId":"RES-53","undoId":"UNDO-53"}
+                """.formatted(commitId, reason).strip();
+        return new InventoryCommitService.Command("ORD-53", "RES-53", "CMD-UNDO", "trace:53", "INTENT-UNDO",
+                "claim-2", 2, hashFixture(preimage), "inventory:undo-commit:ORD-53:RES-53:" + commitId + ":v1");
+    }
+
+    private static String hashFixture(String preimage) {
+        try {
+            return java.util.HexFormat.of().formatHex(java.security.MessageDigest.getInstance("SHA-256")
+                    .digest(preimage.getBytes(java.nio.charset.StandardCharsets.UTF_8)));
+        } catch (java.security.NoSuchAlgorithmException e) {
+            throw new AssertionError(e);
         }
     }
 
@@ -610,11 +703,13 @@ class InventoryLifecycleIntegrationTests {
                 .isInstanceOf(DataIntegrityViolationException.class);
 
         String historicalReleaseKey = "legacy-release-key";
+        String historicalReleaseOrder = "LEGACY-RELEASE-ORDER";
+        legacy.update("INSERT INTO inventory_order_guards(order_id) VALUES (?)", historicalReleaseOrder);
         legacy.update("""
                 INSERT INTO inventory_operations
                     (idempotency_key, order_id, operation, payload_hash, response_code, response_payload)
                 VALUES (?, ?, 'RELEASE', ?, 200, '{"status":"RELEASED"}'::jsonb)
-                """, historicalReleaseKey, order.toString(), hash);
+                """, historicalReleaseKey, historicalReleaseOrder, hash);
         var historicalRows = legacy.queryForList("""
                 SELECT idempotency_key, payload_hash, response_payload::text, completed_at
                 FROM inventory_operations ORDER BY idempotency_key
@@ -638,7 +733,7 @@ class InventoryLifecycleIntegrationTests {
                 INSERT INTO inventory_operations
                     (idempotency_key, order_id, operation, payload_hash, response_code, response_payload)
                 VALUES ('duplicate-legacy-release', ?, 'RELEASE', ?, 200, '{}'::jsonb)
-                """, order.toString(), hash)).isInstanceOf(DataIntegrityViolationException.class);
+                """, historicalReleaseOrder, hash)).isInstanceOf(DataIntegrityViolationException.class);
 
         var repository = new com.example.orderworkflow.inventory.repository.InventoryRepository(legacy);
         var operations = new com.example.orderworkflow.inventory.repository.InventoryOperations(legacy, mapper);
@@ -649,7 +744,8 @@ class InventoryLifecycleIntegrationTests {
         assertThat(repository.byId(reservation.toString())).contains(original);
         var replayBeforeRelease = transaction.execute(status -> service.reserve(request, key));
         assertThat(replayBeforeRelease).isEqualTo(original);
-        assertThat(legacy.queryForObject("SELECT response_payload::text FROM inventory_operations", String.class)).isEqualTo(storedSnapshot);
+        assertThat(legacy.queryForObject("SELECT response_payload::text FROM inventory_operations WHERE idempotency_key = ?",
+                String.class, key)).isEqualTo(storedSnapshot);
         assertThat(legacy.queryForObject("SELECT payload_hash FROM reservations", String.class)).isEqualTo(hash);
         var result = transaction.execute(status -> lifecycleService.release(reservation.toString(),
                 new ReleaseRequest(order.toString(), reservation.toString(), "FAILED"), releaseKey(request)));

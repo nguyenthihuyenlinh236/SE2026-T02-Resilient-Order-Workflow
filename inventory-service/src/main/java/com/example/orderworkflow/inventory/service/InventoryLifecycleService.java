@@ -65,6 +65,7 @@ public class InventoryLifecycleService {
         if (!reservation.orderId().equals(orderId)) {
             throw new InventoryException(409, "RESERVATION_ORDER_MISMATCH", "Reservation belongs to another Order");
         }
+        rejectCommitted(reservation);
         if (reservation.status().equals("REJECTED")) {
             throw new InventoryException(409, "RESERVATION_NOT_RESERVED", "Rejected Reservation cannot be released");
         }
@@ -104,6 +105,7 @@ public class InventoryLifecycleService {
         String reservationId = null;
         if (reservation.isPresent()) {
             var found = reservation.get();
+            rejectCommitted(found);
             reservationId = found.reservationId();
             status = found.status();
             if (status.equals("RESERVED")) {
@@ -115,6 +117,12 @@ public class InventoryLifecycleService {
         var result = new CancelResult(request.orderId(), key, "CANCELLATION_RECORDED", reservationId, status, cancelledAt);
         operations.save(request.orderId(), key, "CANCEL", hash, result);
         return result;
+    }
+
+    private static void rejectCommitted(Reservation reservation) {
+        if ("COMMITTED".equals(reservation.status())) {
+            throw new InventoryException(409, "RESERVATION_COMMITTED", "Committed stock requires Undo Commit");
+        }
     }
 
     @Transactional(readOnly = true)
