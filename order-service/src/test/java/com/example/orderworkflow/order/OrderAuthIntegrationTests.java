@@ -13,6 +13,8 @@ import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
+import java.security.SecureRandom;
+import java.util.Base64;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicReference;
@@ -24,6 +26,10 @@ import com.example.orderworkflow.order.service.OrderService;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.extension.ExtendWith;
+import org.springframework.boot.test.system.CapturedOutput;
+import org.springframework.boot.test.system.OutputCaptureExtension;
+import org.springframework.context.annotation.Import;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.test.context.bean.override.mockito.MockitoBean;
@@ -39,6 +45,8 @@ import org.testcontainers.junit.jupiter.Testcontainers;
 import static org.mockito.Mockito.when;
 
 @Testcontainers
+@Import(InternalAuthHttpFixture.class)
+@ExtendWith(OutputCaptureExtension.class)
 @SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT, properties = {
         "spring.flyway.enabled=true", "management.health.rabbit.enabled=false",
         "server.servlet.session.timeout=3s", "order.auth.absolute-timeout=30s",
@@ -47,6 +55,9 @@ class OrderAuthIntegrationTests {
     private static final String AUTH = "/api/v1/auth";
     private static final String CUSTOMER = "auth-customer";
     private static final String PASSWORD = UUID.randomUUID().toString();
+    private static final String GATE = "/internal/v1/saga/gate-invocations";
+    private static final String INVENTORY_TOKEN = randomBearer();
+    private static final String PAYMENT_TOKEN = randomBearer();
     private static final String TLS_PASSWORD = UUID.randomUUID().toString();
     private static final Path KEYSTORE = makeKeyStore();
     private static final HttpClient HTTP = makeClient();
@@ -58,6 +69,8 @@ class OrderAuthIntegrationTests {
         registry.add("spring.datasource.url", POSTGRES::getJdbcUrl);
         registry.add("spring.datasource.username", POSTGRES::getUsername);
         registry.add("spring.datasource.password", POSTGRES::getPassword);
+        registry.add("ORDER_INTERNAL_INVENTORY_TOKEN", () -> INVENTORY_TOKEN);
+        registry.add("ORDER_INTERNAL_PAYMENT_TOKEN", () -> PAYMENT_TOKEN);
         registry.add("server.ssl.enabled", () -> true);
         registry.add("server.ssl.key-store", KEYSTORE::toUri);
         registry.add("server.ssl.key-store-password", () -> TLS_PASSWORD);
@@ -81,16 +94,18 @@ class OrderAuthIntegrationTests {
                 INSERT INTO users(principal_id, username, password_hash, display_name, roles, status)
                 VALUES ('AUTH-A', ?, ?, 'Customer A', ARRAY['CUSTOMER'], 'ACTIVE'),
                        ('AUTH-DISABLED', 'disabled', ?, 'Disabled', ARRAY['CUSTOMER'], 'DISABLED'),
-                       ('AUTH-LEGACY', NULL, NULL, NULL, ARRAY[]::text[], 'LEGACY_PENDING')
+                       ('AUTH-LEGACY', NULL, NULL, NULL, ARRAY[]::text[], 'LEGACY_PENDING'),
+                       ('AUTH-OPERATOR', 'operator', ?, 'Operator', ARRAY['OPERATOR'], 'ACTIVE'),
+                       ('AUTH-SERVICE', 'svc-role', ?, 'Service', ARRAY['CUSTOMER','SERVICE_GATE_INVOKE'], 'ACTIVE')
                 ON CONFLICT DO NOTHING
-                """, CUSTOMER, hash, hash);
+                """, CUSTOMER, hash, hash, hash, hash);
     }
 
     private static final java.util.concurrent.atomic.AtomicInteger TEST_WINDOWS =
             new java.util.concurrent.atomic.AtomicInteger();
 
     @Test
-    void loginRotatesSessionAndCsrfAndPersistsMinimalPrincipal() throws Exception {
+    void loginRotatesSessionAndCsrfAndPersistsMinimalPrincipal(CapturedOutput output) throws Exception {
         expect(request("GET", AUTH + "/me", null, null, null), 401);
         var bootstrap = bootstrap(null);
         assertThat(bootstrap.sessionCookie()).contains("HttpOnly", "Secure", "SameSite=Lax");
@@ -112,6 +127,8 @@ class OrderAuthIntegrationTests {
         expect(request("POST", AUTH + "/logout", session, bootstrap.token(), null), 403);
         expect(request("POST", AUTH + "/logout", session, refreshed.token(), null), 204);
         expect(request("GET", AUTH + "/me", session, null, null), 401);
+        assertThat(output.getAll()).contains("Order login accepted")
+                .doesNotContain(bootstrap.token(), refreshed.token(), PASSWORD, session, "{bcrypt}");
     }
 
     @Test
@@ -198,6 +215,103 @@ class OrderAuthIntegrationTests {
         expect(request("GET", "/api/v1/orders/ORD-MISSING", session, null, null), 403);
         expect(request("POST", "/api/v1/orders", session, authorizedSession.token(),
                 "{\"customerId\":\"AUTH-LEGACY\"}"), 403);
+    }
+
+    @Test
+    void forgedPublicRolesDoNotProvisionOperatorOrServicePrivileges() throws Exception {
+        var bootstrap = bootstrap(null);
+        for (String username : List.of("operator", "svc-role")) {
+            var rejected = login(bootstrap, username, PASSWORD);
+            expect(rejected, 401);
+            assertThat(json.readTree(rejected.body()).at("/error/code").asText()).isEqualTo("INVALID_CREDENTIALS");
+        }
+        expect(request("GET", AUTH + "/me", bootstrap.session(), null, null), 401);
+    }
+
+    @Test
+    void serviceCredentialsAreVerifiedAndNeverBecomePublicSessions(CapturedOutput output) throws Exception {
+        String wrong = randomBearer();
+        expect(internal("GET", GATE + "/inv-1", null, "corr-1", null, null), 401);
+        expect(internal("GET", GATE + "/inv-1", wrong, "corr-1", null, null), 401);
+        var inventory = internal("GET", GATE + "/inv-1", INVENTORY_TOKEN, "corr-1", null, null);
+        expect(inventory, 200);
+        assertThat(json.readTree(inventory.body()).path("caller").asText()).isEqualTo("inventory-service");
+        assertThat(inventory.headers().allValues("Set-Cookie")).isEmpty();
+        assertThat(inventory.headers().firstValue("X-Correlation-Id")).contains("corr-1");
+        var payment = internal("GET", GATE + "/inv-1", PAYMENT_TOKEN, "corr-1", null, null);
+        expect(payment, 200);
+        assertThat(json.readTree(payment.body()).path("caller").asText()).isEqualTo("payment-service");
+
+        var bearerOnPublic = HttpRequest.newBuilder(uri(AUTH + "/me"))
+                .header("Authorization", "Bearer " + PAYMENT_TOKEN).build();
+        expect(HTTP.send(bearerOnPublic, HttpResponse.BodyHandlers.ofString()), 401);
+        var login = login(bootstrap(null), CUSTOMER, PASSWORD);
+        expect(login, 204);
+        String session = cookieValue(cookie(login, "ROWSESSION"));
+        var browserOnInternal = HttpRequest.newBuilder(uri(GATE + "/inv-1"))
+                .header("Cookie", "ROWSESSION=" + session).header("X-Correlation-Id", "corr-1").build();
+        expect(HTTP.send(browserOnInternal, HttpResponse.BodyHandlers.ofString()), 401);
+        assertThat(output.getAll()).contains("Order login accepted", "internal authentication rejected",
+                "internal authentication accepted service=inventory-service",
+                "internal authorization accepted service=payment-service")
+                .doesNotContain(INVENTORY_TOKEN, PAYMENT_TOKEN, wrong, PASSWORD, session);
+    }
+
+    @Test
+    void knownServiceCannotAccessOperatorRoutesOrUnauthorizedMethodsAndAliases(CapturedOutput output)
+            throws Exception {
+        expect(internal("GET", "/internal/v1/reconciliation/orders/order-1", PAYMENT_TOKEN, "corr-2", null, null), 403);
+        expect(internal("POST", "/internal/v1/reconciliation/orders/order-1/decisions",
+                INVENTORY_TOKEN, "corr-2", "cmd-1", "{}"), 403);
+        expect(internal("GET", GATE, INVENTORY_TOKEN, "corr-2", null, null), 403);
+        expect(internal("DELETE", GATE + "/inv-1", PAYMENT_TOKEN, "corr-2", "cmd-1", null), 403);
+        expect(internal("GET", "/api/v1/saga/gate-invocations/inv-1", INVENTORY_TOKEN, "corr-2", null, null), 401);
+        var unimplemented = internal("GET", "/internal/v1/saga/evidence/e-1", PAYMENT_TOKEN, "corr-2", null, null);
+        expect(unimplemented, 404);
+        assertThat(output.getAll()).contains("internal authorization denied service=payment-service")
+                .doesNotContain(INVENTORY_TOKEN, PAYMENT_TOKEN);
+    }
+
+    @Test
+    void validatesTracingBeforeCallingProbeHandler() throws Exception {
+        expect(internal("GET", GATE + "/inv-1", PAYMENT_TOKEN, null, null, null), 400);
+        expect(internal("GET", GATE + "/inv-1", PAYMENT_TOKEN, "invalid correlation", null, null), 400);
+        expect(internal("POST", GATE, PAYMENT_TOKEN, "corr-1", null, "{}"), 400);
+        var duplicate = HttpRequest.newBuilder(uri(GATE + "/inv-1"))
+                .header("Authorization", "Bearer " + PAYMENT_TOKEN)
+                .header("X-Correlation-Id", "corr-1").header("X-Correlation-Id", "corr-2").build();
+        expect(HTTP.send(duplicate, HttpResponse.BodyHandlers.ofString()), 400);
+
+        for (String payload : List.of(
+                "{\"commandId\":\"CMD-1\"}",
+                "{\"commandId\":\"cmd-1\",\"correlationId\":\"other\"}",
+                "{\"commandId\":null}",
+                "{\"commandId\":1}")) {
+            var rejected = internal("POST", GATE, PAYMENT_TOKEN, "corr-1", "cmd-1", payload);
+            expect(rejected, 400);
+            assertThat(json.readTree(rejected.body()).at("/error/code").asText()).isEqualTo("HEADER_BODY_MISMATCH");
+        }
+        expect(internal("POST", GATE, PAYMENT_TOKEN, "corr-1", "cmd-1",
+                "{\"commandId\":\"cmd-1\",\"correlationId\":\"corr-1\"}"), 200);
+        expect(internal("POST", GATE, PAYMENT_TOKEN, "corr-1", "cmd-1",
+                "{\"commandId\":\"cmd-1\"}"), 200);
+    }
+
+    private HttpResponse<String> internal(String method, String path, String credential,
+            String correlation, String command, String body) throws Exception {
+        var request = HttpRequest.newBuilder(uri(path));
+        if (credential != null) request.header("Authorization", "Bearer " + credential);
+        if (correlation != null) request.header("X-Correlation-Id", correlation);
+        if (command != null) request.header("X-Command-Id", command);
+        if (body != null) request.header("Content-Type", "application/json");
+        return HTTP.send(request.method(method, body == null ? HttpRequest.BodyPublishers.noBody()
+                : HttpRequest.BodyPublishers.ofString(body)).build(), HttpResponse.BodyHandlers.ofString());
+    }
+
+    private static String randomBearer() {
+        byte[] secret = new byte[32];
+        new SecureRandom().nextBytes(secret);
+        return Base64.getUrlEncoder().withoutPadding().encodeToString(secret);
     }
 
     private List<String> durableRows(String orderId) {

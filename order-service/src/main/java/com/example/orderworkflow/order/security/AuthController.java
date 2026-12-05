@@ -92,6 +92,7 @@ class AuthController {
             csrfTokens.saveToken(newToken, request, response);
             cookie(request, response, CSRF_COOKIE, newToken.getToken(), null);
             response.setStatus(204);
+            log.info("Order login accepted correlationId={}", OrderSecurity.correlationId(response));
         } catch (org.springframework.security.authentication.BadCredentialsException invalid) {
             invalidCredentials(response);
         } catch (AuthenticationException unavailable) {

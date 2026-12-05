@@ -46,9 +46,14 @@ class OrderSecurity {
         return username -> jdbc.query("""
                 SELECT principal_id, username, password_hash, display_name, roles
                 FROM users WHERE username=? AND status='ACTIVE'
-                """, (rs, row) -> new OrderPrincipal(rs.getString("principal_id"), rs.getString("username"),
-                rs.getString("password_hash"), rs.getString("display_name"),
-                (String[]) rs.getArray("roles").getArray()), username).stream().findFirst()
+                """, (rs, row) -> {
+            String[] roles = (String[]) rs.getArray("roles").getArray();
+            if (!OrderPrincipal.acceptsRoles(roles)) {
+                throw new UsernameNotFoundException("Invalid credentials");
+            }
+            return new OrderPrincipal(rs.getString("principal_id"), rs.getString("username"),
+                    rs.getString("password_hash"), rs.getString("display_name"), roles);
+        }, username).stream().findFirst()
                 .orElseThrow(() -> new UsernameNotFoundException("Invalid credentials"));
     }
 
@@ -119,7 +124,7 @@ class OrderSecurity {
                         .requestMatchers(HttpMethod.GET, "/actuator/health").permitAll()
                         .requestMatchers(HttpMethod.GET, "/api/v1/auth/csrf").permitAll()
                         .requestMatchers(HttpMethod.POST, "/api/v1/auth/login", "/api/v1/auth/logout").permitAll()
-                        .requestMatchers(HttpMethod.GET, "/api/v1/auth/me").authenticated()
+                        .requestMatchers(HttpMethod.GET, "/api/v1/auth/me").hasAuthority("PUBLIC_CUSTOMER")
                         // Issue #26 must install owner-scoped Create/Get before exposing these routes.
                         .anyRequest().denyAll())
                 .build();
