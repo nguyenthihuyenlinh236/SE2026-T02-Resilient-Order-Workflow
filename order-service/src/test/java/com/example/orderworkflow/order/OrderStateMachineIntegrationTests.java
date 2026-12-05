@@ -8,8 +8,10 @@ import java.time.Duration;
 import java.util.concurrent.TimeUnit;
 import java.sql.Timestamp;
 import java.util.UUID;
+import java.util.List;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -31,6 +33,10 @@ import com.example.orderworkflow.order.service.OrderStateMachine;
 import com.example.orderworkflow.order.service.OrderStateMachine.Transition;
 import com.example.orderworkflow.order.repository.SagaRepository;
 import com.example.orderworkflow.order.repository.SagaPersistenceRepository;
+import com.example.orderworkflow.order.repository.OutboxPublisherRepository;
+import com.example.orderworkflow.order.repository.OutboxPublisherRepository.OutboxClaim;
+import com.example.orderworkflow.order.repository.OutboxPublisherRepository.PublishResult;
+import com.example.orderworkflow.order.repository.OutboxPublisherRepository.RetryPolicy;
 import com.example.orderworkflow.order.repository.SagaPersistenceRepository.Intent;
 import com.example.orderworkflow.order.repository.SagaPersistenceRepository.Evidence;
 import com.example.orderworkflow.order.repository.SagaPersistenceRepository.ClosureJournal;
@@ -53,6 +59,7 @@ class OrderStateMachineIntegrationTests {
     @Autowired OrderStateMachine machine;
     @Autowired SagaRepository sagas;
     @Autowired SagaPersistenceRepository persistence;
+    @Autowired OutboxPublisherRepository outboxPublisher;
     @Autowired PlatformTransactionManager transactions;
     @Autowired ObjectMapper json;
 
@@ -65,6 +72,120 @@ class OrderStateMachineIntegrationTests {
         jdbc.execute("TRUNCATE saga_audit,saga_obligations,verified_evidence,gate_invocations,"
                 + "saga_attempts,saga_steps,saga_intents,payment_attempts,payment_obligations,"
                 + "sagas,outbox_events,order_items,order_idempotency,idempotency_records,orders,users,product_catalog");
+    }
+
+    @Test
+    void competingOutboxWorkersCannotClaimTheSameEvent() throws Exception {
+        String id = confirmedOrderWithOutbox();
+        var start = new CountDownLatch(1);
+        var pool = Executors.newFixedThreadPool(2);
+        try {
+            Future<List<OutboxClaim>> first = pool.submit(() -> {
+                start.await();
+                return outboxPublisher.claimDueBatch(1, Duration.ofSeconds(30));
+            });
+            Future<List<OutboxClaim>> second = pool.submit(() -> {
+                start.await();
+                return new OutboxPublisherRepository(jdbc).claimDueBatch(1, Duration.ofSeconds(30));
+            });
+            start.countDown();
+
+            var firstClaims = first.get(10, TimeUnit.SECONDS);
+            var secondClaims = second.get(10, TimeUnit.SECONDS);
+            assertThat(firstClaims.size() + secondClaims.size()).isOne();
+            assertThat(firstClaims.isEmpty() ? secondClaims : firstClaims)
+                    .extracting(OutboxClaim::orderId).containsExactly(id);
+        } finally {
+            pool.shutdownNow();
+        }
+    }
+
+    @Test
+    void publisherDoesNotClaimLegacyRowsWithoutCanonicalEnvelope() {
+        String id = confirmedOrderWithOutbox();
+        UUID eventId = jdbc.queryForObject("SELECT event_id FROM outbox_events WHERE order_id=?", UUID.class, id);
+        jdbc.update("""
+                UPDATE outbox_events
+                SET aggregate_version=NULL, envelope=NULL, exchange_name=NULL, routing_key=NULL
+                WHERE event_id=?
+                """, eventId);
+
+        assertThat(outboxPublisher.claimDueBatch(10, Duration.ofSeconds(30))).isEmpty();
+        assertThat(jdbc.queryForObject("SELECT publish_status FROM outbox_events WHERE event_id=?", String.class,
+                eventId)).isEqualTo("NEW");
+        assertThat(status(id)).isEqualTo("CONFIRMED");
+    }
+
+    @Test
+    void outboxLeaseTakeoverFencesStaleWorkersAndRequiresRoutedConfirmation() {
+        String id = confirmedOrderWithOutbox();
+        OutboxClaim oldClaim = outboxPublisher.claimDueBatch(1, Duration.ofSeconds(30)).get(0);
+        jdbc.update("UPDATE outbox_events SET lease_until=clock_timestamp()-interval '1 second' WHERE event_id=?",
+                oldClaim.eventId());
+
+        OutboxClaim newClaim = outboxPublisher.claimDueBatch(1, Duration.ofSeconds(30)).get(0);
+        assertThat(newClaim.claimToken()).isNotEqualTo(oldClaim.claimToken());
+        assertThat(outboxPublisher.markPublished(oldClaim, new PublishResult(true, false, true))).isFalse();
+        assertThat(outboxPublisher.recordFailure(oldClaim, "BROKER_TIMEOUT", RetryPolicy.defaults())).isFalse();
+        assertThat(outboxPublisher.markPublished(newClaim, new PublishResult(true, true, true))).isFalse();
+        assertThat(outboxPublisher.markPublished(newClaim, new PublishResult(true, false, false))).isFalse();
+        assertThat(jdbc.queryForObject("SELECT publish_status FROM outbox_events WHERE event_id=?", String.class,
+                newClaim.eventId())).isEqualTo("NEW");
+
+        assertThat(outboxPublisher.markPublished(newClaim, new PublishResult(true, false, true))).isTrue();
+        assertThat(jdbc.queryForObject("SELECT publish_status FROM outbox_events WHERE event_id=?", String.class,
+                newClaim.eventId())).isEqualTo("PUBLISHED");
+        assertThat(status(id)).isEqualTo("CONFIRMED");
+    }
+
+    @Test
+    void outboxRetryScheduleAndImmutableEnvelopeSurviveRepositoryRestart() {
+        String id = confirmedOrderWithOutbox();
+        OutboxClaim first = outboxPublisher.claimDueBatch(1, Duration.ofSeconds(30)).get(0);
+        assertThat(first.attemptCount()).isEqualTo(1);
+        assertThat(outboxPublisher.recordFailure(first, "BROKER_NACK", RetryPolicy.defaults())).isTrue();
+        var afterFirstFailure = jdbc.queryForMap("""
+                SELECT attempt_count, publish_status, next_attempt_at, last_error
+                FROM outbox_events WHERE event_id=?
+                """, first.eventId());
+        assertThat(afterFirstFailure.get("attempt_count")).isEqualTo(1);
+        assertThat(afterFirstFailure.get("publish_status")).isEqualTo("NEW");
+        assertThat(afterFirstFailure.get("last_error")).isEqualTo("BROKER_NACK");
+        Double delayMillis = jdbc.queryForObject("""
+                SELECT EXTRACT(EPOCH FROM (next_attempt_at-clock_timestamp())) * 1000
+                FROM outbox_events WHERE event_id=?
+                """, Double.class, first.eventId());
+        assertThat(delayMillis).isBetween(500.0, 1300.0);
+
+        jdbc.update("UPDATE outbox_events SET next_attempt_at=clock_timestamp() WHERE event_id=?", first.eventId());
+        OutboxClaim retry = new OutboxPublisherRepository(jdbc)
+                .claimDueBatch(1, Duration.ofSeconds(30)).get(0);
+        assertThat(retry.attemptCount()).isEqualTo(2);
+        assertThat(retry.eventId()).isEqualTo(first.eventId());
+        assertThat(retry.payloadJson()).isEqualTo(first.payloadJson());
+        assertThat(retry.payloadHash()).isEqualTo(first.payloadHash());
+        assertThat(retry.envelopeJson()).isEqualTo(first.envelopeJson());
+        assertThat(retry.exchangeName()).isEqualTo(first.exchangeName());
+        assertThat(retry.routingKey()).isEqualTo(first.routingKey());
+        assertThat(retry.orderId()).isEqualTo(id);
+        assertThat(outboxPublisher.recordFailure(retry, "BROKER_TIMEOUT", RetryPolicy.defaults())).isTrue();
+        assertThat(status(id)).isEqualTo("CONFIRMED");
+    }
+
+    @Test
+    void outboxUsesBackgroundIntervalAfterTheEighthSend() {
+        String id = confirmedOrderWithOutbox();
+        UUID eventId = jdbc.queryForObject("SELECT event_id FROM outbox_events WHERE order_id=?", UUID.class, id);
+        jdbc.update("UPDATE outbox_events SET attempt_count=7 WHERE event_id=?", eventId);
+
+        OutboxClaim eighthAttempt = outboxPublisher.claimDueBatch(1, Duration.ofSeconds(30)).get(0);
+        assertThat(eighthAttempt.attemptCount()).isEqualTo(8);
+        assertThat(outboxPublisher.recordFailure(eighthAttempt, "BROKER_UNAVAILABLE", RetryPolicy.defaults())).isTrue();
+        Double delayMillis = jdbc.queryForObject("""
+                SELECT EXTRACT(EPOCH FROM (next_attempt_at-clock_timestamp())) * 1000
+                FROM outbox_events WHERE event_id=?
+                """, Double.class, eventId);
+        assertThat(delayMillis).isBetween(58_000.0, 62_000.0);
     }
 
     @Test
@@ -1047,6 +1168,15 @@ class OrderStateMachineIntegrationTests {
 
     private static Intent intent(String operation, String key) {
         return new Intent(UUID.randomUUID(), operation, UUID.randomUUID(), key, "{}", "a".repeat(64), "canonical-v1");
+    }
+
+    private String confirmedOrderWithOutbox() {
+        String id = order(Instant.now().plusSeconds(300));
+        recordReservation(id, "RESERVED", true, null);
+        recordCapture(id, id, "PAY-" + id, "SUCCEEDED", true, new BigDecimal("100.00"), "VND");
+        commitInventory(id);
+        assertThat(confirm(id)).isEqualTo(Transition.APPLIED);
+        return id;
     }
 
     private String order(Instant expiry) {
