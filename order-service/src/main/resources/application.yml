@@ -1,5 +1,14 @@
 server:
   port: ${ORDER_SERVICE_PORT:8081}
+  servlet:
+    session:
+      timeout: ${ORDER_AUTH_IDLE_TIMEOUT:15m}
+      tracking-modes: cookie
+      cookie:
+        name: ROWSESSION
+        http-only: true
+        same-site: lax
+        secure: ${ORDER_AUTH_SECURE_COOKIES:false}
 
 spring:
   jackson:
@@ -28,3 +37,10 @@ management:
 
 order:
   ttl: ${ORDER_TTL:15m}
+  auth:
+    absolute-timeout: ${ORDER_AUTH_ABSOLUTE_TIMEOUT:8h}
+    secure-cookies: ${ORDER_AUTH_SECURE_COOKIES:false}
+    rate-window: ${ORDER_AUTH_RATE_WINDOW:1m}
+    login-limit: ${ORDER_AUTH_LOGIN_LIMIT:10}
+    csrf-limit: ${ORDER_AUTH_CSRF_LIMIT:60}
+    rate-sources: ${ORDER_AUTH_RATE_SOURCES:4096}

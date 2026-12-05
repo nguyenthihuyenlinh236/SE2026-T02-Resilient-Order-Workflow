@@ -18,6 +18,7 @@ import java.util.HexFormat;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.context.annotation.Import;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.test.web.client.TestRestTemplate;
 import org.springframework.http.HttpEntity;
@@ -37,6 +38,7 @@ import com.example.orderworkflow.order.api.OrderDtos.OrderResponse;
 import com.example.orderworkflow.order.repository.SagaRepository;
 
 @Testcontainers
+@Import(LegacyOrderHttpFixture.class)
 @SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT, properties = {
         "spring.flyway.enabled=true", "spring.sql.init.mode=never",
         "management.health.rabbit.enabled=false", "order.ttl=15m"})
@@ -123,7 +125,7 @@ class OrderIntegrationTests {
         assertThat(missing.getStatusCode()).isEqualTo(HttpStatus.NOT_FOUND);
         assertThat(missing.getBody().error().code()).isEqualTo("ORDER_NOT_FOUND");
 
-        var invalid = http.getForEntity("/api/v1/orders/bad%20id", ErrorResponse.class);
+        var invalid = http.getForEntity("/api/v1/orders/bad.id", ErrorResponse.class);
         assertThat(invalid.getStatusCode()).isEqualTo(HttpStatus.BAD_REQUEST);
         assertThat(invalid.getBody().error().code()).isEqualTo("INVALID_IDENTIFIER");
     }
