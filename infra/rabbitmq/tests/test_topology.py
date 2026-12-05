@@ -54,8 +54,8 @@ def correct_snapshot() -> dict:
         "bindings": [{"source": EXCHANGE, "destination_type": "queue", "destination": QUEUE, "routing_key": key}
                      for key in ROUTING_KEYS],
         "permissions": [
-            {"user": PUBLISHER_DEFAULT, "configure": "^$", "write": "^row\\.events\\.v1$", "read": "^$"},
-            {"user": CONSUMER_DEFAULT, "configure": "^$", "write": "^$", "read": "^row\\.notification\\.order-events\\.v1$"},
+            {"user": PUBLISHER_DEFAULT, "vhost": "/", "configure": "^$", "write": "^row\\.events\\.v1$", "read": "^$"},
+            {"user": CONSUMER_DEFAULT, "vhost": "/", "configure": "^$", "write": "^$", "read": "^row\\.notification\\.order-events\\.v1$"},
         ],
         "users": [{"name": PUBLISHER_DEFAULT, "tags": ""}, {"name": CONSUMER_DEFAULT, "tags": []}],
     }
@@ -76,7 +76,7 @@ class FakeAPI:
             return self.snapshot["policies"]
         if path == "/bindings/%2F":
             return self.snapshot["bindings"]
-        if path == "/permissions/%2F":
+        if path == "/permissions":
             return self.snapshot["permissions"]
         if path == "/users":
             return self.snapshot["users"]
@@ -126,6 +126,12 @@ class TopologyTests(unittest.TestCase):
         snapshot["permissions"][0]["read"] = ".*"
         problems = check(FakeAPI(snapshot), settings())
         self.assertGreaterEqual(len(problems), 4)
+
+    def test_permissions_from_other_vhosts_do_not_satisfy_default_vhost_readiness(self):
+        snapshot = correct_snapshot()
+        snapshot["permissions"][0]["vhost"] = "other-vhost"
+        problems = check(FakeAPI(snapshot), settings())
+        self.assertTrue(any("permissions for order-outbox-publisher" in item for item in problems))
 
     def test_provisioning_repeats_only_declarations_and_never_deletes(self):
         api = Mock(spec=ManagementAPI)

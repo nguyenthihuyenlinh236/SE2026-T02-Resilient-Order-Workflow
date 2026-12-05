@@ -246,11 +246,18 @@ def check(api: ManagementAPI, settings: Settings) -> list[str]:
         if relevant != expected or len(relevant_records) != len(expected) or any(item.get("arguments", {}) for item in relevant_records):
             problems.append("live bindings must be exactly the three approved routing keys")
 
-    permissions = api.request("GET", "/permissions/%2F")
+    # RabbitMQ exposes cluster-wide permission listing at /permissions. Scope
+    # readiness explicitly to the default vhost instead of calling the
+    # non-existent GET /permissions/{vhost} endpoint.
+    permissions = api.request("GET", "/permissions")
     if not isinstance(permissions, list):
         problems.append("permissions list is unavailable")
     else:
-        by_user = {item.get("user"): item for item in permissions}
+        by_user = {
+            item.get("user"): item
+            for item in permissions
+            if item.get("vhost") == "/"
+        }
         expected_permissions = {
             settings.publisher_username: {"configure": NO_PERMISSION, "write": "^row\\.events\\.v1$", "read": NO_PERMISSION},
             settings.consumer_username: {"configure": NO_PERMISSION, "write": NO_PERMISSION, "read": "^row\\.notification\\.order-events\\.v1$"},
