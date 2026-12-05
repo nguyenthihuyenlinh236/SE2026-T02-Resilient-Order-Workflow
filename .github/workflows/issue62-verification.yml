@@ -89,6 +89,7 @@ jobs:
           compose=(docker compose --project-name "$project" --env-file "$RUNNER_TEMP/issue62.env")
           cleanup() {
             "${compose[@]}" logs --no-color > artifacts/postgres-compose.log 2>&1 || true
+            cat artifacts/postgres-compose.log || true
             "${compose[@]}" down --volumes --remove-orphans --timeout 30 || true
           }
           trap cleanup EXIT
@@ -145,9 +146,10 @@ jobs:
           RABBITMQ_QUEUE_MAX_LENGTH_BYTES=1048576
           '@ | Set-Content -LiteralPath .env -Encoding ascii
           New-Item -ItemType Directory -Force artifacts | Out-Null
-          $env:RUNNER_TEMP = Join-Path $PWD 'artifacts'
       - name: Run isolated RabbitMQ live smoke
         shell: pwsh
+        env:
+          ISSUE62_SMOKE_LOG_DIR: ${{ github.workspace }}/artifacts
         run: ./infra/rabbitmq/tests/live-smoke.ps1
       - uses: actions/upload-artifact@v4
         if: always()

@@ -71,11 +71,14 @@ finally {
     if ($composeStarted) {
         # The GUID project name and Compose labels scope removal to this smoke run only.
         try {
-            $logDirectory = if ([string]::IsNullOrWhiteSpace($env:RUNNER_TEMP)) {
+            $logDirectory = if (-not [string]::IsNullOrWhiteSpace($env:ISSUE62_SMOKE_LOG_DIR)) {
+                $env:ISSUE62_SMOKE_LOG_DIR
+            } elseif ([string]::IsNullOrWhiteSpace($env:RUNNER_TEMP)) {
                 [System.IO.Path]::GetTempPath()
             } else {
                 $env:RUNNER_TEMP
             }
+            New-Item -ItemType Directory -Force -Path $logDirectory | Out-Null
             $logPath = Join-Path $logDirectory "$project-compose.log"
             $composeLogs = & docker compose --project-name $project --env-file .env logs --no-color 2>&1
             $logsExitCode = $LASTEXITCODE
