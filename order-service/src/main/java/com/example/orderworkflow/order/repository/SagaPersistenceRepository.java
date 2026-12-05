@@ -294,11 +294,15 @@ public class SagaPersistenceRepository {
     // Evidence can arrive after takeover; append/dedupe without changing claim or pointer.
     @Transactional
     public boolean recordVerifiedEvidence(String orderId, Evidence e) {
+        return recordVerifiedEvidenceLocked(orderId, e,
+                lock(orderId).orElseThrow(() -> new IllegalArgumentException("Unknown Order Saga")));
+    }
+
+    boolean recordVerifiedEvidenceLocked(String orderId, Evidence e, LockedSaga saga) {
         if (List.of("NO_EFFECT", "EFFECT_FOUND", "EFFECT_UNRESOLVED").contains(e.status())) {
             throw new IllegalArgumentException("Closure status requires a verified destination journal");
         }
-        return insertEvidenceLocked(orderId, e, null,
-                lock(orderId).orElseThrow(() -> new IllegalArgumentException("Unknown Order Saga")));
+        return insertEvidenceLocked(orderId, e, null, saga);
     }
 
     public record ClosureJournal(String id, String key, long generation, Instant closedAt, String effectId) { }
@@ -308,7 +312,11 @@ public class SagaPersistenceRepository {
     // under API §13.4; local checks bind those facts to the persisted intent.
     @Transactional
     public boolean recordClosureEvidence(String orderId, Evidence e, ClosureJournal journal) {
-        var saga = lock(orderId).orElseThrow(() -> new IllegalArgumentException("Unknown Order Saga"));
+        return recordClosureEvidenceLocked(orderId, e, journal,
+                lock(orderId).orElseThrow(() -> new IllegalArgumentException("Unknown Order Saga")));
+    }
+
+    boolean recordClosureEvidenceLocked(String orderId, Evidence e, ClosureJournal journal, LockedSaga saga) {
         boolean capture = "CAPTURE".equals(e.operation());
         boolean inventory = List.of("RESERVE", "COMMIT", "CANCEL").contains(e.operation());
         String scope = capture && e.attemptId() != null ? e.attemptId().toString() : e.resourceId();
