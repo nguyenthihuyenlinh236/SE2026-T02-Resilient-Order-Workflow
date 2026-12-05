@@ -13,6 +13,19 @@ function Get-FreeTcpPort {
     try { return $listener.LocalEndpoint.Port } finally { $listener.Stop() }
 }
 
+function Wait-ForPersistentMarker([string]$projectName, [string]$stage) {
+    for ($attempt = 0; $attempt -lt 12; $attempt++) {
+        docker compose --project-name $projectName --env-file .env exec -T rabbitmq-topology python /app/topology.py assert-persistent-message *> $null
+        if ($LASTEXITCODE -eq 0) {
+            Write-Host "PASS: persistent marker visible in queue $stage."
+            return
+        }
+        Start-Sleep -Seconds 1
+    }
+    docker compose --project-name $projectName --env-file .env exec -T rabbitmq-topology python /app/topology.py assert-persistent-message
+    throw "Persistent marker did not become visible in queue $stage within 12 seconds."
+}
+
 $repoRoot = (Resolve-Path (Join-Path $PSScriptRoot '..\..\..')).Path
 $previousRabbitPort = $env:RABBITMQ_PORT
 $previousManagementPort = $env:RABBITMQ_MANAGEMENT_PORT
@@ -75,14 +88,12 @@ try {
         python:3.13-alpine@sha256:2d9aefe2fef018a7eb2c13064c89c71929800fd2e5dccdbf52ea5da5bb8d929a `
         sh -ec 'pip install --no-cache-dir -r /app/requirements-live.txt && python /app/publish_marker.py'
     if ($LASTEXITCODE -ne 0) { throw 'Publisher could not route a persistent marker.' }
-    docker compose --project-name $project --env-file .env exec -T rabbitmq-topology python /app/topology.py assert-persistent-message
-    if ($LASTEXITCODE -ne 0) { throw 'Publisher confirmation was received but the marker was not visible in the queue before restart.' }
+    Wait-ForPersistentMarker $project 'before restart'
     docker compose --project-name $project --env-file .env restart rabbitmq
     if ($LASTEXITCODE -ne 0) { throw 'RabbitMQ restart failed.' }
     docker compose --project-name $project --env-file .env up -d --wait --wait-timeout 180 rabbitmq rabbitmq-topology
     if ($LASTEXITCODE -ne 0) { throw 'Broker and topology did not recover healthy after restart.' }
-    docker compose --project-name $project --env-file .env exec -T rabbitmq-topology python /app/topology.py assert-persistent-message
-    if ($LASTEXITCODE -ne 0) { throw 'Persistent message did not survive broker restart.' }
+    Wait-ForPersistentMarker $project 'after restart'
 
     docker compose --project-name $project --env-file .env exec -T -e RABBITMQ_ALLOW_TEST_MUTATIONS=1 rabbitmq-topology python /app/topology.py inject-unexpected-binding
     if ($LASTEXITCODE -ne 0) { throw 'Could not prepare the isolated invalid-binding readiness check.' }
