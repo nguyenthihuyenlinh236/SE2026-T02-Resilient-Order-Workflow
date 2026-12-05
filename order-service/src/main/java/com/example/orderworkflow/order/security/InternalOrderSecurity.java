@@ -31,7 +31,7 @@ class InternalOrderSecurity {
     static final String TRACING_ATTRIBUTE = InternalOrderSecurity.class.getName() + ".tracing";
     static final String CORRELATION = "X-Correlation-Id";
     static final String COMMAND = "X-Command-Id";
-    private static final Pattern IDENTIFIER = Pattern.compile("[A-Za-z0-9][A-Za-z0-9_-]{0,127}");
+    private static final Pattern TRACING_ID = Pattern.compile("[\\x21-\\x7E]{1,128}");
 
     record Tracing(String correlationId, String commandId) {}
 
@@ -132,9 +132,9 @@ class InternalOrderSecurity {
         }
     }
 
-    private static String tracingIdentifier(HttpServletRequest request, String header) {
+    static String tracingIdentifier(HttpServletRequest request, String header) {
         String value = singleHeader(request, header);
-        return value != null && IDENTIFIER.matcher(value).matches() ? value : null;
+        return value != null && TRACING_ID.matcher(value).matches() ? value : null;
     }
 
     private static String singleHeader(HttpServletRequest request, String header) {

@@ -297,6 +297,33 @@ class OrderAuthIntegrationTests {
                 "{\"commandId\":\"cmd-1\"}"), 200);
     }
 
+    @Test
+    void preservesPrintableTracingIdsAcrossAuthenticatedHeadersAndBody() throws Exception {
+        String correlation = "order:123/Trace+!";
+        String command = "capture:123-@_.".repeat(10).substring(0, 128);
+        String payload = json.writeValueAsString(Map.of("commandId", command, "correlationId", correlation));
+        var accepted = internal("POST", GATE, PAYMENT_TOKEN, correlation, command, payload);
+        expect(accepted, 200);
+        assertThat(accepted.headers().firstValue("X-Correlation-Id")).contains(correlation);
+        expect(internal("GET", GATE + "/inv-1", PAYMENT_TOKEN, "c".repeat(128), null, null), 200);
+        expect(internal("GET", GATE + "/inv-1", PAYMENT_TOKEN, "c".repeat(129), null, null), 400);
+        expect(internal("POST", GATE, PAYMENT_TOKEN, correlation, "d".repeat(129), "{}"), 400);
+        expect(internal("POST", GATE, PAYMENT_TOKEN, correlation, "", "{}"), 400);
+        expect(internal("POST", GATE, PAYMENT_TOKEN, correlation, "cmd with space", "{}"), 400);
+        expect(internal("POST", GATE, randomBearer(), correlation, command, payload), 401);
+        var mismatch = internal("POST", GATE, PAYMENT_TOKEN, correlation, command,
+                json.writeValueAsString(Map.of("commandId", command, "correlationId", "order:123/trace+!")));
+        expect(mismatch, 400);
+        assertThat(mismatch.headers().firstValue("X-Correlation-Id")).contains(correlation);
+        assertThat(json.readTree(mismatch.body()).at("/error/code").asText()).isEqualTo("HEADER_BODY_MISMATCH");
+        assertThat(json.readTree(mismatch.body()).at("/error/correlationId").asText()).isEqualTo(correlation);
+
+        var duplicateCommand = HttpRequest.newBuilder(uri(GATE)).header("Authorization", "Bearer " + PAYMENT_TOKEN)
+                .header("X-Correlation-Id", correlation).header("X-Command-Id", command)
+                .header("X-Command-Id", "other:command").POST(HttpRequest.BodyPublishers.noBody()).build();
+        expect(HTTP.send(duplicateCommand, HttpResponse.BodyHandlers.ofString()), 400);
+    }
+
     private HttpResponse<String> internal(String method, String path, String credential,
             String correlation, String command, String body) throws Exception {
         var request = HttpRequest.newBuilder(uri(path));
