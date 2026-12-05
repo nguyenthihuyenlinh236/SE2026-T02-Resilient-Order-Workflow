@@ -16,6 +16,8 @@ function Get-FreeTcpPort {
 $repoRoot = (Resolve-Path (Join-Path $PSScriptRoot '..\..\..')).Path
 $previousRabbitPort = $env:RABBITMQ_PORT
 $previousManagementPort = $env:RABBITMQ_MANAGEMENT_PORT
+$previousPublisherUsername = $env:RABBITMQ_PUBLISHER_USERNAME
+$previousPublisherPassword = $env:RABBITMQ_PUBLISHER_PASSWORD
 $env:RABBITMQ_PORT = [string](Get-FreeTcpPort)
 $env:RABBITMQ_MANAGEMENT_PORT = [string](Get-FreeTcpPort)
 $project = 'row62-smoke-' + [guid]::NewGuid().ToString('N')
@@ -49,7 +51,29 @@ try {
     docker compose --project-name $project --env-file .env exec -T rabbitmq-topology python /app/topology.py check
     if ($LASTEXITCODE -ne 0) { throw 'Exact topology or permission verification failed.' }
 
-    docker compose --project-name $project --env-file .env exec -T rabbitmq-topology python /app/topology.py publish-marker
+    $network = "${project}_default"
+    $networkOwner = & docker network inspect $network --format '{{ index .Labels "com.docker.compose.project" }}'
+    if ($LASTEXITCODE -ne 0 -or $networkOwner -ne $project) {
+        throw 'Could not verify ownership of the isolated broker network for the publisher test.'
+    }
+    [string]$publisherUsername = & docker compose --project-name $project --env-file .env exec -T rabbitmq-topology printenv RABBITMQ_PUBLISHER_USERNAME
+    if ($LASTEXITCODE -ne 0) { throw 'Could not read the configured publisher username from the isolated topology service.' }
+    $publisherUsername = $publisherUsername.Trim()
+    [string]$publisherPassword = & docker compose --project-name $project --env-file .env exec -T rabbitmq-topology printenv RABBITMQ_PUBLISHER_PASSWORD
+    if ($LASTEXITCODE -ne 0) { throw 'Could not read the configured publisher credential from the isolated topology service.' }
+    $publisherPassword = $publisherPassword.Trim()
+    $env:RABBITMQ_PUBLISHER_USERNAME = $publisherUsername
+    $env:RABBITMQ_PUBLISHER_PASSWORD = $publisherPassword
+    $markerPath = Join-Path $repoRoot 'infra/rabbitmq/tests/publish_marker.py'
+    $requirementsPath = Join-Path $repoRoot 'infra/rabbitmq/tests/requirements-live.txt'
+    docker run --rm --network $network `
+        -e RABBITMQ_HOST=rabbitmq `
+        -e RABBITMQ_PUBLISHER_USERNAME `
+        -e RABBITMQ_PUBLISHER_PASSWORD `
+        -v "${markerPath}:/app/publish_marker.py:ro" `
+        -v "${requirementsPath}:/app/requirements-live.txt:ro" `
+        python:3.13-alpine@sha256:2d9aefe2fef018a7eb2c13064c89c71929800fd2e5dccdbf52ea5da5bb8d929a `
+        sh -ec 'pip install --no-cache-dir -r /app/requirements-live.txt && python /app/publish_marker.py'
     if ($LASTEXITCODE -ne 0) { throw 'Publisher could not route a persistent marker.' }
     docker compose --project-name $project --env-file .env restart rabbitmq
     if ($LASTEXITCODE -ne 0) { throw 'RabbitMQ restart failed.' }
@@ -108,6 +132,8 @@ finally {
     Pop-Location
     if ($null -eq $previousRabbitPort) { Remove-Item Env:RABBITMQ_PORT -ErrorAction SilentlyContinue } else { $env:RABBITMQ_PORT = $previousRabbitPort }
     if ($null -eq $previousManagementPort) { Remove-Item Env:RABBITMQ_MANAGEMENT_PORT -ErrorAction SilentlyContinue } else { $env:RABBITMQ_MANAGEMENT_PORT = $previousManagementPort }
+    if ($null -eq $previousPublisherUsername) { Remove-Item Env:RABBITMQ_PUBLISHER_USERNAME -ErrorAction SilentlyContinue } else { $env:RABBITMQ_PUBLISHER_USERNAME = $previousPublisherUsername }
+    if ($null -eq $previousPublisherPassword) { Remove-Item Env:RABBITMQ_PUBLISHER_PASSWORD -ErrorAction SilentlyContinue } else { $env:RABBITMQ_PUBLISHER_PASSWORD = $previousPublisherPassword }
 }
 if ($null -ne $smokeFailure) { throw $smokeFailure }
 if ($cleanupFailed) { throw "Smoke passed, but isolated Compose cleanup failed for project $project." }

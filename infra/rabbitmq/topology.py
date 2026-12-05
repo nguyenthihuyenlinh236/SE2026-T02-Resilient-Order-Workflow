@@ -9,7 +9,6 @@ import re
 import sys
 import time
 from dataclasses import dataclass
-from dataclasses import replace
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote
 from urllib.request import Request, urlopen
@@ -291,28 +290,6 @@ def check(api: ManagementAPI, settings: Settings) -> list[str]:
     return problems
 
 
-def publish_persistent_marker(settings: Settings) -> None:
-    publisher_settings = replace(
-        settings,
-        admin_username=settings.publisher_username,
-        admin_password=settings.publisher_password,
-    )
-    api = ManagementAPI(publisher_settings)
-    payload = json.dumps({"test": "rabbitmq-volume-restart", "id": f"volume-check-{time.time_ns()}"})
-    result = api.request(
-        "POST",
-        f"/exchanges/%2F/{encoded(EXCHANGE)}/publish",
-        {
-            "properties": {"delivery_mode": 2, "content_type": "application/json", "content_encoding": "UTF-8"},
-            "routing_key": ROUTING_KEYS[0],
-            "payload": payload,
-            "payload_encoding": "string",
-        },
-    )
-    if not isinstance(result, dict) or result.get("routed") is not True:
-        raise RuntimeError("persistent marker was not routed to the notification queue")
-
-
 def queue_has_ready_message(api: ManagementAPI) -> bool:
     queue = api.request("GET", f"/queues/%2F/{encoded(QUEUE)}")
     return isinstance(queue, dict) and int(queue.get("messages_ready", 0)) > 0
@@ -350,10 +327,6 @@ def main() -> int:
                     time.sleep(15)
                     continue
                 time.sleep(15)
-        elif mode == "publish-marker":
-            publish_persistent_marker(settings)
-            print("Persistent marker routed using the publisher principal")
-            return 0
         elif mode == "assert-persistent-message":
             if not queue_has_ready_message(api):
                 raise RuntimeError("the durable queue has no ready marker message")
@@ -370,7 +343,7 @@ def main() -> int:
             print("Added a test-only unexpected binding to this isolated broker")
             return 0
         else:
-            print("usage: topology.py [provision|check|serve|publish-marker|assert-persistent-message|inject-unexpected-binding]", file=sys.stderr)
+            print("usage: topology.py [provision|check|serve|assert-persistent-message|inject-unexpected-binding]", file=sys.stderr)
             return 2
     except (RuntimeError, ValueError) as exc:
         print(f"RabbitMQ topology error: {exc}", file=sys.stderr)
