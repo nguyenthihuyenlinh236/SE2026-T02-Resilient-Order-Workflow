@@ -2,8 +2,10 @@ package com.example.orderworkflow.inventory;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.Callable;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
@@ -11,6 +13,7 @@ import java.util.concurrent.TimeUnit;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
@@ -20,11 +23,15 @@ import org.springframework.http.*;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.support.TransactionTemplate;
 import org.testcontainers.containers.PostgreSQLContainer;
 import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
 
 import com.example.orderworkflow.inventory.api.InventoryDtos.*;
+import com.example.orderworkflow.inventory.repository.InventoryOperations;
+import com.example.orderworkflow.inventory.repository.InventoryRepository;
 import com.example.orderworkflow.inventory.service.InventoryException;
 import com.example.orderworkflow.inventory.service.InventoryCommitService;
 import com.example.orderworkflow.inventory.service.InventoryLifecycleService;
@@ -49,6 +56,9 @@ class InventoryLifecycleIntegrationTests {
 
     @Autowired InventoryService inventory;
     @Autowired InventoryCommitService commitService;
+    @Autowired InventoryRepository repository;
+    @Autowired InventoryOperations operations;
+    @Autowired PlatformTransactionManager transactionManager;
     @org.springframework.test.context.bean.override.mockito.MockitoBean
     InventoryCommitService.EffectAuthority effectAuthority;
     @Autowired InventoryLifecycleService lifecycle;
@@ -131,6 +141,91 @@ class InventoryLifecycleIntegrationTests {
         assertThat(jdbc.queryForObject("SELECT sold_quantity FROM inventory WHERE sku = 'A'", Integer.class)).isZero();
         assertThat(inventory.reservation(request.reservationId()).status()).isEqualTo("RESERVED");
         assertThat(count("inventory_operations")).isEqualTo(1);
+    }
+
+    @ParameterizedTest
+    @CsvSource({"RELEASE,true", "RELEASE,false", "CANCEL,true", "CANCEL,false"})
+    void commitAndReleaseOrCancelSerializeWithEitherGuardWinner(String competingOperation, boolean commitWins)
+            throws Exception {
+        var request = new ReserveRequest("ORD-53", "RES-53", "STORE", List.of(new Item("A", 3)));
+        inventory.reserve(request, reserveKey(request));
+        var command = commitCommand("CMD-COMMIT");
+        Runnable commit = () -> commitService.commit(command, "COMMIT-53");
+        Runnable compensate = "RELEASE".equals(competingOperation)
+                ? () -> release(request) : () -> cancel(request.orderId());
+        Runnable winner = commitWins ? commit : compensate;
+        Runnable loser = commitWins ? compensate : commit;
+        String rejection = commitWins ? "RESERVATION_COMMITTED" : "RESERVATION_NOT_RESERVED";
+
+        var transaction = new TransactionTemplate(transactionManager);
+        var competitorPid = new CompletableFuture<Integer>();
+        var executor = Executors.newSingleThreadExecutor();
+        try {
+            var pending = transaction.execute(ignored -> {
+                repository.lockOrder(request.orderId());
+                var competitor = executor.submit(() -> assertError(() -> transaction.executeWithoutResult(second -> {
+                    competitorPid.complete(jdbc.queryForObject("SELECT pg_backend_pid()", Integer.class));
+                    loser.run();
+                }), 409, rejection));
+                awaitGuardWait(competitorPid.orTimeout(10, TimeUnit.SECONDS).join());
+                assertThat(competitor.isDone()).isFalse();
+                winner.run();
+                return competitor;
+            });
+            pending.get(15, TimeUnit.SECONDS);
+        } finally {
+            executor.shutdown();
+            assertThat(executor.awaitTermination(15, TimeUnit.SECONDS)).isTrue();
+        }
+
+        String winnerOperation = commitWins ? "COMMIT" : competingOperation;
+        assertThat(jdbc.queryForList("SELECT operation FROM inventory_operations WHERE order_id = ? ORDER BY operation",
+                String.class, request.orderId())).containsExactlyInAnyOrder("RESERVE", winnerOperation);
+        assertThat(inventory.reservation(request.reservationId()).status()).isEqualTo(commitWins ? "COMMITTED" : "RELEASED");
+        assertThat(inventory.stock("STORE", "A").availableQuantity()).isEqualTo(commitWins ? 7 : 10);
+        assertThat(inventory.stock("STORE", "A").reservedQuantity()).isZero();
+        assertThat(jdbc.queryForObject("SELECT sold_quantity FROM inventory WHERE sku = 'A'", Integer.class))
+                .isEqualTo(commitWins ? 3 : 0);
+    }
+
+    private void awaitGuardWait(int competitorPid) {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+        do {
+            if (Boolean.TRUE.equals(jdbc.queryForObject("SELECT pg_backend_pid() = ANY(pg_blocking_pids(?))",
+                    Boolean.class, competitorPid))) {
+                return;
+            }
+            java.util.concurrent.locks.LockSupport.parkNanos(TimeUnit.MILLISECONDS.toNanos(25));
+        } while (System.nanoTime() < deadline);
+        fail("Competing transaction did not wait for the Order guard");
+    }
+
+    @Test
+    void commitUndoRequireRealAuthorityAndHaveNoHttpEffectRoute() {
+        var request = new ReserveRequest("ORD-53", "RES-53", "STORE", List.of(new Item("A", 3)));
+        inventory.reserve(request, reserveKey(request));
+        var command = commitCommand("CMD-COMMIT");
+        var undo = undoCommand("COMMIT-53", "expiry");
+        var withoutGate = new InventoryCommitService(repository, operations, Optional.empty());
+        var transaction = new TransactionTemplate(transactionManager);
+
+        assertError(() -> transaction.executeWithoutResult(ignored -> withoutGate.commit(command, "COMMIT-53")),
+                409, "GATE_DENIED");
+        assertThat(count("inventory_operations")).isEqualTo(1);
+        assertThat(inventory.reservation(request.reservationId()).status()).isEqualTo("RESERVED");
+        commitService.commit(command, "COMMIT-53");
+        assertError(() -> transaction.executeWithoutResult(ignored -> withoutGate.undo(undo, "COMMIT-53", "UNDO-53", "expiry")),
+                409, "GATE_DENIED");
+
+        for (String prefix : List.of("/internal/v1", "/api/v1/inventory")) {
+            for (String operation : List.of("commit", "undo-commit")) {
+                assertThat(http.postForEntity(prefix + "/reservations/RES-53/" + operation, "{}", String.class).getStatusCode())
+                        .isEqualTo(HttpStatus.NOT_FOUND);
+            }
+        }
+        assertThat(inventory.reservation(request.reservationId()).status()).isEqualTo("COMMITTED");
+        assertThat(inventory.stock("STORE", "A").availableQuantity()).isEqualTo(7);
+        assertThat(count("inventory_operations")).isEqualTo(2);
     }
 
     private static InventoryCommitService.Command commitCommand(String commandId) {
