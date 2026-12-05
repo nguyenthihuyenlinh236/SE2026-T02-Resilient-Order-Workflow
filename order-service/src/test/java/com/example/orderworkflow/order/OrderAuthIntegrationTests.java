@@ -115,7 +115,11 @@ class OrderAuthIntegrationTests {
         var login = login(bootstrap, CUSTOMER, PASSWORD);
         expect(login, 204);
         assertThat(login.body()).isEmpty();
-        String session = cookieValue(cookie(login, "ROWSESSION"));
+        String rowSession = cookie(login, "ROWSESSION");
+        assertThat(rowSession.split(";", 2)[1]).contains("HttpOnly", "Secure", "SameSite=Lax");
+        assertThat(login.headers().allValues("Set-Cookie").stream()
+                .map(value -> value.substring(0, value.indexOf('=')))).containsExactly("ROWSESSION");
+        String session = cookieValue(rowSession);
         assertThat(session).isNotEqualTo(bootstrap.session());
         expect(request("GET", AUTH + "/me", bootstrap.session(), null, null), 401);
         var me = request("GET", AUTH + "/me", session, null, null);
@@ -124,6 +128,7 @@ class OrderAuthIntegrationTests {
                 {"principalId":"AUTH-A","displayName":"Customer A","roles":["CUSTOMER"]}
                 """));
         var refreshed = bootstrap(session);
+        assertThat(refreshed.token().equals(bootstrap.token())).isFalse();
         expect(request("POST", AUTH + "/logout", session, bootstrap.token(), null), 403);
         expect(request("POST", AUTH + "/logout", session, refreshed.token(), null), 204);
         expect(request("GET", AUTH + "/me", session, null, null), 401);
@@ -357,7 +362,9 @@ class OrderAuthIntegrationTests {
         expect(response, 200);
         var body = json.readTree(response.body());
         assertThat(body.path("headerName").asText()).isEqualTo("X-CSRF-TOKEN");
-        assertThat(cookie(response, "XSRF-TOKEN")).contains("HttpOnly", "Secure", "SameSite=Lax");
+        String csrfCookie = cookie(response, "XSRF-TOKEN");
+        assertThat(csrfCookie.split(";", 2)[1]).contains("HttpOnly", "Secure", "SameSite=Lax");
+        assertThat(cookieValue(csrfCookie).equals(body.path("token").asText())).isTrue();
         String sessionCookie = response.headers().allValues("Set-Cookie").stream()
                 .filter(value -> value.startsWith("ROWSESSION=")).findFirst().orElse(null);
         return new Bootstrap(body.path("token").asText(), sessionCookie == null ? existing : cookieValue(sessionCookie),
