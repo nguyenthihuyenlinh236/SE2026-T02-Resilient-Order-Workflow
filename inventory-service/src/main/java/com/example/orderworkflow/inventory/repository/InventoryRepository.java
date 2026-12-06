@@ -6,6 +6,7 @@ import java.util.UUID;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.time.Instant;
+import java.util.Comparator;
 
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Repository;
@@ -17,6 +18,8 @@ import com.example.orderworkflow.inventory.api.InventoryDtos.ReserveRequest;
 
 @Repository
 public class InventoryRepository {
+    public record LockedReservation(String storeId, String status, String commitId, Long generation) {}
+
     private final JdbcTemplate jdbc;
 
     public InventoryRepository(JdbcTemplate jdbc) { this.jdbc = jdbc; }
@@ -28,13 +31,13 @@ public class InventoryRepository {
     }
 
     public Optional<Stock> stock(UUID productId, boolean lock) {
-        return jdbc.query("SELECT *, on_hand_quantity - reserved_quantity - other_commitments AS available "
+        return jdbc.query("SELECT *, on_hand_quantity - reserved_quantity - sold_quantity - other_commitments AS available "
                 + "FROM inventory WHERE product_id = ?" + (lock ? " FOR UPDATE" : ""),
                 (rs, row) -> mapStock(rs), productId).stream().findFirst();
     }
 
     public Optional<Stock> stock(String storeId, String sku, boolean lock) {
-        return jdbc.query("SELECT *, on_hand_quantity - reserved_quantity - other_commitments AS available "
+        return jdbc.query("SELECT *, on_hand_quantity - reserved_quantity - sold_quantity - other_commitments AS available "
                         + "FROM inventory WHERE store_id = ? AND sku = ?" + (lock ? " FOR UPDATE" : ""),
                 (rs, row) -> mapStock(rs), storeId, sku).stream().findFirst();
     }
@@ -48,7 +51,7 @@ public class InventoryRepository {
     public void allocate(String storeId, Item item) {
         int changed = jdbc.update("UPDATE inventory SET reserved_quantity = reserved_quantity + ?, "
                 + "updated_at = clock_timestamp() WHERE store_id = ? AND sku = ? "
-                + "AND on_hand_quantity - reserved_quantity - other_commitments >= ?",
+                + "AND on_hand_quantity - reserved_quantity - sold_quantity - other_commitments >= ?",
                 item.quantity(), storeId, item.sku(), item.quantity());
         if (changed != 1) { throw new IllegalStateException("Stock allocation lost its locked precondition"); }
     }
@@ -76,11 +79,9 @@ public class InventoryRepository {
     }
 
     public Instant release(Reservation reservation) {
-        var items = reservation.items().stream().sorted(java.util.Comparator.comparing(Item::sku)).toList();
-        for (Item item : items) {
-            stock(reservation.storeId(), item.sku(), true).orElseThrow(() ->
-                    new IllegalStateException("Reserved inventory row is missing"));
-        }
+        lockReservation(reservation.orderId(), reservation.reservationId()).orElseThrow();
+        var items = reservation.items().stream().sorted(Comparator.comparing(Item::sku)).toList();
+        lockStock(reservation.storeId(), items);
         int changed = jdbc.update("UPDATE reservations SET status = 'RELEASED', released_at = clock_timestamp(), "
                         + "updated_at = clock_timestamp() WHERE reservation_id = ? AND status = 'RESERVED'",
                 reservation.reservationId());
@@ -92,6 +93,71 @@ public class InventoryRepository {
             if (returned != 1) { throw new IllegalStateException("Reserved quantity is inconsistent"); }
         }
         return releasedAt(reservation.reservationId());
+    }
+
+    public Optional<LockedReservation> lockReservation(String orderId, String reservationId) {
+        return jdbc.query("""
+                SELECT store_id, status, commit_id, generation
+                FROM reservations WHERE order_id = ? AND reservation_id = ? FOR UPDATE
+                """, (rs, row) -> new LockedReservation(rs.getString("store_id"), rs.getString("status"),
+                rs.getString("commit_id"), rs.getObject("generation", Long.class)), orderId, reservationId)
+                .stream().findFirst();
+    }
+
+    public List<Item> lockReservationStock(String reservationId, String storeId) {
+        var items = jdbc.query("""
+                SELECT sku, quantity FROM reservation_items WHERE reservation_id = ?
+                """, (rs, row) -> new Item(rs.getString("sku"), rs.getInt("quantity")), reservationId)
+                .stream().sorted(Comparator.comparing(Item::sku)).toList();
+        if (items.isEmpty()) {
+            throw new IllegalStateException("Reservation has no stock items");
+        }
+        lockStock(storeId, items);
+        return items;
+    }
+
+    private void lockStock(String storeId, List<Item> items) {
+        for (Item item : items) {
+            stock(storeId, item.sku(), true).orElseThrow(() ->
+                    new IllegalStateException("Reserved inventory row is missing"));
+        }
+    }
+
+    public Instant commitStock(String reservationId, String storeId, List<Item> items, String commitId, long generation) {
+        for (Item item : items) {
+            int changed = jdbc.update("""
+                    UPDATE inventory
+                    SET reserved_quantity = reserved_quantity - ?, sold_quantity = sold_quantity + ?,
+                        updated_at = clock_timestamp()
+                    WHERE store_id = ? AND sku = ? AND reserved_quantity >= ?
+                    """, item.quantity(), item.quantity(), storeId, item.sku(), item.quantity());
+            if (changed != 1) {
+                throw new IllegalStateException("Reserved quantity is inconsistent");
+            }
+        }
+        return jdbc.queryForObject("""
+                UPDATE reservations SET status = 'COMMITTED', commit_id = ?, generation = ?,
+                    committed_at = statement_timestamp(), updated_at = statement_timestamp()
+                WHERE reservation_id = ? AND status = 'RESERVED' RETURNING committed_at
+                """, (rs, row) -> rs.getTimestamp(1).toInstant(), commitId, generation, reservationId);
+    }
+
+    public Instant undoStock(String reservationId, String storeId, List<Item> items, String commitId, String undoId,
+            long generation) {
+        for (Item item : items) {
+            int changed = jdbc.update("""
+                    UPDATE inventory SET sold_quantity = sold_quantity - ?, updated_at = clock_timestamp()
+                    WHERE store_id = ? AND sku = ? AND sold_quantity >= ?
+                    """, item.quantity(), storeId, item.sku(), item.quantity());
+            if (changed != 1) {
+                throw new IllegalStateException("Sold quantity is inconsistent");
+            }
+        }
+        return jdbc.queryForObject("""
+                UPDATE reservations SET status = 'RELEASED', undo_id = ?, generation = ?,
+                    undone_at = statement_timestamp(), released_at = statement_timestamp(), updated_at = statement_timestamp()
+                WHERE reservation_id = ? AND status = 'COMMITTED' AND commit_id = ? RETURNING undone_at
+                """, (rs, row) -> rs.getTimestamp(1).toInstant(), undoId, generation, reservationId, commitId);
     }
 
     public Reservation insert(ReserveRequest request, String key, String hash, List<Item> items, String reason) {
