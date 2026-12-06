@@ -8,6 +8,7 @@ import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.UUID;
+import java.util.stream.Stream;
 
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.core.RowMapper;
@@ -26,13 +27,22 @@ public class OutboxPublisherRepository {
     }
 
     /**
-     * Claims due canonical events in one short database transaction. The attempt is reserved before
-     * network I/O so a process crash cannot reset retry progress. Each event receives its own fence.
+     * Claims due canonical events in one short database transaction. The attempt and next retry time
+     * are reserved before network I/O so a process crash cannot reset retry progress.
+     * Each event receives its own fence.
      */
     @Transactional
     public List<OutboxClaim> claimDueBatch(int batchSize, Duration leaseDuration) {
+        return claimDueBatch(batchSize, leaseDuration, RetryPolicy.defaults());
+    }
+
+    /** Claims with the same configured policy supplied when recording failures. */
+    @Transactional
+    public List<OutboxClaim> claimDueBatch(int batchSize, Duration leaseDuration, RetryPolicy policy) {
         if (batchSize < 1) throw new IllegalArgumentException("batchSize must be positive");
         requirePositive(leaseDuration, "leaseDuration");
+        if (policy == null) throw new IllegalArgumentException("policy is required");
+        Long[] retryDelays = policy.delaysInMillis();
 
         return jdbc.query("""
                 WITH claimable AS (
@@ -48,19 +58,29 @@ public class OutboxPublisherRepository {
                     ORDER BY next_attempt_at, created_at, event_id
                     FOR UPDATE SKIP LOCKED
                     LIMIT ?
+                ), claim_timing AS (
+                    SELECT event_id, clock_timestamp() AS claimed_at
+                    FROM claimable
                 )
                 UPDATE outbox_events AS event
                 SET claim_token = gen_random_uuid(),
-                    lease_until = clock_timestamp() + (?::double precision * interval '1 millisecond'),
-                    attempt_count = event.attempt_count + 1
-                FROM claimable
-                WHERE event.event_id = claimable.event_id
+                    lease_until = claim_timing.claimed_at + (?::double precision * interval '1 millisecond'),
+                    attempt_count = event.attempt_count + 1,
+                    next_attempt_at = claim_timing.claimed_at
+                        + ((?::bigint[])[LEAST(event.attempt_count + 1, ?)] * interval '1 millisecond')
+                FROM claim_timing
+                WHERE event.event_id = claim_timing.event_id
                 RETURNING event.event_id, event.event_type, event.order_id, event.aggregate_version,
                     event.command_id, event.correlation_id, event.occurred_at,
                     event.payload::text AS payload_json, event.payload_hash,
                     event.envelope::text AS envelope_json, event.exchange_name, event.routing_key,
                     event.claim_token, event.lease_until, event.attempt_count
-                """, CLAIM_MAPPER, batchSize, leaseDuration.toMillis());
+                """, statement -> {
+                    statement.setInt(1, batchSize);
+                    statement.setLong(2, leaseDuration.toMillis());
+                    statement.setObject(3, retryDelays);
+                    statement.setInt(4, retryDelays.length);
+                }, CLAIM_MAPPER);
     }
 
     /** Records a valid broker ACK only when it was not returned and routing matched. */
@@ -92,7 +112,8 @@ public class OutboxPublisherRepository {
         Duration delay = policy.delayAfterAttempt(claim.attemptCount());
         return jdbc.update("""
                 UPDATE outbox_events
-                SET next_attempt_at = clock_timestamp() + (?::double precision * interval '1 millisecond'),
+                SET next_attempt_at = GREATEST(next_attempt_at,
+                        clock_timestamp() + (?::double precision * interval '1 millisecond')),
                     last_error = ?, claim_token = NULL, lease_until = NULL
                 WHERE event_id = ? AND publish_status = 'NEW'
                   AND claim_token = ? AND lease_until > clock_timestamp()
@@ -167,6 +188,11 @@ public class OutboxPublisherRepository {
                     Duration.ofSeconds(1), Duration.ofSeconds(2), Duration.ofSeconds(4),
                     Duration.ofSeconds(8), Duration.ofSeconds(16), Duration.ofSeconds(32),
                     Duration.ofSeconds(60)), Duration.ofSeconds(60));
+        }
+
+        private Long[] delaysInMillis() {
+            return Stream.concat(backoff.stream(), Stream.of(backgroundInterval))
+                    .map(Duration::toMillis).toArray(Long[]::new);
         }
 
         public Duration delayAfterAttempt(int attemptCount) {

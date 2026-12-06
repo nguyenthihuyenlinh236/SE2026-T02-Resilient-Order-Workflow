@@ -120,8 +120,11 @@ class OrderStateMachineIntegrationTests {
     void outboxLeaseTakeoverFencesStaleWorkersAndRequiresRoutedConfirmation() {
         String id = confirmedOrderWithOutbox();
         OutboxClaim oldClaim = outboxPublisher.claimDueBatch(1, Duration.ofSeconds(30)).get(0);
-        jdbc.update("UPDATE outbox_events SET lease_until=clock_timestamp()-interval '1 second' WHERE event_id=?",
-                oldClaim.eventId());
+        jdbc.update("""
+                UPDATE outbox_events
+                SET lease_until=clock_timestamp()-interval '1 second', next_attempt_at=clock_timestamp()
+                WHERE event_id=?
+                """, oldClaim.eventId());
 
         OutboxClaim newClaim = outboxPublisher.claimDueBatch(1, Duration.ofSeconds(30)).get(0);
         assertThat(newClaim.claimToken()).isNotEqualTo(oldClaim.claimToken());
@@ -186,6 +189,79 @@ class OrderStateMachineIntegrationTests {
                 FROM outbox_events WHERE event_id=?
                 """, Double.class, eventId);
         assertThat(delayMillis).isBetween(58_000.0, 62_000.0);
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = {1, 2, 3, 4, 5, 6, 7, 8, 9})
+    void outboxCrashPreservesRetryScheduleAcrossRepositoryRestart(int attempt) {
+        String id = confirmedOrderWithOutbox();
+        UUID eventId = jdbc.queryForObject("SELECT event_id FROM outbox_events WHERE order_id=?", UUID.class, id);
+        jdbc.update("UPDATE outbox_events SET attempt_count=? WHERE event_id=?", attempt - 1, eventId);
+
+        Duration lease = Duration.ofSeconds(30);
+        List<Integer> expectedDelays = List.of(1, 2, 4, 8, 16, 32, 60, 60, 60, 60);
+        OutboxClaim crashed = outboxPublisher.claimDueBatch(1, lease).get(0);
+        assertThat(crashed.attemptCount()).isEqualTo(attempt);
+        assertThat(nextOutboxAttempt(eventId))
+                .isEqualTo(crashed.leaseUntil().minus(lease).plusSeconds(expectedDelays.get(attempt - 1)));
+
+        // Expire only the lease so the background attempts use the schedule saved at claim.
+        jdbc.update("UPDATE outbox_events SET lease_until=clock_timestamp() WHERE event_id=?", eventId);
+        OutboxPublisherRepository restarted = new OutboxPublisherRepository(jdbc);
+        if (attempt >= 8) {
+            assertThat(restarted.claimDueBatch(1, lease)).isEmpty();
+        }
+
+        jdbc.update("""
+                UPDATE outbox_events
+                SET lease_until=clock_timestamp()+interval '1 minute',
+                    next_attempt_at=clock_timestamp()-interval '1 day'
+                WHERE event_id=?
+                """, eventId);
+        assertThat(restarted.claimDueBatch(1, lease)).isEmpty();
+        jdbc.update("UPDATE outbox_events SET lease_until=clock_timestamp() WHERE event_id=?", eventId);
+
+        OutboxClaim retry = restarted.claimDueBatch(1, lease).get(0);
+        assertThat(retry.attemptCount()).isEqualTo(attempt + 1);
+        assertThat(retry.claimToken()).isNotEqualTo(crashed.claimToken());
+        assertThat(retry.eventId()).isEqualTo(eventId);
+        assertThat(retry.payloadJson()).isEqualTo(crashed.payloadJson());
+        assertThat(retry.payloadHash()).isEqualTo(crashed.payloadHash());
+        assertThat(retry.envelopeJson()).isEqualTo(crashed.envelopeJson());
+        assertThat(retry.exchangeName()).isEqualTo(crashed.exchangeName());
+        assertThat(retry.routingKey()).isEqualTo(crashed.routingKey());
+
+        Instant nextAttempt = retry.leaseUntil().minus(lease).plusSeconds(expectedDelays.get(attempt));
+        assertThat(nextOutboxAttempt(eventId)).isEqualTo(nextAttempt);
+        assertThat(restarted.recordFailure(crashed, "BROKER_TIMEOUT", RetryPolicy.defaults())).isFalse();
+        assertThat(restarted.markPublished(crashed, new PublishResult(true, false, true))).isFalse();
+        assertThat(nextOutboxAttempt(eventId)).isEqualTo(nextAttempt);
+        assertThat(restarted.claimDueBatch(1, lease)).isEmpty();
+        assertThat(status(id)).isEqualTo("CONFIRMED");
+    }
+
+    @Test
+    void outboxFailureCannotShortenPersistedSchedule() {
+        String id = confirmedOrderWithOutbox();
+        RetryPolicy policy = new RetryPolicy(List.of(Duration.ofSeconds(3)), Duration.ofSeconds(10));
+        Duration lease = Duration.ofSeconds(30);
+        OutboxClaim claim = outboxPublisher.claimDueBatch(1, lease, policy).get(0);
+        assertThat(nextOutboxAttempt(claim.eventId())).isEqualTo(claim.leaseUntil().minus(lease).plusSeconds(3));
+
+        jdbc.update("""
+                UPDATE outbox_events SET next_attempt_at=clock_timestamp()+interval '1 minute' WHERE event_id=?
+                """, claim.eventId());
+        Instant nextAttempt = nextOutboxAttempt(claim.eventId());
+
+        assertThat(outboxPublisher.recordFailure(claim, "BROKER_NACK", policy)).isTrue();
+        assertThat(nextOutboxAttempt(claim.eventId())).isEqualTo(nextAttempt);
+        assertThat(outboxPublisher.claimDueBatch(1, lease, policy)).isEmpty();
+        assertThat(status(id)).isEqualTo("CONFIRMED");
+    }
+
+    private Instant nextOutboxAttempt(UUID eventId) {
+        return jdbc.queryForObject("SELECT next_attempt_at FROM outbox_events WHERE event_id=?",
+                Timestamp.class, eventId).toInstant();
     }
 
     @Test
