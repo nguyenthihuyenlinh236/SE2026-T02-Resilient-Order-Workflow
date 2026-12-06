@@ -63,8 +63,7 @@ public class OrderGateController {
         String orderId = text(body, "orderId", false);
         String operation = text(body, "operation", false);
         String target = text(body, "targetTransactionId", false);
-        String payloadHash = text(body, "payloadHash", false);
-        if (!HASH.matcher(payloadHash).matches()) invalidHash();
+        String payloadHash = payloadHash(body);
         String destination = text(body, "destinationService", false);
         UUID attemptId = nullableUuid(body, "attemptId");
         if (!IDENTIFIER.matcher(orderId).matches() || !IDENTIFIER.matcher(target).matches()
@@ -112,6 +111,13 @@ public class OrderGateController {
     }
 
     private static UUID uuid(ObjectNode body, String name) { return canonicalUuid(text(body, name, false)); }
+    private static String payloadHash(ObjectNode body) {
+        JsonNode value = body.get("payloadHash");
+        if (value == null || !value.isTextual()) invalid();
+        String hash = value.textValue();
+        if (!HASH.matcher(hash).matches()) invalidHash();
+        return hash;
+    }
     private static UUID nullableUuid(ObjectNode body, String name) {
         String value = text(body, name, true);
         return value == null ? null : canonicalUuid(value);

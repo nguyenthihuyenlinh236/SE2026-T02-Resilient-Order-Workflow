@@ -358,7 +358,8 @@ class OrderAuthIntegrationTests {
             expect(rejected, 400);
             assertThat(json.readTree(rejected.body()).at("/error/code").asText()).isEqualTo("VALIDATION_ERROR");
         }
-        for (String invalidHash : List.of("A".repeat(64), "a".repeat(63), "g".repeat(64))) {
+        for (String invalidHash : List.of("", "A".repeat(64), "a".repeat(63), "g".repeat(64),
+                "a".repeat(129))) {
             var rejected = internal("POST", GATE, PAYMENT_TOKEN, "corr-contract", command,
                     valid.replace("a".repeat(64), invalidHash));
             expect(rejected, 400);
