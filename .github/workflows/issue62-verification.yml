@@ -116,8 +116,13 @@ jobs:
           "${compose[@]}" up -d --wait postgres notification-db-bootstrap
           "${compose[@]}" exec -T notification-db-bootstrap sh /app/bootstrap-notification.sh provision
           "${compose[@]}" exec -T notification-db-bootstrap sh /app/bootstrap-notification.sh check
-          "${compose[@]}" exec -T postgres psql -U workflow -d notification_db -v ON_ERROR_STOP=1 \
-            -c 'SELECT 1 FROM public.issue62_volume_probe WHERE id = 62'
+          marker_count=$("${compose[@]}" exec -T postgres psql -XAt -U workflow -d notification_db -v ON_ERROR_STOP=1 \
+            -c 'SELECT count(*) FROM public.issue62_volume_probe WHERE id = 62')
+          if [[ "$marker_count" != 1 ]]; then
+            echo "Expected exactly one PostgreSQL marker with id 62 after restart, got '$marker_count'." >&2
+            exit 1
+          fi
+          echo 'PASS: PostgreSQL marker 62 survived restart.'
       - uses: actions/upload-artifact@v4
         if: always()
         with:

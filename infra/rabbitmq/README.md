@@ -6,12 +6,12 @@ Compose pins the official RabbitMQ management image to `4.4.1` and its multi-pla
 
 Copy `.env.example` to `.env`, then set unique passwords for the administrator, publisher, and consumer. Set `RABBITMQ_QUEUE_MAX_LENGTH_BYTES` to the capacity approved for the target environment. No capacity default is chosen here. Keep `.env` out of Git. `RABBITMQ_NODE_HOSTNAME` determines the RabbitMQ node name and its Mnesia data directory; keep it fixed after first start. Before upgrading an existing volume, inspect the current container hostname with `docker inspect (docker compose ps -aq rabbitmq) --format '{{.Config.Hostname}}'` and set that exact value in `RABBITMQ_NODE_HOSTNAME`. The sample value `rabbitmq` is for a fresh volume. `RABBITMQ_DEFAULT_USER` and `RABBITMQ_DEFAULT_PASS` only bootstrap a fresh broker data directory; configure the administrator values to match the existing broker credentials. Do not reset the volume to change the hostname or credentials.
 
-Start and wait for the live topology check:
+For the local stack, also set `NOTIFICATION_DB_PASSWORD` and `NOTIFICATION_MIGRATION_PASSWORD` to separate values in `.env`. Start all four infrastructure services and wait for both provisioning checks:
 
 ```powershell
-docker compose up -d --wait postgres rabbitmq rabbitmq-topology
+docker compose up -d --wait
 docker compose ps
-docker compose logs rabbitmq-topology
+docker compose logs notification-db-bootstrap rabbitmq-topology
 ```
 
 The helper provisions the following resources additively. It never deletes a queue, exchange, binding, user, or message.
@@ -27,7 +27,25 @@ The helper provisions the following resources additively. It never deletes a que
 
 Provisioning the same declarations is idempotent. Capacity is set with a named queue policy so an approved environment limit can be updated without redeclaring the durable queue. A conflicting immutable queue type/argument, missing resource, unexpected binding, overlapping capacity policy, or permission mismatch leaves readiness unhealthy. The helper does not delete an unexpected binding to force readiness green. The consumer identity stored in Inbox remains `notification.order-events.v1`; runtime ACK timing and prefetch remain the consumer implementation's responsibility (contract prefetch: 10).
 
-Publisher and consumer implementations should depend on `rabbitmq-topology` being healthy before starting. Use the service-specific credentials from `.env`; do not use the administrator credential at runtime. The Notification database and role are not created here because schema and module ownership belong to the Notification service.
+### Backend connections
+
+Wait for `rabbitmq-topology` to become healthy before connecting Order or a Notification consumer. For Order, set `RABBITMQ_USER` and `RABBITMQ_PASSWORD` in the application environment to the values supplied to Compose as `RABBITMQ_PUBLISHER_USERNAME` and `RABBITMQ_PUBLISHER_PASSWORD`. Use `RABBITMQ_HOST` and `RABBITMQ_PORT` for the AMQP endpoint and keep the default vhost `/`. From the host, use `localhost` and the published port. Inside Compose, use `rabbitmq:5672`. Notification gets its own consumer credential. Reserve the administrator credential for broker management and provisioning.
+
+Inventory and Payment use HTTP for workflow operations and have no AMQP publisher or consumer. Set `MANAGEMENT_HEALTH_RABBIT_ENABLED=false` in those application environments, keeping their PostgreSQL checks enabled. See the [local run instructions](../../README.md#chạy-và-kiểm-tra) for the PowerShell commands. Delivery overlay wiring follows the same mapping in [Issue #69](https://github.com/nguyenthihuyenlinh236/SE2026-T02-Resilient-Order-Workflow/issues/69).
+
+### Notification PostgreSQL provisioning
+
+On a fresh volume, the PostgreSQL entrypoint runs `infra/postgres/init-databases.sql` for the three existing backend databases. Once PostgreSQL is healthy, `notification-db-bootstrap` runs `infra/postgres/bootstrap-notification.sh provision` over the Compose network to create or reconcile `notification_db` and its two login roles. On an existing initialized volume, keep the current Compose project and PostgreSQL administrator settings, add the Notification variables to `.env`, then run the same `docker compose up -d --wait`. The sidecar handles both cases without rerunning the entrypoint SQL or resetting the volume. Its health check verifies the provisioned roles and database access. Inspect `docker compose logs notification-db-bootstrap` if existing role ownership or membership blocks provisioning.
+
+Use the [Issue #64 connection interface](https://github.com/nguyenthihuyenlinh236/SE2026-T02-Resilient-Order-Workflow/issues/64#issuecomment-7440188649):
+
+| Purpose | Connection and environment | Database grants |
+|---|---|---|
+| JDBC (both roles) | `jdbc:postgresql://${POSTGRES_HOST}:${POSTGRES_PORT}/notification_db` | Use `postgres:5432` from the Compose network |
+| Runtime | `NOTIFICATION_DB_USER` (`notification_app`), `NOTIFICATION_DB_PASSWORD` | `CONNECT` |
+| Flyway | `NOTIFICATION_MIGRATION_USER` (`notification_migrator`), `NOTIFICATION_MIGRATION_PASSWORD` | `CONNECT`, `CREATE` |
+
+H04 provisions database and role access. H06 owns the Notification datasource, Flyway wiring, migrations, and schema/table/sequence grants. Keep the application credentials in the environment and preserve the existing PostgreSQL volume.
 
 ## Checks
 
@@ -43,7 +61,9 @@ For live broker checks, run the isolated-project script. It creates a unique Com
 ./infra/rabbitmq/tests/live-smoke.ps1
 ```
 
-The script does not remove its project, containers, or volume. It leaves the test-only unexpected binding in that isolated project after checking fail-closed readiness. Do not use `down -v`, volume deletion, or the shared default project for topology fault injection.
+Run the script from the repository root with a populated `.env`. It generates a GUID project name, selects loopback ports and checks for existing Compose-labeled resources before starting. The fault injection runs inside that project. The script saves Compose logs before cleanup on both success and failure. Set `ISSUE62_SMOKE_LOG_DIR` to retain them at a chosen path, or find the project log in `RUNNER_TEMP` or the system temporary directory.
+
+The script calls `docker compose --project-name <generated-project> --env-file .env down --remove-orphans --volumes --timeout 30` for that smoke project. If cleanup fails, verify the resource's Compose project label and volume ownership before retrying. Never run volume cleanup or topology fault injection against the shared project or any real data volume. The PostgreSQL restart probe runs in its own per-run Compose project in the GitHub Actions infrastructure verification workflow.
 
 ## Delivery boundaries and operations
 

@@ -78,21 +78,25 @@ Biên dịch và chạy smoke test ứng dụng/HTTP:
 mvn clean verify
 ```
 
-Mở ba terminal riêng tại thư mục gốc và chạy từng service:
+Mở ba terminal riêng tại thư mục gốc. Spring Boot đọc biến môi trường của từng terminal. Compose đọc `.env` riêng. Đặt `POSTGRES_HOST`, `POSTGRES_PORT`, `POSTGRES_USER` và `POSTGRES_PASSWORD` trong mỗi terminal nếu cấu hình PostgreSQL khác mặc định.
+
+**Order Service.** Đặt `RABBITMQ_USER` và `RABBITMQ_PASSWORD` bằng giá trị `RABBITMQ_PUBLISHER_USERNAME` và `RABBITMQ_PUBLISHER_PASSWORD` đã cấp qua Compose. Nếu đổi host hoặc cổng AMQP, đặt thêm `RABBITMQ_HOST` hoặc `RABBITMQ_PORT` trong terminal Order. Chờ `rabbitmq-topology` healthy trước khi chạy.
 
 ```powershell
 mvn -pl order-service spring-boot:run
 ```
 
+**Inventory và Payment.** Hai service dùng HTTP cho nghiệp vụ. Tắt riêng RabbitMQ health indicator trong từng terminal để kiểm tra sức khỏe phản ánh PostgreSQL và ứng dụng mà không cần cấp quyền broker.
+
 ```powershell
+$env:MANAGEMENT_HEALTH_RABBIT_ENABLED = "false"
 mvn -pl inventory-service spring-boot:run
 ```
 
 ```powershell
+$env:MANAGEMENT_HEALTH_RABBIT_ENABLED = "false"
 mvn -pl payment-service spring-boot:run
 ```
-
-Spring Boot khi chạy qua Maven đọc biến môi trường của tiến trình, không tự đọc file `.env`. Giá trị mặc định trong cấu hình service khớp với `.env.example`. Nếu đổi thông tin kết nối hoặc cổng, hãy đặt các biến tương ứng trong terminal chạy service.
 
 Giữ ba terminal mở và đợi mỗi service báo `Started ...Application`. Mở terminal thứ tư để chạy các lệnh kiểm tra bên dưới. Frontend hiện chỉ là placeholder; chưa có giao diện, API đặt hàng hoặc bước chạy `npm`.
 
@@ -104,7 +108,7 @@ Invoke-RestMethod http://localhost:8082/actuator/health
 Invoke-RestMethod http://localhost:8083/actuator/health
 ```
 
-Cả ba endpoint cần trả về `status: UP`. Health indicator của PostgreSQL và RabbitMQ được bật khi chạy service, nên trạng thái `UP` xác nhận các kết nối đó đang khỏe. Smoke test tự động tắt hai indicator này để kiểm tra HTTP độc lập với hạ tầng; bước kiểm tra runtime phía trên xác minh kết nối thực tế.
+Cả ba endpoint cần trả về `status: UP`. PostgreSQL được kiểm tra ở cả ba service, còn AMQP được kiểm tra ở Order bằng publisher credential. Dùng `docker compose ps` để kiểm tra readiness của topology riêng.
 
 ## Dừng ứng dụng
 
@@ -149,7 +153,7 @@ Kiểm tra các cổng trên Windows:
 Get-NetTCPConnection -State Listen | Where-Object { $_.LocalPort -in 5432,5672,15672,8081,8082,8083 } | Select-Object LocalAddress,LocalPort,OwningProcess
 ```
 
-Xác định ứng dụng đang chiếm cổng trước khi dừng nó. Nếu đổi cổng PostgreSQL/RabbitMQ trong `.env`, đặt cùng biến `POSTGRES_PORT`/`RABBITMQ_PORT` trong **cả ba terminal service** trước khi chạy Maven. Ví dụ đổi PostgreSQL sang `5433`: đặt `POSTGRES_PORT=5433` trong `.env`, chạy lại `docker compose up -d --wait`, rồi chạy `$env:POSTGRES_PORT = "5433"` trong mỗi terminal service. Với cổng HTTP, dùng `ORDER_SERVICE_PORT`, `INVENTORY_SERVICE_PORT`, `PAYMENT_SERVICE_PORT` và sửa URL kiểm tra tương ứng.
+Xác định ứng dụng đang chiếm cổng trước khi dừng nó. Nếu đổi `POSTGRES_PORT` trong `.env`, chạy lại `docker compose up -d --wait` và đặt cùng giá trị trong cả ba terminal service. Nếu đổi `RABBITMQ_PORT`, cập nhật biến trong terminal Order. Với cổng HTTP, dùng `ORDER_SERVICE_PORT`, `INVENTORY_SERVICE_PORT`, `PAYMENT_SERVICE_PORT` và sửa URL kiểm tra tương ứng.
 
 ### PostgreSQL báo sai mật khẩu hoặc thiếu database
 
