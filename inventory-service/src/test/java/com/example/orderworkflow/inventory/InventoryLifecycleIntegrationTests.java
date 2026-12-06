@@ -143,6 +143,97 @@ class InventoryLifecycleIntegrationTests {
         assertThat(count("inventory_operations")).isEqualTo(1);
     }
 
+    @Test
+    void undoRollsBackEarlierSkuWhenLaterSkuUpdateFails() {
+        var request = new ReserveRequest("ORD-53", "RES-53", "STORE", List.of(new Item("B", 2), new Item("A", 3)));
+        inventory.reserve(request, reserveKey(request));
+        commitService.commit(commitCommand("CMD-COMMIT"), "COMMIT-53");
+        var before = inventorySnapshot(request);
+        var undo = undoCommand("COMMIT-53", "expiry");
+
+        jdbc.execute("""
+                CREATE FUNCTION test_undo_second_sku_failure() RETURNS trigger LANGUAGE plpgsql AS $$
+                BEGIN
+                    IF NOT EXISTS (SELECT 1 FROM inventory
+                        WHERE store_id = OLD.store_id AND sku = 'A' AND sold_quantity = 0)
+                        OR NEW.sold_quantity <> 0 THEN
+                        RAISE EXCEPTION 'Undo did not reach the expected second SKU';
+                    END IF;
+                    RAISE EXCEPTION 'F02 undo failed after first SKU update' USING ERRCODE = '23514';
+                END
+                $$
+                """);
+        try {
+            jdbc.execute("""
+                    CREATE TRIGGER test_undo_second_sku_failure BEFORE UPDATE ON inventory
+                    FOR EACH ROW WHEN (OLD.store_id = 'STORE' AND OLD.sku = 'B'
+                        AND NEW.sold_quantity < OLD.sold_quantity)
+                    EXECUTE FUNCTION test_undo_second_sku_failure()
+                    """);
+            assertThatThrownBy(() -> commitService.undo(undo, "COMMIT-53", "UNDO-53", "expiry"))
+                    .isInstanceOf(DataIntegrityViolationException.class)
+                    .hasStackTraceContaining("F02 undo failed after first SKU update");
+            assertThat(inventorySnapshot(request)).isEqualTo(before);
+        } finally {
+            jdbc.execute("DROP TRIGGER IF EXISTS test_undo_second_sku_failure ON inventory");
+            jdbc.execute("DROP FUNCTION test_undo_second_sku_failure()");
+        }
+        assertThat(commitService.undo(undo, "COMMIT-53", "UNDO-53", "expiry").status()).isEqualTo("RELEASED");
+        assertThat(inventory.stock("STORE", "A").availableQuantity()).isEqualTo(10);
+        assertThat(inventory.stock("STORE", "B").availableQuantity()).isEqualTo(10);
+    }
+
+    @Test
+    void commitRollsBackStockAndReservationWhenJournalInsertFails() {
+        var request = new ReserveRequest("ORD-53", "RES-53", "STORE", List.of(new Item("B", 2), new Item("A", 3)));
+        inventory.reserve(request, reserveKey(request));
+        var before = inventorySnapshot(request);
+        var command = commitCommand("CMD-COMMIT");
+
+        jdbc.execute("""
+                CREATE FUNCTION test_commit_journal_failure() RETURNS trigger LANGUAGE plpgsql AS $$
+                BEGIN
+                    IF NOT EXISTS (SELECT 1 FROM reservations WHERE reservation_id = NEW.reservation_id
+                        AND status = 'COMMITTED' AND commit_id = NEW.commit_id)
+                        OR (SELECT count(*) FROM inventory WHERE store_id = 'STORE' AND reserved_quantity = 0
+                            AND ((sku = 'A' AND sold_quantity = 3) OR (sku = 'B' AND sold_quantity = 2))) <> 2 THEN
+                        RAISE EXCEPTION 'Commit did not update stock and Reservation before journal';
+                    END IF;
+                    RAISE EXCEPTION 'F02 journal failed after stock and Reservation updates' USING ERRCODE = '23514';
+                END
+                $$
+                """);
+        try {
+            jdbc.execute("""
+                    CREATE TRIGGER test_commit_journal_failure BEFORE INSERT ON inventory_operations
+                    FOR EACH ROW WHEN (NEW.operation = 'COMMIT' AND NEW.order_id = 'ORD-53')
+                    EXECUTE FUNCTION test_commit_journal_failure()
+                    """);
+            assertThatThrownBy(() -> commitService.commit(command, "COMMIT-53"))
+                    .isInstanceOf(DataIntegrityViolationException.class)
+                    .hasStackTraceContaining("F02 journal failed after stock and Reservation updates");
+            assertThat(inventorySnapshot(request)).isEqualTo(before);
+        } finally {
+            jdbc.execute("DROP TRIGGER IF EXISTS test_commit_journal_failure ON inventory_operations");
+            jdbc.execute("DROP FUNCTION test_commit_journal_failure()");
+        }
+        assertThat(commitService.commit(command, "COMMIT-53").status()).isEqualTo("COMMITTED");
+        assertThat(inventory.stock("STORE", "A").availableQuantity()).isEqualTo(7);
+        assertThat(inventory.stock("STORE", "B").availableQuantity()).isEqualTo(8);
+    }
+
+    private record InventorySnapshot(List<String> stock, String reservation, List<String> journal) {}
+
+    private InventorySnapshot inventorySnapshot(ReserveRequest request) {
+        return new InventorySnapshot(
+                jdbc.queryForList("SELECT to_jsonb(i)::text FROM inventory i WHERE store_id = ? ORDER BY sku",
+                        String.class, request.storeId()),
+                jdbc.queryForObject("SELECT to_jsonb(r)::text FROM reservations r WHERE reservation_id = ?",
+                        String.class, request.reservationId()),
+                jdbc.queryForList("SELECT to_jsonb(o)::text FROM inventory_operations o WHERE order_id = ? ORDER BY idempotency_key",
+                        String.class, request.orderId()));
+    }
+
     @ParameterizedTest
     @CsvSource({"RELEASE,true", "RELEASE,false", "CANCEL,true", "CANCEL,false"})
     void commitAndReleaseOrCancelSerializeWithEitherGuardWinner(String competingOperation, boolean commitWins)
