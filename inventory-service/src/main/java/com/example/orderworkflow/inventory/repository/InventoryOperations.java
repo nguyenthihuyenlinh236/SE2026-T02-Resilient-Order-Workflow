@@ -11,6 +11,9 @@ import com.example.orderworkflow.inventory.service.InventoryException;
 
 @Repository
 public class InventoryOperations {
+    public record CommandIdentity(String operation, String orderId, String reservationId, String commandId,
+            String intentId, String key, String hash, String hashVersion) {}
+
     private final JdbcTemplate jdbc;
     private final ObjectMapper mapper;
 
@@ -39,8 +42,56 @@ public class InventoryOperations {
         } catch (JsonProcessingException e) { throw new IllegalStateException("Cannot persist command response", e); }
     }
 
+    public <T> Optional<T> replay(CommandIdentity command, Class<T> type) {
+        return jdbc.query("""
+                SELECT operation, order_id, reservation_id, command_id, intent_id, payload_hash,
+                    hash_schema_version, response_payload::text
+                FROM inventory_operations WHERE idempotency_key = ?
+                """, (rs, row) -> {
+            var stored = new CommandIdentity(rs.getString("operation"), rs.getString("order_id"),
+                    rs.getString("reservation_id"), rs.getString("command_id"), rs.getString("intent_id"),
+                    command.key(), rs.getString("payload_hash"), rs.getString("hash_schema_version"));
+            if (!command.equals(stored)) {
+                throw commandConflict();
+            }
+            try {
+                return mapper.readValue(rs.getString("response_payload"), type);
+            } catch (JsonProcessingException e) {
+                throw new IllegalStateException("Invalid persisted command response", e);
+            }
+        }, command.key()).stream().findFirst();
+    }
+
+    public void save(CommandIdentity command, long generation, String commitId, String undoId, String status,
+            Object response) {
+        try {
+            int inserted = jdbc.update("""
+                    INSERT INTO inventory_operations
+                        (idempotency_key, order_id, operation, reservation_id, command_id, intent_id, generation,
+                         payload_hash, hash_schema_version, status, commit_id, undo_id, response_code, response_payload)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 200, CAST(? AS jsonb))
+                    ON CONFLICT DO NOTHING
+                    """, command.key(), command.orderId(), command.operation(), command.reservationId(),
+                    command.commandId(), command.intentId(), generation, command.hash(), command.hashVersion(),
+                    status, commitId, undoId, mapper.writeValueAsString(response));
+            if (inserted != 1) {
+                throw commandConflict();
+            }
+        } catch (JsonProcessingException e) {
+            throw new IllegalStateException("Cannot persist command response", e);
+        }
+    }
+
+    private static InventoryException commandConflict() {
+        return new InventoryException(409, "IDEMPOTENCY_KEY_CONFLICT", "Key or command identity conflicts with the journal");
+    }
+
     public Optional<OperationResult> find(String key) {
-        return jdbc.query("SELECT * FROM inventory_operations WHERE idempotency_key = ?", (rs, row) -> {
+        return jdbc.query("""
+                SELECT operation, idempotency_key, response_code, response_payload, completed_at
+                FROM inventory_operations
+                WHERE idempotency_key = ? AND command_id IS NULL AND operation IN ('RESERVE', 'RELEASE', 'CANCEL')
+                """, (rs, row) -> {
             try {
                 return new OperationResult(rs.getString("operation"), rs.getString("idempotency_key"),
                         rs.getInt("response_code"), mapper.readTree(rs.getString("response_payload")),
