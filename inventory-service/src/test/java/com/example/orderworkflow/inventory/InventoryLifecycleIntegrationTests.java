@@ -750,7 +750,7 @@ class InventoryLifecycleIntegrationTests {
     }
 
     @Test
-    void v004UpgradePreservesUuidDataSnapshotsAndForeignKeysThroughV007() throws Exception {
+    void v004UpgradePreservesUuidDataSnapshotsAndForeignKeysThroughV008() throws Exception {
         String schema = "upgrade_v4_identifiers";
         var config = org.flywaydb.core.Flyway.configure()
                 .dataSource(POSTGRES.getJdbcUrl(), POSTGRES.getUsername(), POSTGRES.getPassword())
@@ -810,7 +810,7 @@ class InventoryLifecycleIntegrationTests {
                 FROM inventory_operations ORDER BY idempotency_key
                 """);
 
-        config.target("7").load().migrate();
+        config.target("8").load().migrate();
 
         assertThat(legacy.queryForList("""
                 SELECT idempotency_key, payload_hash, response_payload::text, completed_at

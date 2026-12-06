@@ -199,26 +199,43 @@ class InventoryReserveIntegrationTests {
     }
 
     @Test
-    void upgradesV001DataWithoutResettingStockOrReservations() {
+    void upgradesV001DataWithoutResettingStockReservationsOrJournal() throws Exception {
         String schema = "legacy_upgrade";
         var flyway = org.flywaydb.core.Flyway.configure()
                 .dataSource(POSTGRES.getJdbcUrl(), POSTGRES.getUsername(), POSTGRES.getPassword())
-                .schemas(schema).defaultSchema(schema).target("1").load();
-        flyway.migrate();
+                .schemas(schema).defaultSchema(schema);
+        flyway.target("1").load().migrate();
         var legacy = new JdbcTemplate(new org.springframework.jdbc.datasource.DriverManagerDataSource(
                 POSTGRES.getJdbcUrl() + (POSTGRES.getJdbcUrl().contains("?") ? "&" : "?") + "currentSchema=" + schema,
                 POSTGRES.getUsername(), POSTGRES.getPassword()));
         UUID productId = UUID.fromString("00000000-0000-4000-8000-000000000001");
         UUID orderId = UUID.randomUUID();
         UUID reservationId = UUID.randomUUID();
+        String reserveKey = "reserve:" + orderId + ":v1";
+        String v001Preimage = "RESERVE:" + orderId + "|" + productId + ":2";
+        String v001Hash = java.util.HexFormat.of().formatHex(java.security.MessageDigest.getInstance("SHA-256")
+                .digest(v001Preimage.getBytes(java.nio.charset.StandardCharsets.UTF_8)));
         legacy.update("INSERT INTO inventory(product_id, product_name, on_hand_quantity, reserved_quantity) VALUES (?, 'Legacy', 10, 2)", productId);
         legacy.update("INSERT INTO inventory_order_guards(order_id) VALUES (?)", orderId);
         legacy.update("INSERT INTO reservations(reservation_id, order_id, reserve_key, payload_hash, status) VALUES (?, ?, ?, ?, 'RESERVED')",
-                reservationId, orderId, "reserve:" + orderId + ":v1", "a".repeat(64));
+                reservationId, orderId, reserveKey, v001Hash);
         legacy.update("INSERT INTO reservation_items(reservation_id, product_id, quantity) VALUES (?, ?, 2)", reservationId, productId);
-        org.flywaydb.core.Flyway.configure()
-                .dataSource(POSTGRES.getJdbcUrl(), POSTGRES.getUsername(), POSTGRES.getPassword())
-                .schemas(schema).defaultSchema(schema).load().migrate();
+        var createdAt = legacy.queryForObject("SELECT created_at FROM reservations", java.sql.Timestamp.class);
+        flyway.target("7").load().migrate();
+        String journalSql = """
+                SELECT idempotency_key, payload_hash, response_payload::text, completed_at
+                FROM inventory_operations WHERE idempotency_key = ?
+                """;
+        String versionSql = "SELECT hash_schema_version FROM inventory_operations WHERE idempotency_key = ?";
+        var originalJournal = legacy.queryForMap(journalSql, reserveKey);
+        assertThat(originalJournal).containsEntry("payload_hash", v001Hash).containsEntry("completed_at", createdAt);
+        assertThat(legacy.queryForObject(versionSql, String.class, reserveKey)).isEqualTo("legacy-reserve-v1");
+
+        flyway.target("8").load().migrate();
+
+        assertThat(legacy.queryForMap(journalSql, reserveKey)).isEqualTo(originalJournal);
+        assertThat(legacy.queryForObject(versionSql, String.class, reserveKey)).isNull();
+        assertThat(legacy.queryForObject("SELECT payload_hash FROM reservations", String.class)).isEqualTo(v001Hash);
         assertThat(legacy.queryForObject("SELECT sku FROM inventory", String.class)).isEqualTo("DEMO-ITEM");
         assertThat(legacy.queryForObject("SELECT reserved_quantity FROM inventory", Integer.class)).isEqualTo(2);
         assertThat(legacy.queryForObject("SELECT store_id FROM reservations", String.class)).isEqualTo("DEMO-STORE");
