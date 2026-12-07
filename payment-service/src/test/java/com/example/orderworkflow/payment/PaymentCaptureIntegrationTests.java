@@ -40,6 +40,7 @@ import org.testcontainers.junit.jupiter.Testcontainers;
 
 import com.example.orderworkflow.payment.api.PaymentDtos.CaptureResponse;
 import com.example.orderworkflow.payment.api.PaymentDtos.ErrorResponse;
+import com.example.orderworkflow.payment.repository.PaymentEffectRepository;
 import com.example.orderworkflow.payment.repository.PaymentWriteModeRepository;
 
 @Testcontainers
@@ -328,6 +329,141 @@ class PaymentCaptureIntegrationTests {
         assertThat(jdbc.queryForObject("SELECT count(*) FROM payment_attempts", Integer.class)).isZero();
         assertThatThrownBy(() -> jdbc.update("UPDATE closure_journal SET reason_code = 'CHANGED'"))
                 .isInstanceOf(DataIntegrityViolationException.class);
+    }
+
+    @Test
+    void competingCaptureAttemptsCommitOnlyOneDebit() throws Exception {
+        var fixture = effectFixture("effect_capture_race", 200);
+        var first = insertAttempt(fixture.jdbc(), fixture.obligation(), 1, false);
+        var second = insertAttempt(fixture.jdbc(), fixture.obligation(), 2, false);
+        var firstInvocation = captureInvocation(fixture.jdbc(), first);
+        var secondInvocation = captureInvocation(fixture.jdbc(), second);
+        var competingPid = new CompletableFuture<Integer>();
+        var executor = Executors.newSingleThreadExecutor();
+        try {
+            var competitor = fixture.tx().execute(status -> {
+                fixture.effects().lockCaptureAttempt("ORDER-1", fixture.obligation(), "OWNER-1", first);
+                var pending = executor.submit(() -> assertThatThrownBy(() ->
+                        fixture.tx().execute(secondStatus -> {
+                            competingPid.complete(fixture.jdbc().queryForObject("SELECT pg_backend_pid()", Integer.class));
+                            return fixture.effects().postCapture("ORDER-1", fixture.obligation(), "OWNER-1", second,
+                                    secondInvocation);
+                        })).isInstanceOf(IllegalStateException.class).hasMessage("Obligation already has a successful Attempt"));
+                awaitBlockedByCurrentTransaction(fixture.jdbc(), competingPid.orTimeout(10, TimeUnit.SECONDS).join());
+                assertThat(fixture.effects().postCapture("ORDER-1", fixture.obligation(), "OWNER-1", first,
+                        firstInvocation)).isEqualTo("SUCCEEDED");
+                return pending;
+            });
+            competitor.get(15, TimeUnit.SECONDS);
+        } finally {
+            executor.shutdownNow();
+        }
+        assertThat(fixture.jdbc().queryForObject("SELECT balance FROM mock_accounts", Integer.class)).isEqualTo(100);
+        assertThat(fixture.jdbc().queryForList("SELECT direction FROM payment_ledger", String.class))
+                .containsExactly("DEBIT");
+        assertThat(fixture.jdbc().queryForObject("SELECT successful_attempt_id FROM payment_obligations", UUID.class))
+                .isEqualTo(first);
+        assertThat(fixture.jdbc().queryForObject("SELECT status FROM payment_attempts WHERE attempt_id = ?",
+                String.class, second)).isEqualTo("IN_PROGRESS");
+        assertThat(fixture.jdbc().queryForObject("SELECT response_snapshot->>'commandId' FROM operation_journal",
+                String.class)).isEqualTo(firstInvocation.commandId().toString());
+    }
+
+    @Test
+    void captureRollsBackBalanceLedgerResultAndPointerWhenJournalFails() {
+        var f = effectFixture("effect_capture_rollback", 100);
+        var attempt = insertAttempt(f.jdbc(), f.obligation(), 1, false);
+        var invocation = captureInvocation(f.jdbc(), attempt);
+        f.jdbc().execute("ALTER TABLE operation_journal ADD CONSTRAINT reject_capture_test CHECK (operation <> 'CAPTURE')");
+        assertThatThrownBy(() -> f.tx().execute(status ->
+                f.effects().postCapture("ORDER-1", f.obligation(), "OWNER-1", attempt, invocation)))
+                .isInstanceOf(DataIntegrityViolationException.class).hasStackTraceContaining("reject_capture_test");
+        assertThat(f.jdbc().queryForMap("SELECT balance, version FROM mock_accounts"))
+                .containsEntry("balance", new java.math.BigDecimal("100.00")).containsEntry("version", 0L);
+        assertThat(f.jdbc().queryForMap("SELECT status, debit_evidence, completed_at FROM payment_attempts"))
+                .containsEntry("status", "IN_PROGRESS").containsEntry("debit_evidence", null).containsEntry("completed_at", null);
+        assertThat(f.jdbc().queryForObject("SELECT successful_attempt_id FROM payment_obligations", UUID.class)).isNull();
+        assertThat(f.jdbc().queryForObject("SELECT count(*) FROM payment_ledger", Integer.class)).isZero();
+        assertThat(f.jdbc().queryForObject("SELECT count(*) FROM operation_journal", Integer.class)).isZero();
+        f.jdbc().execute("ALTER TABLE operation_journal DROP CONSTRAINT reject_capture_test");
+        String retried = f.tx().execute(status -> f.effects().postCapture("ORDER-1", f.obligation(), "OWNER-1", attempt,
+                invocation));
+        assertThat(retried).isEqualTo("SUCCEEDED");
+    }
+
+    @Test
+    void insufficientBalanceFinalizesWithoutDebitAndRecordsTheResult() {
+        var f = effectFixture("effect_capture_no_debit", 50);
+        var attempt = insertAttempt(f.jdbc(), f.obligation(), 1, false);
+        var invocation = captureInvocation(f.jdbc(), attempt);
+        assertThatThrownBy(() -> f.tx().execute(status ->
+                f.effects().postCapture("ORDER-1", f.obligation(), "WRONG-OWNER", attempt, invocation)))
+                .isInstanceOf(IllegalStateException.class).hasMessage("No account for the verified principal");
+        String outcome = f.tx().execute(status -> f.effects().postCapture("ORDER-1", f.obligation(), "OWNER-1", attempt,
+                invocation));
+        assertThat(outcome).isEqualTo("FAILED");
+        assertThat(f.jdbc().queryForObject("SELECT balance FROM mock_accounts", Integer.class)).isEqualTo(50);
+        assertThat(f.jdbc().queryForObject("SELECT count(*) FROM payment_ledger", Integer.class)).isZero();
+        assertThat(f.jdbc().queryForObject("SELECT response_snapshot->>'debitEvidence' FROM operation_journal",
+                String.class)).isEqualTo("NO_DEBIT");
+        assertThat(f.jdbc().queryForObject("SELECT successful_attempt_id FROM payment_obligations", UUID.class)).isNull();
+    }
+
+    @Test
+    void refundJournalFailureRollsBackCreditAndClosureCanLockWithoutAnAccount() {
+        var f = effectFixture("effect_refund_rollback", 100);
+        var guard = UUID.randomUUID();
+        f.tx().executeWithoutResult(status -> f.effects().lockClosureScope("ORDER-GUARD", guard, "OWNER-WITHOUT-ACCOUNT",
+                UUID.randomUUID()));
+        assertThat(f.jdbc().queryForMap("SELECT status, account_id, amount FROM payment_obligations WHERE obligation_id = ?",
+                guard)).containsEntry("status", "GUARD_ONLY").containsEntry("account_id", null).containsEntry("amount", null);
+
+        var attempt = insertAttempt(f.jdbc(), f.obligation(), 1, false);
+        var capture = captureInvocation(f.jdbc(), attempt);
+        f.tx().execute(status -> f.effects().postCapture("ORDER-1", f.obligation(), "OWNER-1", attempt, capture));
+        f.jdbc().update("""
+                INSERT INTO refund_obligations (refund_id, obligation_id, successful_attempt_id, idempotency_key,
+                    payload_hash, hash_schema_version, reason, amount, currency)
+                VALUES ('REF-1', ?, ?, 'REFUND-KEY', repeat('b', 64), 'canonical-v1', 'ORDER_FAILED', 100, 'VND')
+                """, f.obligation(), attempt);
+        var refund = new PaymentEffectRepository.Invocation(UUID.randomUUID(), UUID.randomUUID(), "TX-REFUND", 1);
+        f.jdbc().execute("ALTER TABLE operation_journal ADD CONSTRAINT reject_refund_test CHECK (operation <> 'REFUND')");
+        assertThatThrownBy(() -> f.tx().executeWithoutResult(status ->
+                f.effects().postRefund("ORDER-1", f.obligation(), "OWNER-1", "REF-1", refund)))
+                .isInstanceOf(DataIntegrityViolationException.class).hasStackTraceContaining("reject_refund_test");
+        assertThat(f.jdbc().queryForObject("SELECT balance FROM mock_accounts", Integer.class)).isZero();
+        assertThat(f.jdbc().queryForObject("SELECT status FROM refund_obligations", String.class)).isEqualTo("IN_PROGRESS");
+        assertThat(f.jdbc().queryForList("SELECT direction FROM payment_ledger", String.class)).containsExactly("DEBIT");
+        assertThat(f.jdbc().queryForList("SELECT operation FROM operation_journal", String.class)).containsExactly("CAPTURE");
+        f.jdbc().execute("ALTER TABLE operation_journal DROP CONSTRAINT reject_refund_test");
+        f.tx().executeWithoutResult(status -> {
+            f.effects().lockRefund("ORDER-1", f.obligation(), "OWNER-1", "REF-1");
+            f.effects().postRefund("ORDER-1", f.obligation(), "OWNER-1", "REF-1", refund);
+        });
+        assertThat(f.jdbc().queryForObject("SELECT balance FROM mock_accounts", Integer.class)).isEqualTo(100);
+        assertThat(f.jdbc().queryForList("SELECT direction FROM payment_ledger", String.class))
+                .containsExactlyInAnyOrder("DEBIT", "CREDIT");
+    }
+
+    private record EffectFixture(JdbcTemplate jdbc, TransactionTemplate tx, PaymentEffectRepository effects,
+            UUID obligation) {}
+
+    private static EffectFixture effectFixture(String schema, int balance) {
+        var database = migratedDatabase(schema, "4");
+        var jdbc = new JdbcTemplate(database);
+        var tx = new TransactionTemplate(new DataSourceTransactionManager(database));
+        var mode = new PaymentWriteModeRepository(jdbc);
+        tx.executeWithoutResult(status -> mode.cutOverToCanonical());
+        jdbc.update("INSERT INTO mock_accounts VALUES ('ACCT-1', 'OWNER-1', 'VND', ?, 0)", balance);
+        var obligation = UUID.randomUUID();
+        insertObligation(jdbc, obligation, "ORDER-1", "OWNER-1");
+        return new EffectFixture(jdbc, tx, new PaymentEffectRepository(jdbc, mode), obligation);
+    }
+
+    private static PaymentEffectRepository.Invocation captureInvocation(JdbcTemplate jdbc, UUID attempt) {
+        return jdbc.queryForObject("SELECT command_id, intent_id FROM payment_attempts WHERE attempt_id = ?",
+                (rs, row) -> new PaymentEffectRepository.Invocation(rs.getObject(1, UUID.class),
+                        rs.getObject(2, UUID.class), "TX-" + attempt, 1), attempt);
     }
 
     private static void insertObligation(JdbcTemplate jdbc, UUID id, String order, String owner) {
