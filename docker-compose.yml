@@ -22,11 +22,38 @@ services:
       retries: 20
       start_period: 10s
 
-  rabbitmq:
-    image: rabbitmq:4-management
+  notification-db-bootstrap:
+    image: postgres:16
+    command: ["sh", "-ec", "sh /app/bootstrap-notification.sh provision && exec sleep infinity"]
     environment:
-      RABBITMQ_DEFAULT_USER: ${RABBITMQ_USER:-workflow}
-      RABBITMQ_DEFAULT_PASS: ${RABBITMQ_PASSWORD:-workflow_local}
+      PGHOST: postgres
+      PGPORT: "5432"
+      PGUSER: ${POSTGRES_USER:-workflow}
+      PGPASSWORD: ${POSTGRES_PASSWORD:-workflow_local}
+      NOTIFICATION_DB_USER: ${NOTIFICATION_DB_USER:-notification_app}
+      NOTIFICATION_DB_PASSWORD: ${NOTIFICATION_DB_PASSWORD:?Set NOTIFICATION_DB_PASSWORD in .env}
+      NOTIFICATION_MIGRATION_USER: ${NOTIFICATION_MIGRATION_USER:-notification_migrator}
+      NOTIFICATION_MIGRATION_PASSWORD: ${NOTIFICATION_MIGRATION_PASSWORD:?Set NOTIFICATION_MIGRATION_PASSWORD in .env}
+    volumes:
+      - ./infra/postgres/bootstrap-notification.sh:/app/bootstrap-notification.sh:ro
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "sh", "/app/bootstrap-notification.sh", "check"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+
+  rabbitmq:
+    image: rabbitmq:4.4.1-management@sha256:096d7dbf919aa460f19c26ae553e2fd970cc3f468710402a4a980a8944de6173
+    hostname: ${RABBITMQ_NODE_HOSTNAME:?Set the RabbitMQ data-directory hostname in .env}
+    environment:
+      RABBITMQ_NODENAME: rabbit@${RABBITMQ_NODE_HOSTNAME:?Set the RabbitMQ data-directory hostname in .env}
+      RABBITMQ_DEFAULT_USER: ${RABBITMQ_ADMIN_USERNAME:?Set RABBITMQ_ADMIN_USERNAME in .env}
+      RABBITMQ_DEFAULT_PASS: ${RABBITMQ_ADMIN_PASSWORD:?Set RABBITMQ_ADMIN_PASSWORD in .env}
     ports:
       - "127.0.0.1:${RABBITMQ_PORT:-5672}:5672"
       - "127.0.0.1:${RABBITMQ_MANAGEMENT_PORT:-15672}:15672"
@@ -38,6 +65,32 @@ services:
       timeout: 10s
       retries: 20
       start_period: 20s
+
+  rabbitmq-topology:
+    image: python:3.13-alpine@sha256:2d9aefe2fef018a7eb2c13064c89c71929800fd2e5dccdbf52ea5da5bb8d929a
+    command: ["python", "/app/topology.py", "serve"]
+    environment:
+      RABBITMQ_API_URL: http://rabbitmq:15672/api
+      RABBITMQ_ADMIN_USERNAME: ${RABBITMQ_ADMIN_USERNAME:?Set RABBITMQ_ADMIN_USERNAME in .env}
+      RABBITMQ_ADMIN_PASSWORD: ${RABBITMQ_ADMIN_PASSWORD:?Set RABBITMQ_ADMIN_PASSWORD in .env}
+      RABBITMQ_PUBLISHER_USERNAME: ${RABBITMQ_PUBLISHER_USERNAME:-order-outbox-publisher}
+      RABBITMQ_PUBLISHER_PASSWORD: ${RABBITMQ_PUBLISHER_PASSWORD:?Set RABBITMQ_PUBLISHER_PASSWORD in .env}
+      RABBITMQ_CONSUMER_USERNAME: ${RABBITMQ_CONSUMER_USERNAME:-notification.order-events.v1}
+      RABBITMQ_CONSUMER_PASSWORD: ${RABBITMQ_CONSUMER_PASSWORD:?Set RABBITMQ_CONSUMER_PASSWORD in .env}
+      RABBITMQ_QUEUE_MAX_LENGTH_BYTES: ${RABBITMQ_QUEUE_MAX_LENGTH_BYTES:?Set an environment-approved queue capacity in .env}
+    volumes:
+      - ./infra/rabbitmq/topology.py:/app/topology.py:ro
+      - ./infra/rabbitmq/tests:/app/tests:ro
+    depends_on:
+      rabbitmq:
+        condition: service_healthy
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "/app/topology.py", "check"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
 
 volumes:
   postgres_data:
