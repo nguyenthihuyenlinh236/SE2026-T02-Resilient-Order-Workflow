@@ -40,3 +40,16 @@ Nguồn: [FR-10](../../requirements/02-functional-requirements.md), [BR-09](../.
 [Manifest](fixtures/manifest.json) ghi routing và thuộc tính AMQP bên ngoài envelope, cùng hash mong đợi. Ba file hợp lệ lấy envelope từ API14 §8.3 tại baseline; trường `commandId` được giữ nguyên. Case duplicate dùng lại body và chỉ đổi delivery metadata. Hai body conflict cùng eventId đổi lần lượt payload và chỉ correlation để phân biệt hai phép băm.
 
 Với từng fixture, đối chiếu UUID, aggregateId = payload.orderId, aggregateVersion dương, schemaVersion = 1, producer = order-service, UTC và payload time = occurredAt. Ground truth payload hash từ API14 §8.3; tính lại SHA-256 trên JSON UTF-8 key sort, dấu phân cách gọn, không newline. Fixture chỉ có key ASCII và integer nên phép sort này tương đương quy tắc UTF-16 của API14 §3.1.2 trong tập dữ liệu này. Envelope hash dùng toàn body đã có payloadHash; metadata của manifest không thuộc preimage. Các nhãn expected trong manifest dùng cho kiểm thử, không bổ sung wire fields.
+
+## Cập nhật preflight ngày 07/12/2026
+
+`origin/dev` vẫn ở `c30c02a148d1b8f5fcb8bc00c783d1b72a8462f1`, đã xác minh G0 và #73/#76 trong lịch sử. Checkout #64 sạch tại `fa26f3b` và dùng worktree riêng. GitHub và Git identity là `vuha410`. Các PR đang mở #77/#70/#80/#81 không sửa parent POM, và worktree #67 đã dừng sau bàn giao. #62/#67 đang REVIEW, #65 chưa READY. #64 dùng 1/2 slot khi bắt đầu phần độc lập. **PARTIAL GO** cho module, Inbox và Quarantine; [interface Task](task-schema-interface.md) đang chờ #65 xác nhận. [Review plan](https://github.com/nguyenthihuyenlinh236/SE2026-T02-Resilient-Order-Workflow/pull/82#issuecomment-7467899677) · [Guard #67](https://github.com/nguyenthihuyenlinh236/SE2026-T02-Resilient-Order-Workflow/issues/64#issuecomment-7477058734).
+
+## Checkpoint độc lập trên nhánh #64
+
+- Parent POM thêm `notification-service`; không đổi dependency của ba backend. Module chạy không web/AMQP, dùng datasource `notification_app`, Flyway `notification_migrator` và schema `notification`. V001 append-only cấp quyền SELECT/INSERT Inbox và INSERT Quarantine cho runtime. Không cấp quyền DDL, Flyway history, DELETE hoặc đọc dữ liệu cách ly cho runtime.
+- FR-10/D-10, AC-08.3, MQ-05/06/07/16: `InboxRepository.insertOrClassify` yêu cầu transaction của caller, khóa unique consumer/event, phân biệt hai hash và giữ row gốc. Test PostgreSQL dùng sáu canonical cases, rollback Inbox và hai caller tranh chấp. Giao dịch Inbox + Task và crash/ACK/redelivery chờ checkpoint tương ứng.
+- AC-08.3, MQ-07/08/10: `QuarantineRepository` lưu nguyên bytes đã mã hóa hoặc durable reference, fingerprint, byte size, lý do và metadata do caller redaction. Test PG kiểm round-trip, grants và constraint một dạng lưu. Test fixture dùng thời điểm `retain_until` tường minh. Đường intake, lỗi storage trước ACK và policy runtime chưa nghiệm thu.
+- AC-08.4/MQ-16: [Task schema đang chờ xác nhận](task-schema-interface.md). Chưa có Task/Attempt migration, repository, test 0..N hoặc kiểm chứng rollback khi insert Task lỗi. Worker recovery, broker và HP2 nằm ngoài slice này.
+
+V001 khởi tạo schema mới; kiểm fresh và Flyway validate/repeat. Upgrade từ schema Notification cũ chưa áp dụng vì baseline chưa có module/migration Notification. Quay về bản trước bằng cách dừng artifact mới và giữ DB/Flyway history; không sửa checksum hoặc xóa schema.
