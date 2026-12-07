@@ -53,3 +53,15 @@ Với từng fixture, đối chiếu UUID, aggregateId = payload.orderId, aggreg
 - AC-08.4/MQ-16: [Task schema đang chờ xác nhận](task-schema-interface.md). Chưa có Task/Attempt migration, repository, test 0..N hoặc kiểm chứng rollback khi insert Task lỗi. Worker recovery, broker và HP2 nằm ngoài slice này.
 
 V001 khởi tạo schema mới; kiểm fresh và Flyway validate/repeat. Upgrade từ schema Notification cũ chưa áp dụng vì baseline chưa có module/migration Notification. Quay về bản trước bằng cách dừng artifact mới và giữ DB/Flyway history; không sửa checksum hoặc xóa schema.
+
+## Hoàn thiện D1 sau xác nhận Task ngày 07/12/2026
+
+Preflight cập nhật: HEAD đã review `b4ccc7fc4458ad455760b8947dae9efd11fa4b01`, branch ahead 3/behind 19 trước khi merge additive `origin/dev` tại `6a9ab8175393b8cebec2815a049d7c7ee795d932`. G0, #73/#76 và #80/#81 đều nằm trong baseline. Không có writer cạnh tranh ở parent POM hoặc module; working tree sạch trước merge. #62/#67 đang BLOCKED sau bàn giao checkpoint, #65 chưa READY; #64 dùng 1/2 slot khi bắt đầu. **GO cho phần D1 còn lại** theo [review PR #82](https://github.com/nguyenthihuyenlinh236/SE2026-T02-Resilient-Order-Workflow/pull/82#issuecomment-7478167811) và [quyết định interface #65](https://github.com/nguyenthihuyenlinh236/SE2026-T02-Resilient-Order-Workflow/issues/65#issuecomment-7478166477).
+
+| Trace | File/guard và kiểm chứng PostgreSQL |
+|---|---|
+| FR-10, D-10, AC-08.3, MQ-05/06/16 | `NotificationIntakeService` ghi Inbox và 0..N Task cùng transaction READ COMMITTED qua `TaskRepository`. Test cardinality, stable identity, lỗi ở insert thứ hai và hai transaction đồng thời. Broker ACK/redelivery còn PENDING. |
+| AC-08.3, MQ-07/10 | Sáu fixture canonical được giữ nguyên. Test hai hash, duplicate và hai conflict giữ nguyên Inbox/Task. Conflict trả classification để intake runtime ghi quarantine; restore/giải mã sau restart, checksum/size và raw end-to-end còn PENDING. |
+| AC-08.4, MQ-08/16 | V002 tạo Task/Attempt, RESTRICT FK, unique, lifecycle CHECK và scan indexes. Test fresh với hai role, lịch sử Flyway, upgrade từ V001 có Inbox/Quarantine và checksum trước/sau. Worker recovery, DB outage/pause và kết nối broker còn PENDING. |
+
+Chạy `mvn -B clean verify` trên Actions với Java 17, Testcontainers PostgreSQL 16 và timestamps fixture tường minh. V001 và fixture giữ nguyên. [Giao diện #65](task-schema-interface.md) ghi schema và các transition cho worker sau; #63 có thể dùng [canonical fixture v1](fixtures/manifest.json) và persistence boundary D1. Runtime restore/decryption, replay, cleanup và nghiệm thu MQ/HP2 thuộc checkpoint khác. Nếu cần quay về artifact trước, giữ V002, dữ liệu và Flyway history; không downgrade migration.

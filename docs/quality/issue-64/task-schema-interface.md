@@ -1,24 +1,21 @@
-# Giao diện Task #64 → #65 chờ xác nhận
+# Giao diện Task/Attempt #64 → #65
 
-DB15 §14.4 và MQ16 §§7–8 quy định các dữ liệu dưới đây. Linh đồng ý hướng schema tại [review PR #82](https://github.com/nguyenthihuyenlinh236/SE2026-T02-Resilient-Order-Workflow/pull/82#issuecomment-7467899677), với điều kiện thống nhất kiểu, nullability và transitions trước migration. Bảng là đề xuất vật lý để xác nhận, chưa phải schema triển khai. [DB15](../../architecture/15-database-design.md) · [MQ16](../../architecture/16-rabbitmq-design.md) · [Issue #65](https://github.com/nguyenthihuyenlinh236/SE2026-T02-Resilient-Order-Workflow/issues/65)
+[Quyết định #65 ngày 07/12/2026](https://github.com/nguyenthihuyenlinh236/SE2026-T02-Resilient-Order-Workflow/issues/65#issuecomment-7478166477) thống nhất UUID, identity, JSONB, lịch và claim/lease, đọc event ID qua Inbox và năm trạng thái dưới đây. [DB15 §§7.3, 10, 14.4, 14.6](../../architecture/15-database-design.md), [MQ16 §§7–8](../../architecture/16-rabbitmq-design.md), [API14 §§8–9](../../architecture/14-api-event-contract.md) và [AC-08.3/08.4](../../architecture/12-acceptance-criteria.md) quy định cùng transaction, cardinality, stable identity, recovery và retry. Các kiểu, nullability và SQL constraint chi tiết là thiết kế vật lý V002 trong phạm vi review.
 
-| Field | PostgreSQL / null / default đề xuất | Ràng buộc và nguồn |
+| Bảng / field | Kiểu và nullability | Constraint / ý nghĩa |
 |---|---|---|
-| `task_id` | uuid / NOT NULL / do caller cấp | PK, DB15 §14.4; kiểu chờ xác nhận |
-| `inbox_id` | uuid / NOT NULL / không | FK nội bộ đến Inbox, RESTRICT; không unique một mình. DB15 §§7.3, 14.4 |
-| `event_id` | varchar(128) / NOT NULL / không | MQ16 §8 yêu cầu identity; chốt lưu trực tiếp hay đọc qua Inbox |
-| `notification_id` | text / NOT NULL / không | UNIQUE; `notification:{eventId}:{notificationType}:{channel}`. DB15 §14.4/MQ16 §7 |
-| `notification_type`, `channel` | text / NOT NULL / không | UNIQUE cùng `inbox_id`. Giá trị kênh/loại và giới hạn chiều dài chờ xác nhận |
-| `payload_snapshot` | jsonb / NOT NULL / không | MQ16 §8 yêu cầu snapshot; shape và nguồn dữ liệu chờ #65 |
-| `status` | text / NOT NULL / không | Literal, CHECK và trạng thái khởi tạo chờ xác nhận |
-| `attempt_count` | integer / NOT NULL / khởi tạo 0 từ repository | Không âm. Tăng trước gọi provider. MQ16 §8; baseline không quy định SQL default |
-| `next_attempt_at`, `started_at`, `completed_at` | timestamptz / nullable / không | UTC. Xác nhận khi nào next_attempt_at bắt buộc và index scan |
-| `claim_token`, `lease_until` | uuid, timestamptz / nullable / không | Thống nhất constraint ghép cặp/token fence với #65 |
-| `provider_reference`, `last_error`, `result` | text, text, jsonb / nullable / không | Provider reference nếu có, lỗi đã redaction; result shape chờ xác nhận |
-| `notification_attempts.task_id`, `sequence_no` | uuid, integer / NOT NULL / không | PK ghép đề xuất, FK RESTRICT và unique task/sequence theo DB15 §14.4 |
-| `started_at`, `finished_at`, `outcome`, `redacted_error` trên attempt | timestamptz NOT NULL, timestamptz nullable, text nullable, text nullable / không | DB15 §14.4; outcome literals và representation của attempt dở dang cần xác nhận |
-| Audit và retention | Dùng mốc Task/Attempt đã ghi, Inbox `retain_until NOT NULL` | Field audit bổ sung và clock Task riêng chưa được chốt; không đặt default thời lượng production |
+| Task `task_id`, `inbox_id` | UUID NOT NULL | PK; Inbox FK RESTRICT; đọc `event_id` qua Inbox, không có cột event ID lặp |
+| `notification_id`, `notification_type`, `channel` | text NOT NULL | UNIQUE stable `notification:{eventId}:{notificationType}:{channel}`, UNIQUE Inbox/type/channel; type key theo cấu hình nội bộ, không rỗng hoặc chứa dấu phân cách; channel `internal`/`mock` |
+| `payload_snapshot`, `result` | JSONB object NOT NULL / JSONB object nullable | Snapshot theo Task đã validate; result chỉ có khi có dữ liệu kết quả. Không ghi kết quả giả cho timeout |
+| `status`, `attempt_count` | text NOT NULL, integer NOT NULL | PENDING/SENDING/UNKNOWN/SENT/FAILED. Repository khởi tạo PENDING, count 0; CHECK count không âm |
+| `next_attempt_at`, `started_at`, `completed_at` | timestamptz nullable | Lịch bắt buộc ở PENDING/UNKNOWN, null ở SENDING/SENT/FAILED. Started có thể null trước lần đầu, bắt buộc sau khi count > 0. Completed chỉ có ở SENT/FAILED |
+| `claim_token`, `lease_until` | UUID và timestamptz nullable | Bắt buộc cả hai ở SENDING; null khi ngoài claim. Token dùng để fence stale worker |
+| `provider_reference`, `last_error` | text nullable | Ghi reference khi provider cung cấp, lỗi phải redaction |
+| Attempt `task_id`, `sequence_no` | UUID, integer NOT NULL | PK ghép, FK Task RESTRICT, sequence dương, tăng theo lần thử |
+| `started_at`, `finished_at`, `outcome`, `redacted_error` | timestamptz NOT NULL; timestamptz/text/text nullable | Finished và outcome cùng null khi dở dang. Outcome khi hoàn tất: SENT, UNKNOWN, FAILED hoặc RETRYABLE_FAILURE. Không lưu raw provider error |
 
-Transitions đề xuất để #65 xác nhận: công việc chờ → claim → SENT khi provider xác nhận, hoặc chờ retry, kết quả chưa rõ cần query, hay cần can thiệp. Retry đi lại claim với cùng identity; token stale không ghi kết quả. Claim hết lease phải giữ lịch sử và đối soát trước khi suy tác dụng. Tên trạng thái, điều kiện chuyển và cách lưu outcome chưa được xác nhận; chưa áp CHECK hoặc tạo migration.
+**Transitions cho #65:** PENDING/UNKNOWN → SENDING khi đến hạn và claim thành công. Persist lần thử và token trước effect. SENDING → SENT khi có xác nhận, UNKNOWN khi timeout/chưa xác định, PENDING với lịch tiếp theo khi lỗi tạm thời đã xác định, FAILED khi lỗi cuối cần can thiệp. SENDING hết lease phải xử lý như kết quả chưa xác định trước khi retry. UNKNOWN truy vấn/đối soát hoặc retry cùng identity theo contract. SENT kết thúc, FAILED chờ xử lý được audit. V002 kiểm tính nhất quán của từng row; điều kiện chuyển và token fencing khi update thuộc worker #65. Chỉ mục due cho PENDING/UNKNOWN và lease cho SENDING hỗ trợ scan sau này. Không có SQL default cho retention, retry hoặc result.
 
-Guard #67 giữ Task/Attempt và identity/reference khi còn retry, recovery, điều tra hoặc replay/dedupe dependency. Fixture test dùng mốc khai báo rõ; duration, replay window và inline limit production vẫn TBD. [Handoff #67](https://github.com/nguyenthihuyenlinh236/SE2026-T02-Resilient-Order-Workflow/issues/65#issuecomment-7477054393)
+D1 cung cấp `NotificationIntakeService.persist` cho envelope đã validate và tập Task đã lập kế hoạch. Nó dùng Inbox classification và chỉ ghi Task mới trong cùng transaction. Conflict trả kết quả cho bước quarantine riêng của intake runtime; consumer tương lai chỉ ACK sau khi persistence thích hợp commit. `TaskRepository.findByNotificationId` đọc cả event ID qua FK. Runtime được SELECT/INSERT Task, SELECT Attempt; write của worker/attempt lifecycle chờ scope #65.
+
+[Guard #67 đã tích hợp](../issue-67/retention-policy.md) giữ các Task/Attempt còn recovery, replay hoặc audit dependency. Inbox `retain_until NOT NULL` giữ nguyên. Duration, window, inline limit production và provider response cụ thể vẫn TBD.

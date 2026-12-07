@@ -78,6 +78,8 @@ class NotificationPersistenceTests {
     @Autowired QuarantineRepository quarantine;
     @Autowired JdbcClient jdbc;
     @Autowired Flyway flyway;
+    @Autowired TaskRepository tasks;
+    @Autowired NotificationIntakeService intake;
     @Autowired PlatformTransactionManager transactions;
 
     @Test
@@ -221,6 +223,223 @@ class NotificationPersistenceTests {
                 quarantineEntry(UUID.randomUUID(), "ref", null, digest, 1, null))) {
             assertThatThrownBy(() -> quarantine.insert(entry)).isInstanceOf(DataIntegrityViolationException.class);
         }
+    }
+
+    @Test
+    void freshTaskMigrationHasIndexesAndScopedGrants() {
+        var admin = migrator();
+        assertThat(admin.sql("""
+                SELECT indexname FROM pg_indexes WHERE schemaname = 'notification'
+                AND tablename = 'notification_tasks'
+                """).query(String.class).list()).contains("notification_tasks_due_idx", "notification_tasks_lease_idx");
+        assertThat(jdbc.sql("SELECT count(*) FROM notification.notification_attempts").query(Long.class).single())
+                .isNotNegative();
+        try (var connection = DriverManager.getConnection(POSTGRES.getJdbcUrl(), APP, APP_PASSWORD);
+             var statement = connection.createStatement()) {
+            for (String sql : List.of("UPDATE notification.notification_tasks SET status = 'FAILED'",
+                    "DELETE FROM notification.notification_tasks",
+                    "INSERT INTO notification.notification_attempts DEFAULT VALUES")) {
+                assertThatThrownBy(() -> statement.execute(sql))
+                        .isInstanceOfSatisfying(SQLException.class,
+                                error -> assertThat(error.getSQLState()).isEqualTo("42501"));
+            }
+        } catch (SQLException error) {
+            throw new IllegalStateException(error);
+        }
+    }
+
+    @Test
+    void upgradesFromV001PreservingInboxQuarantineAndChecksum() throws SQLException {
+        String name = "notification_upgrade";
+        try (var connection = DriverManager.getConnection(POSTGRES.getJdbcUrl(), POSTGRES.getUsername(),
+                POSTGRES.getPassword()); var statement = connection.createStatement()) {
+            statement.execute("CREATE DATABASE " + name);
+            statement.execute("REVOKE CONNECT ON DATABASE " + name + " FROM PUBLIC");
+            statement.execute("GRANT CONNECT, CREATE ON DATABASE " + name + " TO " + MIGRATOR);
+        }
+        String url = "jdbc:postgresql://" + POSTGRES.getHost() + ":" + POSTGRES.getFirstMappedPort() + "/" + name;
+        var configuration = Flyway.configure().dataSource(url, MIGRATOR, MIGRATOR_PASSWORD)
+                .defaultSchema("notification").cleanDisabled(true);
+        assertThat(configuration.target("001").load().migrate().migrationsExecuted).isEqualTo(1);
+        JdbcClient upgrade = JdbcClient.create(new DriverManagerDataSource(url, MIGRATOR, MIGRATOR_PASSWORD));
+        String checksumSql = "SELECT checksum FROM notification.flyway_schema_history WHERE version = '001'";
+        int checksum = upgrade.sql(checksumSql).query(Integer.class).single();
+        UUID inboxId = UUID.randomUUID();
+        UUID quarantineId = UUID.randomUUID();
+        upgrade.sql("""
+                INSERT INTO notification.inbox_messages VALUES (
+                    :id, 'upgrade', 'upgrade-event', 'OrderConfirmed', 1, repeat('a',64),
+                    repeat('b',64), NULL, now(), now(), :retainUntil, 'ACCEPTED')
+                """).param("id", inboxId).param("retainUntil", FIXTURE_RETAIN_UNTIL).update();
+        upgrade.sql("""
+                INSERT INTO notification.notification_quarantine (
+                    quarantine_id, reason, raw_body_ref, fingerprint, byte_size, amqp_metadata,
+                    observed_at, recorded_at, retain_until
+                ) VALUES (:id, 'UPGRADE_FIXTURE', 'original-ref', repeat('a',64), 5, '{}', now(), now(), :retainUntil)
+                """).param("id", quarantineId).param("retainUntil", FIXTURE_RETAIN_UNTIL).update();
+        String inboxSql = "SELECT to_jsonb(i)::text FROM notification.inbox_messages i WHERE inbox_id = :id";
+        String quarantineSql = """
+                SELECT to_jsonb(q)::text FROM notification.notification_quarantine q WHERE quarantine_id = :id
+                """;
+        String inboxBefore = upgrade.sql(inboxSql).param("id", inboxId).query(String.class).single();
+        String quarantineBefore = upgrade.sql(quarantineSql).param("id", quarantineId).query(String.class).single();
+
+        Flyway latest = configuration.target("latest").load();
+        assertThat(latest.migrate().migrationsExecuted).isEqualTo(1);
+        latest.validate();
+        assertThat(latest.migrate().migrationsExecuted).isZero();
+        assertThat(upgrade.sql(checksumSql).query(Integer.class).single()).isEqualTo(checksum);
+        assertThat(upgrade.sql(inboxSql).param("id", inboxId).query(String.class).single()).isEqualTo(inboxBefore);
+        assertThat(upgrade.sql(quarantineSql).param("id", quarantineId).query(String.class).single())
+                .isEqualTo(quarantineBefore);
+        assertThat(upgrade.sql("""
+                INSERT INTO notification.notification_tasks (
+                    task_id, inbox_id, notification_id, notification_type, channel,
+                    payload_snapshot, status, attempt_count, next_attempt_at
+                ) VALUES (:id, :inbox, 'notification:upgrade-event:upgrade:internal', 'upgrade',
+                          'internal', '{}', 'PENDING', 0, now())
+                """).param("id", UUID.randomUUID()).param("inbox", inboxId).update()).isEqualTo(1);
+    }
+
+    @Test
+    void commitsZeroOneAndManyTasksWithStableIdentity() throws IOException {
+        JsonNode manifest = fixture("manifest.json");
+        for (int count = 0; count < 3; count++) {
+            JsonNode item = manifest.path("cases").get(count);
+            JsonNode body = fixture(item.path("body").asText());
+            var entry = entry("cardinality", body, item.path("envelopeDedupeHash").asText(), FIXTURE_RETAIN_UNTIL);
+            List<TaskRepository.PlannedTask> plan = switch (count) {
+                case 0 -> List.of();
+                case 1 -> List.of(planned("cardinality", "internal"));
+                default -> List.of(planned("cardinality", "internal"), planned("cardinality", "mock"));
+            };
+            assertThat(intake.persist(entry, plan)).isEqualTo(InboxRepository.Result.NEW);
+            assertThat(taskCount(entry.inboxId())).isEqualTo(count);
+            if (count > 0) {
+                var task = tasks.findByNotificationId("notification:" + entry.eventId() + ":cardinality:internal")
+                        .orElseThrow();
+                assertThat(task.inboxId()).isEqualTo(entry.inboxId());
+                assertThat(task.eventId()).isEqualTo(entry.eventId());
+                assertThat(task.status()).isEqualTo("PENDING");
+                assertThat(task.nextAttemptAt()).isEqualTo(RECEIVED);
+                assertThat(JSON.readTree(task.payloadSnapshot()).path("fixture").asBoolean()).isTrue();
+            }
+        }
+        assertThat(jdbc.sql("SELECT count(*) FROM notification.inbox_messages WHERE consumer_name = 'cardinality'")
+                .query(Long.class).single()).isEqualTo(3);
+    }
+
+    @Test
+    void secondTaskFailureRollsBackTheInboxAndFirstTask() throws IOException {
+        var entry = fixtureEntry("task-rollback", FIXTURE_RETAIN_UNTIL);
+        var first = planned("rollback", "internal");
+        var invalid = new TaskRepository.PlannedTask("rollback", "mock", "{}", null);
+        assertThatThrownBy(() -> intake.persist(entry, List.of(first, invalid)))
+                .isInstanceOf(DataIntegrityViolationException.class);
+        assertThat(inboxCount(entry)).isZero();
+        assertThat(taskCount(entry.inboxId())).isZero();
+        assertThat(intake.persist(entry, List.of(first))).isEqualTo(InboxRepository.Result.NEW);
+    }
+
+    @Test
+    void duplicateAndBothCanonicalConflictsKeepOriginalTasksAndInbox() throws IOException {
+        JsonNode manifest = fixture("manifest.json");
+        var cases = manifest.path("cases");
+        for (int index : List.of(0, 1, 3, 4, 5)) {
+            var item = cases.get(index);
+            var body = fixture(item.path("body").asText());
+            var candidate = entry("atomic-fixtures", body, item.path("envelopeDedupeHash").asText(),
+                    FIXTURE_RETAIN_UNTIL);
+            var result = intake.persist(candidate, List.of(planned(index < 2 ? "original" : "unwanted", "internal")));
+            assertThat(result).isEqualTo(index < 2 ? InboxRepository.Result.NEW : index == 3
+                    ? InboxRepository.Result.DUPLICATE : InboxRepository.Result.CONFLICT);
+            var original = tasks.findByNotificationId("notification:" + candidate.eventId() + ":original:internal")
+                    .orElseThrow();
+            assertThat(taskCount(original.inboxId())).isEqualTo(1);
+            assertThat(tasks.findByNotificationId("notification:" + candidate.eventId() + ":unwanted:internal"))
+                    .isEmpty();
+            int originalIndex = body.path("eventType").asText().equals("OrderConfirmed") ? 0 : 1;
+            var originalCase = cases.get(originalIndex);
+            var originalBody = fixture(originalCase.path("body").asText());
+            assertThat(jdbc.sql("""
+                    SELECT payload_hash, envelope_dedupe_hash FROM notification.inbox_messages WHERE inbox_id = :id
+                    """).param("id", original.inboxId()).query((rs, row) -> List.of(rs.getString(1), rs.getString(2)))
+                    .single()).containsExactly(originalBody.path("payloadHash").asText(),
+                            originalCase.path("envelopeDedupeHash").asText());
+        }
+    }
+
+    @Test
+    void concurrentIntakeCommitsOneCompleteTaskSet() throws Exception {
+        var first = fixtureEntry("atomic-race", FIXTURE_RETAIN_UNTIL);
+        var second = fixtureEntry("atomic-race", FIXTURE_RETAIN_UNTIL);
+        var start = new CountDownLatch(1);
+        var plan = List.of(planned("race", "internal"), planned("race", "mock"));
+        var executor = Executors.newFixedThreadPool(2);
+        try {
+            var one = executor.submit(() -> {
+                assertThat(start.await(5, TimeUnit.SECONDS)).isTrue();
+                return intake.persist(first, plan);
+            });
+            var two = executor.submit(() -> {
+                assertThat(start.await(5, TimeUnit.SECONDS)).isTrue();
+                return intake.persist(second, plan);
+            });
+            start.countDown();
+            assertThat(List.of(one.get(20, TimeUnit.SECONDS), two.get(20, TimeUnit.SECONDS)))
+                    .containsExactlyInAnyOrder(InboxRepository.Result.NEW, InboxRepository.Result.DUPLICATE);
+            assertThat(inboxCount(first)).isEqualTo(1);
+            UUID winner = tasks.findByNotificationId("notification:" + first.eventId() + ":race:internal")
+                    .orElseThrow().inboxId();
+            assertThat(taskCount(winner)).isEqualTo(2);
+            assertThat(taskCount(winner.equals(first.inboxId()) ? second.inboxId() : first.inboxId())).isZero();
+        } finally {
+            executor.shutdownNow();
+        }
+    }
+
+    @Test
+    void enforcesTaskAndAttemptIdentityForeignKeysAndLifecycle() throws IOException {
+        var entry = fixtureEntry("task-constraints", FIXTURE_RETAIN_UNTIL);
+        var task = planned("contract", "internal");
+        assertThat(intake.persist(entry, List.of(task))).isEqualTo(InboxRepository.Result.NEW);
+        assertThatThrownBy(() -> new TransactionTemplate(transactions)
+                .executeWithoutResult(status -> tasks.insert(entry.inboxId(), task)))
+                .isInstanceOf(org.springframework.dao.DuplicateKeyException.class);
+        var anotherInbox = fixtureEntry("task-cross-inbox", FIXTURE_RETAIN_UNTIL);
+        assertThatThrownBy(() -> intake.persist(anotherInbox, List.of(task)))
+                .isInstanceOf(org.springframework.dao.DuplicateKeyException.class);
+        assertThat(inboxCount(anotherInbox)).isZero();
+        UUID id = tasks.findByNotificationId("notification:" + entry.eventId() + ":contract:internal")
+                .orElseThrow().taskId();
+
+        String attemptSql = """
+                INSERT INTO notification.notification_attempts (task_id, sequence_no, started_at)
+                VALUES (:id, 1, now())
+                """;
+        var admin = migrator();
+        assertThat(admin.sql(attemptSql).param("id", id).update()).isEqualTo(1);
+        assertThatThrownBy(() -> admin.sql(attemptSql).param("id", id).update())
+                .isInstanceOf(org.springframework.dao.DuplicateKeyException.class);
+        assertThatThrownBy(() -> admin.sql(attemptSql).param("id", UUID.randomUUID()).update())
+                .isInstanceOf(DataIntegrityViolationException.class);
+        for (String sql : List.of(
+                "UPDATE notification.notification_tasks SET status = 'INVALID' WHERE task_id = :id",
+                "UPDATE notification.notification_tasks SET status = 'SENDING' WHERE task_id = :id",
+                "UPDATE notification.notification_attempts SET outcome = 'UNKNOWN' WHERE task_id = :id",
+                "DELETE FROM notification.notification_tasks WHERE task_id = :id")) {
+            assertThatThrownBy(() -> admin.sql(sql).param("id", id).update())
+                    .isInstanceOf(DataIntegrityViolationException.class);
+        }
+    }
+
+    private static TaskRepository.PlannedTask planned(String type, String channel) {
+        return new TaskRepository.PlannedTask(type, channel, "{\"fixture\":true}", RECEIVED);
+    }
+
+    private long taskCount(UUID inboxId) {
+        return jdbc.sql("SELECT count(*) FROM notification.notification_tasks WHERE inbox_id = :id")
+                .param("id", inboxId).query(Long.class).single();
     }
 
     private JdbcClient migrator() {
