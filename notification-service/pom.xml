@@ -51,6 +51,9 @@
     <build>
         <testResources>
             <testResource>
+                <directory>src/test/resources</directory>
+            </testResource>
+            <testResource>
                 <directory>${project.basedir}/../docs/quality/issue-64/fixtures</directory>
                 <targetPath>canonical-events</targetPath>
             </testResource>
