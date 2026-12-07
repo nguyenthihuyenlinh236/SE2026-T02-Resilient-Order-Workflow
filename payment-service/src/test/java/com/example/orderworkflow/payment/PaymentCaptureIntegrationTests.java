@@ -104,6 +104,16 @@ class PaymentCaptureIntegrationTests {
         assertThat(legacy.queryForObject("SELECT to_regclass('payment_ledger') IS NULL", Boolean.class)).isTrue();
         assertThatThrownBy(() -> legacy.update("DELETE FROM captures WHERE order_id = 'ORDER-SUCCEEDED'"))
                 .isInstanceOf(DataIntegrityViolationException.class);
+
+        var canonicalSchema = flyway.target("4").load();
+        canonicalSchema.migrate();
+        canonicalSchema.validate();
+        assertThat(legacy.queryForList("SELECT to_jsonb(c)::text FROM captures c ORDER BY order_id", String.class))
+                .isEqualTo(captures);
+        assertThat(legacy.queryForMap("SELECT script, checksum FROM flyway_schema_history WHERE version = '001'"))
+                .isEqualTo(installedV001);
+        assertThat(legacy.queryForObject("SELECT count(*) FROM payment_ledger", Integer.class)).isZero();
+        assertThat(legacy.queryForObject("SELECT count(*) FROM payment_obligations", Integer.class)).isZero();
     }
 
     @Test
@@ -210,11 +220,139 @@ class PaymentCaptureIntegrationTests {
     }
 
     private static DriverManagerDataSource cutoverDatabase(String schema) {
+        return migratedDatabase(schema, "3");
+    }
+
+    private static DriverManagerDataSource migratedDatabase(String schema, String version) {
         Flyway.configure().dataSource(POSTGRES.getJdbcUrl(), POSTGRES.getUsername(), POSTGRES.getPassword())
-                .schemas(schema).defaultSchema(schema).target("3").load().migrate();
+                .schemas(schema).defaultSchema(schema).target(version).load().migrate();
         String separator = POSTGRES.getJdbcUrl().contains("?") ? "&" : "?";
         return new DriverManagerDataSource(POSTGRES.getJdbcUrl() + separator + "currentSchema=" + schema,
                 POSTGRES.getUsername(), POSTGRES.getPassword());
+    }
+
+    @Test
+    void canonicalSchemaRejectsInvalidAccountGuardAndSuccessfulPointer() {
+        var jdbc = new JdbcTemplate(migratedDatabase("canonical_shapes", "4"));
+        jdbc.update("INSERT INTO mock_accounts VALUES ('ACCT-1', 'OWNER-1', 'VND', 100, 0)");
+        assertThatThrownBy(() -> jdbc.update("UPDATE mock_accounts SET balance = -1"))
+                .isInstanceOf(DataIntegrityViolationException.class);
+        assertThatThrownBy(() -> jdbc.update("UPDATE mock_accounts SET balance = 'NaN'"))
+                .isInstanceOf(DataIntegrityViolationException.class);
+
+        var obligation = UUID.randomUUID();
+        var guard = UUID.randomUUID();
+        jdbc.update("""
+                INSERT INTO payment_obligations (obligation_id, order_id, owner_principal_id, status)
+                VALUES (?, 'ORDER-GUARD', 'OWNER-1', 'GUARD_ONLY')
+                """, guard);
+        assertThatThrownBy(() -> jdbc.update("UPDATE payment_obligations SET amount = 100 WHERE obligation_id = ?", guard))
+                .isInstanceOf(DataIntegrityViolationException.class);
+        assertThatThrownBy(() -> insertObligation(jdbc, obligation, "ORDER-1", "OTHER-OWNER"))
+                .isInstanceOf(DataIntegrityViolationException.class);
+        insertObligation(jdbc, obligation, "ORDER-1", "OWNER-1");
+        var pending = insertAttempt(jdbc, obligation, 1, false);
+        assertThatThrownBy(() -> setSuccessfulAttempt(jdbc, obligation, pending))
+                .isInstanceOf(DataIntegrityViolationException.class);
+        var success = insertAttempt(jdbc, obligation, 2, true);
+        var other = UUID.randomUUID();
+        insertObligation(jdbc, other, "ORDER-2", "OWNER-1");
+        assertThatThrownBy(() -> setSuccessfulAttempt(jdbc, other, success))
+                .isInstanceOf(DataIntegrityViolationException.class);
+        setSuccessfulAttempt(jdbc, obligation, success);
+    }
+
+    @Test
+    void refundRequiresPostedDebitAndCreditDoesNotReleaseDebitUniqueness() {
+        var jdbc = new JdbcTemplate(migratedDatabase("canonical_ledger", "4"));
+        jdbc.update("INSERT INTO mock_accounts VALUES ('ACCT-1', 'OWNER-1', 'VND', 100, 0)");
+        var obligation = UUID.randomUUID();
+        insertObligation(jdbc, obligation, "ORDER-1", "OWNER-1");
+        var success = insertAttempt(jdbc, obligation, 1, true);
+        setSuccessfulAttempt(jdbc, obligation, success);
+        String refund = """
+                INSERT INTO refund_obligations (refund_id, obligation_id, successful_attempt_id, idempotency_key,
+                    payload_hash, hash_schema_version, reason, amount, currency, status, completed_at)
+                VALUES ('REF-1', ?, ?, 'refund-key', repeat('b', 64), 'canonical-v1',
+                    'ORDER_FAILED', 100, 'VND', 'SUCCEEDED', clock_timestamp())
+                """;
+        assertThatThrownBy(() -> jdbc.update(refund, obligation, success))
+                .isInstanceOf(DataIntegrityViolationException.class).hasStackTraceContaining("refund_posted_debit_fk");
+
+        String debit = """
+                INSERT INTO payment_ledger (account_id, obligation_id, attempt_id, direction, amount, currency, operation_key)
+                VALUES ('ACCT-1', ?, ?, 'DEBIT', 100, 'VND', ?)
+                """;
+        jdbc.update(debit, obligation, success, "debit-first");
+        jdbc.update(refund, obligation, success);
+        String credit = """
+                INSERT INTO payment_ledger (account_id, obligation_id, refund_id, direction, amount, currency, operation_key)
+                VALUES ('ACCT-1', ?, 'REF-1', 'CREDIT', 100, 'VND', ?)
+                """;
+        jdbc.update(credit, obligation, "credit-first");
+        assertThatThrownBy(() -> jdbc.update(credit, obligation, "credit-duplicate"))
+                .isInstanceOf(DataIntegrityViolationException.class);
+        var otherAttempt = insertAttempt(jdbc, obligation, 2, true);
+        assertThatThrownBy(() -> jdbc.update(debit, obligation, otherAttempt, "debit-second"))
+                .isInstanceOf(DataIntegrityViolationException.class)
+                .hasStackTraceContaining("payment_ledger_one_debit_per_obligation");
+        assertThatThrownBy(() -> jdbc.update("DELETE FROM payment_ledger WHERE direction = 'DEBIT'"))
+                .isInstanceOf(DataIntegrityViolationException.class);
+        assertThat(jdbc.queryForList("SELECT direction FROM payment_ledger", String.class))
+                .containsExactlyInAnyOrder("DEBIT", "CREDIT");
+    }
+
+    @Test
+    void tombstoneCanPrecedeAttemptButMustMatchFinalClosureIdentity() {
+        var jdbc = new JdbcTemplate(migratedDatabase("canonical_closure", "4"));
+        var obligation = UUID.randomUUID();
+        var attempt = UUID.randomUUID();
+        var command = UUID.randomUUID();
+        jdbc.update("""
+                INSERT INTO payment_obligations (obligation_id, order_id, owner_principal_id, status)
+                VALUES (?, 'ORDER-CLOSURE', 'OWNER-1', 'GUARD_ONLY')
+                """, obligation);
+        jdbc.update("""
+                INSERT INTO closure_journal (closure_id, idempotency_key, obligation_id, operation,
+                    attempt_id, command_id, request_hash, status, closed_at)
+                VALUES ('CLOSE-1', 'closure-key', ?, 'CAPTURE', ?, ?, repeat('c', 64), 'NO_EFFECT', clock_timestamp())
+                """, obligation, attempt, command);
+        String tombstone = """
+                INSERT INTO closure_tombstones (closure_id, obligation_id, operation,
+                    attempt_id, command_id, request_hash, closed_generation, no_effect_at)
+                VALUES ('CLOSE-1', ?, 'CAPTURE', ?, ?, repeat('c', 64), 1, clock_timestamp())
+                """;
+        assertThatThrownBy(() -> jdbc.update(tombstone, obligation, UUID.randomUUID(), command))
+                .isInstanceOf(DataIntegrityViolationException.class);
+        assertThat(jdbc.update(tombstone, obligation, attempt, command)).isOne();
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM payment_attempts", Integer.class)).isZero();
+        assertThatThrownBy(() -> jdbc.update("UPDATE closure_journal SET reason_code = 'CHANGED'"))
+                .isInstanceOf(DataIntegrityViolationException.class);
+    }
+
+    private static void insertObligation(JdbcTemplate jdbc, UUID id, String order, String owner) {
+        jdbc.update("""
+                INSERT INTO payment_obligations
+                    (obligation_id, order_id, owner_principal_id, account_id, amount, currency, status)
+                VALUES (?, ?, ?, 'ACCT-1', 100, 'VND', 'ACTIVE')
+                """, id, order, owner);
+    }
+
+    private static UUID insertAttempt(JdbcTemplate jdbc, UUID obligation, int ordinal, boolean successful) {
+        var attempt = UUID.randomUUID();
+        jdbc.update("""
+                INSERT INTO payment_attempts (attempt_id, payment_id, obligation_id, ordinal, command_id,
+                    intent_id, idempotency_key, payload_hash, hash_schema_version, amount, currency,
+                    status, debit_evidence, completed_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, repeat('a', 64), 'canonical-v1', 100, 'VND',
+                    ?, ?, CASE WHEN ? THEN clock_timestamp() END)
+                """, attempt, "PAY-" + attempt, obligation, ordinal, UUID.randomUUID(), UUID.randomUUID(), "KEY-" + attempt,
+                successful ? "SUCCEEDED" : "IN_PROGRESS", successful ? "POSTED" : null, successful);
+        return attempt;
+    }
+
+    private static void setSuccessfulAttempt(JdbcTemplate jdbc, UUID obligation, UUID attempt) {
+        jdbc.update("UPDATE payment_obligations SET successful_attempt_id = ? WHERE obligation_id = ?", attempt, obligation);
     }
 
     private static void awaitBlockedByCurrentTransaction(JdbcTemplate jdbc, int otherPid) {
