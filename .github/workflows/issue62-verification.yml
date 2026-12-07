@@ -161,3 +161,29 @@ jobs:
         with:
           name: issue62-rabbitmq-live-smoke
           path: artifacts/
+
+  backend-health-smoke:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+          cache: maven
+          cache-dependency-path: '**/pom.xml'
+      - name: Package the three backend applications
+        run: mvn -B -DskipTests package
+      - name: Verify backend health with the isolated Compose stack
+        run: |
+          set -o pipefail
+          mkdir -p artifacts
+          python3 -u infra/rabbitmq/tests/backend-health-smoke.py artifacts 2>&1 | tee artifacts/f01.log
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: issue62-backend-health-f01
+          path: artifacts/
