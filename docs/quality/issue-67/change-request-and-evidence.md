@@ -2,6 +2,8 @@
 
 Dùng cùng [AGENTS.md §13](../../../AGENTS.md), [BA07 NFR-11](../../requirements/07-non-functional-requirements.md) và [AC-11.4](../../architecture/12-acceptance-criteria.md). CR bắt đầu ở PENDING. Giữ quyết định và evidence có thể truy về người, ngày và baseline cụ thể.
 
+Linh đồng ý hướng quy trình và mẫu CR ngày 07/12/2026. Trình tự giữ nguyên tiếp nhận → đánh giá impact → phản hồi/quyết định có evidence → triển khai sau phê duyệt → xác minh. Mốc thời gian/SLA xử lý CR còn **TBD**. [Review PR #81](https://github.com/nguyenthihuyenlinh236/SE2026-T02-Resilient-Order-Workflow/pull/81#issuecomment-7467893601)
+
 ## Mẫu CR
 
 | Trường | Nội dung điền |
@@ -20,7 +22,7 @@ Dùng cùng [AGENTS.md §13](../../../AGENTS.md), [BA07 NFR-11](../../requiremen
 | Verification | AC → test → expected/actual, lệnh, env, seed/SHA, CI/artifact; chỉ ghi PASS với evidence |
 | Migration/rollback | Thứ tự deploy/expand/contract, dữ liệu đã ghi, compatibility, backup/restore rehearsal, rollback trigger và evidence giữ lại |
 
-B0 #49 là ví dụ đầu vào cho impact review, chưa phải CR được phê duyệt. [Góp ý retention B0](retention-policy.md) ghi phản chứng và câu hỏi còn mở. Owner/lead xác nhận trước khi đổi baseline hoặc thực hiện migration.
+[Thảo luận CR B0 #49](https://github.com/nguyenthihuyenlinh236/SE2026-T02-Resilient-Order-Workflow/issues/49#issuecomment-7461264200) là ví dụ đầu vào cho impact review, chưa phải CR được phê duyệt. [Góp ý retention B0](retention-policy.md) ghi phản chứng và câu hỏi còn mở. Owner/lead xác nhận trước khi đổi baseline hoặc thực hiện migration.
 
 ## Mẫu Evidence và Contribution Tracking
 

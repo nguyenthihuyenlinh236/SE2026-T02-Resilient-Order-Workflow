@@ -2,7 +2,7 @@
 
 [Issue #67](https://github.com/nguyenthihuyenlinh236/SE2026-T02-Resilient-Order-Workflow/issues/67) · H10 · Baseline tích hợp `c30c02a148d1b8f5fcb8bc00c783d1b72a8462f1`.
 
-## Preflight
+## Preflight ban đầu
 
 | Mục | Kết quả |
 |---|---|
@@ -18,14 +18,14 @@ Nguồn: [READY D1](https://github.com/nguyenthihuyenlinh236/SE2026-T02-Resilien
 
 ## Decision Log
 
-Mục **TBD** ghi nhận đề xuất để review. Comment READY cấp quyền soạn D1. Các bất biến đã có trong baseline vẫn áp dụng trong lúc chờ quyết định.
+Linh (`nguyenthihuyenlinh236`) xác nhận phạm vi dưới đây ngày **07/12/2026** khi review HEAD `df6f2ce6fe8a664eec740f790f31cc38ae463444`. Phê duyệt chỉ áp dụng cho nguyên tắc, quy trình hoặc phương pháp được nêu. [Quyết định trên PR #81](https://github.com/nguyenthihuyenlinh236/SE2026-T02-Resilient-Order-Workflow/pull/81#issuecomment-7467893601)
 
-| Câu hỏi | Nguồn và nội dung cần chốt | Lựa chọn, tác động và rủi ro | Đề xuất D1 | Thẩm quyền | Trạng thái và evidence |
-|---|---|---|---|---|---|
-| Q-04 | BA06 §3, BA07 NFR-10 và §7, DB15 §14.7, MQ16 §§9/12. Chốt mục đích, căn cứ, mốc, thời hạn theo loại hồ sơ, cửa sổ replay và xử lý quá hạn. | Một cửa sổ chung dễ cấu hình nhưng có thể dọn mất guard hoặc giữ quá nhiều dữ liệu. Theo từng lớp dữ liệu và kho nguồn phức tạp hơn nhưng phản ánh retry, audit và backup. Giữ có điều kiện trong lúc chờ duyệt tránh mất chứng cứ nhưng tăng dung lượng. | Duyệt theo lớp dữ liệu và theo môi trường, có mốc DB UTC, dependency và cách xác minh coverage đối với mọi nguồn replay. Tạm giữ bản ghi bảo vệ nghĩa vụ, đối soát và dedupe. | Linh sau khi Order, Inventory/Payment, Notification xác nhận ràng buộc. Đề nghị giảng viên xác nhận nếu ảnh hưởng yêu cầu nghiệm thu. | **TBD**. Chưa có quyết định về mốc/thời lượng/cửa sổ. Evidence mở: BA06 §3 và READY D1. |
-| Q-05 | BA06 §3, BA07 NFR-11 và §7, AC-11.4, AGENTS §13. Chốt luồng, trách nhiệm và thời gian xử lý CR. | Một luồng duy nhất dễ kiểm toán nhưng có thể kéo dài triage. Phân loại theo impact giúp chuyển cấp nhanh nhưng cần tiêu chí rõ để thay đổi contract luôn được phê duyệt trước. | Dùng mẫu CR để chạy một bài mẫu, đo các mốc nhận/hoàn tất đánh giá/phản hồi, rồi đề xuất thời gian mục tiêu theo mức impact. | Linh và owner bị ảnh hưởng; hỏi giảng viên về mức phản hồi nếu dùng làm tiêu chí chấm. | **TBD**. AGENTS §13 quy định cổng approval hiện hành; chưa có evidence chốt thời gian hay luồng phân loại mới. |
-| Q-06 | BA06 §3, BA07 NFR-09b và §7. Chốt môi trường, workload, khối lượng, phép đo và ngưỡng. | Chỉ đo luồng bình thường dễ lặp lại nhưng bỏ qua dependency chậm. Chạy cả hai kịch bản cần fixtures/quan sát nhất quán; ngưỡng từ môi trường khác gây kết luận sai. | Duyệt kịch bản bình thường và dependency chậm, công bố mix, concurrency, duration, sample count và cách tính percentiles. Ghi API latency, throughput, error rate, Saga completion và event lag. | Linh cùng owner test #33; giảng viên xác nhận kỳ vọng nghiệm thu khi cần. | **TBD**. NFR-09b là Should; chưa có evidence duyệt quy mô/ngưỡng. |
-| Q-13 | BA06 §3 và BA07 §7. Hỏi có yêu cầu uptime/MTTR cho nghiệm thu hay không. | Tiếp tục đo recovery theo kịch bản giúp chứng minh correctness mà chưa cần SLO. Nếu phải đo uptime/MTTR, cần chốt phạm vi dịch vụ, outage clock, observation period, cách xác định phục hồi và ngoại lệ; demo ngắn không đại diện production. | Hỏi giảng viên trước. Giữ bằng chứng restart/takeover theo AC hiện có, báo riêng thời gian đo được. AC-11.6 là tiêu chí recovery cụ thể, không suy rộng thành uptime/MTTR toàn hệ thống. | Giảng viên xác nhận yêu cầu nghiệm thu; Linh ghi quyết định và thống nhất cách đo với owner #33/#52. | **TBD**. BA07 §7 ghi chưa có mục tiêu uptime/MTTR; chưa có nguồn duyệt mới. |
+| Câu hỏi và nguồn | Nguyên tắc, quy trình hoặc phương pháp đã thống nhất | Tham số TBD và câu hỏi mở | Phạm vi bàn giao |
+|---|---|---|---|
+| Q-04 · BA06 §3, NFR-10, DB15 §§10/14.7, MQ16 §§9/12 | **APPROVED về nguyên tắc.** Cấu hình theo loại dữ liệu và môi trường. Giữ obligation, journal, tombstone và dedupe khi còn dependency. Dùng mốc DB15 §10 riêng với điều kiện cleanup. | **TBD** thời lượng theo môi trường, cửa sổ retry/replay được công bố và ngưỡng chưa duyệt, gồm inline limit. Cần xác nhận coverage cho mọi nguồn replay và backup. | Bàn giao guard và cấu hình fixture cho #64/#65. Linh và các owner xác nhận thời lượng trước khi bật cleanup hoặc production intake phụ thuộc policy. |
+| Q-05 · BA06 §3, NFR-11, AC-11.4, AGENTS §13 | **APPROVED** hướng quy trình và mẫu CR, gồm impact review và approval trước khi đổi baseline. | **TBD** mốc thời gian/SLA xử lý CR. Cần đo thời gian thực qua bài CR mẫu trước khi đề xuất mục tiêu. | Owner CR dùng mẫu đã review. Linh xác nhận mốc; hỏi giảng viên nếu dùng làm tiêu chí chấm. |
+| Q-06 · BA06 §3, NFR-09b, DB15 §12 | **APPROVED** phương pháp đo ở điều kiện bình thường và dependency chậm, công bố cấu hình/mô hình tải, latency, throughput, error rate, Saga completion và event lag. Giữ các kiểm thử bắt buộc của baseline. | **TBD** workload, mức đồng thời theo môi trường và ngưỡng hiệu năng. Cần thống nhất workload đại diện với #33/#52 và Linh. | Owner test dùng phương pháp đo. NFR-09b giữ mức Should, các tiêu chí đã có tiếp tục áp dụng. |
+| Q-13 · BA06 §3, BA07 §7, AC-11.6 | **PENDING giảng viên xác nhận.** Tiếp tục dùng các tiêu chí recovery đã có. | **TBD** có yêu cầu nghiệm thu uptime/MTTR hay không, mục tiêu, phạm vi và điều kiện đo. | Linh ghi nhận quyết định của giảng viên; #33/#52 thu evidence recovery theo AC hiện hành. |
 
 Nguồn: [BA06 §3 và D-14](../../requirements/06-design-decisions.md), [BA07](../../requirements/07-non-functional-requirements.md), [AC12](../../architecture/12-acceptance-criteria.md).
 
@@ -35,4 +35,6 @@ Nguồn: [BA06 §3 và D-14](../../requirements/06-design-decisions.md), [BA07](
 - [Safe Replay Plan, traceability và acceptance test matrix](safe-replay-and-verification.md)
 - [Mẫu Change Request và Evidence/Contribution Tracking](change-request-and-evidence.md)
 
-#64/#65 có thể dùng các guard baseline để thiết kế schema, fixture và worker. Sau khi Linh duyệt Q-04, H10 bàn giao cửa sổ theo môi trường, mốc tính, guard cleanup, phạm vi backup và test boundary. H06 trả evidence Inbox/Task/Quarantine và H07 trả evidence worker/provider/dedupe. #33/#52 bổ sung evidence hệ thống ở checkpoint sau.
+#64/#65 nhận [guard đã thống nhất](retention-policy.md#bàn-giao-guards-cho-64-và-65) ngay tại D1. Cửa sổ, thời lượng và cấu hình production cần quyết định riêng. #64 trả evidence Inbox/Task/Quarantine và #65 trả evidence worker/provider/dedupe trong checkpoint sau. #33/#52 bổ sung evidence hệ thống.
+
+Preflight cập nhật 07/12/2026: `origin/dev` vẫn ở baseline trên, branch #67 sạch tại HEAD Linh đã review. #62/PR #80 đã bàn giao F01 và đang REVIEW; #64/PR #82 READY giới hạn sau review plan, chờ xác nhận interface/WIP trước implementation. #67 IN-PROGRESS và sử dụng 1/2 slot. [Review #82](https://github.com/nguyenthihuyenlinh236/SE2026-T02-Resilient-Order-Workflow/pull/82#issuecomment-7467899677)
