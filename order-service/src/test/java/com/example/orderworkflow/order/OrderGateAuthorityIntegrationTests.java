@@ -5,7 +5,9 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import com.example.orderworkflow.order.repository.OrderEvidenceIntake;
 import com.example.orderworkflow.order.repository.OrderEvidenceIntake.Disposition;
+import com.example.orderworkflow.order.repository.OrderEvidenceIntake.Facts;
 import com.example.orderworkflow.order.repository.OrderEvidenceIntake.JournalSnapshot;
+import com.example.orderworkflow.order.repository.OrderEvidenceIntake.OwnerJournal;
 import com.example.orderworkflow.order.repository.OrderEvidenceIntake.Tombstone;
 import com.example.orderworkflow.order.repository.OrderGateAuthority;
 import com.example.orderworkflow.order.repository.OrderGateAuthority.Invocation;
@@ -27,6 +29,8 @@ import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
+import java.math.BigDecimal;
+import java.math.BigInteger;
 import java.security.KeyStore;
 import java.security.MessageDigest;
 import java.security.SecureRandom;
@@ -386,18 +390,53 @@ class OrderGateAuthorityIntegrationTests {
 
         send(step(refund), f.claim());
         var gateRequest = invocation(f, refund, f.claim(), "refund-tx-1", PAYMENT, capture.attempt());
-        expect(post(gateRequest, PAYMENT_TOKEN, key(gateRequest), wire(gateRequest)), 200, "ACCEPTED");
-        assertThat(post(gateRequest, PAYMENT_TOKEN, key(gateRequest), wire(gateRequest)).statusCode()).isEqualTo(200);
+        var accepted = post(gateRequest, PAYMENT_TOKEN, key(gateRequest), wire(gateRequest));
+        expect(accepted, 200, "ACCEPTED");
+        var decision = json.readTree(accepted.body());
+        assertThat(decision.fieldNames()).toIterable().containsExactlyInAnyOrder(
+                "invocationId", "decisionId", "decision", "reasonCode", "decidedAt", "generation");
+        assertThat(decision.path("invocationId").asText()).isEqualTo(gateRequest.invocationId().toString());
+        assertThat(decision.path("decisionId").asText()).isNotBlank();
+        assertThat(decision.path("decision").asText()).isEqualTo("ACCEPTED");
+        assertThat(decision.path("reasonCode").isNull()).isTrue();
+        assertThat(decision.path("decidedAt").asText()).isNotBlank();
+        assertThat(decision.path("generation").asLong()).isEqualTo(f.claim().generation());
+        assertThat(json.readTree(post(gateRequest, PAYMENT_TOKEN, key(gateRequest), wire(gateRequest)).body()))
+                .isEqualTo(decision);
+        assertThat(json.readTree(get(gateRequest.invocationId(), PAYMENT_TOKEN).body())).isEqualTo(decision);
+        assertThat(get(gateRequest.invocationId(), INVENTORY_TOKEN).statusCode()).isEqualTo(404);
+
+        int decisions = jdbc.queryForObject("SELECT count(*) FROM gate_invocations WHERE intent_id=?",
+                Integer.class, refund.id());
+        Long dispatchGeneration = jdbc.queryForObject("SELECT dispatch_generation FROM saga_intents WHERE intent_id=?",
+                Long.class, refund.id());
+        var missingAttempt = invocation(f, refund, f.claim(), "refund-missing-attempt", PAYMENT, null);
+        assertError(post(missingAttempt, PAYMENT_TOKEN, key(missingAttempt), wire(missingAttempt)), 400,
+                "VALIDATION_ERROR");
         var wrongAttempt = invocation(f, refund, f.claim(), "refund-wrong-attempt", PAYMENT, UUID.randomUUID());
         assertError(post(wrongAttempt, PAYMENT_TOKEN, key(wrongAttempt), wire(wrongAttempt)), 404,
                 "INTENT_OR_RESOURCE_NOT_FOUND");
+        var other = capture(order(), true);
+        var crossOrder = invocation(f, refund, f.claim(), "refund-cross-order-attempt", PAYMENT, other.attempt());
+        assertError(post(crossOrder, PAYMENT_TOKEN, key(crossOrder), wire(crossOrder)), 404,
+                "INTENT_OR_RESOURCE_NOT_FOUND");
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM gate_invocations WHERE intent_id=?",
+                Integer.class, refund.id())).isEqualTo(decisions);
+        assertThat(jdbc.queryForObject("SELECT dispatch_generation FROM saga_intents WHERE intent_id=?",
+                Long.class, refund.id())).isEqualTo(dispatchGeneration);
 
         String refundEvidenceId = UUID.randomUUID().toString();
         var refundBody = envelope(f, refund, refundEvidenceId, PAYMENT, capture.attempt(), paymentId,
                 "SUCCEEDED", 1);
         var refundResult = json.createObjectNode().put("paymentId", paymentId).put("refundId", "REF-" + refundEvidenceId);
-        assertThat(intake(refundBody, refund, refundResult).disposition()).isEqualTo(Disposition.ACCEPTED);
-        assertThat(intake(refundBody, refund, refundResult).disposition()).isEqualTo(Disposition.DUPLICATE);
+        var ownerFacts = refundFacts(f, refund, capture.attempt(), paymentId, "SUCCEEDED", 1);
+        var ownerJournal = ownerJournal(ownerFacts, refund, refundResult);
+        var current = takeover(f);
+        var authority = refundAuthoritySnapshot(f, refund);
+        assertThat(evidence.intake(PAYMENT, evidenceKey(refundBody), wire(refundBody), ownerJournal).disposition())
+                .isEqualTo(Disposition.ACCEPTED);
+        assertThat(evidence.intake(PAYMENT, evidenceKey(refundBody), wire(refundBody), ownerJournal).disposition())
+                .isEqualTo(Disposition.DUPLICATE);
         assertThat(jdbc.queryForMap("""
                 SELECT payment_attempt_id,resource_id,entity_id,amount,currency
                 FROM verified_evidence WHERE evidence_id=?
@@ -407,12 +446,49 @@ class OrderGateAuthorityIntegrationTests {
                 .containsEntry("entity_id", "REF-" + refundEvidenceId)
                 .containsEntry("currency", "VND");
 
-        var missingAttempt = refundBody.deepCopy().putNull("attemptId").put("evidenceId", UUID.randomUUID().toString());
-        assertThatThrownBy(() -> evidence.intake(PAYMENT, evidenceKey(missingAttempt), wire(missingAttempt),
-                facts -> Optional.of(new JournalSnapshot(facts, refund.key(), refundResult, null, null))))
+        var missingEvidenceAttempt = refundBody.deepCopy().putNull("attemptId").put("evidenceId", UUID.randomUUID().toString());
+        assertThatThrownBy(() -> evidence.intake(PAYMENT, evidenceKey(missingEvidenceAttempt), wire(missingEvidenceAttempt),
+                ownerJournal))
                 .isInstanceOfSatisfying(OrderException.class, error -> assertThat(error.status()).isEqualTo(400));
+
+        var failed = envelope(f, refund, UUID.randomUUID().toString(), PAYMENT, capture.attempt(), paymentId,
+                "FAILED", 2);
+        var failedFacts = refundFacts(f, refund, capture.attempt(), paymentId, "FAILED", 2);
+        assertThatThrownBy(() -> evidence.intake(PAYMENT, evidenceKey(failed), wire(failed),
+                ownerJournal(failedFacts, refund, refundResult)))
+                .isInstanceOfSatisfying(OrderException.class, error -> assertThat(error.status()).isEqualTo(409));
+        var stale = envelope(f, refund, UUID.randomUUID().toString(), PAYMENT, capture.attempt(), paymentId,
+                "UNKNOWN", 0);
+        var staleFacts = refundFacts(f, refund, capture.attempt(), paymentId, "UNKNOWN", 0);
+        assertThat(evidence.intake(PAYMENT, evidenceKey(stale), wire(stale),
+                ownerJournal(staleFacts, refund, refundResult)).disposition()).isEqualTo(Disposition.STALE);
+
+        var mismatchBody = envelope(f, refund, UUID.randomUUID().toString(), PAYMENT, capture.attempt(), paymentId,
+                "IN_PROGRESS", 3);
+        var mismatches = java.util.List.of(
+                new Facts(PAYMENT, f.orderId(), refund.id(), "REFUND", refund.commandId(), UUID.randomUUID(), paymentId,
+                        "IN_PROGRESS", null, new BigDecimal("100.00"), "VND", BigInteger.valueOf(3), refund.hash()),
+                new Facts(PAYMENT, f.orderId(), refund.id(), "REFUND", refund.commandId(), capture.attempt(), "PAY-OTHER",
+                        "IN_PROGRESS", null, new BigDecimal("100.00"), "VND", BigInteger.valueOf(3), refund.hash()),
+                new Facts(PAYMENT, f.orderId(), refund.id(), "REFUND", refund.commandId(), capture.attempt(), paymentId,
+                        "IN_PROGRESS", null, new BigDecimal("99.00"), "VND", BigInteger.valueOf(3), refund.hash()),
+                new Facts(PAYMENT, f.orderId(), refund.id(), "REFUND", refund.commandId(), capture.attempt(), paymentId,
+                        "IN_PROGRESS", null, new BigDecimal("100.00"), "USD", BigInteger.valueOf(3), refund.hash()),
+                new Facts(PAYMENT, f.orderId(), refund.id(), "REFUND", refund.commandId(), capture.attempt(), paymentId,
+                        "IN_PROGRESS", null, new BigDecimal("100.00"), "VND", BigInteger.valueOf(4), refund.hash()),
+                new Facts(PAYMENT, f.orderId(), refund.id(), "REFUND", refund.commandId(), capture.attempt(), paymentId,
+                        "IN_PROGRESS", null, new BigDecimal("100.00"), "VND", BigInteger.valueOf(3), "f".repeat(64)),
+                new Facts(INVENTORY, f.orderId(), refund.id(), "REFUND", refund.commandId(), capture.attempt(), paymentId,
+                        "IN_PROGRESS", null, new BigDecimal("100.00"), "VND", BigInteger.valueOf(3), refund.hash()));
+        for (var mismatch : mismatches) {
+            assertThatThrownBy(() -> evidence.intake(PAYMENT, evidenceKey(mismatchBody), wire(mismatchBody),
+                    ownerJournal(mismatch, refund, refundResult)))
+                    .isInstanceOfSatisfying(OrderException.class, error -> assertThat(error.status()).isEqualTo(400));
+        }
         assertThat(jdbc.queryForObject("SELECT count(*) FROM verified_evidence WHERE intent_id=?",
                 Integer.class, refund.id())).isOne();
+        assertThat(refundAuthoritySnapshot(f, refund)).isEqualTo(authority)
+                .containsEntry("claim_token", current.token()).containsEntry("generation", 8L);
     }
 
     @Test
@@ -860,6 +936,37 @@ class OrderGateAuthorityIntegrationTests {
             assertThat(TransactionSynchronizationManager.isActualTransactionActive()).isFalse();
             return Optional.of(new JournalSnapshot(facts, intent.key(), result, null, null));
         });
+    }
+
+    private Facts refundFacts(Fixture f, Intent refund, UUID attempt, String paymentId, String status, long version) {
+        return new Facts(PAYMENT, f.orderId(), refund.id(), "REFUND", refund.commandId(), attempt, paymentId,
+                status, "FAILED".equals(status) ? "DECLINED" : null, new BigDecimal("100.00"), "VND",
+                BigInteger.valueOf(version), refund.hash());
+    }
+
+    private OwnerJournal ownerJournal(Facts storedFacts, Intent intent, ObjectNode storedResult) {
+        var snapshot = new JournalSnapshot(storedFacts, intent.key(), storedResult.deepCopy(), null, null);
+        return lookup -> {
+            assertThat(TransactionSynchronizationManager.isActualTransactionActive()).isFalse();
+            if (!lookup.intentId().equals(storedFacts.intentId()) || !lookup.operation().equals(storedFacts.operation())) {
+                return Optional.empty();
+            }
+            return Optional.of(snapshot);
+        };
+    }
+
+    private Map<String, Object> refundAuthoritySnapshot(Fixture f, Intent refund) {
+        var snapshot = new HashMap<String, Object>();
+        snapshot.putAll(jdbc.queryForMap("""
+                SELECT branch,generation,claim_token,forward_dispatch_open FROM sagas WHERE order_id=?
+                """, f.orderId()));
+        snapshot.putAll(jdbc.queryForMap("""
+                SELECT current_attempt_id,successful_attempt_id FROM payment_obligations WHERE order_id=?
+                """, f.orderId()));
+        snapshot.putAll(jdbc.queryForMap("""
+                SELECT status AS intent_status,dispatch_generation FROM saga_intents WHERE intent_id=?
+                """, refund.id()));
+        return snapshot;
     }
 
     private byte[] wire(ObjectNode body) throws Exception {
