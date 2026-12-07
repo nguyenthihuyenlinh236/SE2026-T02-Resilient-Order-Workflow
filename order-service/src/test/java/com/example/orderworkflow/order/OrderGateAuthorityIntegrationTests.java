@@ -33,6 +33,7 @@ import java.security.SecureRandom;
 import java.util.Base64;
 import java.util.HexFormat;
 import java.util.Optional;
+import java.util.Set;
 import java.util.TreeMap;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
 import java.time.Duration;
@@ -355,6 +356,61 @@ class OrderGateAuthorityIntegrationTests {
         jdbc.update("UPDATE orders SET expire_at=clock_timestamp() WHERE order_id=?", f.orderId());
         assertThat(decide(invocation(f, commit, f.claim(), "tx-commit-after-ttl", INVENTORY, null)).decision())
                 .isEqualTo("DENIED");
+    }
+
+    @Test
+    void refundGateAndEvidenceBindToVerifiedSuccessfulCaptureAttempt() throws Exception {
+        var f = order();
+        var capture = capture(f, true);
+        send(step(capture.intent()), f.claim());
+        UUID captureEvidence = UUID.randomUUID();
+        String paymentId = "PAY-" + captureEvidence;
+        var captureBody = envelope(f, capture.intent(), captureEvidence.toString(), PAYMENT,
+                capture.attempt(), paymentId, "SUCCEEDED", 10);
+        assertThat(intake(captureBody, capture.intent(), captureResult("POSTED", false)
+                .put("paymentId", paymentId)).disposition()).isEqualTo(Disposition.ACCEPTED);
+        assertThat(persistence.applyCaptureEvidence(f.orderId(), f.claim().token(), f.claim().generation(), captureEvidence))
+                .isTrue();
+
+        jdbc.update("UPDATE orders SET expire_at=clock_timestamp() WHERE order_id=?", f.orderId());
+        assertThat(machine.claimExpired(f.orderId(), f.claim().token(), f.claim().generation())).isEqualTo(f.claim().token());
+        var draft = canonicalIntent(f, "REFUND", Map.of("paymentId", paymentId, "reason", "ORDER_EXPIRED"));
+        var refund = new Intent(draft.id(), draft.operation(), draft.commandId(),
+                "payment:refund:" + f.orderId() + ":" + paymentId + ":v1",
+                draft.payload(), draft.hash(), draft.hashVersion());
+        assertThat(persistence.insertIntent(f.orderId(), f.claim().token(), f.claim().generation(), refund)).isTrue();
+        assertThat(jdbc.queryForObject("SELECT payment_attempt_id FROM saga_intents WHERE intent_id=?",
+                UUID.class, refund.id())).isEqualTo(capture.attempt());
+
+        send(step(refund), f.claim());
+        var gateRequest = invocation(f, refund, f.claim(), "refund-tx-1", PAYMENT, capture.attempt());
+        expect(post(gateRequest, PAYMENT_TOKEN, key(gateRequest), wire(gateRequest)), 200, "ACCEPTED");
+        assertThat(post(gateRequest, PAYMENT_TOKEN, key(gateRequest), wire(gateRequest)).statusCode()).isEqualTo(200);
+        var wrongAttempt = invocation(f, refund, f.claim(), "refund-wrong-attempt", PAYMENT, UUID.randomUUID());
+        assertError(post(wrongAttempt, PAYMENT_TOKEN, key(wrongAttempt), wire(wrongAttempt)), 404,
+                "INTENT_OR_RESOURCE_NOT_FOUND");
+
+        String refundEvidenceId = UUID.randomUUID().toString();
+        var refundBody = envelope(f, refund, refundEvidenceId, PAYMENT, capture.attempt(), paymentId,
+                "SUCCEEDED", 1);
+        var refundResult = json.createObjectNode().put("paymentId", paymentId).put("refundId", "REF-" + refundEvidenceId);
+        assertThat(intake(refundBody, refund, refundResult).disposition()).isEqualTo(Disposition.ACCEPTED);
+        assertThat(intake(refundBody, refund, refundResult).disposition()).isEqualTo(Disposition.DUPLICATE);
+        assertThat(jdbc.queryForMap("""
+                SELECT payment_attempt_id,resource_id,entity_id,amount,currency
+                FROM verified_evidence WHERE evidence_id=?
+                """, UUID.fromString(refundEvidenceId)))
+                .containsEntry("payment_attempt_id", capture.attempt())
+                .containsEntry("resource_id", paymentId)
+                .containsEntry("entity_id", "REF-" + refundEvidenceId)
+                .containsEntry("currency", "VND");
+
+        var missingAttempt = refundBody.deepCopy().putNull("attemptId").put("evidenceId", UUID.randomUUID().toString());
+        assertThatThrownBy(() -> evidence.intake(PAYMENT, evidenceKey(missingAttempt), wire(missingAttempt),
+                facts -> Optional.of(new JournalSnapshot(facts, refund.key(), refundResult, null, null))))
+                .isInstanceOfSatisfying(OrderException.class, error -> assertThat(error.status()).isEqualTo(400));
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM verified_evidence WHERE intent_id=?",
+                Integer.class, refund.id())).isOne();
     }
 
     @Test
@@ -829,7 +885,7 @@ class OrderGateAuthorityIntegrationTests {
         preimage.put("operation", operation);
         preimage.put("orderId", f.orderId());
         preimage.put("intentId", id.toString());
-        if ("CAPTURE".equals(operation)) preimage.put("commandId", command.toString());
+        if (Set.of("CAPTURE", "REFUND").contains(operation)) preimage.put("commandId", command.toString());
         byte[] canonical = json.writeValueAsBytes(preimage);
         return new Intent(id, operation, command, "key-" + UUID.randomUUID(),
                 new String(canonical, StandardCharsets.UTF_8), digest(canonical), "canonical-v1");

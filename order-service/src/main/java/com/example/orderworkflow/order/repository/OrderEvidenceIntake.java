@@ -93,7 +93,8 @@ public class OrderEvidenceIntake {
 
     private record Binding(String operation, UUID commandId, UUID attemptId, String hash, String hashVersion,
             String commandKey, Long dispatchGeneration, String reservationId, String orderOwner, String attemptOwner,
-            BigDecimal amount, String currency, String paymentId, String intentPayload) {}
+            BigDecimal amount, String currency, String paymentId, String attemptStatus, String debitEvidence,
+            boolean successfulAttempt, boolean verifiedCapture, String intentPayload) {}
 
     @Transactional(propagation = Propagation.NEVER)
     public Receipt intake(String caller, String key, byte[] wire, OwnerJournal owner) {
@@ -221,7 +222,11 @@ public class OrderEvidenceIntake {
                 throw invalid("Capture journal does not match the granted Attempt");
             }
         } else if ("REFUND".equals(f.operation())) {
-            if (!Objects.equals(f.resourceId(), request.path("paymentId").asText(null))
+            if (b.orderOwner() == null || !b.orderOwner().equals(b.attemptOwner()) || !b.successfulAttempt()
+                    || !b.verifiedCapture() || !"SUCCEEDED".equals(b.attemptStatus())
+                    || !"POSTED".equals(b.debitEvidence())
+                    || !Objects.equals(f.resourceId(), b.paymentId())
+                    || !Objects.equals(f.resourceId(), request.path("paymentId").asText(null))
                     || !Objects.equals(f.resourceId(), journal.result().path("paymentId").asText(null))
                     || !sameMoney(f.amount(), b.amount()) || !Objects.equals(f.currency(), b.currency())) {
                 throw invalid("Refund journal does not match the granted command");
@@ -339,8 +344,10 @@ public class OrderEvidenceIntake {
             String resource = id(body, "resourceId", true);
             UUID attempt = uuid(body, "attemptId", true);
             boolean capture = "CAPTURE".equals(operation);
+            boolean refund = "REFUND".equals(operation);
             // The Capture stream is keyed by Attempt; non-closure results may also name paymentId.
-            if (capture ? attempt == null || (closure && resource != null) : attempt != null || resource == null) {
+            if (capture ? attempt == null || (closure && resource != null)
+                    : refund ? attempt == null || resource == null : attempt != null || resource == null) {
                 throw invalid("Invalid evidence resource or Attempt");
             }
             String observedAt = text(body, "observedAt", false);
@@ -364,16 +371,30 @@ public class OrderEvidenceIntake {
                 SELECT i.operation,i.command_id,i.payment_attempt_id,i.payload_hash,i.hash_schema_version,
                     i.idempotency_key,i.dispatch_generation,o.reservation_id,o.owner_principal_id,
                     p.owner_principal_id AS attempt_owner,COALESCE(a.amount,o.total_amount) AS granted_amount,
-                    COALESCE(a.currency,o.currency) AS granted_currency,a.payment_id,i.request_payload
+                    COALESCE(a.currency,o.currency) AS granted_currency,a.payment_id,a.status AS attempt_status,
+                    a.debit_evidence,p.successful_attempt_id=a.attempt_id AS successful_attempt,
+                    EXISTS (SELECT 1 FROM verified_evidence capture
+                      WHERE capture.order_id=o.order_id AND capture.intent_id=a.intent_id
+                        AND capture.payment_attempt_id=a.attempt_id AND capture.command_id=a.command_id
+                        AND capture.command_payload_hash=a.payload_hash AND capture.operation='CAPTURE'
+                        AND capture.source_service='payment-service' AND capture.status='SUCCEEDED'
+                        AND capture.entity_id=a.attempt_id::text AND capture.resource_id=a.payment_id
+                        AND capture.amount=a.amount AND capture.currency=a.currency
+                        AND capture.payload->>'paymentId'=a.payment_id
+                        AND capture.payload->>'debitEvidence'='POSTED' AND capture.evidence_hash IS NOT NULL)
+                      AS verified_capture,i.request_payload
                 FROM saga_intents i JOIN sagas s USING(saga_id) JOIN orders o USING(order_id)
-                LEFT JOIN payment_attempts a ON a.intent_id=i.intent_id AND a.attempt_id=i.payment_attempt_id
+                LEFT JOIN payment_attempts a ON a.attempt_id=i.payment_attempt_id
                 LEFT JOIN payment_obligations p ON p.obligation_id=a.obligation_id AND p.order_id=o.order_id
                 WHERE i.intent_id=? AND i.saga_id=?
+                  AND (i.operation<>'CAPTURE' OR a.intent_id=i.intent_id)
                 """, (rs, row) -> new Binding(rs.getString("operation"), rs.getObject("command_id", UUID.class),
                 rs.getObject("payment_attempt_id", UUID.class), rs.getString("payload_hash"), rs.getString("hash_schema_version"),
                 rs.getString("idempotency_key"), rs.getObject("dispatch_generation", Long.class), rs.getString("reservation_id"),
                 rs.getString("owner_principal_id"), rs.getString("attempt_owner"), rs.getBigDecimal("granted_amount"),
-                rs.getString("granted_currency"), rs.getString("payment_id"), rs.getString("request_payload")),
+                rs.getString("granted_currency"), rs.getString("payment_id"), rs.getString("attempt_status"),
+                rs.getString("debit_evidence"), rs.getBoolean("successful_attempt"),
+                rs.getBoolean("verified_capture"), rs.getString("request_payload")),
                 f.intentId(), sagaId).stream().findFirst().orElseThrow(OrderEvidenceIntake::notFound);
     }
 

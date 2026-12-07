@@ -397,9 +397,15 @@ public class OrderStateRepository {
                 JOIN sagas s ON s.saga_id=i.saga_id WHERE e.order_id=? AND s.order_id=e.order_id
                   AND e.source_service='payment-service' AND e.operation='REFUND' AND i.operation=e.operation
                   AND e.command_id=i.command_id AND e.command_payload_hash=i.payload_hash AND e.evidence_hash IS NOT NULL
+                  AND e.payment_attempt_id=i.payment_attempt_id
                   AND e.status='SUCCEEDED' AND e.amount=? AND e.currency=? AND e.payload->>'paymentId'=?
                   AND e.payload->>'refundId'=e.entity_id AND e.resource_id=?
                   AND i.idempotency_key=?
+                  AND EXISTS (SELECT 1 FROM payment_attempts a JOIN payment_obligations p USING(obligation_id)
+                    WHERE p.order_id=e.order_id AND p.successful_attempt_id=a.attempt_id
+                      AND a.attempt_id=i.payment_attempt_id AND a.status='SUCCEEDED'
+                      AND a.debit_evidence='POSTED' AND a.payment_id=e.resource_id
+                      AND a.amount=e.amount AND a.currency=e.currency)
                 ORDER BY e.verified_at DESC,e.evidence_id LIMIT 1
                 """, (rs, n) -> new Proof(rs.getObject(1, UUID.class), null, null, rs.getString(2), rs.getObject(3, UUID.class)),
                 orderId, facts.amount(), facts.currency(), facts.paymentId(), facts.paymentId(),

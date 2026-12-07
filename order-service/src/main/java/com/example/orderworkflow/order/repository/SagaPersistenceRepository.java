@@ -154,6 +154,35 @@ public class SagaPersistenceRepository {
                 FROM saga_intents i JOIN sagas s USING(saga_id) JOIN orders o USING(order_id)
                 WHERE i.intent_id=?
                 """, intent.id()));
+        if ("REFUND".equals(intent.operation())) bindRefundToSuccessfulCapture(s, intent);
+    }
+
+    private void bindRefundToSuccessfulCapture(LockedSaga s, Intent intent) {
+        var attempts = jdbc.query("""
+                SELECT a.attempt_id FROM sagas s JOIN orders o ON o.order_id=s.order_id
+                JOIN payment_obligations p ON p.order_id=o.order_id
+                JOIN payment_attempts a ON a.obligation_id=p.obligation_id
+                    AND a.attempt_id=p.successful_attempt_id
+                JOIN saga_intents capture ON capture.intent_id=a.intent_id AND capture.saga_id=s.saga_id
+                JOIN verified_evidence e ON e.intent_id=capture.intent_id
+                    AND e.payment_attempt_id=a.attempt_id
+                WHERE s.saga_id=? AND a.status='SUCCEEDED' AND a.debit_evidence='POSTED'
+                  AND a.payment_id=(CAST(? AS jsonb)->>'paymentId')
+                  AND a.amount=o.total_amount AND a.currency=o.currency
+                  AND capture.operation='CAPTURE' AND e.order_id=o.order_id
+                  AND e.operation='CAPTURE' AND e.command_id=a.command_id
+                  AND e.command_payload_hash=a.payload_hash
+                  AND e.source_service='payment-service' AND e.status='SUCCEEDED'
+                  AND e.entity_id=a.attempt_id::text AND e.resource_id=a.payment_id
+                  AND e.amount=a.amount AND e.currency=a.currency
+                  AND e.payload->>'paymentId'=a.payment_id
+                  AND e.payload->>'debitEvidence'='POSTED' AND e.evidence_hash IS NOT NULL
+                """, (rs, row) -> rs.getObject(1, UUID.class), s.id(), intent.payload());
+        if (attempts.size() != 1) {
+            throw new IllegalArgumentException("Refund requires exactly one verified successful Capture Attempt");
+        }
+        requireOne(jdbc.update("UPDATE saga_intents SET payment_attempt_id=? WHERE intent_id=? AND saga_id=?",
+                attempts.get(0), intent.id(), s.id()));
     }
 
     enum CaptureResolution {
@@ -514,11 +543,14 @@ public class SagaPersistenceRepository {
                                     AND e.operation='CANCEL' AND e.status='CANCELLATION_RECORDED' AND e.resource_id=o.order_id)
                                 OR (o.type='PAYMENT_REFUND' AND e.source_service='payment-service'
                                     AND e.operation='REFUND' AND e.status='SUCCEEDED'
+                                    AND e.payment_attempt_id=i.payment_attempt_id
                                     AND e.payload->>'paymentId'=o.related_entity_id AND e.resource_id=o.related_entity_id
                                     AND e.payload->>'refundId'=e.entity_id
                                     AND EXISTS (SELECT 1 FROM payment_attempts a JOIN payment_obligations p USING(obligation_id)
                                         WHERE p.order_id=o.order_id AND a.payment_id=o.related_entity_id
-                                          AND a.status='SUCCEEDED' AND a.amount=e.amount AND a.currency=e.currency))
+                                          AND p.successful_attempt_id=a.attempt_id AND a.attempt_id=i.payment_attempt_id
+                                          AND a.status='SUCCEEDED' AND a.debit_evidence='POSTED'
+                                          AND a.amount=e.amount AND a.currency=e.currency))
                                 OR (o.type='CAPTURE_CLOSURE' AND e.source_service='payment-service'
                                     AND e.operation='CAPTURE' AND e.status='NO_EFFECT' AND e.closure_closed_at IS NOT NULL
                                     AND e.closure_generation>=COALESCE(i.dispatch_generation,

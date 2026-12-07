@@ -1229,9 +1229,28 @@ class OrderStateMachineIntegrationTests {
     }
 
     private Evidence refundEvidence(String id, String payment, String refund) {
-        var i = fixtureIntent(id, "REFUND", "payment:refund:" + id + ":" + payment + ":v1");
+        String key = "payment:refund:" + id + ":" + payment + ":v1";
+        var i = jdbc.query("""
+                SELECT intent_id,operation,command_id,idempotency_key,request_payload,payload_hash,hash_schema_version
+                FROM saga_intents WHERE idempotency_key=?
+                """, (rs, n) -> new Intent(rs.getObject(1, UUID.class), rs.getString(2), rs.getObject(3, UUID.class),
+                rs.getString(4), rs.getString(5), rs.getString(6), rs.getString(7)), key).stream().findFirst().orElseGet(() -> {
+                    UUID intentId = UUID.randomUUID();
+                    UUID commandId = UUID.randomUUID();
+                    String payload = "{\"commandId\":\"%s\",\"intentId\":\"%s\",\"operation\":\"REFUND\","
+                            + "\"orderId\":\"%s\",\"paymentId\":\"%s\",\"reason\":\"ORDER_FAILED\"}"
+                            .formatted(commandId, intentId, id, payment);
+                    var command = new Intent(intentId, "REFUND", commandId, key, payload,
+                            "a".repeat(64), "canonical-v1");
+                    var owner = claim(id);
+                    assertThat(persistence.insertIntent(id, owner.token(), owner.generation(), command)).isTrue();
+                    return command;
+                });
+        UUID attempt = jdbc.queryForObject("""
+                SELECT successful_attempt_id FROM payment_obligations WHERE order_id=?
+                """, UUID.class, id);
         String body = "{\"paymentId\":\"%s\",\"refundId\":\"%s\"}".formatted(payment, refund);
-        return storeEvidence(id, new Evidence(UUID.randomUUID(), i.id(), i.commandId(), null, payment,
+        return storeEvidence(id, new Evidence(UUID.randomUUID(), i.id(), i.commandId(), attempt, payment,
                 "payment-service", "REFUND", refund, "1", "SUCCEEDED", body, i.hash(), "d".repeat(64),
                 "canonical-v1", null, new BigDecimal("100.00"), "VND", Instant.now()));
     }
