@@ -101,8 +101,9 @@ class RabbitOutboxIntegrationTests {
 
     @BeforeEach
     void reset() throws Exception {
-        jdbc.update("DELETE FROM outbox_events");
-        jdbc.update("DELETE FROM orders");
+        jdbc.execute("TRUNCATE saga_audit,saga_obligations,verified_evidence,gate_invocations,"
+                + "saga_attempts,saga_steps,saga_intents,payment_attempts,payment_obligations,"
+                + "sagas,outbox_events,order_items,order_idempotency,idempotency_records,orders,users,product_catalog");
         try (Connection connection = admin(); Channel channel = connection.createChannel()) {
             channel.queuePurge(QUEUE);
         }
@@ -121,16 +122,18 @@ class RabbitOutboxIntegrationTests {
 
     @Test
     void validDatabaseEventIsPublishedAndTerminalOrderRemainsUnchanged() throws Exception {
-        OutboxClaim event = seed();
-        publisher(claim -> {
-            assertThat(TransactionSynchronizationManager.isActualTransactionActive()).isFalse();
-            assertThat(row(claim.eventId(), "claim_token", UUID.class)).isEqualTo(claim.claimToken());
-            return transport().publish(claim);
-        }).publishDue();
-        assertThat(row(event.eventId(), "publish_status", String.class)).isEqualTo("PUBLISHED");
-        assertTerminalAndOneEvent(event);
         try (Connection connection = admin(); Channel channel = connection.createChannel()) {
-            assertMessage(receive(channel), event);
+            for (String status : new String[] {"confirmed", "failed", "expired"}) {
+                OutboxClaim event = seed(status);
+                publisher(claim -> {
+                    assertThat(TransactionSynchronizationManager.isActualTransactionActive()).isFalse();
+                    assertThat(row(claim.eventId(), "claim_token", UUID.class)).isEqualTo(claim.claimToken());
+                    return transport().publish(claim);
+                }).publishDue();
+                assertThat(row(event.eventId(), "publish_status", String.class)).isEqualTo("PUBLISHED");
+                assertTerminalAndOneEvent(event);
+                assertMessage(receive(channel), event);
+            }
         }
     }
 
@@ -230,6 +233,29 @@ class RabbitOutboxIntegrationTests {
     }
 
     @Test
+    void crashBeforeRecordingReturnedPublishKeepsAlreadyPersistedRetry() throws Exception {
+        OutboxClaim event = seed();
+        try (Connection connection = admin(); Channel channel = connection.createChannel()) {
+            channel.queueUnbind(QUEUE, EXCHANGE, event.routingKey());
+            try {
+                OutboxClaim old = repository.claimDueBatch(1, LEASE).get(0);
+                Timestamp scheduled = row(event.eventId(), "next_attempt_at", Timestamp.class);
+                assertThat(transport().publish(old)).isEqualTo(OutboxPublisher.Outcome.BROKER_RETURN);
+                // Simulate a process stopping before it calls recordFailure.
+                assertThat(row(event.eventId(), "next_attempt_at", Timestamp.class)).isEqualTo(scheduled);
+                assertThat(row(event.eventId(), "publish_status", String.class)).isEqualTo("NEW");
+            } finally {
+                channel.queueBind(QUEUE, EXCHANGE, event.routingKey());
+            }
+            expireAndMakeDue(event.eventId());
+            publisher(transport()).publishDue();
+            assertMessage(receive(channel), event);
+            assertThat(row(event.eventId(), "attempt_count", Integer.class)).isEqualTo(2);
+            assertThat(row(event.eventId(), "publish_status", String.class)).isEqualTo("PUBLISHED");
+        }
+    }
+
+    @Test
     void abandonedClaimReservesRetryScheduleBeforeAnyNetworkIo() throws Exception {
         OutboxClaim event = seed();
         jdbc.update("UPDATE outbox_events SET attempt_count = 7 WHERE event_id = ?", event.eventId());
@@ -270,7 +296,12 @@ class RabbitOutboxIntegrationTests {
     }
 
     private OutboxClaim seed() throws Exception {
-        OutboxClaim sample = fixture("confirmed");
+        return seed("confirmed");
+    }
+
+    private OutboxClaim seed(String fixtureStatus) throws Exception {
+        OutboxClaim sample = fixture(fixtureStatus);
+        String status = fixtureStatus.toUpperCase(java.util.Locale.ROOT);
         // The public fixture command ID is a string. A persisted Outbox command column is UUID.
         // Keep the public fixture unchanged and use the existing writer with a separate valid DB event.
         UUID command = UUID.randomUUID();
@@ -281,12 +312,16 @@ class RabbitOutboxIntegrationTests {
         Instant at = sample.occurredAt();
         jdbc.update("""
                 INSERT INTO orders(order_id, customer_id, client_id, store_id, status, total_amount, currency,
-                    reservation_id, correlation_id, created_at, updated_at, expire_at, version, confirmed_at, terminal_at)
-                VALUES (?, 'fixture-buyer', 'fixture-client', 'fixture-store', 'CONFIRMED', 1, 'VND',
-                    'fixture-reservation', ?, ?, ?, ?, ?, ?, ?)
-                """, sample.orderId(), sample.correlationId(), Timestamp.from(at.minusSeconds(60)),
-                Timestamp.from(at), Timestamp.from(at.plusSeconds(60)), sample.aggregateVersion(),
-                Timestamp.from(at), Timestamp.from(at));
+                    reservation_id, correlation_id, created_at, updated_at, expire_at, version,
+                    confirmed_at, failed_at, expired_at, terminal_at)
+                VALUES (?, 'fixture-buyer', 'fixture-client', 'fixture-store', ?, 1, 'VND',
+                    ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """, sample.orderId(), status, "fixture-reservation-" + sample.orderId(), sample.correlationId(),
+                Timestamp.from(at.minusSeconds(60)), Timestamp.from(at),
+                Timestamp.from(at.plusSeconds(status.equals("EXPIRED") ? -1 : 60)), sample.aggregateVersion(),
+                status.equals("CONFIRMED") ? Timestamp.from(at) : null,
+                status.equals("FAILED") ? Timestamp.from(at) : null,
+                status.equals("EXPIRED") ? Timestamp.from(at) : null, Timestamp.from(at));
         writer.insertOutbox(eventId, sample.eventType(), sample.orderId(),
                 new EventData(sample.correlationId(), null, at, command, sample.aggregateVersion()),
                 sample.routingKey(), sample.payloadJson(), sample.payloadHash(), envelope.toString());
@@ -331,7 +366,7 @@ class RabbitOutboxIntegrationTests {
 
     private void assertTerminalAndOneEvent(OutboxClaim event) {
         assertThat(jdbc.queryForObject("SELECT status FROM orders WHERE order_id = ?", String.class, event.orderId()))
-                .isEqualTo("CONFIRMED");
+                .isEqualTo(event.routingKey().split("\\.")[1].toUpperCase(java.util.Locale.ROOT));
         assertThat(jdbc.queryForObject("SELECT count(*) FROM outbox_events WHERE order_id = ?", Long.class, event.orderId()))
                 .isEqualTo(1);
     }
