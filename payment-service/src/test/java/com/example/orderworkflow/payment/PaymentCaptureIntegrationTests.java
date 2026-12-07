@@ -3,7 +3,10 @@ package com.example.orderworkflow.payment;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
 import java.util.ArrayList;
+import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -38,10 +41,14 @@ import org.testcontainers.containers.PostgreSQLContainer;
 import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
 
+import com.example.orderworkflow.payment.api.PaymentDtos.CaptureRequest;
 import com.example.orderworkflow.payment.api.PaymentDtos.CaptureResponse;
 import com.example.orderworkflow.payment.api.PaymentDtos.ErrorResponse;
+import com.example.orderworkflow.payment.repository.CaptureRepository;
 import com.example.orderworkflow.payment.repository.PaymentEffectRepository;
 import com.example.orderworkflow.payment.repository.PaymentWriteModeRepository;
+import com.example.orderworkflow.payment.service.PaymentCaptureService;
+import com.example.orderworkflow.payment.service.PaymentException;
 
 @Testcontainers
 @ActiveProfiles("demo")
@@ -74,7 +81,7 @@ class PaymentCaptureIntegrationTests {
     }
 
     @Test
-    void upgradePreservesEveryLegacyCaptureAndBackfillsGuards() {
+    void upgradePreservesEveryLegacyCaptureAndBackfillsGuards() throws Exception {
         String schema = "legacy_capture_upgrade";
         var flyway = Flyway.configure().dataSource(POSTGRES.getJdbcUrl(), POSTGRES.getUsername(), POSTGRES.getPassword())
                 .schemas(schema).defaultSchema(schema);
@@ -85,7 +92,13 @@ class PaymentCaptureIntegrationTests {
         var legacy = new JdbcTemplate(source);
         List<String> statuses = List.of("SUCCEEDED", "FAILED", "UNKNOWN", "IN_PROGRESS");
         for (String status : statuses) {
-            insertLegacy(legacy, "ORDER-" + status, status);
+            String orderId = "ORDER-" + status;
+            insertLegacy(legacy, orderId, status);
+            // Freeze the V001-era preimage independently of the implementation under test.
+            String preimage = String.join("\n", "CAPTURE", "legacy-command", orderId, "100.00", "VND", "legacy-trace");
+            String hash = HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256")
+                    .digest(preimage.getBytes(StandardCharsets.UTF_8)));
+            legacy.update("UPDATE captures SET payload_hash = ? WHERE order_id = ?", hash, orderId);
         }
         var captures = legacy.queryForList("SELECT to_jsonb(c)::text FROM captures c ORDER BY order_id", String.class);
         var installedV001 = legacy.queryForMap("SELECT script, checksum FROM flyway_schema_history WHERE version = '001'");
@@ -115,6 +128,27 @@ class PaymentCaptureIntegrationTests {
                 .isEqualTo(installedV001);
         assertThat(legacy.queryForObject("SELECT count(*) FROM payment_ledger", Integer.class)).isZero();
         assertThat(legacy.queryForObject("SELECT count(*) FROM payment_obligations", Integer.class)).isZero();
+
+        var legacyCapture = new PaymentCaptureService(new CaptureRepository(legacy), "SUCCEEDED");
+        var tx = new TransactionTemplate(new DataSourceTransactionManager(source));
+        for (String status : statuses) {
+            String orderId = "ORDER-" + status;
+            String key = "payment:capture:" + orderId + ":v1";
+            var saved = legacyCapture.getByIdempotencyKey(key);
+            var repeat = new CaptureRequest("legacy-command", orderId, "100.00", "VND", "legacy-trace");
+            assertThat(saved.status()).isEqualTo(status);
+            CaptureResponse replay = tx.execute(transaction -> legacyCapture.capture(repeat, key));
+            assertThat(replay).isEqualTo(saved);
+        }
+        var changed = new CaptureRequest("legacy-command", "ORDER-SUCCEEDED", "101.00", "VND", "legacy-trace");
+        assertThatThrownBy(() -> tx.execute(transaction ->
+                legacyCapture.capture(changed, "payment:capture:ORDER-SUCCEEDED:v1")))
+                .isInstanceOfSatisfying(PaymentException.class,
+                        e -> assertThat(e.code()).isEqualTo("IDEMPOTENCY_KEY_CONFLICT"));
+        assertThat(legacy.queryForList("SELECT to_jsonb(c)::text FROM captures c ORDER BY order_id", String.class))
+                .isEqualTo(captures);
+        assertThat(legacy.queryForObject("SELECT count(*) FROM payment_legacy_capture_guards", Integer.class))
+                .isEqualTo(statuses.size());
     }
 
     @Test
