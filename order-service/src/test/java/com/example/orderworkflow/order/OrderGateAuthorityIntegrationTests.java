@@ -307,11 +307,13 @@ class OrderGateAuthorityIntegrationTests {
         assertThat(machine.claimExpired(f.orderId(), current.token(), current.generation())).isNull();
         assertThat(jdbc.queryForObject("SELECT branch FROM sagas WHERE order_id=?", String.class, f.orderId()))
                 .isEqualTo("SUCCESS");
-        var refund = intent(f, current, "REFUND", Map.of());
+        var refund = newIntent(f, "REFUND", Map.of("paymentId", "PAY-NOT-VERIFIED"));
+        assertThatThrownBy(() -> persistence.insertIntent(f.orderId(), current.token(), current.generation(), refund))
+                .hasMessageContaining("verified successful Capture Attempt");
         var release = intent(f, current, "RELEASE", Map.of("reservationId", f.reservation()));
-        assertThatThrownBy(() -> send(step(refund), current)).hasMessageContaining("no current dispatch right");
         assertThatThrownBy(() -> send(step(release), current)).hasMessageContaining("no current dispatch right");
-        assertThat(decide(invocation(f, refund, current, "tx-refund", PAYMENT, null)).decision()).isEqualTo("DENIED");
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM saga_intents WHERE intent_id=?",
+                Integer.class, refund.id())).isZero();
         assertThat(decide(invocation(f, release, current, "tx-release", INVENTORY, null)).decision()).isEqualTo("DENIED");
     }
 
