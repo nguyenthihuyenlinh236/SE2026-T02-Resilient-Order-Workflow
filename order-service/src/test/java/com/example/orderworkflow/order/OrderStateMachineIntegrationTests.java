@@ -1237,8 +1237,8 @@ class OrderStateMachineIntegrationTests {
                 rs.getString(4), rs.getString(5), rs.getString(6), rs.getString(7)), key).stream().findFirst().orElseGet(() -> {
                     UUID intentId = UUID.randomUUID();
                     UUID commandId = UUID.randomUUID();
-                    String payload = "{\"commandId\":\"%s\",\"intentId\":\"%s\",\"operation\":\"REFUND\","
-                            + "\"orderId\":\"%s\",\"paymentId\":\"%s\",\"reason\":\"ORDER_FAILED\"}"
+                    String payload = ("{\"commandId\":\"%s\",\"intentId\":\"%s\",\"operation\":\"REFUND\","
+                            + "\"orderId\":\"%s\",\"paymentId\":\"%s\",\"reason\":\"ORDER_FAILED\"}")
                             .formatted(commandId, intentId, id, payment);
                     var command = new Intent(intentId, "REFUND", commandId, key, payload,
                             "a".repeat(64), "canonical-v1");
