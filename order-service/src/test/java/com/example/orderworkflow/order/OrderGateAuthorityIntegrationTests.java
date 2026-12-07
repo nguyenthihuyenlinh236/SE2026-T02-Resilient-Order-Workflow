@@ -741,6 +741,91 @@ class OrderGateAuthorityIntegrationTests {
         assertThat(machine.claimExpired(f.orderId(), current.token(), current.generation())).isNull();
     }
 
+    @Test
+    void completesLateRefundThroughHttpsGateAndIndependentOwnerJournal() throws Exception {
+        var f = order();
+        var capture = capture(f, true);
+        var cancel = intent(f, f.claim(), "CANCEL", Map.of());
+        assertThat(persistence.recordVerifiedEvidence(f.orderId(), new Evidence(UUID.randomUUID(), cancel.id(),
+                cancel.commandId(), null, f.orderId(), INVENTORY, "CANCEL", f.orderId(), "1",
+                "CANCELLATION_RECORDED", "{\"reservationStatus\":\"RELEASED\"}", cancel.hash(), "d".repeat(64),
+                "canonical-v1", null, null, null, Instant.now()))).isTrue();
+        jdbc.update("UPDATE orders SET expire_at=clock_timestamp() WHERE order_id=?", f.orderId());
+        assertThat(machine.claimExpired(f.orderId(), f.claim().token(), f.claim().generation())).isEqualTo(f.claim().token());
+        assertThat(machine.expire(f.orderId(), f.claim().token(), f.claim().generation()))
+                .isEqualTo(OrderStateMachine.Transition.APPLIED);
+        var terminalOrder = jdbc.queryForMap("SELECT * FROM orders WHERE order_id=?", f.orderId());
+        assertThat(terminalOrder).containsEntry("status", "EXPIRED");
+        var outbox = jdbc.queryForList("SELECT * FROM outbox_events WHERE aggregate_id=?", f.orderId());
+        assertThat(outbox).singleElement().satisfies(row -> assertThat(row).containsEntry("event_type", "OrderExpired"));
+
+        // Seed verified owner evidence at the established late-Capture fixture boundary.
+        String paymentId = "PAY-" + f.orderId();
+        UUID captureEvidenceId = UUID.randomUUID();
+        var captureJournal = captureResult("POSTED", false).put("paymentId", paymentId);
+        assertThat(persistence.recordVerifiedEvidence(f.orderId(), new Evidence(captureEvidenceId,
+                capture.intent().id(), capture.intent().commandId(), capture.attempt(), paymentId, PAYMENT, "CAPTURE",
+                capture.attempt().toString(), "10", "SUCCEEDED", captureJournal.toString(), capture.intent().hash(),
+                digest(json.writeValueAsBytes(captureJournal)), "canonical-v1", null, new BigDecimal("100.00"), "VND",
+                Instant.now()))).isTrue();
+        assertThat(machine.reopenLateCapture(f.orderId(), captureEvidenceId)).isTrue();
+        assertThat(machine.reopenLateCapture(f.orderId(), captureEvidenceId)).isFalse();
+        var refund = jdbc.queryForObject("""
+                SELECT i.* FROM saga_intents i JOIN sagas s USING(saga_id)
+                WHERE s.order_id=? AND i.operation='REFUND'
+                """, (rs, row) -> new Intent(rs.getObject("intent_id", UUID.class), rs.getString("operation"),
+                rs.getObject("command_id", UUID.class), rs.getString("idempotency_key"),
+                rs.getString("request_payload"), rs.getString("payload_hash"), rs.getString("hash_schema_version")),
+                f.orderId());
+        String refundKey = "payment:refund:" + f.orderId() + ":" + paymentId + ":v1";
+        var canonical = new TreeMap<>(Map.of("commandId", refund.commandId().toString(),
+                "intentId", refund.id().toString(), "operation", "REFUND", "orderId", f.orderId(),
+                "paymentId", paymentId, "reason", "LATE_CAPTURE"));
+        assertThat(refund.key()).isEqualTo(refundKey);
+        assertThat(refund.hash()).isEqualTo(digest(json.writeValueAsBytes(canonical)));
+        assertThat(jdbc.queryForObject("SELECT payment_attempt_id FROM saga_intents WHERE intent_id=?",
+                UUID.class, refund.id())).isEqualTo(capture.attempt());
+        var claim = persistence.initialClaim(f.orderId(), Duration.ofSeconds(30)).orElseThrow();
+        send(step(refund), claim);
+        var invocation = invocation(f, refund, claim, "late-refund-tx", PAYMENT, capture.attempt());
+        var response = post(invocation, PAYMENT_TOKEN, key(invocation), wire(invocation));
+        expect(response, 200, "ACCEPTED");
+        assertThat(jdbc.queryForMap("""
+                SELECT intent_id,target_transaction_id,generation,destination_service FROM gate_invocations
+                WHERE invocation_id=?
+                """, invocation.invocationId())).containsEntry("intent_id", refund.id())
+                .containsEntry("target_transaction_id", invocation.targetTransactionId())
+                .containsEntry("generation", claim.generation()).containsEntry("destination_service", PAYMENT);
+
+        UUID refundEvidenceId = UUID.randomUUID();
+        String refundId = "REF-" + UUID.randomUUID();
+        var journal = ownerJournal(refundFacts(f, refund, capture.attempt(), paymentId, "SUCCEEDED", 1), refund,
+                json.createObjectNode().put("paymentId", paymentId).put("refundId", refundId));
+        var body = envelope(f, refund, refundEvidenceId.toString(), PAYMENT, capture.attempt(), paymentId, "SUCCEEDED", 1);
+        var authority = refundAuthoritySnapshot(f, refund);
+        assertThat(authority).containsEntry("branch", "LATE_REFUND").containsEntry("forward_dispatch_open", false)
+                .containsEntry("current_attempt_id", capture.attempt()).containsEntry("successful_attempt_id", capture.attempt());
+        assertThat(evidence.intake(PAYMENT, evidenceKey(body), wire(body), journal).disposition())
+                .isEqualTo(Disposition.ACCEPTED);
+        assertThat(refundAuthoritySnapshot(f, refund)).isEqualTo(authority);
+        assertThat(persistence.findOpenObligations(f.orderId())).singleElement().satisfies(obligation -> {
+            assertThat(obligation.type()).isEqualTo("PAYMENT_REFUND");
+            assertThat(persistence.closeObligation(f.orderId(), claim.token(), claim.generation(), obligation.id(),
+                    refundEvidenceId)).isTrue();
+        });
+        assertThat(persistence.findOpenObligations(f.orderId())).isEmpty();
+        assertThat(machine.completeLateRefund(f.orderId(), claim.token(), claim.generation())).isTrue();
+        assertThat(jdbc.queryForMap("SELECT status,completed_at FROM sagas WHERE order_id=?", f.orderId()))
+                .containsEntry("status", "COMPLETED").hasEntrySatisfying("completed_at",
+                        completedAt -> assertThat(completedAt).isNotNull());
+        assertThat(jdbc.queryForList("SELECT attempt_id FROM payment_attempts WHERE obligation_id=?",
+                UUID.class, capture.obligation())).containsExactly(capture.attempt());
+        assertThat(jdbc.queryForMap("SELECT idempotency_key,payload_hash FROM saga_intents WHERE intent_id=?", refund.id()))
+                .containsEntry("idempotency_key", refundKey).containsEntry("payload_hash", refund.hash());
+        assertThat(jdbc.queryForMap("SELECT * FROM orders WHERE order_id=?", f.orderId())).isEqualTo(terminalOrder);
+        assertThat(jdbc.queryForList("SELECT * FROM outbox_events WHERE aggregate_id=?", f.orderId())).isEqualTo(outbox);
+    }
+
     private ObjectNode wire(Invocation invocation) {
         var body = json.createObjectNode()
                 .put("invocationId", invocation.invocationId().toString())
