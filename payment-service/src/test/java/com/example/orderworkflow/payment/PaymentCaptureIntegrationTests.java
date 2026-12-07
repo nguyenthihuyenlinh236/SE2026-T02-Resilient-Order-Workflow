@@ -1,29 +1,36 @@
 package com.example.orderworkflow.payment;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.flywaydb.core.Flyway;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.test.web.client.TestRestTemplate;
+import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.http.HttpEntity;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpMethod;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
 import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.jdbc.datasource.DataSourceTransactionManager;
+import org.springframework.jdbc.datasource.DriverManagerDataSource;
 import org.springframework.test.context.ActiveProfiles;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
+import org.springframework.transaction.support.TransactionTemplate;
 import org.testcontainers.containers.PostgreSQLContainer;
 import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
@@ -57,7 +64,74 @@ class PaymentCaptureIntegrationTests {
 
     @BeforeEach
     void clearCaptures() {
-        jdbc.update("TRUNCATE TABLE captures");
+        jdbc.execute("TRUNCATE TABLE payment_legacy_capture_guards, captures");
+    }
+
+    @Test
+    void upgradePreservesEveryLegacyCaptureAndBackfillsGuards() {
+        String schema = "legacy_capture_upgrade";
+        var flyway = Flyway.configure().dataSource(POSTGRES.getJdbcUrl(), POSTGRES.getUsername(), POSTGRES.getPassword())
+                .schemas(schema).defaultSchema(schema);
+        flyway.target("1").load().migrate();
+        String separator = POSTGRES.getJdbcUrl().contains("?") ? "&" : "?";
+        var source = new DriverManagerDataSource(POSTGRES.getJdbcUrl() + separator + "currentSchema=" + schema,
+                POSTGRES.getUsername(), POSTGRES.getPassword());
+        var legacy = new JdbcTemplate(source);
+        List<String> statuses = List.of("SUCCEEDED", "FAILED", "UNKNOWN", "IN_PROGRESS");
+        for (String status : statuses) {
+            insertLegacy(legacy, "ORDER-" + status, status);
+        }
+        var captures = legacy.queryForList("SELECT to_jsonb(c)::text FROM captures c ORDER BY order_id", String.class);
+        var installedV001 = legacy.queryForMap("SELECT script, checksum FROM flyway_schema_history WHERE version = '001'");
+
+        var upgraded = flyway.target("2").load();
+        upgraded.migrate();
+        upgraded.validate();
+
+        assertThat(legacy.queryForList("SELECT to_jsonb(c)::text FROM captures c ORDER BY order_id", String.class))
+                .isEqualTo(captures);
+        assertThat(legacy.queryForMap("SELECT script, checksum FROM flyway_schema_history WHERE version = '001'"))
+                .isEqualTo(installedV001);
+        assertThat(legacy.queryForList("""
+                SELECT order_id FROM payment_legacy_capture_guards
+                WHERE reason_code = 'LEGACY_CAPTURE_UNRECONCILED' AND recorded_at IS NOT NULL
+                """, String.class)).containsExactlyInAnyOrderElementsOf(statuses.stream().map(s -> "ORDER-" + s).toList());
+        assertThat(legacy.queryForObject("SELECT to_regclass('payment_ledger') IS NULL", Boolean.class)).isTrue();
+        assertThatThrownBy(() -> legacy.update("DELETE FROM captures WHERE order_id = 'ORDER-SUCCEEDED'"))
+                .isInstanceOf(DataIntegrityViolationException.class);
+    }
+
+    @Test
+    void freshSchemaRecordsLateLegacyGuardInSameTransactionAsCapture() {
+        assertThat(guardCount("ORDER-NEW")).isZero();
+        var transaction = new TransactionTemplate(new DataSourceTransactionManager(jdbc.getDataSource()));
+        transaction.executeWithoutResult(status -> {
+            insertLegacy(jdbc, "ORDER-ROLLBACK", "UNKNOWN");
+            assertThat(guardCount("ORDER-ROLLBACK")).isOne();
+            status.setRollbackOnly();
+        });
+        assertThat(count()).isZero();
+        assertThat(guardCount("ORDER-ROLLBACK")).isZero();
+
+        assertThat(capture("ORDER-NEW", "100.00", "VND", "cmd-guard", "corr-guard").getStatusCode())
+                .isEqualTo(HttpStatus.OK);
+        assertThat(guardCount("ORDER-NEW")).isOne();
+    }
+
+    private int guardCount(String orderId) {
+        return jdbc.queryForObject("SELECT count(*) FROM payment_legacy_capture_guards WHERE order_id = ?",
+                Integer.class, orderId);
+    }
+
+    private static void insertLegacy(JdbcTemplate target, String orderId, String status) {
+        target.update("""
+                INSERT INTO captures (payment_id, order_id, idempotency_key, payload_hash, amount, currency,
+                                      status, mock_transaction_id, failure_code, completed_at)
+                VALUES (?, ?, ?, ?, 100.00, 'VND', ?, ?, ?,
+                        CASE WHEN ? IN ('SUCCEEDED', 'FAILED') THEN clock_timestamp() END)
+                """, "PAY-" + orderId, orderId, "payment:capture:" + orderId + ":v1", "a".repeat(64), status,
+                "SUCCEEDED".equals(status) ? UUID.randomUUID() : null,
+                "FAILED".equals(status) ? "LEGACY_FAILURE" : null, status);
     }
 
     @Test
