@@ -8,9 +8,12 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.locks.LockSupport;
 
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -37,6 +40,7 @@ import org.testcontainers.junit.jupiter.Testcontainers;
 
 import com.example.orderworkflow.payment.api.PaymentDtos.CaptureResponse;
 import com.example.orderworkflow.payment.api.PaymentDtos.ErrorResponse;
+import com.example.orderworkflow.payment.repository.PaymentWriteModeRepository;
 
 @Testcontainers
 @ActiveProfiles("demo")
@@ -64,7 +68,8 @@ class PaymentCaptureIntegrationTests {
 
     @BeforeEach
     void clearCaptures() {
-        jdbc.execute("TRUNCATE TABLE payment_legacy_capture_guards, captures");
+        jdbc.update("DELETE FROM payment_legacy_capture_guards");
+        jdbc.update("DELETE FROM captures");
     }
 
     @Test
@@ -116,6 +121,112 @@ class PaymentCaptureIntegrationTests {
         assertThat(capture("ORDER-NEW", "100.00", "VND", "cmd-guard", "corr-guard").getStatusCode())
                 .isEqualTo(HttpStatus.OK);
         assertThat(guardCount("ORDER-NEW")).isOne();
+    }
+
+    @Test
+    void legacyWriterWinsBeforeCutoverAndItsGuardBlocksCanonicalWrites() throws Exception {
+        var database = cutoverDatabase("legacy_writer_wins");
+        var jdbc = new JdbcTemplate(database);
+        var tx = new TransactionTemplate(new DataSourceTransactionManager(database));
+        var mode = new PaymentWriteModeRepository(jdbc);
+        var cutoverPid = new CompletableFuture<Integer>();
+        var pool = Executors.newSingleThreadExecutor();
+        try {
+            var cutover = tx.execute(status -> {
+                insertLegacy(jdbc, "ORDER-LEGACY", "UNKNOWN");
+                var waiter = pool.submit(() -> tx.executeWithoutResult(second -> {
+                    cutoverPid.complete(jdbc.queryForObject("SELECT pg_backend_pid()", Integer.class));
+                    mode.cutOverToCanonical();
+                }));
+                awaitBlockedByCurrentTransaction(jdbc, cutoverPid.orTimeout(10, TimeUnit.SECONDS).join());
+                return waiter;
+            });
+            cutover.get(15, TimeUnit.SECONDS);
+        } finally {
+            pool.shutdownNow();
+        }
+
+        // A new repository and transaction manager have no in-memory state from cutover.
+        var restartedMode = new PaymentWriteModeRepository(new JdbcTemplate(database));
+        var restartedTx = new TransactionTemplate(new DataSourceTransactionManager(database));
+        assertThatThrownBy(() -> restartedTx.executeWithoutResult(status ->
+                restartedMode.requireCanonicalWriter("ORDER-LEGACY")))
+                .isInstanceOf(IllegalStateException.class).hasMessage("Legacy Capture requires reconciliation");
+        restartedTx.executeWithoutResult(status -> restartedMode.requireCanonicalWriter("ORDER-NEW"));
+        assertThat(jdbc.queryForObject("SELECT mode FROM payment_write_mode", String.class)).isEqualTo("CANONICAL");
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM payment_legacy_capture_guards", Integer.class)).isOne();
+        assertThatThrownBy(() -> jdbc.update("UPDATE payment_write_mode SET mode = 'LEGACY'"))
+                .isInstanceOf(DataIntegrityViolationException.class);
+    }
+
+    @Test
+    void cutoverWinsBeforeLegacyInsertAndRejectsTheStaleWriter() throws Exception {
+        var database = cutoverDatabase("cutover_wins");
+        var jdbc = new JdbcTemplate(database);
+        var tx = new TransactionTemplate(new DataSourceTransactionManager(database));
+        var mode = new PaymentWriteModeRepository(jdbc);
+        var writerPid = new CompletableFuture<Integer>();
+        var pool = Executors.newSingleThreadExecutor();
+        try {
+            var staleWriter = tx.execute(status -> {
+                mode.cutOverToCanonical();
+                var waiter = pool.submit(() -> assertThatThrownBy(() -> tx.executeWithoutResult(second -> {
+                    writerPid.complete(jdbc.queryForObject("SELECT pg_backend_pid()", Integer.class));
+                    insertLegacy(jdbc, "ORDER-STALE", "UNKNOWN");
+                })).isInstanceOf(DataIntegrityViolationException.class)
+                        .hasStackTraceContaining("Legacy payment writes are disabled"));
+                awaitBlockedByCurrentTransaction(jdbc, writerPid.orTimeout(10, TimeUnit.SECONDS).join());
+                return waiter;
+            });
+            staleWriter.get(15, TimeUnit.SECONDS);
+        } finally {
+            pool.shutdownNow();
+        }
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM captures", Integer.class)).isZero();
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM payment_legacy_capture_guards", Integer.class)).isZero();
+        tx.executeWithoutResult(status -> mode.requireCanonicalWriter("ORDER-STALE"));
+    }
+
+    @Test
+    void cutoverRollsBackAndRequiresEveryLegacyGuard() {
+        var database = cutoverDatabase("cutover_rollback");
+        var jdbc = new JdbcTemplate(database);
+        var tx = new TransactionTemplate(new DataSourceTransactionManager(database));
+        var mode = new PaymentWriteModeRepository(jdbc);
+        assertThatThrownBy(() -> mode.requireCanonicalWriter("ORDER-NEW"))
+                .isInstanceOf(IllegalStateException.class).hasMessageContaining("active Payment transaction");
+        assertThatThrownBy(() -> tx.executeWithoutResult(status -> mode.requireCanonicalWriter("ORDER-NEW")))
+                .isInstanceOf(IllegalStateException.class).hasMessage("Canonical payment writes are disabled");
+        tx.executeWithoutResult(status -> {
+            mode.cutOverToCanonical();
+            status.setRollbackOnly();
+        });
+
+        insertLegacy(jdbc, "ORDER-AFTER-ROLLBACK", "FAILED");
+        jdbc.update("DELETE FROM payment_legacy_capture_guards WHERE order_id = 'ORDER-AFTER-ROLLBACK'");
+        assertThatThrownBy(() -> tx.executeWithoutResult(status -> mode.cutOverToCanonical()))
+                .isInstanceOf(DataIntegrityViolationException.class).hasStackTraceContaining("missing its guard");
+        assertThat(jdbc.queryForObject("SELECT mode FROM payment_write_mode", String.class)).isEqualTo("LEGACY");
+    }
+
+    private static DriverManagerDataSource cutoverDatabase(String schema) {
+        Flyway.configure().dataSource(POSTGRES.getJdbcUrl(), POSTGRES.getUsername(), POSTGRES.getPassword())
+                .schemas(schema).defaultSchema(schema).target("3").load().migrate();
+        String separator = POSTGRES.getJdbcUrl().contains("?") ? "&" : "?";
+        return new DriverManagerDataSource(POSTGRES.getJdbcUrl() + separator + "currentSchema=" + schema,
+                POSTGRES.getUsername(), POSTGRES.getPassword());
+    }
+
+    private static void awaitBlockedByCurrentTransaction(JdbcTemplate jdbc, int otherPid) {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+        do {
+            if (Boolean.TRUE.equals(jdbc.queryForObject("SELECT pg_backend_pid() = ANY(pg_blocking_pids(?))",
+                    Boolean.class, otherPid))) {
+                return;
+            }
+            LockSupport.parkNanos(TimeUnit.MILLISECONDS.toNanos(25));
+        } while (System.nanoTime() < deadline);
+        throw new AssertionError("Competing transaction did not wait for the payment write mode lock");
     }
 
     private int guardCount(String orderId) {
