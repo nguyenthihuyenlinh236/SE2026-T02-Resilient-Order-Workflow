@@ -68,9 +68,9 @@ public class OutboxPublisher {
 
     private void publish(OutboxClaim claim) {
         int threshold = retry.backoff().size() + 1;
-        if (claim.attemptCount() == threshold + 1 && claim.recoveredClaim()) {
-            LOG.warn("Outbox event={} entered background retry after recovering unfinished attempt={}",
-                    claim.eventId(), threshold);
+        // The first background claim survives a crash anywhere in the last main attempt.
+        if (claim.attemptCount() == threshold + 1) {
+            LOG.warn("Outbox event={} entered background retry attempt={}", claim.eventId(), claim.attemptCount());
         }
         String expectedRouting = switch (claim.eventType()) {
             case "OrderConfirmed" -> "order.confirmed.v1";
@@ -92,8 +92,5 @@ public class OutboxPublisher {
         }
         LOG.debug("Outbox event={} attempt={} outcome={} authority={}", claim.eventId(),
                 claim.attemptCount(), outcome, updated);
-        if (updated && outcome != Outcome.ACK && claim.attemptCount() == threshold) {
-            LOG.warn("Outbox event={} entered background retry outcome={}", claim.eventId(), outcome);
-        }
     }
 }

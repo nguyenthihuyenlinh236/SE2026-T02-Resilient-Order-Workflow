@@ -46,7 +46,7 @@ public class OutboxPublisherRepository {
 
         return jdbc.query("""
                 WITH claimable AS (
-                    SELECT event_id, claim_token IS NOT NULL AS recovered_claim
+                    SELECT event_id
                     FROM outbox_events
                     WHERE publish_status = 'NEW'
                       AND aggregate_version IS NOT NULL
@@ -59,7 +59,7 @@ public class OutboxPublisherRepository {
                     FOR UPDATE SKIP LOCKED
                     LIMIT ?
                 ), claim_timing AS (
-                    SELECT event_id, recovered_claim, clock_timestamp() AS claimed_at
+                    SELECT event_id, clock_timestamp() AS claimed_at
                     FROM claimable
                 )
                 UPDATE outbox_events AS event
@@ -74,7 +74,7 @@ public class OutboxPublisherRepository {
                     event.command_id, event.correlation_id, event.occurred_at,
                     event.payload::text AS payload_json, event.payload_hash,
                     event.envelope::text AS envelope_json, event.exchange_name, event.routing_key,
-                    event.claim_token, event.lease_until, event.attempt_count, claim_timing.recovered_claim
+                    event.claim_token, event.lease_until, event.attempt_count
                 """, statement -> {
                     statement.setInt(1, batchSize);
                     statement.setLong(2, leaseDuration.toMillis());
@@ -139,8 +139,7 @@ public class OutboxPublisherRepository {
                 row.getString("routing_key"),
                 row.getObject("claim_token", UUID.class),
                 leaseUntil.toInstant(),
-                row.getInt("attempt_count"),
-                row.getBoolean("recovered_claim"));
+                row.getInt("attempt_count"));
     }
 
     private static void requirePositive(Duration value, String name) {
@@ -164,8 +163,7 @@ public class OutboxPublisherRepository {
             String routingKey,
             UUID claimToken,
             Instant leaseUntil,
-            int attemptCount,
-            boolean recoveredClaim) { }
+            int attemptCount) { }
 
     /** Broker callback summary consumed by the persistence boundary. */
     public record PublishResult(boolean confirmed, boolean returned, boolean routingMatched) {

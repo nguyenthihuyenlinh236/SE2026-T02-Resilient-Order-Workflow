@@ -176,7 +176,7 @@ class RabbitOutboxIntegrationTests {
             OutboxClaim attempt = new OutboxClaim(event.eventId(), event.eventType(), event.orderId(),
                     event.aggregateVersion(), event.commandId(), event.correlationId(), event.occurredAt(),
                     event.payloadJson(), event.payloadHash(), event.envelopeJson(), event.exchangeName(),
-                    event.routingKey(), UUID.randomUUID(), event.leaseUntil(), i + 1, false);
+                    event.routingKey(), UUID.randomUUID(), event.leaseUntil(), i + 1);
             outcome = transport().publish(attempt);
         }
         assertThat(outcome).isEqualTo(OutboxPublisher.Outcome.BROKER_NACK);
@@ -311,7 +311,7 @@ class RabbitOutboxIntegrationTests {
     }
 
     @Test
-    void runtimeWarnsOnceAtThresholdOrAfterUnfinishedAttemptEight(CapturedOutput output) throws Exception {
+    void runtimeWarnsOnceOnFirstBackgroundClaimEvenAfterAttemptEightCrash(CapturedOutput output) throws Exception {
         OutboxClaim event = seed();
         jdbc.update("UPDATE outbox_events SET attempt_count = 7 WHERE event_id = ?", event.eventId());
         Instant before = Instant.now();
@@ -343,8 +343,7 @@ class RabbitOutboxIntegrationTests {
                 } finally {
                     channel.queueBind(QUEUE, EXCHANGE, normal.routingKey());
                 }
-                assertThat(output.getOut()).containsOnlyOnce(event.eventId()
-                        + " entered background retry after recovering unfinished attempt=8")
+                assertThat(output.getOut()).containsOnlyOnce(event.eventId() + " entered background retry")
                         .containsOnlyOnce(normal.eventId() + " entered background retry");
             } finally {
                 channel.queueBind(QUEUE, EXCHANGE, event.routingKey());
@@ -371,7 +370,7 @@ class RabbitOutboxIntegrationTests {
                 env.path("aggregateId").asText(), env.path("aggregateVersion").asLong(), null,
                 env.path("correlationId").asText(), Instant.parse(env.path("occurredAt").asText()),
                 env.path("payload").toString(), hash, body, EXCHANGE, "order." + status + ".v1",
-                UUID.randomUUID(), Instant.now().plus(LEASE), 1, false);
+                UUID.randomUUID(), Instant.now().plus(LEASE), 1);
     }
 
     private OutboxClaim seed() throws Exception {
@@ -407,7 +406,7 @@ class RabbitOutboxIntegrationTests {
         String stored = row(eventId, "envelope::text", String.class);
         return new OutboxClaim(eventId, sample.eventType(), sample.orderId(), sample.aggregateVersion(), command,
                 sample.correlationId(), at, sample.payloadJson(), sample.payloadHash(), stored, EXCHANGE,
-                sample.routingKey(), UUID.randomUUID(), Instant.now().plus(LEASE), 1, false);
+                sample.routingKey(), UUID.randomUUID(), Instant.now().plus(LEASE), 1);
     }
 
     private void assertMessage(GetResponse message, OutboxClaim event) throws Exception {
