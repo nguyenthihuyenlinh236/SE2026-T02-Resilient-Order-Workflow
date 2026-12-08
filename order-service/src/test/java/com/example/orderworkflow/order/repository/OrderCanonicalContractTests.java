@@ -12,12 +12,21 @@ class OrderCanonicalContractTests {
     private final ObjectMapper json = new ObjectMapper();
 
     @Test
-    void publishedBusinessVectorsMatchUtf8CanonicalHashes() throws Exception {
+    void historicalPreF03ReleaseVectorRetainsItsOriginalHash() throws Exception {
         var release = json.readTree("""
                 ["RELEASE","ORD-001","RSV-001","INT-RELEASE-001","cmd-release-001"]
                 """);
         assertThat(CanonicalJson.sha256(release))
                 .isEqualTo("63722f9eb3ba6e4d340b6c0806d2d77abe775c17d6b4c66ad7d97420b7599bef");
+    }
+
+    @Test
+    void integratedApiReleaseVectorMatchesCanonicalUuidHash() throws Exception {
+        var release = json.readTree("""
+                ["RELEASE","ORD-001","RSV-001","00000001-0000-4000-8000-000000000002","00000002-0000-4000-8000-000000000002"]
+                """);
+        assertThat(CanonicalJson.sha256(release))
+                .isEqualTo("56ce2aff0117ca57553f137e824e47aec36171765fde607f6855b9f42ba1d9a5");
     }
 
     @Test

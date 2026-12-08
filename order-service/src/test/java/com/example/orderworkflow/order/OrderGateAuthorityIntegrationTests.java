@@ -501,6 +501,11 @@ class OrderGateAuthorityIntegrationTests {
         var accepted = post(first, PAYMENT_TOKEN, key(first), wire(first));
         expect(accepted, 200, "ACCEPTED");
         var snapshot = json.readTree(accepted.body());
+        assertThat(snapshot.path("invocationId").textValue()).isEqualTo(first.invocationId().toString());
+        String decisionId = snapshot.path("decisionId").textValue();
+        assertThat(UUID.fromString(decisionId).toString()).isEqualTo(decisionId);
+        assertThat(jdbc.queryForObject("SELECT decision_id FROM gate_invocations WHERE invocation_id=?",
+                UUID.class, first.invocationId()).toString()).isEqualTo(decisionId);
         assertThat(post(first, PAYMENT_TOKEN, key(first), wire(first)).body()).isEqualTo(accepted.body());
         assertThat(get(first.invocationId(), PAYMENT_TOKEN).body()).isEqualTo(accepted.body());
         assertThat(get(first.invocationId(), INVENTORY_TOKEN).statusCode()).isEqualTo(404);
@@ -508,7 +513,11 @@ class OrderGateAuthorityIntegrationTests {
                 String.class, first.invocationId())).isEqualTo("ACCEPTED");
 
         var next = invocation(f, capture.intent(), f.claim(), "https-capture-2", PAYMENT, capture.attempt());
-        expect(post(next, PAYMENT_TOKEN, key(next), wire(next)), 200, "ACCEPTED");
+        var nextResponse = post(next, PAYMENT_TOKEN, key(next), wire(next));
+        expect(nextResponse, 200, "ACCEPTED");
+        assertThat(json.readTree(nextResponse.body()).path("decisionId").textValue()).isNotEqualTo(decisionId);
+        var reused = wire(next).put("invocationId", first.invocationId().toString());
+        assertError(post(next, PAYMENT_TOKEN, key(next), reused), 409, "IDEMPOTENCY_KEY_CONFLICT");
         assertThat(jdbc.queryForObject("SELECT count(*) FROM gate_invocations WHERE intent_id=?",
                 Integer.class, capture.intent().id())).isEqualTo(2);
         assertThat(json.readTree(get(first.invocationId(), PAYMENT_TOKEN).body())).isEqualTo(snapshot);
@@ -536,6 +545,8 @@ class OrderGateAuthorityIntegrationTests {
         assertThat(persistence.insertIntent(f.orderId(), f.claim().token(), f.claim().generation(), commit)).isTrue();
         send(step(commit), f.claim());
         var commitGate = invocation(f, commit, f.claim(), "https-commit-1", INVENTORY, null);
+        assertError(post(commitGate, INVENTORY_TOKEN, key(commitGate),
+                wire(commitGate).put("attemptId", capture.attempt().toString())), 400, "VALIDATION_ERROR");
         expect(post(commitGate, INVENTORY_TOKEN, key(commitGate), wire(commitGate)), 200, "ACCEPTED");
     }
 
@@ -562,6 +573,86 @@ class OrderGateAuthorityIntegrationTests {
         assertThat(jdbc.queryForObject("SELECT count(*) FROM gate_invocations WHERE intent_id=?",
                 Integer.class, capture.intent().id())).isZero();
         assertThat(authoritySnapshot(f, capture)).isEqualTo(before);
+    }
+
+    @Test
+    void gateValidatesTechnicalUuidFormatBeforeIdentityLookup() throws Exception {
+        var f = order();
+        var capture = capture(f, true);
+        send(step(capture.intent()), f.claim());
+        var request = new Invocation(UUID.fromString("abcdef01-2345-0000-0000-123456789abc"),
+                f.orderId(), capture.intent().id(), "CAPTURE", capture.intent().commandId(), "uuid-format",
+                capture.attempt(), capture.intent().hash(), f.claim().token(), f.claim().generation(), PAYMENT);
+        var before = authoritySnapshot(f, capture);
+
+        for (String malformed : malformedUuidStrings()) {
+            for (String field : java.util.List.of("invocationId", "intentId", "claimToken", "attemptId")) {
+                assertError(post(request, PAYMENT_TOKEN, key(request), wire(request).put(field, malformed)),
+                        400, "VALIDATION_ERROR");
+            }
+            if (!malformed.startsWith(" ")) {
+                assertError(postWithCommandHeader(PAYMENT_TOKEN, key(request),
+                        wire(request).put("commandId", malformed), malformed), 400, "VALIDATION_ERROR");
+            }
+            assertError(get(malformed.replace(" ", "%20"), PAYMENT_TOKEN), 400, "VALIDATION_ERROR");
+        }
+        for (String field : java.util.List.of("invocationId", "intentId", "claimToken", "attemptId")) {
+            assertError(post(request, PAYMENT_TOKEN, key(request), wire(request).put(field, 1)),
+                    400, "VALIDATION_ERROR");
+        }
+        assertError(post(request, PAYMENT_TOKEN, key(request), wire(request).put("commandId", 1)),
+                400, "HEADER_BODY_MISMATCH");
+        assertError(post(request, PAYMENT_TOKEN, key(request), wire(request).putNull("attemptId")),
+                400, "VALIDATION_ERROR");
+        assertError(get(request.invocationId(), PAYMENT_TOKEN), 404, "INTENT_OR_RESOURCE_NOT_FOUND");
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM gate_invocations WHERE intent_id=?",
+                Integer.class, capture.intent().id())).isZero();
+        assertThat(authoritySnapshot(f, capture)).isEqualTo(before);
+
+        var accepted = post(request, PAYMENT_TOKEN, key(request), wire(request));
+        expect(accepted, 200, "ACCEPTED");
+        assertThat(json.readTree(accepted.body()).path("invocationId").textValue())
+                .isEqualTo(request.invocationId().toString());
+        assertThat(get(request.invocationId(), PAYMENT_TOKEN).body()).isEqualTo(accepted.body());
+    }
+
+    @Test
+    void evidenceRejectsMalformedTechnicalIdsWithoutConsultingOwnerJournal() throws Exception {
+        var f = order();
+        var capture = capture(f, true);
+        send(step(capture.intent()), f.claim());
+        var candidate = envelope(f, capture.intent(), "non-uuid-evidence", PAYMENT, capture.attempt(), null,
+                "SUCCEEDED", 10);
+        var before = authoritySnapshot(f, capture);
+        var countBefore = jdbc.queryForObject("SELECT count(*) FROM verified_evidence WHERE order_id=?",
+                Integer.class, f.orderId());
+
+        for (String field : java.util.List.of("intentId", "commandId", "attemptId")) {
+            for (String malformed : malformedUuidStrings()) {
+                assertInvalidEvidenceUuid(candidate.deepCopy().put(field, malformed));
+            }
+            assertInvalidEvidenceUuid(candidate.deepCopy().put(field, 1));
+            assertInvalidEvidenceUuid(candidate.deepCopy().putNull(field));
+        }
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM verified_evidence WHERE order_id=?",
+                Integer.class, f.orderId())).isEqualTo(countBefore);
+        assertThat(evidence.query(PAYMENT, "non-uuid-evidence")).isEmpty();
+        assertThat(authoritySnapshot(f, capture)).isEqualTo(before);
+    }
+
+    private void assertInvalidEvidenceUuid(ObjectNode malformed) throws Exception {
+        byte[] rehashed = wire(malformed);
+        assertThatThrownBy(() -> evidence.intake(PAYMENT, evidenceKey(malformed), rehashed, facts -> {
+            throw new AssertionError("Malformed identity must be rejected before consulting owner journal");
+        })).isInstanceOfSatisfying(OrderException.class, error -> {
+            assertThat(error.status()).isEqualTo(400);
+            assertThat(error.code()).isEqualTo("VALIDATION_ERROR");
+        });
+    }
+
+    private static java.util.List<String> malformedUuidStrings() {
+        return java.util.List.of("ABCDEF01-2345-0000-0000-123456789ABC", "1-1-1-1-1",
+                " abcdef01-2345-0000-0000-123456789abc", "not-a-uuid");
     }
 
     @Test
@@ -844,10 +935,15 @@ class OrderGateAuthorityIntegrationTests {
     }
 
     private HttpResponse<String> post(Invocation invocation, String token, String key, JsonNode body) throws Exception {
+        return postWithCommandHeader(token, key, body, invocation.commandId().toString());
+    }
+
+    private HttpResponse<String> postWithCommandHeader(String token, String key, JsonNode body, String commandHeader)
+            throws Exception {
         var request = HttpRequest.newBuilder(uri("/internal/v1/saga/gate-invocations"))
                 .header("Authorization", "Bearer " + token)
                 .header("X-Correlation-Id", "https-gate-test")
-                .header("X-Command-Id", invocation.commandId().toString())
+                .header("X-Command-Id", commandHeader)
                 .header("Content-Type", "application/json");
         if (key != null) request.header("Idempotency-Key", key);
         return HTTP.send(request.POST(HttpRequest.BodyPublishers.ofString(json.writeValueAsString(body))).build(),
@@ -878,7 +974,11 @@ class OrderGateAuthorityIntegrationTests {
     }
 
     private HttpResponse<String> get(UUID invocationId, String token) throws Exception {
-        var request = HttpRequest.newBuilder(uri("/internal/v1/saga/gate-invocations/" + invocationId))
+        return get(invocationId.toString(), token);
+    }
+
+    private HttpResponse<String> get(String invocationPath, String token) throws Exception {
+        var request = HttpRequest.newBuilder(uri("/internal/v1/saga/gate-invocations/" + invocationPath))
                 .header("Authorization", "Bearer " + token)
                 .header("X-Correlation-Id", "https-gate-query").GET().build();
         return HTTP.send(request, HttpResponse.BodyHandlers.ofString());
