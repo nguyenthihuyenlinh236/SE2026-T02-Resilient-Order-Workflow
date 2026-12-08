@@ -46,6 +46,8 @@ order:
       poll-interval: ${ORDER_OUTBOX_POLL_INTERVAL:1s}
       confirm-timeout: ${ORDER_OUTBOX_CONFIRM_TIMEOUT:5s}
       lease: ${ORDER_OUTBOX_LEASE:30s}
+      backoff: ${ORDER_OUTBOX_BACKOFF:1s,2s,4s,8s,16s,32s,60s}
+      background-interval: ${ORDER_OUTBOX_BACKGROUND_INTERVAL:60s}
   ttl: ${ORDER_TTL:15m}
   auth:
     absolute-timeout: ${ORDER_AUTH_ABSOLUTE_TIMEOUT:8h}

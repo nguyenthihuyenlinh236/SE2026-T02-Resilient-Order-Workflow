@@ -27,14 +27,19 @@ import com.rabbitmq.client.GetResponse;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.extension.ExtendWith;
 import org.springframework.amqp.rabbit.connection.CachingConnectionFactory;
 import org.springframework.amqp.rabbit.core.RabbitTemplate;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.boot.test.system.CapturedOutput;
+import org.springframework.boot.test.system.OutputCaptureExtension;
 import org.springframework.core.io.ClassPathResource;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
+import org.springframework.test.context.bean.override.mockito.MockitoBean;
+import org.springframework.scheduling.TaskScheduler;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
 import org.testcontainers.containers.GenericContainer;
 import org.testcontainers.containers.Network;
@@ -44,8 +49,12 @@ import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
 import org.testcontainers.utility.MountableFile;
 
-@SpringBootTest(properties = {"spring.sql.init.mode=never", "management.health.rabbit.enabled=false"})
+@SpringBootTest(properties = {"spring.sql.init.mode=never", "management.health.rabbit.enabled=false",
+        "order.outbox.publisher.enabled=true",
+        "order.outbox.publisher.backoff=3s,4s,5s,6s,7s,8s,9s",
+        "order.outbox.publisher.background-interval=17s"})
 @Testcontainers
+@ExtendWith(OutputCaptureExtension.class)
 class RabbitOutboxIntegrationTests {
     private static final String EXCHANGE = "row.events.v1";
     private static final String QUEUE = "row.notification.order-events.v1";
@@ -98,6 +107,11 @@ class RabbitOutboxIntegrationTests {
     @Autowired RabbitTemplate rabbit;
     @Autowired CachingConnectionFactory connections;
     @Autowired ObjectMapper json;
+    @Autowired OutboxPublisher runtimePublisher;
+    @Autowired RetryPolicy runtimeRetry;
+
+    // The production bean is invoked explicitly so timer ticks do not race with DB fixtures.
+    @MockitoBean TaskScheduler taskScheduler;
 
     @BeforeEach
     void reset() throws Exception {
@@ -162,7 +176,7 @@ class RabbitOutboxIntegrationTests {
             OutboxClaim attempt = new OutboxClaim(event.eventId(), event.eventType(), event.orderId(),
                     event.aggregateVersion(), event.commandId(), event.correlationId(), event.occurredAt(),
                     event.payloadJson(), event.payloadHash(), event.envelopeJson(), event.exchangeName(),
-                    event.routingKey(), UUID.randomUUID(), event.leaseUntil(), i + 1);
+                    event.routingKey(), UUID.randomUUID(), event.leaseUntil(), i + 1, false);
             outcome = transport().publish(attempt);
         }
         assertThat(outcome).isEqualTo(OutboxPublisher.Outcome.BROKER_NACK);
@@ -273,8 +287,73 @@ class RabbitOutboxIntegrationTests {
                 .isBetween(Duration.ofSeconds(54), Duration.ofSeconds(61));
     }
 
+    @Test
+    void runtimeWiringHonorsReturnAndConfiguredRetryThenPublishesWithDedicatedIdentity() throws Exception {
+        OutboxClaim event = seed();
+        assertThat(connections.getRabbitConnectionFactory().getUsername()).isEqualTo(PUBLISHER);
+        assertThat(connections.isPublisherReturns()).isTrue();
+        try (Connection connection = admin(); Channel channel = connection.createChannel()) {
+            channel.queueUnbind(QUEUE, EXCHANGE, event.routingKey());
+            Instant before = Instant.now();
+            try {
+                runtimePublisher.publishDue();
+                assertPending(event, "BROKER_RETURN", 1);
+                Instant next = row(event.eventId(), "next_attempt_at", Timestamp.class).toInstant();
+                assertThat(next).isBetween(before.plusSeconds(3), Instant.now().plusSeconds(3));
+            } finally {
+                channel.queueBind(QUEUE, EXCHANGE, event.routingKey());
+            }
+            due(event.eventId());
+            runtimePublisher.publishDue();
+            assertMessage(receive(channel), event);
+            assertThat(row(event.eventId(), "publish_status", String.class)).isEqualTo("PUBLISHED");
+        }
+    }
+
+    @Test
+    void runtimeWarnsOnceAtThresholdOrAfterUnfinishedAttemptEight(CapturedOutput output) throws Exception {
+        OutboxClaim event = seed();
+        jdbc.update("UPDATE outbox_events SET attempt_count = 7 WHERE event_id = ?", event.eventId());
+        Instant before = Instant.now();
+        OutboxClaim interrupted = repository.claimDueBatch(1, LEASE, runtimeRetry).get(0);
+        assertThat(interrupted.attemptCount()).isEqualTo(8);
+        Instant next = row(event.eventId(), "next_attempt_at", Timestamp.class).toInstant();
+        assertThat(next).isBetween(before.plusSeconds(17), Instant.now().plusSeconds(17));
+
+        // Simulate a crash before recording the broker outcome of attempt 8.
+        expireAndMakeDue(event.eventId());
+        try (Connection connection = admin(); Channel channel = connection.createChannel()) {
+            channel.queueUnbind(QUEUE, EXCHANGE, event.routingKey());
+            try {
+                runtimePublisher.publishDue();
+                assertPending(event, "BROKER_RETURN", 9);
+                due(event.eventId());
+                runtimePublisher.publishDue();
+                assertPending(event, "BROKER_RETURN", 10);
+
+                OutboxClaim normal = seed("failed");
+                jdbc.update("UPDATE outbox_events SET attempt_count = 7 WHERE event_id = ?", normal.eventId());
+                channel.queueUnbind(QUEUE, EXCHANGE, normal.routingKey());
+                try {
+                    runtimePublisher.publishDue();
+                    assertPending(normal, "BROKER_RETURN", 8);
+                    due(normal.eventId());
+                    runtimePublisher.publishDue();
+                    assertPending(normal, "BROKER_RETURN", 9);
+                } finally {
+                    channel.queueBind(QUEUE, EXCHANGE, normal.routingKey());
+                }
+                assertThat(output.getOut()).containsOnlyOnce(event.eventId()
+                        + " entered background retry after recovering unfinished attempt=8")
+                        .containsOnlyOnce(normal.eventId() + " entered background retry");
+            } finally {
+                channel.queueBind(QUEUE, EXCHANGE, event.routingKey());
+            }
+        }
+    }
+
     private OutboxPublisher publisher(OutboxPublisher.Transport transport) {
-        return new OutboxPublisher(repository, transport, LEASE, jdbc, new SimpleMeterRegistry());
+        return new OutboxPublisher(repository, transport, LEASE, jdbc, new SimpleMeterRegistry(), RetryPolicy.defaults());
     }
 
     private RabbitOutboxTransport transport() {
@@ -292,7 +371,7 @@ class RabbitOutboxIntegrationTests {
                 env.path("aggregateId").asText(), env.path("aggregateVersion").asLong(), null,
                 env.path("correlationId").asText(), Instant.parse(env.path("occurredAt").asText()),
                 env.path("payload").toString(), hash, body, EXCHANGE, "order." + status + ".v1",
-                UUID.randomUUID(), Instant.now().plus(LEASE), 1);
+                UUID.randomUUID(), Instant.now().plus(LEASE), 1, false);
     }
 
     private OutboxClaim seed() throws Exception {
@@ -328,7 +407,7 @@ class RabbitOutboxIntegrationTests {
         String stored = row(eventId, "envelope::text", String.class);
         return new OutboxClaim(eventId, sample.eventType(), sample.orderId(), sample.aggregateVersion(), command,
                 sample.correlationId(), at, sample.payloadJson(), sample.payloadHash(), stored, EXCHANGE,
-                sample.routingKey(), UUID.randomUUID(), Instant.now().plus(LEASE), 1);
+                sample.routingKey(), UUID.randomUUID(), Instant.now().plus(LEASE), 1, false);
     }
 
     private void assertMessage(GetResponse message, OutboxClaim event) throws Exception {

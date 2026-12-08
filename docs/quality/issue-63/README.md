@@ -11,3 +11,9 @@ Preflight §17.3: Issue #63, assignee `vuha410`, READY → IN-PROGRESS khi bắt
 | MQ-04/11, D-03 | Retry do DB quản lý, claim mới giữ nguyên event và snapshot. Hai lần update kết quả đều kiểm token và lease. | Outage/restart có RabbitMQ thật. Mô phỏng dừng worker giữa claim/publish/mark, stale claim và restart từ DB. Dedupe consumer ngoài phạm vi. |
 
 Bật sau khi `rabbitmq-topology` healthy bằng `ORDER_OUTBOX_PUBLISHER_ENABLED=true`; cấu hình Order nhận `RABBITMQ_USER`/`RABBITMQ_PASSWORD` từ publisher #80. Username phải trùng publisher được provision (`RABBITMQ_PUBLISHER_USERNAME`, mặc định `order-outbox-publisher`). Không cấp quyền cấu hình/đọc queue cho runtime. Confirm timeout và chu kỳ poll là tùy chọn vận hành; lịch retry giữ theo #76. Logs ghi eventId, attempt, mã kết quả và fence; metrics có backlog, tuổi event và kết quả. Consumer/worker, MQ-04 end-to-end và HP2 chờ #64/#65.
+
+### Cấu hình retry và verification F01/F02
+
+`ORDER_OUTBOX_BACKOFF` nhận các khoảng chờ phân cách bằng dấu phẩy, mặc định `1s,2s,4s,8s,16s,32s,60s`. Số lần chính bằng số phần tử + 1; `ORDER_OUTBOX_BACKGROUND_INTERVAL` mặc định `60s`. Cấu hình bật publisher kiểm các khoảng dương (tối thiểu một mili giây), rồi dùng cùng policy cho claim và failure. Đổi cấu hình áp dụng cho lần claim mới; lịch đã persist tiếp tục được kiểm khi chọn hàng đến hạn. Nếu dừng giữa claim cuối và ghi kết quả, lần takeover đầu tiên ở nền phát cảnh báo bù dựa trên claim cũ chưa được giải phóng. Hậu quả broker vẫn có thể chưa xác định; lịch và token tiếp tục do PostgreSQL giữ.
+
+Test runtime bật Spring configuration thật, gọi bean publisher do ứng dụng cấp; timer được thay bằng scheduler fixture để tránh race với dữ liệu test. PostgreSQL/RabbitMQ, topology và transport vẫn thật. Test cấu hình lỗi chạy context riêng; test crash và confirm timeout là fault injection.

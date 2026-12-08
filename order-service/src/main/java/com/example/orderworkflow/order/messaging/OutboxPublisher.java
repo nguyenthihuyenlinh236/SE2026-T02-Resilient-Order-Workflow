@@ -16,7 +16,7 @@ import org.springframework.transaction.support.TransactionSynchronizationManager
 
 public class OutboxPublisher {
     private static final Logger LOG = LoggerFactory.getLogger(OutboxPublisher.class);
-    private static final RetryPolicy RETRY = RetryPolicy.defaults();
+    private final RetryPolicy retry;
 
     enum Outcome { ACK, BROKER_RETURN, BROKER_NACK, BROKER_TIMEOUT, BROKER_CONNECTION_FAILURE,
         ROUTING_MISMATCH, INTERRUPTED }
@@ -35,12 +35,13 @@ public class OutboxPublisher {
     private final AtomicLong oldestSeconds = new AtomicLong();
 
     OutboxPublisher(OutboxPublisherRepository repository, Transport transport, Duration lease, JdbcTemplate jdbc,
-                    MeterRegistry meters) {
+                    MeterRegistry meters, RetryPolicy retry) {
         this.repository = repository;
         this.transport = transport;
         this.lease = lease;
         this.jdbc = jdbc;
         this.meters = meters;
+        this.retry = retry;
         meters.gauge("order.outbox.pending", backlog);
         meters.gauge("order.outbox.oldest.seconds", oldestSeconds);
     }
@@ -51,7 +52,7 @@ public class OutboxPublisher {
             throw new IllegalStateException("Outbox publishing requires a committed claim");
         }
         // Claim one at a time so entries do not wait locally while their lease is running.
-        var claims = repository.claimDueBatch(1, lease, RETRY);
+        var claims = repository.claimDueBatch(1, lease, retry);
         for (OutboxClaim claim : claims) {
             publish(claim);
         }
@@ -66,6 +67,11 @@ public class OutboxPublisher {
     }
 
     private void publish(OutboxClaim claim) {
+        int threshold = retry.backoff().size() + 1;
+        if (claim.attemptCount() == threshold + 1 && claim.recoveredClaim()) {
+            LOG.warn("Outbox event={} entered background retry after recovering unfinished attempt={}",
+                    claim.eventId(), threshold);
+        }
         String expectedRouting = switch (claim.eventType()) {
             case "OrderConfirmed" -> "order.confirmed.v1";
             case "OrderFailed" -> "order.failed.v1";
@@ -78,7 +84,7 @@ public class OutboxPublisher {
         meters.counter("order.outbox.publish.attempts", "outcome", outcome.name()).increment();
         boolean updated = outcome == Outcome.ACK
                 ? repository.markPublished(claim, new PublishResult(true, false, true))
-                : repository.recordFailure(claim, outcome.name(), RETRY);
+                : repository.recordFailure(claim, outcome.name(), retry);
         if (!updated) {
             meters.counter("order.outbox.publish.stale").increment();
         } else if (outcome != Outcome.ACK) {
@@ -86,7 +92,7 @@ public class OutboxPublisher {
         }
         LOG.debug("Outbox event={} attempt={} outcome={} authority={}", claim.eventId(),
                 claim.attemptCount(), outcome, updated);
-        if (updated && outcome != Outcome.ACK && claim.attemptCount() == 8) {
+        if (updated && outcome != Outcome.ACK && claim.attemptCount() == threshold) {
             LOG.warn("Outbox event={} entered background retry outcome={}", claim.eventId(), outcome);
         }
     }
