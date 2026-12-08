@@ -1,14 +1,21 @@
 package com.example.orderworkflow.notification;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.Mockito.doThrow;
+import static org.mockito.Mockito.mock;
 
+import java.io.IOException;
+import java.security.SecureRandom;
 import java.sql.DriverManager;
 import java.sql.SQLException;
+import java.time.Duration;
 import java.time.OffsetDateTime;
 import java.util.List;
 import java.util.UUID;
 
 import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.rabbitmq.client.Channel;
 import com.rabbitmq.client.Connection;
 import com.rabbitmq.client.ConnectionFactory;
@@ -17,6 +24,8 @@ import com.rabbitmq.client.GetResponse;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.boot.test.context.TestConfiguration;
+import org.springframework.context.annotation.Bean;
 import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
@@ -82,6 +91,17 @@ class NotificationBrokerIntakeTests {
 
     @Autowired NotificationDeliveryHandler handler;
     @Autowired JdbcClient jdbc;
+    @Autowired NotificationQuarantineService quarantine;
+
+    private static final byte[] KEY = new SecureRandom().generateSeed(32);
+
+    @TestConfiguration(proxyBeanMethods = false)
+    static class RecoveryConfiguration {
+        @Bean
+        NotificationQuarantineService quarantine(QuarantineRepository repository) {
+            return new NotificationQuarantineService(repository, new QuarantineCipher("test-v1", KEY));
+        }
+    }
 
     @Test
     void realBrokerAcceptsThreeTerminalsAndDedupeButKeepsConflictUnacked() throws Exception {
@@ -89,6 +109,8 @@ class NotificationBrokerIntakeTests {
              Connection consumer = connect(NotificationDeliveryHandler.CONSUMER_NAME, CONSUMER_PASSWORD);
              Channel output = publisher.createChannel()) {
             output.confirmSelect();
+            long initialInbox = count("inbox_messages");
+            long initialTasks = count("notification_tasks");
             try (Channel input = consumer.createChannel()) {
                 for (String name : List.of("order-confirmed.json", "order-failed.json", "order-expired.json")) {
                     publish(output, NotificationEventValidatorTests.fixture(name));
@@ -96,8 +118,8 @@ class NotificationBrokerIntakeTests {
                 }
                 publish(output, NotificationEventValidatorTests.fixture("order-confirmed.json"));
                 assertThat(handle(input, receive(input)).outcome()).isEqualTo(NotificationDeliveryHandler.Outcome.ACK_DUPLICATE);
-                assertThat(jdbc.sql("SELECT count(*) FROM notification.inbox_messages").query(Long.class).single()).isEqualTo(3);
-                assertThat(jdbc.sql("SELECT count(*) FROM notification.notification_tasks").query(Long.class).single()).isEqualTo(3);
+                assertThat(count("inbox_messages")).isEqualTo(initialInbox + 3);
+                assertThat(count("notification_tasks")).isEqualTo(initialTasks + 3);
 
                 publish(output, NotificationEventValidatorTests.fixture("order-confirmed-envelope-conflict.json"));
                 assertThat(handle(input, receive(input)).outcome())
@@ -105,10 +127,150 @@ class NotificationBrokerIntakeTests {
             }
             // Closing the test channel forces broker redelivery of the unacked conflict.
             try (Channel next = consumer.createChannel()) {
-                assertThat(receive(next).getEnvelope().isRedeliver()).isTrue();
+                Delivery redelivered = receive(next);
+                assertThat(redelivered.getEnvelope().isRedeliver()).isTrue();
+                next.basicAck(redelivered.getEnvelope().getDeliveryTag(), false);
                 assertThat(next.basicGet(QUEUE, false)).isNull();
             }
         }
+    }
+
+    @Test
+    void realConsumerQuarantinesInvalidBytesAndRestoresWithFreshCipher() throws Exception {
+        byte[] raw = {(byte) 0xc3, 0x20, 0x00};
+        String id = UUID.randomUUID().toString();
+        var worker = worker(2048);
+        try (var publisher = connect("order-outbox-publisher", PUBLISHER_PASSWORD);
+             var output = publisher.createChannel()) {
+            output.confirmSelect();
+            worker.start();
+            publishRaw(output, id, raw);
+            try (var database = adminDatabase(); var statement = database.prepareStatement("""
+                    SELECT encrypted_raw_body, fingerprint, byte_size, reason, amqp_metadata::text
+                    FROM notification.notification_quarantine WHERE event_id = ?
+                    """)) {
+                statement.setString(1, id);
+                boolean restored = false;
+                for (int attempt = 0; attempt < 100; attempt++) {
+                    try (var result = statement.executeQuery()) {
+                        if (result.next()) {
+                            var cipher = new QuarantineCipher("test-v1", KEY);
+                            byte[] sealed = result.getBytes(1);
+                            assertThat(sealed).isNotEqualTo(raw);
+                            assertThat(cipher.restore(sealed, result.getString(2), result.getLong(3))).isEqualTo(raw);
+                            assertThat(result.getString(4)).isNotBlank();
+                            assertThat(result.getString(5)).contains(id, "row.events.v1");
+                            assertThat(result.next()).isFalse();
+                            restored = true;
+                            break;
+                        }
+                    }
+                    Thread.sleep(100);
+                }
+                assertThat(restored).isTrue();
+            }
+            assertThatThrownBy(() -> jdbc.sql(
+                    "SELECT count(*) FROM notification.notification_quarantine").query(Long.class).single())
+                    .isInstanceOf(org.springframework.dao.DataAccessException.class);
+        } finally {
+            worker.stop();
+        }
+    }
+
+    @Test
+    void oversizedDeliveryIsStillAvailableAfterConsumerStops() throws Exception {
+        byte[] raw = new byte[256];
+        String id = UUID.randomUUID().toString();
+        var worker = worker(128);
+        try (var publisher = connect("order-outbox-publisher", PUBLISHER_PASSWORD);
+             var output = publisher.createChannel();
+             var admin = connect("test-admin", ADMIN_PASSWORD);
+             var monitor = admin.createChannel()) {
+            output.confirmSelect();
+            publishRaw(output, id, raw);
+            worker.start();
+            boolean held = false;
+            for (int attempt = 0; attempt < 100; attempt++) {
+                var state = monitor.queueDeclarePassive(QUEUE);
+                if (state.getConsumerCount() == 1 && state.getMessageCount() == 0) {
+                    held = true;
+                    break;
+                }
+                Thread.sleep(100);
+            }
+            assertThat(held).isTrue();
+            worker.stop();
+            var received = receive(monitor);
+            assertThat(received.getEnvelope().isRedeliver()).isTrue();
+            assertThat(received.getProperties().getMessageId()).isEqualTo(id);
+            assertThat(received.getBody()).isEqualTo(raw);
+            monitor.basicAck(received.getEnvelope().getDeliveryTag(), false);
+        } finally {
+            worker.stop();
+        }
+    }
+
+    @Test
+    void brokerRedeliversAfterWriteFailureAndAfterCommitWithLostAck() throws Exception {
+        var event = (ObjectNode) NotificationEventValidatorTests.fixture("order-confirmed.json");
+        String id = UUID.randomUUID().toString();
+        event.put("eventId", id);
+        try (var publisher = connect("order-outbox-publisher", PUBLISHER_PASSWORD);
+             var output = publisher.createChannel();
+             var consumer = connect(NotificationDeliveryHandler.CONSUMER_NAME, CONSUMER_PASSWORD)) {
+            output.confirmSelect();
+            publish(output, event);
+            try (var input = consumer.createChannel()) {
+                Delivery delivery = receive(input);
+                OffsetDateTime now = OffsetDateTime.now();
+                assertThatThrownBy(() -> handler.handle(input, delivery, now, now.plusMinutes(10),
+                        validated -> List.of(new TaskRepository.PlannedTask(validated.eventType(), "internal", "{", now))))
+                        .isInstanceOf(org.springframework.dao.DataAccessException.class);
+                assertThat(inboxFor(id)).isZero();
+            }
+            long initialTasks = count("notification_tasks");
+            try (var input = consumer.createChannel()) {
+                Delivery delivery = receive(input);
+                assertThat(delivery.getEnvelope().isRedeliver()).isTrue();
+                Channel lostAck = mock(Channel.class);
+                doThrow(new IOException("Injected ACK loss")).when(lostAck)
+                        .basicAck(delivery.getEnvelope().getDeliveryTag(), false);
+                assertThatThrownBy(() -> handle(lostAck, delivery)).isInstanceOf(IOException.class);
+                assertThat(inboxFor(id)).isEqualTo(1);
+                assertThat(count("notification_tasks")).isEqualTo(initialTasks + 1);
+            }
+            try (var input = consumer.createChannel()) {
+                Delivery delivery = receive(input);
+                assertThat(delivery.getEnvelope().isRedeliver()).isTrue();
+                assertThat(handle(input, delivery).outcome()).isEqualTo(NotificationDeliveryHandler.Outcome.ACK_DUPLICATE);
+                assertThat(inboxFor(id)).isEqualTo(1);
+                assertThat(count("notification_tasks")).isEqualTo(initialTasks + 1);
+            }
+        }
+    }
+
+    private long count(String table) {
+        return jdbc.sql("SELECT count(*) FROM notification." + table).query(Long.class).single();
+    }
+
+    private long inboxFor(String eventId) {
+        return jdbc.sql("SELECT count(*) FROM notification.inbox_messages WHERE event_id = :eventId")
+                .param("eventId", eventId).query(Long.class).single();
+    }
+
+    private NotificationConsumer worker(int limit) {
+        return new NotificationConsumer(factory(NotificationDeliveryHandler.CONSUMER_NAME, CONSUMER_PASSWORD),
+                handler, quarantine, 1, limit, Duration.ofMinutes(10), List.of());
+    }
+
+    private static java.sql.Connection adminDatabase() throws SQLException {
+        return DriverManager.getConnection(POSTGRES.getJdbcUrl(), POSTGRES.getUsername(), POSTGRES.getPassword());
+    }
+
+    private static void publishRaw(Channel channel, String id, byte[] raw) throws Exception {
+        var properties = new com.rabbitmq.client.AMQP.BasicProperties.Builder().messageId(id).deliveryMode(2).build();
+        channel.basicPublish("row.events.v1", "order.confirmed.v1", true, properties, raw);
+        channel.waitForConfirmsOrDie(5000);
     }
 
     private NotificationDeliveryHandler.Result handle(Channel channel, Delivery delivery) throws Exception {
@@ -136,11 +298,16 @@ class NotificationBrokerIntakeTests {
     }
 
     private static Connection connect(String user, String password) throws Exception {
+        return factory(user, password).newConnection();
+    }
+
+    private static ConnectionFactory factory(String user, String password) {
         var factory = new ConnectionFactory();
         factory.setHost(RABBIT.getHost());
         factory.setPort(RABBIT.getMappedPort(5672));
         factory.setUsername(user);
         factory.setPassword(password);
-        return factory.newConnection();
+        factory.setAutomaticRecoveryEnabled(false);
+        return factory;
     }
 }
