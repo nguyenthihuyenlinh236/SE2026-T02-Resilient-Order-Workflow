@@ -1,35 +1,54 @@
 package com.example.orderworkflow.payment;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
 import java.util.ArrayList;
+import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.locks.LockSupport;
 
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.flywaydb.core.Flyway;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.test.web.client.TestRestTemplate;
+import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.http.HttpEntity;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpMethod;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
 import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.jdbc.datasource.DataSourceTransactionManager;
+import org.springframework.jdbc.datasource.DriverManagerDataSource;
 import org.springframework.test.context.ActiveProfiles;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
+import org.springframework.transaction.support.TransactionTemplate;
 import org.testcontainers.containers.PostgreSQLContainer;
 import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
 
+import com.example.orderworkflow.payment.api.PaymentDtos.CaptureRequest;
 import com.example.orderworkflow.payment.api.PaymentDtos.CaptureResponse;
 import com.example.orderworkflow.payment.api.PaymentDtos.ErrorResponse;
+import com.example.orderworkflow.payment.repository.CaptureRepository;
+import com.example.orderworkflow.payment.repository.PaymentEffectRepository;
+import com.example.orderworkflow.payment.repository.PaymentWriteModeRepository;
+import com.example.orderworkflow.payment.service.PaymentCaptureService;
+import com.example.orderworkflow.payment.service.PaymentException;
 
 @Testcontainers
 @ActiveProfiles("demo")
@@ -57,7 +76,655 @@ class PaymentCaptureIntegrationTests {
 
     @BeforeEach
     void clearCaptures() {
-        jdbc.update("TRUNCATE TABLE captures");
+        var transaction = new TransactionTemplate(new DataSourceTransactionManager(jdbc.getDataSource()));
+        // Reset only the dedicated Testcontainers database, with the trigger restored before commit.
+        transaction.executeWithoutResult(status -> {
+            jdbc.execute("ALTER TABLE payment_legacy_capture_guards DISABLE TRIGGER payment_legacy_capture_guards_immutable");
+            jdbc.update("DELETE FROM payment_legacy_capture_guards");
+            jdbc.update("DELETE FROM captures");
+            jdbc.execute("ALTER TABLE payment_legacy_capture_guards ENABLE TRIGGER payment_legacy_capture_guards_immutable");
+        });
+    }
+
+    @Test
+    void upgradePreservesEveryLegacyCaptureAndBackfillsGuards() throws Exception {
+        String schema = "legacy_capture_upgrade";
+        var flyway = Flyway.configure().dataSource(POSTGRES.getJdbcUrl(), POSTGRES.getUsername(), POSTGRES.getPassword())
+                .schemas(schema).defaultSchema(schema);
+        flyway.target("1").load().migrate();
+        String separator = POSTGRES.getJdbcUrl().contains("?") ? "&" : "?";
+        var source = new DriverManagerDataSource(POSTGRES.getJdbcUrl() + separator + "currentSchema=" + schema,
+                POSTGRES.getUsername(), POSTGRES.getPassword());
+        var legacy = new JdbcTemplate(source);
+        List<String> statuses = List.of("SUCCEEDED", "FAILED", "UNKNOWN", "IN_PROGRESS");
+        for (String status : statuses) {
+            String orderId = "ORDER-" + status;
+            insertLegacy(legacy, orderId, status);
+            // Freeze the V001-era preimage independently of the implementation under test.
+            String preimage = String.join("\n", "CAPTURE", "legacy-command", orderId, "100.00", "VND", "legacy-trace");
+            String hash = HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256")
+                    .digest(preimage.getBytes(StandardCharsets.UTF_8)));
+            legacy.update("UPDATE captures SET payload_hash = ? WHERE order_id = ?", hash, orderId);
+        }
+        var captures = legacy.queryForList("SELECT to_jsonb(c)::text FROM captures c ORDER BY order_id", String.class);
+        var installedV001 = legacy.queryForMap("SELECT script, checksum FROM flyway_schema_history WHERE version = '001'");
+
+        var upgraded = flyway.target("2").load();
+        upgraded.migrate();
+        upgraded.validate();
+
+        assertThat(legacy.queryForList("SELECT to_jsonb(c)::text FROM captures c ORDER BY order_id", String.class))
+                .isEqualTo(captures);
+        assertThat(legacy.queryForMap("SELECT script, checksum FROM flyway_schema_history WHERE version = '001'"))
+                .isEqualTo(installedV001);
+        assertThat(legacy.queryForList("""
+                SELECT order_id FROM payment_legacy_capture_guards
+                WHERE reason_code = 'LEGACY_CAPTURE_UNRECONCILED' AND recorded_at IS NOT NULL
+                """, String.class)).containsExactlyInAnyOrderElementsOf(statuses.stream().map(s -> "ORDER-" + s).toList());
+        assertThat(legacy.queryForObject("SELECT to_regclass('payment_ledger') IS NULL", Boolean.class)).isTrue();
+        assertThatThrownBy(() -> legacy.update("DELETE FROM captures WHERE order_id = 'ORDER-SUCCEEDED'"))
+                .isInstanceOf(DataIntegrityViolationException.class);
+
+        var canonicalSchema = flyway.target("7").load();
+        canonicalSchema.migrate();
+        canonicalSchema.validate();
+        assertThat(legacy.queryForList("SELECT to_jsonb(c)::text FROM captures c ORDER BY order_id", String.class))
+                .isEqualTo(captures);
+        assertThat(legacy.queryForMap("SELECT script, checksum FROM flyway_schema_history WHERE version = '001'"))
+                .isEqualTo(installedV001);
+        assertThat(legacy.queryForObject("SELECT count(*) FROM payment_ledger", Integer.class)).isZero();
+        assertThat(legacy.queryForObject("SELECT count(*) FROM payment_obligations", Integer.class)).isZero();
+
+        var legacyCapture = new PaymentCaptureService(new CaptureRepository(legacy), "SUCCEEDED");
+        var tx = new TransactionTemplate(new DataSourceTransactionManager(source));
+        for (String status : statuses) {
+            String orderId = "ORDER-" + status;
+            String key = "payment:capture:" + orderId + ":v1";
+            var saved = legacyCapture.getByIdempotencyKey(key);
+            var repeat = new CaptureRequest("legacy-command", orderId, "100.00", "VND", "legacy-trace");
+            assertThat(saved.status()).isEqualTo(status);
+            CaptureResponse replay = tx.execute(transaction -> legacyCapture.capture(repeat, key));
+            assertThat(replay).isEqualTo(saved);
+        }
+        var changed = new CaptureRequest("legacy-command", "ORDER-SUCCEEDED", "101.00", "VND", "legacy-trace");
+        assertThatThrownBy(() -> tx.execute(transaction ->
+                legacyCapture.capture(changed, "payment:capture:ORDER-SUCCEEDED:v1")))
+                .isInstanceOfSatisfying(PaymentException.class,
+                        e -> assertThat(e.code()).isEqualTo("IDEMPOTENCY_KEY_CONFLICT"));
+        assertThat(legacy.queryForList("SELECT to_jsonb(c)::text FROM captures c ORDER BY order_id", String.class))
+                .isEqualTo(captures);
+        assertThat(legacy.queryForObject("SELECT count(*) FROM payment_legacy_capture_guards", Integer.class))
+                .isEqualTo(statuses.size());
+    }
+
+    @Test
+    void freshSchemaProtectsLegacyGuardsFromMutation() {
+        insertLegacy(jdbc, "ORDER-IMMUTABLE", "SUCCEEDED");
+        var guards = jdbc.queryForList("SELECT * FROM payment_legacy_capture_guards");
+        for (String statement : List.of(
+                "UPDATE payment_legacy_capture_guards SET recorded_at = now()",
+                "DELETE FROM payment_legacy_capture_guards",
+                "TRUNCATE payment_legacy_capture_guards")) {
+            assertThatThrownBy(() -> jdbc.execute(statement)).isInstanceOf(DataIntegrityViolationException.class);
+        }
+        assertThat(jdbc.queryForList("SELECT * FROM payment_legacy_capture_guards")).isEqualTo(guards);
+    }
+
+    @Test
+    void upgradeBlocksCanonicalEffectsWhenLegacyCaptureGuardWasLost() {
+        String schema = "legacy_guard_missing";
+        var database = migratedDatabase(schema, "4");
+        var oldJdbc = new JdbcTemplate(database);
+        insertLegacy(oldJdbc, "ORDER-LEGACY", "SUCCEEDED");
+        var tx = new TransactionTemplate(new DataSourceTransactionManager(database));
+        var mode = new PaymentWriteModeRepository(oldJdbc);
+        tx.executeWithoutResult(status -> mode.cutOverToCanonical());
+        oldJdbc.update("DELETE FROM payment_legacy_capture_guards WHERE order_id = 'ORDER-LEGACY'");
+        var captures = oldJdbc.queryForList("SELECT * FROM captures");
+
+        var upgradedDatabase = migratedDatabase(schema, "5");
+        var upgradedJdbc = new JdbcTemplate(upgradedDatabase);
+        var upgradedTx = new TransactionTemplate(new DataSourceTransactionManager(upgradedDatabase));
+        var effects = new PaymentEffectRepository(upgradedJdbc, new PaymentWriteModeRepository(upgradedJdbc));
+        UUID obligation = UUID.randomUUID();
+        UUID attempt = UUID.randomUUID();
+        var invocation = new PaymentEffectRepository.Invocation(UUID.randomUUID(), UUID.randomUUID(), "tx-legacy", 1);
+        List<Runnable> operations = List.of(
+                () -> effects.postCapture("ORDER-LEGACY", obligation, "OWNER", attempt, invocation),
+                () -> effects.postRefund("ORDER-LEGACY", obligation, "OWNER", "REF-LEGACY", invocation),
+                () -> effects.lockClosureScope("ORDER-LEGACY", obligation, "OWNER", attempt));
+        for (Runnable operation : operations) {
+            assertThatThrownBy(() -> upgradedTx.executeWithoutResult(status -> operation.run()))
+                    .isInstanceOf(IllegalStateException.class).hasMessage("Legacy Capture requires reconciliation");
+        }
+        assertThat(upgradedJdbc.queryForList("SELECT * FROM captures")).isEqualTo(captures);
+        assertThat(upgradedJdbc.queryForObject("SELECT count(*) FROM payment_legacy_capture_guards", Integer.class))
+                .isZero();
+        for (String table : List.of("mock_accounts", "payment_obligations", "payment_attempts",
+                "refund_obligations", "payment_ledger", "operation_journal", "closure_tombstones")) {
+            assertThat(upgradedJdbc.queryForObject("SELECT count(*) FROM " + table, Integer.class)).isZero();
+        }
+        upgradedTx.executeWithoutResult(status ->
+                effects.lockClosureScope("ORDER-NEW", obligation, "OWNER", attempt));
+        assertThat(upgradedJdbc.queryForObject("SELECT order_id FROM payment_obligations", String.class))
+                .isEqualTo("ORDER-NEW");
+    }
+
+    @Test
+    void freshSchemaRecordsLateLegacyGuardInSameTransactionAsCapture() {
+        assertThat(guardCount("ORDER-NEW")).isZero();
+        var transaction = new TransactionTemplate(new DataSourceTransactionManager(jdbc.getDataSource()));
+        transaction.executeWithoutResult(status -> {
+            insertLegacy(jdbc, "ORDER-ROLLBACK", "UNKNOWN");
+            assertThat(guardCount("ORDER-ROLLBACK")).isOne();
+            status.setRollbackOnly();
+        });
+        assertThat(count()).isZero();
+        assertThat(guardCount("ORDER-ROLLBACK")).isZero();
+
+        assertThat(capture("ORDER-NEW", "100.00", "VND", "cmd-guard", "corr-guard").getStatusCode())
+                .isEqualTo(HttpStatus.OK);
+        assertThat(guardCount("ORDER-NEW")).isOne();
+    }
+
+    @Test
+    void legacyWriterWinsBeforeCutoverAndItsGuardBlocksCanonicalWrites() throws Exception {
+        var database = cutoverDatabase("legacy_writer_wins");
+        var jdbc = new JdbcTemplate(database);
+        var tx = new TransactionTemplate(new DataSourceTransactionManager(database));
+        var mode = new PaymentWriteModeRepository(jdbc);
+        var cutoverPid = new CompletableFuture<Integer>();
+        var pool = Executors.newSingleThreadExecutor();
+        try {
+            var cutover = tx.execute(status -> {
+                insertLegacy(jdbc, "ORDER-LEGACY", "UNKNOWN");
+                var waiter = pool.submit(() -> tx.executeWithoutResult(second -> {
+                    cutoverPid.complete(jdbc.queryForObject("SELECT pg_backend_pid()", Integer.class));
+                    mode.cutOverToCanonical();
+                }));
+                awaitBlockedByCurrentTransaction(jdbc, cutoverPid.orTimeout(10, TimeUnit.SECONDS).join());
+                return waiter;
+            });
+            cutover.get(15, TimeUnit.SECONDS);
+        } finally {
+            pool.shutdownNow();
+        }
+
+        // A new repository and transaction manager have no in-memory state from cutover.
+        var restartedMode = new PaymentWriteModeRepository(new JdbcTemplate(database));
+        var restartedTx = new TransactionTemplate(new DataSourceTransactionManager(database));
+        assertThatThrownBy(() -> restartedTx.executeWithoutResult(status ->
+                restartedMode.requireCanonicalWriter("ORDER-LEGACY")))
+                .isInstanceOf(IllegalStateException.class).hasMessage("Legacy Capture requires reconciliation");
+        restartedTx.executeWithoutResult(status -> restartedMode.requireCanonicalWriter("ORDER-NEW"));
+        assertThat(jdbc.queryForObject("SELECT mode FROM payment_write_mode", String.class)).isEqualTo("CANONICAL");
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM payment_legacy_capture_guards", Integer.class)).isOne();
+        assertThatThrownBy(() -> jdbc.update("UPDATE payment_write_mode SET mode = 'LEGACY'"))
+                .isInstanceOf(DataIntegrityViolationException.class);
+    }
+
+    @Test
+    void cutoverWinsBeforeLegacyInsertAndRejectsTheStaleWriter() throws Exception {
+        var database = cutoverDatabase("cutover_wins");
+        var jdbc = new JdbcTemplate(database);
+        var tx = new TransactionTemplate(new DataSourceTransactionManager(database));
+        var mode = new PaymentWriteModeRepository(jdbc);
+        var writerPid = new CompletableFuture<Integer>();
+        var pool = Executors.newSingleThreadExecutor();
+        try {
+            var staleWriter = tx.execute(status -> {
+                mode.cutOverToCanonical();
+                var waiter = pool.submit(() -> assertThatThrownBy(() -> tx.executeWithoutResult(second -> {
+                    writerPid.complete(jdbc.queryForObject("SELECT pg_backend_pid()", Integer.class));
+                    insertLegacy(jdbc, "ORDER-STALE", "UNKNOWN");
+                })).isInstanceOf(DataIntegrityViolationException.class)
+                        .hasStackTraceContaining("Legacy payment writes are disabled"));
+                awaitBlockedByCurrentTransaction(jdbc, writerPid.orTimeout(10, TimeUnit.SECONDS).join());
+                return waiter;
+            });
+            staleWriter.get(15, TimeUnit.SECONDS);
+        } finally {
+            pool.shutdownNow();
+        }
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM captures", Integer.class)).isZero();
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM payment_legacy_capture_guards", Integer.class)).isZero();
+        tx.executeWithoutResult(status -> mode.requireCanonicalWriter("ORDER-STALE"));
+    }
+
+    @Test
+    void cutoverRollsBackAndRequiresEveryLegacyGuard() {
+        var database = cutoverDatabase("cutover_rollback");
+        var jdbc = new JdbcTemplate(database);
+        var tx = new TransactionTemplate(new DataSourceTransactionManager(database));
+        var mode = new PaymentWriteModeRepository(jdbc);
+        assertThatThrownBy(() -> mode.requireCanonicalWriter("ORDER-NEW"))
+                .isInstanceOf(IllegalStateException.class).hasMessageContaining("active Payment transaction");
+        assertThatThrownBy(() -> tx.executeWithoutResult(status -> mode.requireCanonicalWriter("ORDER-NEW")))
+                .isInstanceOf(IllegalStateException.class).hasMessage("Canonical payment writes are disabled");
+        tx.executeWithoutResult(status -> {
+            mode.cutOverToCanonical();
+            status.setRollbackOnly();
+        });
+
+        insertLegacy(jdbc, "ORDER-AFTER-ROLLBACK", "FAILED");
+        jdbc.update("DELETE FROM payment_legacy_capture_guards WHERE order_id = 'ORDER-AFTER-ROLLBACK'");
+        assertThatThrownBy(() -> tx.executeWithoutResult(status -> mode.cutOverToCanonical()))
+                .isInstanceOf(DataIntegrityViolationException.class).hasStackTraceContaining("missing its guard");
+        assertThat(jdbc.queryForObject("SELECT mode FROM payment_write_mode", String.class)).isEqualTo("LEGACY");
+    }
+
+    private static DriverManagerDataSource cutoverDatabase(String schema) {
+        return migratedDatabase(schema, "3");
+    }
+
+    private static DriverManagerDataSource migratedDatabase(String schema, String version) {
+        Flyway.configure().dataSource(POSTGRES.getJdbcUrl(), POSTGRES.getUsername(), POSTGRES.getPassword())
+                .schemas(schema).defaultSchema(schema).target(version).load().migrate();
+        String separator = POSTGRES.getJdbcUrl().contains("?") ? "&" : "?";
+        return new DriverManagerDataSource(POSTGRES.getJdbcUrl() + separator + "currentSchema=" + schema,
+                POSTGRES.getUsername(), POSTGRES.getPassword());
+    }
+
+    @Test
+    void canonicalSchemaRejectsInvalidAccountGuardAndSuccessfulPointer() {
+        var jdbc = new JdbcTemplate(migratedDatabase("canonical_shapes", "4"));
+        jdbc.update("INSERT INTO mock_accounts VALUES ('ACCT-1', 'OWNER-1', 'VND', 100, 0)");
+        assertThatThrownBy(() -> jdbc.update("UPDATE mock_accounts SET balance = -1"))
+                .isInstanceOf(DataIntegrityViolationException.class);
+        assertThatThrownBy(() -> jdbc.update("UPDATE mock_accounts SET balance = 'NaN'"))
+                .isInstanceOf(DataIntegrityViolationException.class);
+
+        var obligation = UUID.randomUUID();
+        var guard = UUID.randomUUID();
+        jdbc.update("""
+                INSERT INTO payment_obligations (obligation_id, order_id, owner_principal_id, status)
+                VALUES (?, 'ORDER-GUARD', 'OWNER-1', 'GUARD_ONLY')
+                """, guard);
+        assertThatThrownBy(() -> jdbc.update("UPDATE payment_obligations SET amount = 100 WHERE obligation_id = ?", guard))
+                .isInstanceOf(DataIntegrityViolationException.class);
+        assertThatThrownBy(() -> insertObligation(jdbc, obligation, "ORDER-1", "OTHER-OWNER"))
+                .isInstanceOf(DataIntegrityViolationException.class);
+        insertObligation(jdbc, obligation, "ORDER-1", "OWNER-1");
+        var pending = insertAttempt(jdbc, obligation, 1, false);
+        assertThatThrownBy(() -> setSuccessfulAttempt(jdbc, obligation, pending))
+                .isInstanceOf(DataIntegrityViolationException.class);
+        var success = insertAttempt(jdbc, obligation, 2, true);
+        var other = UUID.randomUUID();
+        insertObligation(jdbc, other, "ORDER-2", "OWNER-1");
+        assertThatThrownBy(() -> setSuccessfulAttempt(jdbc, other, success))
+                .isInstanceOf(DataIntegrityViolationException.class);
+        setSuccessfulAttempt(jdbc, obligation, success);
+    }
+
+    @Test
+    void refundRequiresPostedDebitAndCreditDoesNotReleaseDebitUniqueness() {
+        var jdbc = new JdbcTemplate(migratedDatabase("canonical_ledger", "4"));
+        jdbc.update("INSERT INTO mock_accounts VALUES ('ACCT-1', 'OWNER-1', 'VND', 100, 0)");
+        var obligation = UUID.randomUUID();
+        insertObligation(jdbc, obligation, "ORDER-1", "OWNER-1");
+        var success = insertAttempt(jdbc, obligation, 1, true);
+        setSuccessfulAttempt(jdbc, obligation, success);
+        String refund = """
+                INSERT INTO refund_obligations (refund_id, obligation_id, successful_attempt_id, idempotency_key,
+                    payload_hash, hash_schema_version, reason, amount, currency, status, completed_at)
+                VALUES ('REF-1', ?, ?, 'refund-key', repeat('b', 64), 'canonical-v1',
+                    'ORDER_FAILED', 100, 'VND', 'SUCCEEDED', clock_timestamp())
+                """;
+        assertThatThrownBy(() -> jdbc.update(refund, obligation, success))
+                .isInstanceOf(DataIntegrityViolationException.class).hasStackTraceContaining("refund_posted_debit_fk");
+
+        String debit = """
+                INSERT INTO payment_ledger (account_id, obligation_id, attempt_id, direction, amount, currency, operation_key)
+                VALUES ('ACCT-1', ?, ?, 'DEBIT', 100, 'VND', ?)
+                """;
+        jdbc.update(debit, obligation, success, "debit-first");
+        jdbc.update(refund, obligation, success);
+        String credit = """
+                INSERT INTO payment_ledger (account_id, obligation_id, refund_id, direction, amount, currency, operation_key)
+                VALUES ('ACCT-1', ?, 'REF-1', 'CREDIT', 100, 'VND', ?)
+                """;
+        jdbc.update(credit, obligation, "credit-first");
+        assertThatThrownBy(() -> jdbc.update(credit, obligation, "credit-duplicate"))
+                .isInstanceOf(DataIntegrityViolationException.class);
+        var otherAttempt = insertAttempt(jdbc, obligation, 2, true);
+        assertThatThrownBy(() -> jdbc.update(debit, obligation, otherAttempt, "debit-second"))
+                .isInstanceOf(DataIntegrityViolationException.class)
+                .hasStackTraceContaining("payment_ledger_one_debit_per_obligation");
+        assertThatThrownBy(() -> jdbc.update("DELETE FROM payment_ledger WHERE direction = 'DEBIT'"))
+                .isInstanceOf(DataIntegrityViolationException.class);
+        assertThat(jdbc.queryForList("SELECT direction FROM payment_ledger", String.class))
+                .containsExactlyInAnyOrder("DEBIT", "CREDIT");
+    }
+
+    @Test
+    void tombstoneCanPrecedeAttemptButMustMatchFinalClosureIdentity() {
+        var jdbc = new JdbcTemplate(migratedDatabase("canonical_closure", "4"));
+        var obligation = UUID.randomUUID();
+        var attempt = UUID.randomUUID();
+        var command = UUID.randomUUID();
+        jdbc.update("""
+                INSERT INTO payment_obligations (obligation_id, order_id, owner_principal_id, status)
+                VALUES (?, 'ORDER-CLOSURE', 'OWNER-1', 'GUARD_ONLY')
+                """, obligation);
+        jdbc.update("""
+                INSERT INTO closure_journal (closure_id, idempotency_key, obligation_id, operation,
+                    attempt_id, command_id, request_hash, status, closed_at)
+                VALUES ('CLOSE-1', 'closure-key', ?, 'CAPTURE', ?, ?, repeat('c', 64), 'NO_EFFECT', clock_timestamp())
+                """, obligation, attempt, command);
+        String tombstone = """
+                INSERT INTO closure_tombstones (closure_id, obligation_id, operation,
+                    attempt_id, command_id, request_hash, closed_generation, no_effect_at)
+                VALUES ('CLOSE-1', ?, 'CAPTURE', ?, ?, repeat('c', 64), 1, clock_timestamp())
+                """;
+        assertThatThrownBy(() -> jdbc.update(tombstone, obligation, UUID.randomUUID(), command))
+                .isInstanceOf(DataIntegrityViolationException.class);
+        assertThat(jdbc.update(tombstone, obligation, attempt, command)).isOne();
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM payment_attempts", Integer.class)).isZero();
+        assertThatThrownBy(() -> jdbc.update("UPDATE closure_journal SET reason_code = 'CHANGED'"))
+                .isInstanceOf(DataIntegrityViolationException.class);
+    }
+
+    @Test
+    void ledgerAndSuccessfulResultsMustAgreeAtCommit() {
+        var f = effectFixture("effect_ledger_commit", 200);
+        var attempt = insertAttempt(f.jdbc(), f.obligation(), 1, false);
+        String debit = """
+                INSERT INTO payment_ledger (account_id, obligation_id, attempt_id, direction, amount, currency, operation_key)
+                VALUES ('ACCT-1', ?, ?, 'DEBIT', 100, 'VND', ?)
+                """;
+        String succeed = """
+                UPDATE payment_attempts SET status = 'SUCCEEDED', debit_evidence = 'POSTED',
+                    completed_at = clock_timestamp() WHERE attempt_id = ?
+                """;
+        assertThatThrownBy(() -> f.tx().executeWithoutResult(status -> {
+            f.jdbc().update(succeed, attempt);
+            setSuccessfulAttempt(f.jdbc(), f.obligation(), attempt);
+        })).hasStackTraceContaining("payment_success_requires_debit_fk");
+        assertThatThrownBy(() -> f.tx().executeWithoutResult(status -> {
+            f.jdbc().update(debit, f.obligation(), attempt, "KEY-" + attempt);
+            f.jdbc().update(succeed, attempt);
+        })).hasStackTraceContaining("payment_success_requires_pointer_fk");
+        assertThatThrownBy(() -> f.tx().executeWithoutResult(status ->
+                f.jdbc().update(debit, f.obligation(), attempt, "KEY-" + attempt)))
+                .hasStackTraceContaining("payment_ledger_obligation_id_attempt_id_source_status_fkey");
+        assertThat(f.jdbc().queryForObject("SELECT count(*) FROM payment_ledger", Integer.class)).isZero();
+        assertThat(f.jdbc().queryForObject("SELECT status FROM payment_attempts", String.class)).isEqualTo("IN_PROGRESS");
+        assertThat(f.jdbc().queryForObject("SELECT successful_attempt_id FROM payment_obligations", UUID.class)).isNull();
+
+        var capture = captureInvocation(f.jdbc(), attempt);
+        String outcome = f.tx().execute(status ->
+                f.effects().postCapture("ORDER-1", f.obligation(), "OWNER-1", attempt, capture));
+        assertThat(outcome).isEqualTo("SUCCEEDED");
+        assertThatThrownBy(() -> setSuccessfulAttempt(f.jdbc(), f.obligation(), null))
+                .isInstanceOf(DataIntegrityViolationException.class);
+        assertThatThrownBy(() -> setSuccessfulAttempt(f.jdbc(), f.obligation(), UUID.randomUUID()))
+                .isInstanceOf(DataIntegrityViolationException.class);
+        assertThat(f.jdbc().queryForObject("SELECT successful_attempt_id FROM payment_obligations", UUID.class))
+                .isEqualTo(attempt);
+
+        f.jdbc().update("""
+                INSERT INTO refund_obligations (refund_id, obligation_id, successful_attempt_id, idempotency_key,
+                    payload_hash, hash_schema_version, reason, amount, currency)
+                VALUES ('REF-1', ?, ?, 'REFUND-KEY', repeat('b', 64), 'canonical-v1', 'ORDER_FAILED', 100, 'VND')
+                """, f.obligation(), attempt);
+        assertThatThrownBy(() -> f.tx().executeWithoutResult(status -> f.jdbc().update("""
+                UPDATE refund_obligations SET status = 'SUCCEEDED', completed_at = clock_timestamp()
+                WHERE refund_id = 'REF-1'
+                """))).hasStackTraceContaining("refund_success_requires_credit_fk");
+        assertThatThrownBy(() -> f.tx().executeWithoutResult(status -> f.jdbc().update("""
+                INSERT INTO payment_ledger (account_id, obligation_id, refund_id, direction, amount, currency, operation_key)
+                VALUES ('ACCT-1', ?, 'REF-1', 'CREDIT', 100, 'VND', 'REFUND-KEY')
+                """, f.obligation()))).hasStackTraceContaining("payment_ledger_obligation_id_refund_id_source_status_fkey");
+        assertThat(f.jdbc().queryForObject("SELECT status FROM refund_obligations", String.class)).isEqualTo("IN_PROGRESS");
+        assertThat(f.jdbc().queryForList("SELECT direction FROM payment_ledger", String.class)).containsExactly("DEBIT");
+    }
+
+    @Test
+    void competingCaptureAttemptsCommitOnlyOneDebit() throws Exception {
+        var fixture = effectFixture("effect_capture_race", 200);
+        var first = insertAttempt(fixture.jdbc(), fixture.obligation(), 1, false);
+        var second = insertAttempt(fixture.jdbc(), fixture.obligation(), 2, false);
+        var firstInvocation = captureInvocation(fixture.jdbc(), first);
+        var secondInvocation = captureInvocation(fixture.jdbc(), second);
+        var competingPid = new CompletableFuture<Integer>();
+        var executor = Executors.newSingleThreadExecutor();
+        try {
+            var competitor = fixture.tx().execute(status -> {
+                fixture.effects().lockCaptureAttempt("ORDER-1", fixture.obligation(), "OWNER-1", first);
+                var pending = executor.submit(() -> assertThatThrownBy(() ->
+                        fixture.tx().execute(secondStatus -> {
+                            competingPid.complete(fixture.jdbc().queryForObject("SELECT pg_backend_pid()", Integer.class));
+                            return fixture.effects().postCapture("ORDER-1", fixture.obligation(), "OWNER-1", second,
+                                    secondInvocation);
+                        })).isInstanceOf(IllegalStateException.class).hasMessage("Obligation already has a successful Attempt"));
+                awaitBlockedByCurrentTransaction(fixture.jdbc(), competingPid.orTimeout(10, TimeUnit.SECONDS).join());
+                assertThat(fixture.effects().postCapture("ORDER-1", fixture.obligation(), "OWNER-1", first,
+                        firstInvocation)).isEqualTo("SUCCEEDED");
+                return pending;
+            });
+            competitor.get(15, TimeUnit.SECONDS);
+        } finally {
+            executor.shutdownNow();
+        }
+        assertThat(fixture.jdbc().queryForObject("SELECT balance FROM mock_accounts", Integer.class)).isEqualTo(100);
+        assertThat(fixture.jdbc().queryForList("SELECT direction FROM payment_ledger", String.class))
+                .containsExactly("DEBIT");
+        assertThat(fixture.jdbc().queryForObject("SELECT successful_attempt_id FROM payment_obligations", UUID.class))
+                .isEqualTo(first);
+        assertThat(fixture.jdbc().queryForObject("SELECT status FROM payment_attempts WHERE attempt_id = ?",
+                String.class, second)).isEqualTo("IN_PROGRESS");
+        assertThat(fixture.jdbc().queryForObject("SELECT response_snapshot->>'commandId' FROM operation_journal",
+                String.class)).isEqualTo(firstInvocation.commandId().toString());
+    }
+
+    @Test
+    void captureRollsBackBalanceLedgerResultAndPointerWhenJournalFails() {
+        var f = effectFixture("effect_capture_rollback", 100);
+        var attempt = insertAttempt(f.jdbc(), f.obligation(), 1, false);
+        var invocation = captureInvocation(f.jdbc(), attempt);
+        f.jdbc().execute("ALTER TABLE operation_journal ADD CONSTRAINT reject_capture_test CHECK (operation <> 'CAPTURE')");
+        assertThatThrownBy(() -> f.tx().execute(status ->
+                f.effects().postCapture("ORDER-1", f.obligation(), "OWNER-1", attempt, invocation)))
+                .isInstanceOf(DataIntegrityViolationException.class).hasStackTraceContaining("reject_capture_test");
+        assertThat(f.jdbc().queryForMap("SELECT balance, version FROM mock_accounts"))
+                .containsEntry("balance", new java.math.BigDecimal("100.00")).containsEntry("version", 0L);
+        assertThat(f.jdbc().queryForMap("SELECT status, debit_evidence, completed_at FROM payment_attempts"))
+                .containsEntry("status", "IN_PROGRESS").containsEntry("debit_evidence", null).containsEntry("completed_at", null);
+        assertThat(f.jdbc().queryForObject("SELECT successful_attempt_id FROM payment_obligations", UUID.class)).isNull();
+        assertThat(f.jdbc().queryForObject("SELECT count(*) FROM payment_ledger", Integer.class)).isZero();
+        assertThat(f.jdbc().queryForObject("SELECT count(*) FROM operation_journal", Integer.class)).isZero();
+        f.jdbc().execute("ALTER TABLE operation_journal DROP CONSTRAINT reject_capture_test");
+        String retried = f.tx().execute(status -> f.effects().postCapture("ORDER-1", f.obligation(), "OWNER-1", attempt,
+                invocation));
+        assertThat(retried).isEqualTo("SUCCEEDED");
+    }
+
+    @Test
+    void insufficientBalanceFinalizesWithoutDebitAndRecordsTheResult() {
+        var f = effectFixture("effect_capture_no_debit", 50);
+        var attempt = insertAttempt(f.jdbc(), f.obligation(), 1, false);
+        var invocation = captureInvocation(f.jdbc(), attempt);
+        assertThatThrownBy(() -> f.tx().execute(status ->
+                f.effects().postCapture("ORDER-1", f.obligation(), "WRONG-OWNER", attempt, invocation)))
+                .isInstanceOf(IllegalStateException.class).hasMessage("No account for the verified principal");
+        String outcome = f.tx().execute(status -> f.effects().postCapture("ORDER-1", f.obligation(), "OWNER-1", attempt,
+                invocation));
+        assertThat(outcome).isEqualTo("FAILED");
+        assertThat(f.jdbc().queryForObject("SELECT balance FROM mock_accounts", Integer.class)).isEqualTo(50);
+        assertThat(f.jdbc().queryForObject("SELECT count(*) FROM payment_ledger", Integer.class)).isZero();
+        assertThat(f.jdbc().queryForObject("SELECT response_snapshot->>'debitEvidence' FROM operation_journal",
+                String.class)).isEqualTo("NO_DEBIT");
+        assertThat(f.jdbc().queryForObject("SELECT successful_attempt_id FROM payment_obligations", UUID.class)).isNull();
+    }
+
+    @Test
+    void refundJournalFailureRollsBackCreditAndClosureCanLockWithoutAnAccount() {
+        var f = effectFixture("effect_refund_rollback", 100);
+        var guard = UUID.randomUUID();
+        f.tx().executeWithoutResult(status -> f.effects().lockClosureScope("ORDER-GUARD", guard, "OWNER-WITHOUT-ACCOUNT",
+                UUID.randomUUID()));
+        assertThat(f.jdbc().queryForMap("SELECT status, account_id, amount FROM payment_obligations WHERE obligation_id = ?",
+                guard)).containsEntry("status", "GUARD_ONLY").containsEntry("account_id", null).containsEntry("amount", null);
+
+        var attempt = insertAttempt(f.jdbc(), f.obligation(), 1, false);
+        var capture = captureInvocation(f.jdbc(), attempt);
+        f.tx().execute(status -> f.effects().postCapture("ORDER-1", f.obligation(), "OWNER-1", attempt, capture));
+        var refund = new PaymentEffectRepository.Invocation(UUID.randomUUID(), UUID.randomUUID(), "TX-REFUND", 1);
+        f.jdbc().update("""
+                INSERT INTO refund_obligations (refund_id, obligation_id, successful_attempt_id, idempotency_key,
+                    payload_hash, hash_schema_version, reason, amount, currency, command_id, intent_id)
+                VALUES ('REF-1', ?, ?, 'REFUND-KEY', repeat('b', 64), 'canonical-v1', 'ORDER_FAILED', 100, 'VND', ?, ?)
+                """, f.obligation(), attempt, refund.commandId(), refund.intentId());
+        for (var mismatch : List.of(
+                new PaymentEffectRepository.Invocation(UUID.randomUUID(), refund.intentId(), "TX-WRONG-COMMAND", 1),
+                new PaymentEffectRepository.Invocation(refund.commandId(), UUID.randomUUID(), "TX-WRONG-INTENT", 1))) {
+            assertThatThrownBy(() -> f.tx().executeWithoutResult(status ->
+                    f.effects().lockRefund("ORDER-1", f.obligation(), "OWNER-1", "REF-1", mismatch)))
+                    .isInstanceOf(IllegalStateException.class).hasMessageContaining("Refund invocation does not match");
+            assertThatThrownBy(() -> f.tx().executeWithoutResult(status ->
+                    f.effects().postRefund("ORDER-1", f.obligation(), "OWNER-1", "REF-1", mismatch)))
+                    .isInstanceOf(IllegalStateException.class).hasMessageContaining("Refund invocation does not match");
+        }
+        assertThat(f.jdbc().queryForObject("SELECT balance FROM mock_accounts", Integer.class)).isZero();
+        assertThat(f.jdbc().queryForObject("SELECT status FROM refund_obligations", String.class)).isEqualTo("IN_PROGRESS");
+        assertThat(f.jdbc().queryForList("SELECT direction FROM payment_ledger", String.class)).containsExactly("DEBIT");
+        assertThat(f.jdbc().queryForList("SELECT operation FROM operation_journal", String.class)).containsExactly("CAPTURE");
+        assertThatThrownBy(() -> f.jdbc().update("UPDATE refund_obligations SET command_id = ?", UUID.randomUUID()))
+                .isInstanceOf(DataIntegrityViolationException.class).hasStackTraceContaining("append-only");
+        f.jdbc().execute("ALTER TABLE operation_journal ADD CONSTRAINT reject_refund_test CHECK (operation <> 'REFUND')");
+        assertThatThrownBy(() -> f.tx().executeWithoutResult(status ->
+                f.effects().postRefund("ORDER-1", f.obligation(), "OWNER-1", "REF-1", refund)))
+                .isInstanceOf(DataIntegrityViolationException.class).hasStackTraceContaining("reject_refund_test");
+        assertThat(f.jdbc().queryForObject("SELECT balance FROM mock_accounts", Integer.class)).isZero();
+        assertThat(f.jdbc().queryForObject("SELECT status FROM refund_obligations", String.class)).isEqualTo("IN_PROGRESS");
+        assertThat(f.jdbc().queryForList("SELECT direction FROM payment_ledger", String.class)).containsExactly("DEBIT");
+        assertThat(f.jdbc().queryForList("SELECT operation FROM operation_journal", String.class)).containsExactly("CAPTURE");
+        f.jdbc().execute("ALTER TABLE operation_journal DROP CONSTRAINT reject_refund_test");
+        var retry = new PaymentEffectRepository.Invocation(refund.commandId(), refund.intentId(), "TX-REFUND-RETRY", 2);
+        f.tx().executeWithoutResult(status -> {
+            f.effects().lockRefund("ORDER-1", f.obligation(), "OWNER-1", "REF-1", retry);
+            f.effects().postRefund("ORDER-1", f.obligation(), "OWNER-1", "REF-1", retry);
+        });
+        assertThat(f.jdbc().queryForObject("SELECT balance FROM mock_accounts", Integer.class)).isEqualTo(100);
+        assertThat(f.jdbc().queryForList("SELECT direction FROM payment_ledger", String.class))
+                .containsExactlyInAnyOrder("DEBIT", "CREDIT");
+        assertThat(f.jdbc().queryForMap("""
+                SELECT command_id, intent_id, target_transaction_id FROM operation_journal WHERE operation = 'REFUND'
+                """)).containsEntry("command_id", refund.commandId()).containsEntry("intent_id", refund.intentId())
+                .containsEntry("target_transaction_id", retry.targetTransactionId());
+    }
+
+    @Test
+    void upgradedUnboundRefundIsPreservedAndCannotPostCredit() {
+        String schema = "refund_binding_upgrade";
+        var oldDatabase = migratedDatabase(schema, "6");
+        var oldJdbc = new JdbcTemplate(oldDatabase);
+        var oldTx = new TransactionTemplate(new DataSourceTransactionManager(oldDatabase));
+        var mode = new PaymentWriteModeRepository(oldJdbc);
+        oldTx.executeWithoutResult(status -> mode.cutOverToCanonical());
+        oldJdbc.update("INSERT INTO mock_accounts VALUES ('ACCT-1', 'OWNER-1', 'VND', 100, 0)");
+        UUID obligation = UUID.randomUUID();
+        insertObligation(oldJdbc, obligation, "ORDER-1", "OWNER-1");
+        UUID attempt = insertAttempt(oldJdbc, obligation, 1, false);
+        var capture = captureInvocation(oldJdbc, attempt);
+        var oldEffects = new PaymentEffectRepository(oldJdbc, mode);
+        oldTx.execute(status -> oldEffects.postCapture("ORDER-1", obligation, "OWNER-1", attempt, capture));
+        oldJdbc.update("""
+                INSERT INTO refund_obligations (refund_id, obligation_id, successful_attempt_id, idempotency_key,
+                    payload_hash, hash_schema_version, reason, amount, currency)
+                VALUES ('REF-1', ?, ?, 'REFUND-KEY', repeat('b', 64), 'canonical-v1', 'ORDER_FAILED', 100, 'VND')
+                """, obligation, attempt);
+        var before = oldJdbc.queryForObject("SELECT to_jsonb(r)::text FROM refund_obligations r", String.class);
+
+        var database = migratedDatabase(schema, "7");
+        var jdbc = new JdbcTemplate(database);
+        var tx = new TransactionTemplate(new DataSourceTransactionManager(database));
+        var effects = new PaymentEffectRepository(jdbc, new PaymentWriteModeRepository(jdbc));
+        var invocation = new PaymentEffectRepository.Invocation(UUID.randomUUID(), UUID.randomUUID(), "TX-UNBOUND", 1);
+        assertThatThrownBy(() -> tx.executeWithoutResult(status ->
+                effects.postRefund("ORDER-1", obligation, "OWNER-1", "REF-1", invocation)))
+                .isInstanceOf(IllegalStateException.class).hasMessageContaining("Refund invocation does not match");
+        assertThat(jdbc.queryForObject("""
+                SELECT (to_jsonb(r) - 'command_id' - 'intent_id')::text FROM refund_obligations r
+                WHERE command_id IS NULL AND intent_id IS NULL
+                """, String.class)).isEqualTo(before);
+        assertThat(jdbc.queryForObject("SELECT balance FROM mock_accounts", Integer.class)).isZero();
+        assertThat(jdbc.queryForList("SELECT direction FROM payment_ledger", String.class)).containsExactly("DEBIT");
+        assertThat(jdbc.queryForList("SELECT operation FROM operation_journal", String.class)).containsExactly("CAPTURE");
+    }
+
+    private record EffectFixture(JdbcTemplate jdbc, TransactionTemplate tx, PaymentEffectRepository effects,
+            UUID obligation) {}
+
+    private static EffectFixture effectFixture(String schema, int balance) {
+        var database = migratedDatabase(schema, "7");
+        var jdbc = new JdbcTemplate(database);
+        var tx = new TransactionTemplate(new DataSourceTransactionManager(database));
+        var mode = new PaymentWriteModeRepository(jdbc);
+        tx.executeWithoutResult(status -> mode.cutOverToCanonical());
+        jdbc.update("INSERT INTO mock_accounts VALUES ('ACCT-1', 'OWNER-1', 'VND', ?, 0)", balance);
+        var obligation = UUID.randomUUID();
+        insertObligation(jdbc, obligation, "ORDER-1", "OWNER-1");
+        return new EffectFixture(jdbc, tx, new PaymentEffectRepository(jdbc, mode), obligation);
+    }
+
+    private static PaymentEffectRepository.Invocation captureInvocation(JdbcTemplate jdbc, UUID attempt) {
+        return jdbc.queryForObject("SELECT command_id, intent_id FROM payment_attempts WHERE attempt_id = ?",
+                (rs, row) -> new PaymentEffectRepository.Invocation(rs.getObject(1, UUID.class),
+                        rs.getObject(2, UUID.class), "TX-" + attempt, 1), attempt);
+    }
+
+    private static void insertObligation(JdbcTemplate jdbc, UUID id, String order, String owner) {
+        jdbc.update("""
+                INSERT INTO payment_obligations
+                    (obligation_id, order_id, owner_principal_id, account_id, amount, currency, status)
+                VALUES (?, ?, ?, 'ACCT-1', 100, 'VND', 'ACTIVE')
+                """, id, order, owner);
+    }
+
+    private static UUID insertAttempt(JdbcTemplate jdbc, UUID obligation, int ordinal, boolean successful) {
+        var attempt = UUID.randomUUID();
+        jdbc.update("""
+                INSERT INTO payment_attempts (attempt_id, payment_id, obligation_id, ordinal, command_id,
+                    intent_id, idempotency_key, payload_hash, hash_schema_version, amount, currency,
+                    status, debit_evidence, completed_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, repeat('a', 64), 'canonical-v1', 100, 'VND',
+                    ?, ?, CASE WHEN ? THEN clock_timestamp() END)
+                """, attempt, "PAY-" + attempt, obligation, ordinal, UUID.randomUUID(), UUID.randomUUID(), "KEY-" + attempt,
+                successful ? "SUCCEEDED" : "IN_PROGRESS", successful ? "POSTED" : null, successful);
+        return attempt;
+    }
+
+    private static void setSuccessfulAttempt(JdbcTemplate jdbc, UUID obligation, UUID attempt) {
+        jdbc.update("UPDATE payment_obligations SET successful_attempt_id = ? WHERE obligation_id = ?", attempt, obligation);
+    }
+
+    private static void awaitBlockedByCurrentTransaction(JdbcTemplate jdbc, int otherPid) {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+        do {
+            if (Boolean.TRUE.equals(jdbc.queryForObject("SELECT pg_backend_pid() = ANY(pg_blocking_pids(?))",
+                    Boolean.class, otherPid))) {
+                return;
+            }
+            LockSupport.parkNanos(TimeUnit.MILLISECONDS.toNanos(25));
+        } while (System.nanoTime() < deadline);
+        throw new AssertionError("Competing transaction did not wait for the payment write mode lock");
+    }
+
+    private int guardCount(String orderId) {
+        return jdbc.queryForObject("SELECT count(*) FROM payment_legacy_capture_guards WHERE order_id = ?",
+                Integer.class, orderId);
+    }
+
+    private static void insertLegacy(JdbcTemplate target, String orderId, String status) {
+        target.update("""
+                INSERT INTO captures (payment_id, order_id, idempotency_key, payload_hash, amount, currency,
+                                      status, mock_transaction_id, failure_code, completed_at)
+                VALUES (?, ?, ?, ?, 100.00, 'VND', ?, ?, ?,
+                        CASE WHEN ? IN ('SUCCEEDED', 'FAILED') THEN clock_timestamp() END)
+                """, "PAY-" + orderId, orderId, "payment:capture:" + orderId + ":v1", "a".repeat(64), status,
+                "SUCCEEDED".equals(status) ? UUID.randomUUID() : null,
+                "FAILED".equals(status) ? "LEGACY_FAILURE" : null, status);
     }
 
     @Test
