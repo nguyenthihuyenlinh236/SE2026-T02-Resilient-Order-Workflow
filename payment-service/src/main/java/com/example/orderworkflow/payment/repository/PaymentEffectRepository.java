@@ -39,9 +39,10 @@ public class PaymentEffectRepository {
     }
 
     @Transactional(propagation = Propagation.MANDATORY)
-    public void lockRefund(String orderId, UUID obligationId, String verifiedPrincipalId, String refundId) {
+    public void lockRefund(String orderId, UUID obligationId, String verifiedPrincipalId, String refundId,
+            Invocation invocation) {
         var obligation = lockActiveObligation(orderId, obligationId, verifiedPrincipalId);
-        lockRefundScope(obligationId, obligation, refundId);
+        lockRefundScope(obligationId, obligation, refundId, invocation);
     }
 
     @Transactional(propagation = Propagation.MANDATORY)
@@ -107,7 +108,7 @@ public class PaymentEffectRepository {
     public void postRefund(String orderId, UUID obligationId, String verifiedPrincipalId, String refundId,
             Invocation invocation) {
         var obligation = lockActiveObligation(orderId, obligationId, verifiedPrincipalId);
-        String key = lockRefundScope(obligationId, obligation, refundId);
+        String key = lockRefundScope(obligationId, obligation, refundId, invocation);
         requireOne(jdbc.update("""
                 UPDATE mock_accounts SET balance = balance + ?, version = version + 1 WHERE account_id = ?
                 """, obligation.amount(), obligation.accountId()));
@@ -122,7 +123,8 @@ public class PaymentEffectRepository {
         requireOne(jdbc.update("""
                 INSERT INTO operation_journal (owner_service, operation, command_id, intent_id, target_transaction_id,
                     idempotency_key, request_hash, hash_schema_version, response_snapshot, final_status, completed_at)
-                SELECT 'payment-service', 'REFUND', ?, ?, ?, r.idempotency_key, r.payload_hash, r.hash_schema_version,
+                SELECT 'payment-service', 'REFUND', r.command_id, r.intent_id, ?, r.idempotency_key, r.payload_hash,
+                    r.hash_schema_version,
                     jsonb_build_object('refundId', r.refund_id, 'paymentId', a.payment_id, 'orderId', ?,
                         'status', r.status, 'amount', r.amount::text, 'currency', r.currency, 'reason', r.reason,
                         'idempotencyKey', r.idempotency_key,
@@ -130,7 +132,7 @@ public class PaymentEffectRepository {
                         'refundedAt', to_char(r.completed_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"')),
                     r.status, r.completed_at FROM refund_obligations r
                     JOIN payment_attempts a ON a.attempt_id = r.successful_attempt_id WHERE r.refund_id = ?
-                """, invocation.commandId(), invocation.intentId(), invocation.targetTransactionId(), orderId, refundId));
+                """, invocation.targetTransactionId(), orderId, refundId));
     }
 
     /** Lock/create the verified, identity-only obligation without taking any account lock. */
@@ -174,15 +176,17 @@ public class PaymentEffectRepository {
         }
     }
 
-    private String lockRefundScope(UUID obligationId, Obligation obligation, String refundId) {
+    private String lockRefundScope(UUID obligationId, Obligation obligation, String refundId, Invocation invocation) {
         lockAttempt(obligationId, obligation.successfulAttempt());
         return jdbc.queryForList("""
                 SELECT idempotency_key FROM refund_obligations
                 WHERE obligation_id = ? AND successful_attempt_id = ? AND refund_id = ? AND status = 'IN_PROGRESS'
+                  AND command_id = ? AND intent_id = ?
                 FOR UPDATE
                 """, String.class,
-                obligationId, obligation.successfulAttempt(), refundId).stream().findFirst()
-                .orElseThrow(() -> rejected("Refund does not match an open obligation with a posted debit"));
+                obligationId, obligation.successfulAttempt(), refundId, invocation.commandId(), invocation.intentId())
+                .stream().findFirst()
+                .orElseThrow(() -> rejected("Refund invocation does not match an open Refund with a posted debit"));
     }
 
     private static void requireOne(int count) {

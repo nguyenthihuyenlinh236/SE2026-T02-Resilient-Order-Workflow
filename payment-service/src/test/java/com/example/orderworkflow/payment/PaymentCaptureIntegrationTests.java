@@ -125,7 +125,7 @@ class PaymentCaptureIntegrationTests {
         assertThatThrownBy(() -> legacy.update("DELETE FROM captures WHERE order_id = 'ORDER-SUCCEEDED'"))
                 .isInstanceOf(DataIntegrityViolationException.class);
 
-        var canonicalSchema = flyway.target("6").load();
+        var canonicalSchema = flyway.target("7").load();
         canonicalSchema.migrate();
         canonicalSchema.validate();
         assertThat(legacy.queryForList("SELECT to_jsonb(c)::text FROM captures c ORDER BY order_id", String.class))
@@ -569,12 +569,28 @@ class PaymentCaptureIntegrationTests {
         var attempt = insertAttempt(f.jdbc(), f.obligation(), 1, false);
         var capture = captureInvocation(f.jdbc(), attempt);
         f.tx().execute(status -> f.effects().postCapture("ORDER-1", f.obligation(), "OWNER-1", attempt, capture));
+        var refund = new PaymentEffectRepository.Invocation(UUID.randomUUID(), UUID.randomUUID(), "TX-REFUND", 1);
         f.jdbc().update("""
                 INSERT INTO refund_obligations (refund_id, obligation_id, successful_attempt_id, idempotency_key,
-                    payload_hash, hash_schema_version, reason, amount, currency)
-                VALUES ('REF-1', ?, ?, 'REFUND-KEY', repeat('b', 64), 'canonical-v1', 'ORDER_FAILED', 100, 'VND')
-                """, f.obligation(), attempt);
-        var refund = new PaymentEffectRepository.Invocation(UUID.randomUUID(), UUID.randomUUID(), "TX-REFUND", 1);
+                    payload_hash, hash_schema_version, reason, amount, currency, command_id, intent_id)
+                VALUES ('REF-1', ?, ?, 'REFUND-KEY', repeat('b', 64), 'canonical-v1', 'ORDER_FAILED', 100, 'VND', ?, ?)
+                """, f.obligation(), attempt, refund.commandId(), refund.intentId());
+        for (var mismatch : List.of(
+                new PaymentEffectRepository.Invocation(UUID.randomUUID(), refund.intentId(), "TX-WRONG-COMMAND", 1),
+                new PaymentEffectRepository.Invocation(refund.commandId(), UUID.randomUUID(), "TX-WRONG-INTENT", 1))) {
+            assertThatThrownBy(() -> f.tx().executeWithoutResult(status ->
+                    f.effects().lockRefund("ORDER-1", f.obligation(), "OWNER-1", "REF-1", mismatch)))
+                    .isInstanceOf(IllegalStateException.class).hasMessageContaining("Refund invocation does not match");
+            assertThatThrownBy(() -> f.tx().executeWithoutResult(status ->
+                    f.effects().postRefund("ORDER-1", f.obligation(), "OWNER-1", "REF-1", mismatch)))
+                    .isInstanceOf(IllegalStateException.class).hasMessageContaining("Refund invocation does not match");
+        }
+        assertThat(f.jdbc().queryForObject("SELECT balance FROM mock_accounts", Integer.class)).isZero();
+        assertThat(f.jdbc().queryForObject("SELECT status FROM refund_obligations", String.class)).isEqualTo("IN_PROGRESS");
+        assertThat(f.jdbc().queryForList("SELECT direction FROM payment_ledger", String.class)).containsExactly("DEBIT");
+        assertThat(f.jdbc().queryForList("SELECT operation FROM operation_journal", String.class)).containsExactly("CAPTURE");
+        assertThatThrownBy(() -> f.jdbc().update("UPDATE refund_obligations SET command_id = ?", UUID.randomUUID()))
+                .isInstanceOf(DataIntegrityViolationException.class).hasStackTraceContaining("append-only");
         f.jdbc().execute("ALTER TABLE operation_journal ADD CONSTRAINT reject_refund_test CHECK (operation <> 'REFUND')");
         assertThatThrownBy(() -> f.tx().executeWithoutResult(status ->
                 f.effects().postRefund("ORDER-1", f.obligation(), "OWNER-1", "REF-1", refund)))
@@ -584,20 +600,64 @@ class PaymentCaptureIntegrationTests {
         assertThat(f.jdbc().queryForList("SELECT direction FROM payment_ledger", String.class)).containsExactly("DEBIT");
         assertThat(f.jdbc().queryForList("SELECT operation FROM operation_journal", String.class)).containsExactly("CAPTURE");
         f.jdbc().execute("ALTER TABLE operation_journal DROP CONSTRAINT reject_refund_test");
+        var retry = new PaymentEffectRepository.Invocation(refund.commandId(), refund.intentId(), "TX-REFUND-RETRY", 2);
         f.tx().executeWithoutResult(status -> {
-            f.effects().lockRefund("ORDER-1", f.obligation(), "OWNER-1", "REF-1");
-            f.effects().postRefund("ORDER-1", f.obligation(), "OWNER-1", "REF-1", refund);
+            f.effects().lockRefund("ORDER-1", f.obligation(), "OWNER-1", "REF-1", retry);
+            f.effects().postRefund("ORDER-1", f.obligation(), "OWNER-1", "REF-1", retry);
         });
         assertThat(f.jdbc().queryForObject("SELECT balance FROM mock_accounts", Integer.class)).isEqualTo(100);
         assertThat(f.jdbc().queryForList("SELECT direction FROM payment_ledger", String.class))
                 .containsExactlyInAnyOrder("DEBIT", "CREDIT");
+        assertThat(f.jdbc().queryForMap("""
+                SELECT command_id, intent_id, target_transaction_id FROM operation_journal WHERE operation = 'REFUND'
+                """)).containsEntry("command_id", refund.commandId()).containsEntry("intent_id", refund.intentId())
+                .containsEntry("target_transaction_id", retry.targetTransactionId());
+    }
+
+    @Test
+    void upgradedUnboundRefundIsPreservedAndCannotPostCredit() {
+        String schema = "refund_binding_upgrade";
+        var oldDatabase = migratedDatabase(schema, "6");
+        var oldJdbc = new JdbcTemplate(oldDatabase);
+        var oldTx = new TransactionTemplate(new DataSourceTransactionManager(oldDatabase));
+        var mode = new PaymentWriteModeRepository(oldJdbc);
+        oldTx.executeWithoutResult(status -> mode.cutOverToCanonical());
+        oldJdbc.update("INSERT INTO mock_accounts VALUES ('ACCT-1', 'OWNER-1', 'VND', 100, 0)");
+        UUID obligation = UUID.randomUUID();
+        insertObligation(oldJdbc, obligation, "ORDER-1", "OWNER-1");
+        UUID attempt = insertAttempt(oldJdbc, obligation, 1, false);
+        var capture = captureInvocation(oldJdbc, attempt);
+        var oldEffects = new PaymentEffectRepository(oldJdbc, mode);
+        oldTx.execute(status -> oldEffects.postCapture("ORDER-1", obligation, "OWNER-1", attempt, capture));
+        oldJdbc.update("""
+                INSERT INTO refund_obligations (refund_id, obligation_id, successful_attempt_id, idempotency_key,
+                    payload_hash, hash_schema_version, reason, amount, currency)
+                VALUES ('REF-1', ?, ?, 'REFUND-KEY', repeat('b', 64), 'canonical-v1', 'ORDER_FAILED', 100, 'VND')
+                """, obligation, attempt);
+        var before = oldJdbc.queryForObject("SELECT to_jsonb(r)::text FROM refund_obligations r", String.class);
+
+        var database = migratedDatabase(schema, "7");
+        var jdbc = new JdbcTemplate(database);
+        var tx = new TransactionTemplate(new DataSourceTransactionManager(database));
+        var effects = new PaymentEffectRepository(jdbc, new PaymentWriteModeRepository(jdbc));
+        var invocation = new PaymentEffectRepository.Invocation(UUID.randomUUID(), UUID.randomUUID(), "TX-UNBOUND", 1);
+        assertThatThrownBy(() -> tx.executeWithoutResult(status ->
+                effects.postRefund("ORDER-1", obligation, "OWNER-1", "REF-1", invocation)))
+                .isInstanceOf(IllegalStateException.class).hasMessageContaining("Refund invocation does not match");
+        assertThat(jdbc.queryForObject("""
+                SELECT (to_jsonb(r) - 'command_id' - 'intent_id')::text FROM refund_obligations r
+                WHERE command_id IS NULL AND intent_id IS NULL
+                """, String.class)).isEqualTo(before);
+        assertThat(jdbc.queryForObject("SELECT balance FROM mock_accounts", Integer.class)).isZero();
+        assertThat(jdbc.queryForList("SELECT direction FROM payment_ledger", String.class)).containsExactly("DEBIT");
+        assertThat(jdbc.queryForList("SELECT operation FROM operation_journal", String.class)).containsExactly("CAPTURE");
     }
 
     private record EffectFixture(JdbcTemplate jdbc, TransactionTemplate tx, PaymentEffectRepository effects,
             UUID obligation) {}
 
     private static EffectFixture effectFixture(String schema, int balance) {
-        var database = migratedDatabase(schema, "6");
+        var database = migratedDatabase(schema, "7");
         var jdbc = new JdbcTemplate(database);
         var tx = new TransactionTemplate(new DataSourceTransactionManager(database));
         var mode = new PaymentWriteModeRepository(jdbc);
