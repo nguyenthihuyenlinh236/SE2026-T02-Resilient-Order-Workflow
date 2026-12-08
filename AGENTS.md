@@ -374,7 +374,15 @@ DECISION: GO / PARTIAL GO / NO-GO
 
 Trước G0, chỉ chuẩn bị phần độc lập/mock có ghi nhãn và được cho phép theo §3 và §6. Merge implementation vẫn chờ G0.
 
-Trước khi code, trình bày ngắn hiện trạng code, requirement/AC, dependency đã và chưa đáp ứng, file/module, phạm vi checkpoint, tác động migration/contract, kế hoạch test, rủi ro và deliverable bàn giao. Plan cho State Machine, authentication, Durable Intent, Gate, Closure, Ledger, Capture, Orchestrator, TTL, compensation hoặc recovery cần được review trước khi triển khai. Thay đổi nhỏ đã có thiết kế và phạm vi rõ có thể dùng plan ngay trong quy trình review hiện có.
+Trước khi code, trình bày ngắn hiện trạng code, requirement/AC, dependency đã và chưa đáp ứng, file/module, phạm vi checkpoint, tác động migration/contract, kế hoạch test, rủi ro và deliverable bàn giao. Issue description là hướng dẫn phân rã công việc; nguồn chân lý vẫn theo §2 và baseline đã duyệt.
+
+**READY/PARTIAL GO là quyền triển khai trong phạm vi đã xác định, không phải yêu cầu xin phép lần thứ hai.** Khi preflight đạt, thiết kế/contract rõ và dependency của checkpoint đã được xác minh, assignee lập plan ngắn, tự kiểm tra mapping và bắt đầu; ghi plan vào Issue hoặc Draft PR để truy vết. Không bắt buộc nhóm trưởng phản hồi hoặc approve từng plan.
+
+- Với State Machine, authentication, Durable Intent, Gate, Closure, Ledger, Capture, Orchestrator, TTL, compensation hoặc recovery: bắt buộc independent technical review tập trung vào invariant, lock/transaction boundary, failure/replay và test plan trước khi sửa phần source/migration rủi ro tương ứng. Reviewer có thể là thành viên khác đủ năng lực hoặc người/AI review độc lập được nhóm trưởng ủy quyền; không bắt buộc nhóm trưởng trực tiếp review. Không tự review bằng cùng phiên thực thi. Nếu plan đã được review và phạm vi/giả định không đổi thì không yêu cầu review lại.
+- Phần độc lập ít rủi ro đã được cấp quyền (ví dụ đọc code, test fixture, scaffold, mapping contract) có thể tiếp tục trong lúc review phần rủi ro; không vượt WIP, ownership hoặc giới hạn checkpoint.
+- Khi phát hiện mâu thuẫn baseline, thay đổi nghiệp vụ/contract, thay đổi schema hoặc file chung ngoài quyền đã cấp, dependency thiếu, invariant chưa được giải quyết hoặc cần mở rộng scope, dừng phần bị ảnh hưởng và xin quyết định/CR hoặc phối hợp owner theo quy định. Phần độc lập không bị ảnh hưởng vẫn tiếp tục.
+
+Quy tắc này không bỏ preflight/G0, independent review trước merge, CI, acceptance criteria, quyền merge/close, hoặc bất kỳ HOLD/NO-GO hay giới hạn checkpoint cụ thể nào. Yêu cầu review plan cũ chỉ cần đáp ứng qua reviewer độc lập được phép theo quy tắc trên, không cần thêm xác nhận cá nhân của nhóm trưởng.
 
 ### 17.4 Checkpoint, dependency và critical path
 
