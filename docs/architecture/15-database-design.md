@@ -874,6 +874,30 @@ Gate là ngoại lệ có chủ ý: Payment/Inventory giữ local transaction/lo
 
 `saga_intents(intent_id PK,saga_id FK,operation,command_id,business_key,payload_hash,status,attempt_id,dispatch_generation,dispatch_authorized_at,created_at)` có UNIQUE(saga_id,operation,command_id). `gate_invocations(invocation_id PK,intent_id FK,target_transaction_id,generation,claim_token_hash,decision,reason_code,decided_at)` có UNIQUE(intent_id,target_transaction_id); ACCEPTED chỉ hợp lệ cho đúng target transaction và generation. `verified_evidence(evidence_id PK,source_service,order_id,intent_id,operation,command_id,attempt_id,resource_id,entity_id,evidence_version,command_payload_hash,evidence_hash,status,reason_code,amount,currency,observed_at,received_at)` unique theo source/operation/entity/version. `saga_audit(audit_id PK,order_id,actor,action,reason,evidence_ids,created_at)` là append-only.
 
+#### 14.5.1. B0 — Lịch sử proof tại owner (thiết kế logic)
+
+`journal_proof_history` là tên đề xuất cho projection append-only của authoritative operation/closure journal trong chính DB owner. Projection lưu đủ immutable lookup và proof snapshot API14 §13.4, gồm original intent/command/key/hash, result hoặc closure/tombstone, evidenceId/version/hash/observedAt. Authority cho stock, ledger và guard vẫn nằm ở các journal/record tương ứng. Không có cross-database FK hoặc query. B0 chưa quy định DDL, migration hay triển khai adapter.
+
+| Identity logic | Quy tắc |
+|---|---|
+| `(source_service, operation, entity_id, resource_version)` | Unique trong stream bằng chứng; cùng original operation cho closure. |
+| `(intent_id, resource_version)` | Unique tại owner; lookup đồng thời xác minh operation/command. |
+| `evidence_id` | Unique cho snapshot, giữ nguyên khi replay, dùng wire Identifier; mapping sang UUID lưu trữ của Order giữ theo §14.5. |
+
+| Operation | entity_id | Nguồn authoritative |
+|---|---|---|
+| CAPTURE | attemptId | Payment Attempt, obligation/ledger và operation journal |
+| REFUND | refundId | Refund journal và successful Capture/ledger binding |
+| RESERVE / COMMIT / RELEASE / UNDO_COMMIT | reservationId | Inventory operation journal và reservation/stock guard |
+| CANCEL | orderId | Inventory Order guard và Cancel journal |
+| Closure | entity của original operation | Closure journal và tombstone khi NO_EFFECT, cùng stream với operation gốc |
+
+Theo `OrderEvidenceIntake.readStream`, Order đọc cùng source/operation theo entity **hoặc** intent, rồi yêu cầu cả entity lẫn intent khớp. Giữ một intent/command gốc ổn định trong mỗi stream được phép; retry, query và closure không sinh stream thay thế. Nếu xuất hiện trường hợp nghiệp vụ hợp lệ với nhiều intent dùng cùng source/operation/entity, báo mâu thuẫn theo AGENTS §13 trước khi mở compatibility; không reset counter hoặc che conflict bằng version mới.
+
+Cấp version từ 1 dưới canonical owner lock, trong cùng local transaction với effect, observation hoặc guard/tombstone và ghi immutable snapshot. Commit mới mới xuất bản version; rollback không để lại proof/version đã commit, replay không cấp version mới. Version là số nguyên không âm tối đa 64 chữ số trên wire, độc lập với timestamp và fencing generation. Không giả lập version 0, backfill metadata chưa xác minh, đổi hash hoặc rewrite identity legacy.
+
+Giữ proof còn cần cho open obligation, retry, in-flight command, reconciliation, investigation và backup/replay theo [policy #67](../quality/issue-67/retention-policy.md). Q-04 và retention threshold vẫn TBD. Restore effect/journal/guard/proof/counter từ boundary nhất quán trước khi mở ingress. Missing history hoặc counter/proof mismatch sau restore phải fail closed; tránh tái dùng version/cùng evidence ID với nội dung khác.
+
 ### 14.6. Migration plan bổ sung
 
 Không sửa V001–V005 hoặc checksum. Kế hoạch theo expand/backfill/validate/contract:
