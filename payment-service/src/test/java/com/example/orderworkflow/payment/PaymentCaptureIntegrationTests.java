@@ -125,7 +125,7 @@ class PaymentCaptureIntegrationTests {
         assertThatThrownBy(() -> legacy.update("DELETE FROM captures WHERE order_id = 'ORDER-SUCCEEDED'"))
                 .isInstanceOf(DataIntegrityViolationException.class);
 
-        var canonicalSchema = flyway.target("5").load();
+        var canonicalSchema = flyway.target("6").load();
         canonicalSchema.migrate();
         canonicalSchema.validate();
         assertThat(legacy.queryForList("SELECT to_jsonb(c)::text FROM captures c ORDER BY order_id", String.class))
@@ -425,6 +425,61 @@ class PaymentCaptureIntegrationTests {
     }
 
     @Test
+    void ledgerAndSuccessfulResultsMustAgreeAtCommit() {
+        var f = effectFixture("effect_ledger_commit", 200);
+        var attempt = insertAttempt(f.jdbc(), f.obligation(), 1, false);
+        String debit = """
+                INSERT INTO payment_ledger (account_id, obligation_id, attempt_id, direction, amount, currency, operation_key)
+                VALUES ('ACCT-1', ?, ?, 'DEBIT', 100, 'VND', ?)
+                """;
+        String succeed = """
+                UPDATE payment_attempts SET status = 'SUCCEEDED', debit_evidence = 'POSTED',
+                    completed_at = clock_timestamp() WHERE attempt_id = ?
+                """;
+        assertThatThrownBy(() -> f.tx().executeWithoutResult(status -> {
+            f.jdbc().update(succeed, attempt);
+            setSuccessfulAttempt(f.jdbc(), f.obligation(), attempt);
+        })).hasStackTraceContaining("payment_success_requires_debit_fk");
+        assertThatThrownBy(() -> f.tx().executeWithoutResult(status -> {
+            f.jdbc().update(debit, f.obligation(), attempt, "KEY-" + attempt);
+            f.jdbc().update(succeed, attempt);
+        })).hasStackTraceContaining("payment_success_requires_pointer_fk");
+        assertThatThrownBy(() -> f.tx().executeWithoutResult(status ->
+                f.jdbc().update(debit, f.obligation(), attempt, "KEY-" + attempt)))
+                .hasStackTraceContaining("payment_ledger_obligation_id_attempt_id_source_status_fkey");
+        assertThat(f.jdbc().queryForObject("SELECT count(*) FROM payment_ledger", Integer.class)).isZero();
+        assertThat(f.jdbc().queryForObject("SELECT status FROM payment_attempts", String.class)).isEqualTo("IN_PROGRESS");
+        assertThat(f.jdbc().queryForObject("SELECT successful_attempt_id FROM payment_obligations", UUID.class)).isNull();
+
+        var capture = captureInvocation(f.jdbc(), attempt);
+        String outcome = f.tx().execute(status ->
+                f.effects().postCapture("ORDER-1", f.obligation(), "OWNER-1", attempt, capture));
+        assertThat(outcome).isEqualTo("SUCCEEDED");
+        assertThatThrownBy(() -> setSuccessfulAttempt(f.jdbc(), f.obligation(), null))
+                .isInstanceOf(DataIntegrityViolationException.class);
+        assertThatThrownBy(() -> setSuccessfulAttempt(f.jdbc(), f.obligation(), UUID.randomUUID()))
+                .isInstanceOf(DataIntegrityViolationException.class);
+        assertThat(f.jdbc().queryForObject("SELECT successful_attempt_id FROM payment_obligations", UUID.class))
+                .isEqualTo(attempt);
+
+        f.jdbc().update("""
+                INSERT INTO refund_obligations (refund_id, obligation_id, successful_attempt_id, idempotency_key,
+                    payload_hash, hash_schema_version, reason, amount, currency)
+                VALUES ('REF-1', ?, ?, 'REFUND-KEY', repeat('b', 64), 'canonical-v1', 'ORDER_FAILED', 100, 'VND')
+                """, f.obligation(), attempt);
+        assertThatThrownBy(() -> f.tx().executeWithoutResult(status -> f.jdbc().update("""
+                UPDATE refund_obligations SET status = 'SUCCEEDED', completed_at = clock_timestamp()
+                WHERE refund_id = 'REF-1'
+                """))).hasStackTraceContaining("refund_success_requires_credit_fk");
+        assertThatThrownBy(() -> f.tx().executeWithoutResult(status -> f.jdbc().update("""
+                INSERT INTO payment_ledger (account_id, obligation_id, refund_id, direction, amount, currency, operation_key)
+                VALUES ('ACCT-1', ?, 'REF-1', 'CREDIT', 100, 'VND', 'REFUND-KEY')
+                """, f.obligation()))).hasStackTraceContaining("payment_ledger_obligation_id_refund_id_source_status_fkey");
+        assertThat(f.jdbc().queryForObject("SELECT status FROM refund_obligations", String.class)).isEqualTo("IN_PROGRESS");
+        assertThat(f.jdbc().queryForList("SELECT direction FROM payment_ledger", String.class)).containsExactly("DEBIT");
+    }
+
+    @Test
     void competingCaptureAttemptsCommitOnlyOneDebit() throws Exception {
         var fixture = effectFixture("effect_capture_race", 200);
         var first = insertAttempt(fixture.jdbc(), fixture.obligation(), 1, false);
@@ -542,7 +597,7 @@ class PaymentCaptureIntegrationTests {
             UUID obligation) {}
 
     private static EffectFixture effectFixture(String schema, int balance) {
-        var database = migratedDatabase(schema, "4");
+        var database = migratedDatabase(schema, "6");
         var jdbc = new JdbcTemplate(database);
         var tx = new TransactionTemplate(new DataSourceTransactionManager(database));
         var mode = new PaymentWriteModeRepository(jdbc);
