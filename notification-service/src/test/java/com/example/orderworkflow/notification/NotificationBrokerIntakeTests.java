@@ -3,7 +3,11 @@ package com.example.orderworkflow.notification;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.Mockito.doThrow;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.argThat;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.timeout;
+import static org.mockito.Mockito.verify;
 
 import java.io.IOException;
 import java.security.SecureRandom;
@@ -29,6 +33,7 @@ import org.springframework.context.annotation.Bean;
 import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
+import org.springframework.test.context.bean.override.mockito.MockitoSpyBean;
 import org.testcontainers.containers.GenericContainer;
 import org.testcontainers.containers.Network;
 import org.testcontainers.containers.PostgreSQLContainer;
@@ -89,9 +94,9 @@ class NotificationBrokerIntakeTests {
         registry.add("NOTIFICATION_MIGRATION_PASSWORD", () -> MIGRATION_PASSWORD);
     }
 
-    @Autowired NotificationDeliveryHandler handler;
+    @MockitoSpyBean NotificationDeliveryHandler handler;
     @Autowired JdbcClient jdbc;
-    @Autowired NotificationQuarantineService quarantine;
+    @MockitoSpyBean NotificationQuarantineService quarantine;
 
     private static final byte[] KEY = new SecureRandom().generateSeed(32);
 
@@ -247,6 +252,118 @@ class NotificationBrokerIntakeTests {
                 assertThat(count("notification_tasks")).isEqualTo(initialTasks + 1);
             }
         }
+    }
+
+    @Test
+    void consumerBacksOffOnInboxAndQuarantineWriteFailuresThenRecovers() throws Exception {
+        var event = (ObjectNode) NotificationEventValidatorTests.fixture("order-failed.json");
+        String inboxId = UUID.randomUUID().toString();
+        String quarantineId = UUID.randomUUID().toString();
+        event.put("eventId", inboxId);
+        try (var publisher = connect("order-outbox-publisher", PUBLISHER_PASSWORD);
+             var output = publisher.createChannel();
+             var admin = connect("test-admin", ADMIN_PASSWORD);
+             var monitor = admin.createChannel();
+             var database = adminDatabase();
+             var sql = database.createStatement()) {
+            output.confirmSelect();
+            sql.execute("REVOKE INSERT ON notification.inbox_messages FROM notification_app");
+            var inboxWorker = worker(2048);
+            try {
+                publish(output, event);
+                inboxWorker.start();
+                verify(handler, timeout(5000).atLeastOnce()).handle(any(),
+                        argThat(delivery -> delivery != null && inboxId.equals(delivery.getProperties().getMessageId())),
+                        any(), any(), any());
+                awaitBlocked(monitor);
+                assertThat(inboxFor(inboxId)).isZero();
+                sql.execute("GRANT INSERT ON notification.inbox_messages TO notification_app");
+                await(() -> inboxFor(inboxId) == 1);
+            } finally {
+                inboxWorker.stop();
+                sql.execute("GRANT INSERT ON notification.inbox_messages TO notification_app");
+            }
+            sql.execute("REVOKE INSERT ON notification.notification_quarantine FROM notification_app");
+            var quarantineWorker = worker(2048);
+            try {
+                publishRaw(output, quarantineId, new byte[] {(byte) 0xff});
+                quarantineWorker.start();
+                verify(quarantine, timeout(5000).atLeastOnce()).persist(
+                        argThat(delivery -> delivery != null && quarantineId.equals(delivery.getProperties().getMessageId())), any(), any(), any());
+                awaitBlocked(monitor);
+                assertThat(quarantineCount(database, quarantineId)).isZero();
+                sql.execute("GRANT INSERT ON notification.notification_quarantine TO notification_app");
+                await(() -> quarantineCount(database, quarantineId) == 1);
+            } finally {
+                quarantineWorker.stop();
+                sql.execute("GRANT INSERT ON notification.notification_quarantine TO notification_app");
+            }
+        }
+    }
+
+    @Test
+    void competingBrokerChannelsCommitOneInboxAndOneTask() throws Exception {
+        var event = (ObjectNode) NotificationEventValidatorTests.fixture("order-expired.json");
+        String id = UUID.randomUUID().toString();
+        event.put("eventId", id);
+        var threads = java.util.concurrent.Executors.newFixedThreadPool(2);
+        try (var publisher = connect("order-outbox-publisher", PUBLISHER_PASSWORD);
+             var output = publisher.createChannel();
+             var first = connect(NotificationDeliveryHandler.CONSUMER_NAME, CONSUMER_PASSWORD);
+             var second = connect(NotificationDeliveryHandler.CONSUMER_NAME, CONSUMER_PASSWORD);
+             var firstChannel = first.createChannel();
+             var secondChannel = second.createChannel()) {
+            output.confirmSelect();
+            publish(output, event);
+            publish(output, event);
+            long initialTasks = count("notification_tasks");
+            var gate = new java.util.concurrent.CyclicBarrier(2);
+            var results = threads.invokeAll(List.of(firstChannel, secondChannel).stream().map(channel ->
+                    (java.util.concurrent.Callable<NotificationDeliveryHandler.Outcome>) () -> {
+                        var delivery = receive(channel);
+                        gate.await(5, java.util.concurrent.TimeUnit.SECONDS);
+                        return handle(channel, delivery).outcome();
+                    }).toList(), 15, java.util.concurrent.TimeUnit.SECONDS);
+            assertThat(List.of(results.get(0).get(), results.get(1).get())).containsExactlyInAnyOrder(
+                    NotificationDeliveryHandler.Outcome.ACK_NEW, NotificationDeliveryHandler.Outcome.ACK_DUPLICATE);
+            assertThat(inboxFor(id)).isEqualTo(1);
+            assertThat(count("notification_tasks")).isEqualTo(initialTasks + 1);
+        } finally {
+            threads.shutdownNow();
+        }
+    }
+
+    private static long quarantineCount(java.sql.Connection database, String id) throws SQLException {
+        try (var statement = database.prepareStatement(
+                "SELECT count(*) FROM notification.notification_quarantine WHERE event_id = ?")) {
+            statement.setString(1, id);
+            try (var result = statement.executeQuery()) {
+                result.next();
+                return result.getLong(1);
+            }
+        }
+    }
+
+    private static void awaitBlocked(Channel monitor) throws Exception {
+        await(() -> {
+            var state = monitor.queueDeclarePassive(QUEUE);
+            return state.getConsumerCount() == 0 && state.getMessageCount() == 1;
+        });
+    }
+
+    @FunctionalInterface
+    private interface Check {
+        boolean passes() throws Exception;
+    }
+
+    private static void await(Check check) throws Exception {
+        for (int attempt = 0; attempt < 150; attempt++) {
+            if (check.passes()) {
+                return;
+            }
+            Thread.sleep(100);
+        }
+        throw new AssertionError("Timed out waiting for recovery condition");
     }
 
     private long count(String table) {
