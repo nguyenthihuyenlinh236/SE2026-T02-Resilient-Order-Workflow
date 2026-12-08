@@ -76,8 +76,14 @@ class PaymentCaptureIntegrationTests {
 
     @BeforeEach
     void clearCaptures() {
-        jdbc.update("DELETE FROM payment_legacy_capture_guards");
-        jdbc.update("DELETE FROM captures");
+        var transaction = new TransactionTemplate(new DataSourceTransactionManager(jdbc.getDataSource()));
+        // Reset only the dedicated Testcontainers database, with the trigger restored before commit.
+        transaction.executeWithoutResult(status -> {
+            jdbc.execute("ALTER TABLE payment_legacy_capture_guards DISABLE TRIGGER payment_legacy_capture_guards_immutable");
+            jdbc.update("DELETE FROM payment_legacy_capture_guards");
+            jdbc.update("DELETE FROM captures");
+            jdbc.execute("ALTER TABLE payment_legacy_capture_guards ENABLE TRIGGER payment_legacy_capture_guards_immutable");
+        });
     }
 
     @Test
@@ -119,7 +125,7 @@ class PaymentCaptureIntegrationTests {
         assertThatThrownBy(() -> legacy.update("DELETE FROM captures WHERE order_id = 'ORDER-SUCCEEDED'"))
                 .isInstanceOf(DataIntegrityViolationException.class);
 
-        var canonicalSchema = flyway.target("4").load();
+        var canonicalSchema = flyway.target("5").load();
         canonicalSchema.migrate();
         canonicalSchema.validate();
         assertThat(legacy.queryForList("SELECT to_jsonb(c)::text FROM captures c ORDER BY order_id", String.class))
@@ -149,6 +155,59 @@ class PaymentCaptureIntegrationTests {
                 .isEqualTo(captures);
         assertThat(legacy.queryForObject("SELECT count(*) FROM payment_legacy_capture_guards", Integer.class))
                 .isEqualTo(statuses.size());
+    }
+
+    @Test
+    void freshSchemaProtectsLegacyGuardsFromMutation() {
+        insertLegacy(jdbc, "ORDER-IMMUTABLE", "SUCCEEDED");
+        var guards = jdbc.queryForList("SELECT * FROM payment_legacy_capture_guards");
+        for (String statement : List.of(
+                "UPDATE payment_legacy_capture_guards SET recorded_at = now()",
+                "DELETE FROM payment_legacy_capture_guards",
+                "TRUNCATE payment_legacy_capture_guards")) {
+            assertThatThrownBy(() -> jdbc.execute(statement)).isInstanceOf(DataIntegrityViolationException.class);
+        }
+        assertThat(jdbc.queryForList("SELECT * FROM payment_legacy_capture_guards")).isEqualTo(guards);
+    }
+
+    @Test
+    void upgradeBlocksCanonicalEffectsWhenLegacyCaptureGuardWasLost() {
+        String schema = "legacy_guard_missing";
+        var database = migratedDatabase(schema, "4");
+        var oldJdbc = new JdbcTemplate(database);
+        insertLegacy(oldJdbc, "ORDER-LEGACY", "SUCCEEDED");
+        var tx = new TransactionTemplate(new DataSourceTransactionManager(database));
+        var mode = new PaymentWriteModeRepository(oldJdbc);
+        tx.executeWithoutResult(status -> mode.cutOverToCanonical());
+        oldJdbc.update("DELETE FROM payment_legacy_capture_guards WHERE order_id = 'ORDER-LEGACY'");
+        var captures = oldJdbc.queryForList("SELECT * FROM captures");
+
+        var upgradedDatabase = migratedDatabase(schema, "5");
+        var upgradedJdbc = new JdbcTemplate(upgradedDatabase);
+        var upgradedTx = new TransactionTemplate(new DataSourceTransactionManager(upgradedDatabase));
+        var effects = new PaymentEffectRepository(upgradedJdbc, new PaymentWriteModeRepository(upgradedJdbc));
+        UUID obligation = UUID.randomUUID();
+        UUID attempt = UUID.randomUUID();
+        var invocation = new PaymentEffectRepository.Invocation(UUID.randomUUID(), UUID.randomUUID(), "tx-legacy", 1);
+        List<Runnable> operations = List.of(
+                () -> effects.postCapture("ORDER-LEGACY", obligation, "OWNER", attempt, invocation),
+                () -> effects.postRefund("ORDER-LEGACY", obligation, "OWNER", "REF-LEGACY", invocation),
+                () -> effects.lockClosureScope("ORDER-LEGACY", obligation, "OWNER", attempt));
+        for (Runnable operation : operations) {
+            assertThatThrownBy(() -> upgradedTx.executeWithoutResult(status -> operation.run()))
+                    .isInstanceOf(IllegalStateException.class).hasMessage("Legacy Capture requires reconciliation");
+        }
+        assertThat(upgradedJdbc.queryForList("SELECT * FROM captures")).isEqualTo(captures);
+        assertThat(upgradedJdbc.queryForObject("SELECT count(*) FROM payment_legacy_capture_guards", Integer.class))
+                .isZero();
+        for (String table : List.of("mock_accounts", "payment_obligations", "payment_attempts",
+                "refund_obligations", "payment_ledger", "operation_journal", "closure_tombstones")) {
+            assertThat(upgradedJdbc.queryForObject("SELECT count(*) FROM " + table, Integer.class)).isZero();
+        }
+        upgradedTx.executeWithoutResult(status ->
+                effects.lockClosureScope("ORDER-NEW", obligation, "OWNER", attempt));
+        assertThat(upgradedJdbc.queryForObject("SELECT order_id FROM payment_obligations", String.class))
+                .isEqualTo("ORDER-NEW");
     }
 
     @Test

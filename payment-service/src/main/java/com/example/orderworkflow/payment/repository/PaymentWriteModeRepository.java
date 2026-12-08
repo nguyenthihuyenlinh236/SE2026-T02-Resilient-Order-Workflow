@@ -23,7 +23,8 @@ public class PaymentWriteModeRepository {
         }
         if (Boolean.TRUE.equals(jdbc.queryForObject("""
                 SELECT EXISTS (SELECT 1 FROM payment_legacy_capture_guards WHERE order_id = ?)
-                """, Boolean.class, orderId))) {
+                    OR EXISTS (SELECT 1 FROM captures WHERE order_id = ?)
+                """, Boolean.class, orderId, orderId))) {
             throw new IllegalStateException("Legacy Capture requires reconciliation");
         }
     }
