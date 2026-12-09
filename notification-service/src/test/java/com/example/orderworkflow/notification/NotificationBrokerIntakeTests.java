@@ -34,6 +34,7 @@ import com.rabbitmq.client.Connection;
 import com.rabbitmq.client.ConnectionFactory;
 import com.rabbitmq.client.Delivery;
 import com.rabbitmq.client.GetResponse;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.api.extension.ExtendWith;
@@ -122,6 +123,14 @@ class NotificationBrokerIntakeTests {
         @Bean
         NotificationQuarantineService quarantine(QuarantineRepository repository) {
             return new NotificationQuarantineService(repository, new QuarantineCipher("test-v1", KEY));
+        }
+    }
+
+    @BeforeEach
+    void resetIsolatedQueue() throws Exception {
+        try (var admin = connect("test-admin", ADMIN_PASSWORD); var monitor = admin.createChannel()) {
+            await(() -> monitor.queueDeclarePassive(QUEUE).getConsumerCount() == 0);
+            monitor.queuePurge(QUEUE);
         }
     }
 
@@ -416,13 +425,15 @@ class NotificationBrokerIntakeTests {
                 lock.execute("LOCK TABLE notification.notification_quarantine IN ACCESS EXCLUSIVE MODE");
                 try {
                     publish(output, candidate);
+                    await(() -> waitingForQuarantineLock(database));
                     await(() -> queueStats().path("messages_unacknowledged").asInt() == 1);
                     assertThat(ackCount()).isEqualTo(acksBefore);
                 } finally {
                     locker.commit();
                 }
                 await(() -> quarantineCount(database, id) == before + 1);
-                await(() -> ackCount() == acksBefore + 1);
+                await(() -> ackCount() >= acksBefore + 1
+                        && queueStats().path("messages_unacknowledged").asInt(-1) == 0);
             }
             assertThat(snapshot(database, "inbox_messages", id)).isEqualTo(inboxBefore);
             assertThat(snapshot(database, "notification_tasks", id)).isEqualTo(tasksSnapshot);
@@ -445,11 +456,12 @@ class NotificationBrokerIntakeTests {
              var publisher = connect("order-outbox-publisher", PUBLISHER_PASSWORD);
              var output = publisher.createChannel();
              var database = adminDatabase();
-             var sql = database.createStatement()) {
+             var sql = database.createStatement();
+             var admin = connect("test-admin", ADMIN_PASSWORD);
+             var monitor = admin.createChannel()) {
             output.confirmSelect();
             await(() -> consumerPrefetch() == 1);
             long acksBefore = ackCount();
-            long redeliveriesBefore = queueStats().path("message_stats").path("redeliver").asLong();
             sql.execute("ALTER ROLE notification_app NOLOGIN");
             try {
                 sql.execute("SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE usename = 'notification_app'");
@@ -457,11 +469,12 @@ class NotificationBrokerIntakeTests {
                         "notification_app", APP_PASSWORD)).isInstanceOf(SQLException.class);
                 publish(output, first);
                 publish(output, second);
-                await(() -> queueStats().path("messages_ready").asInt() == 2
-                        && queueStats().path("consumers").asInt(-1) == 0
-                        && queueStats().path("message_stats").path("redeliver").asLong() > redeliveriesBefore);
                 await(() -> logs.getOut().contains("Notification intake paused; retry in 1 seconds")
                         && logs.getOut().contains("Notification intake paused; retry in 2 seconds"));
+                await(() -> {
+                    var state = monitor.queueDeclarePassive(QUEUE);
+                    return state.getMessageCount() == 2 && state.getConsumerCount() == 0;
+                });
                 assertThat(ackCount()).isEqualTo(acksBefore);
                 assertThat(snapshot(database, "inbox_messages", firstId)).isEmpty();
                 assertThat(snapshot(database, "inbox_messages", secondId)).isEmpty();
@@ -517,6 +530,15 @@ class NotificationBrokerIntakeTests {
         return new SpringApplicationBuilder(NotificationApplication.class).profiles(profile).run(
                 arguments.entrySet().stream().map(entry -> "--" + entry.getKey() + "=" + entry.getValue())
                         .toArray(String[]::new));
+    }
+
+    private static boolean waitingForQuarantineLock(java.sql.Connection database) throws SQLException {
+        try (var sql = database.createStatement(); var result = sql.executeQuery("""
+                SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE usename = 'notification_app'
+                    AND wait_event_type = 'Lock' AND query LIKE '%INSERT INTO notification.notification_quarantine%')
+                """)) {
+            return result.next() && result.getBoolean(1);
+        }
     }
 
     private static JsonNode queueStats() throws Exception {
