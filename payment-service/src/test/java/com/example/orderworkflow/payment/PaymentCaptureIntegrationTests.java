@@ -759,8 +759,26 @@ class PaymentCaptureIntegrationTests {
         var mapper = new ObjectMapper();
         var replay = new CanonicalCaptureReplayRepository(fixture.jdbc(), mapper);
         assertThat(replay.replay(command, "OWNER-1")).isEmpty();
+        String paymentId = "PAY-" + attempt;
+        var pending = replay.queryByPaymentId(paymentId, "OWNER-1");
+        assertThat(pending).isEqualTo(replay.queryByIdempotencyKey(key, "OWNER-1"));
+        assertThat(pending.size()).isEqualTo(14);
+        assertThat(pending.path("status").asText()).isEqualTo("IN_PROGRESS");
+        assertThat(pending.path("debitEvidence").isNull()).isTrue();
+        assertThat(pending.path("capturedAt").isNull()).isTrue();
+        assertThat(pending.path("retryable").booleanValue()).isFalse();
+        fixture.jdbc().update("UPDATE payment_attempts SET status = 'UNKNOWN' WHERE attempt_id = ?", attempt);
+        assertThat(replay.queryByIdempotencyKey(key, "OWNER-1").path("status").asText()).isEqualTo("UNKNOWN");
+        assertThat(replay.replay(command, "OWNER-1")).isEmpty();
+        fixture.jdbc().update("UPDATE payment_attempts SET status = 'IN_PROGRESS' WHERE attempt_id = ?", attempt);
         assertThatThrownBy(() -> replay.replay(command, "OTHER"))
                 .isInstanceOfSatisfying(PaymentException.class, e -> assertThat(e.code()).isEqualTo("PAYMENT_NOT_FOUND"));
+        assertThatThrownBy(() -> replay.queryByPaymentId(paymentId, "OTHER"))
+                .isInstanceOfSatisfying(PaymentException.class, e -> assertThat(e.code()).isEqualTo("PAYMENT_NOT_FOUND"));
+        assertThatThrownBy(() -> replay.queryByIdempotencyKey("missing-key", "OWNER-1"))
+                .isInstanceOfSatisfying(PaymentException.class, e -> assertThat(e.code()).isEqualTo("PAYMENT_NOT_FOUND"));
+        assertThatThrownBy(() -> replay.queryByIdempotencyKey("invalid key", "OWNER-1"))
+                .isInstanceOfSatisfying(PaymentException.class, e -> assertThat(e.code()).isEqualTo("VALIDATION_ERROR"));
 
         fixture.tx().execute(status -> fixture.effects().postCapture("ORDER-1", fixture.obligation(), "OWNER-1",
                 attempt, invocation));
@@ -768,6 +786,8 @@ class PaymentCaptureIntegrationTests {
                 String.class);
         var balance = fixture.jdbc().queryForMap("SELECT balance, version FROM mock_accounts");
         assertThat(replay.replay(command, "OWNER-1")).contains(mapper.readTree(snapshot));
+        assertThat(replay.queryByPaymentId(paymentId, "OWNER-1")).isEqualTo(mapper.readTree(snapshot));
+        assertThat(replay.queryByIdempotencyKey(key, "OWNER-1")).isEqualTo(mapper.readTree(snapshot));
         var mismatched = new CanonicalCaptureCommand(command.commandId(), "new-trace", command.intentId(),
                 UUID.randomUUID(), 2, "b".repeat(64), command.orderId(), command.obligationId(), command.attemptId(),
                 command.ownerPrincipalId(), command.amount(), command.currency(), key);
