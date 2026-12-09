@@ -5,14 +5,19 @@ import java.util.Optional;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Repository;
 import com.fasterxml.jackson.core.JsonProcessingException;
+import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.example.orderworkflow.inventory.api.InventoryContractResponses;
 import com.example.orderworkflow.inventory.api.InventoryDtos.OperationResult;
+import com.example.orderworkflow.inventory.api.InventoryDtos.Reservation;
 import com.example.orderworkflow.inventory.service.InventoryException;
 
 @Repository
 public class InventoryOperations {
     public record CommandIdentity(String operation, String orderId, String reservationId, String commandId,
             String intentId, String key, String hash, String hashVersion) {}
+
+    private record Snapshot(CommandIdentity identity, String payload) {}
 
     private final JdbcTemplate jdbc;
     private final ObjectMapper mapper;
@@ -35,26 +40,43 @@ public class InventoryOperations {
     }
 
     public <T> Optional<T> replayVerifiedLegacyReserve(String key, String hash, Class<T> type) {
-        return jdbc.query("""
-                SELECT operation, command_id, hash_schema_version, payload_hash, response_payload::text
-                FROM inventory_operations WHERE idempotency_key = ?
-                """, (rs, row) -> {
-            if (!"RESERVE".equals(rs.getString("operation")) || rs.getString("command_id") != null) {
+        return snapshot(key).map(saved -> {
+            verifyLegacyReserve(saved.identity(), hash);
+            return readSnapshot(saved, type);
+        });
+    }
+
+    public Optional<JsonNode> replayForwardReserve(CommandIdentity command, String legacyHash) {
+        return snapshot(command.key()).map(saved -> {
+            var stored = saved.identity();
+            if (stored.commandId() != null) {
+                return replayCanonical(command, saved, JsonNode.class);
+            }
+            if (!command.orderId().equals(stored.orderId())
+                    || (stored.reservationId() != null && !command.reservationId().equals(stored.reservationId()))) {
                 throw commandConflict();
             }
-            if (!"legacy-reserve-v1".equals(rs.getString("hash_schema_version"))) {
-                throw new InventoryException(409, "RESERVE_HISTORY_UNAVAILABLE",
-                        "The stored Reserve hash version cannot be verified");
-            }
-            if (!hash.equals(rs.getString("payload_hash"))) {
+            verifyLegacyReserve(stored, legacyHash);
+            var legacy = readSnapshot(saved, Reservation.class);
+            if (!command.orderId().equals(legacy.orderId()) || !command.reservationId().equals(legacy.reservationId())
+                    || !command.key().equals(legacy.reserveKey())) {
                 throw commandConflict();
             }
-            try {
-                return mapper.readValue(rs.getString("response_payload"), type);
-            } catch (JsonProcessingException e) {
-                throw new IllegalStateException("Invalid persisted Reserve response", e);
-            }
-        }, key).stream().findFirst();
+            return mapper.valueToTree(InventoryContractResponses.reserve(legacy));
+        });
+    }
+
+    private static void verifyLegacyReserve(CommandIdentity stored, String hash) {
+        if (!"RESERVE".equals(stored.operation()) || stored.commandId() != null || stored.intentId() != null) {
+            throw commandConflict();
+        }
+        if (!"legacy-reserve-v1".equals(stored.hashVersion())) {
+            throw new InventoryException(409, "RESERVE_HISTORY_UNAVAILABLE",
+                    "The stored Reserve hash version cannot be verified");
+        }
+        if (!hash.equals(stored.hash())) {
+            throw commandConflict();
+        }
     }
 
     public void save(String orderId, String key, String operation, String hash, Object response) {
@@ -66,6 +88,10 @@ public class InventoryOperations {
     }
 
     public <T> Optional<T> replay(CommandIdentity command, Class<T> type) {
+        return snapshot(command.key()).map(saved -> replayCanonical(command, saved, type));
+    }
+
+    private Optional<Snapshot> snapshot(String key) {
         return jdbc.query("""
                 SELECT operation, order_id, reservation_id, command_id, intent_id, payload_hash,
                     hash_schema_version, response_payload::text
@@ -73,16 +99,24 @@ public class InventoryOperations {
                 """, (rs, row) -> {
             var stored = new CommandIdentity(rs.getString("operation"), rs.getString("order_id"),
                     rs.getString("reservation_id"), rs.getString("command_id"), rs.getString("intent_id"),
-                    command.key(), rs.getString("payload_hash"), rs.getString("hash_schema_version"));
-            if (!command.equals(stored)) {
-                throw commandConflict();
-            }
-            try {
-                return mapper.readValue(rs.getString("response_payload"), type);
-            } catch (JsonProcessingException e) {
-                throw new IllegalStateException("Invalid persisted command response", e);
-            }
-        }, command.key()).stream().findFirst();
+                    key, rs.getString("payload_hash"), rs.getString("hash_schema_version"));
+            return new Snapshot(stored, rs.getString("response_payload"));
+        }, key).stream().findFirst();
+    }
+
+    private <T> T replayCanonical(CommandIdentity command, Snapshot saved, Class<T> type) {
+        if (!command.equals(saved.identity())) {
+            throw commandConflict();
+        }
+        return readSnapshot(saved, type);
+    }
+
+    private <T> T readSnapshot(Snapshot saved, Class<T> type) {
+        try {
+            return mapper.readValue(saved.payload(), type);
+        } catch (JsonProcessingException e) {
+            throw new IllegalStateException("Invalid persisted command response", e);
+        }
     }
 
     public void save(CommandIdentity command, long generation, String commitId, String undoId, String status,

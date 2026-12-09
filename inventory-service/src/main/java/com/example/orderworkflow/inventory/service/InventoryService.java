@@ -123,7 +123,7 @@ public class InventoryService {
         return quantities.entrySet().stream().map(e -> new Item(e.getKey(), e.getValue())).toList();
     }
 
-    private static String hash(ReserveRequest request, List<Item> items) {
+    static String hash(ReserveRequest request, List<Item> items) {
         try {
             // JSON structure avoids delimiter collisions in arbitrary store/SKU strings.
             byte[] payload = new ObjectMapper().writeValueAsBytes(List.of("RESERVE", request.orderId().toString(),

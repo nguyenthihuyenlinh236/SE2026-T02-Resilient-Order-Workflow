@@ -1,15 +1,23 @@
 package com.example.orderworkflow.inventory.api;
 
 import static org.mockito.Mockito.verifyNoInteractions;
+import static org.mockito.Mockito.when;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.header;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
 import com.example.orderworkflow.inventory.service.InventoryService;
+import com.example.orderworkflow.inventory.repository.InventoryOperations;
+import com.example.orderworkflow.inventory.service.InventoryCommitService.CommitResult;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.util.HexFormat;
+import java.util.Optional;
+import java.time.Instant;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.autoconfigure.web.servlet.WebMvcTest;
@@ -32,6 +40,9 @@ class InventoryReserveBoundaryTests {
     @MockitoBean
     private InventoryService service;
 
+    @MockitoBean
+    private InventoryOperations operations;
+
     @Test
     void canonicalReserveRejectsMissingAndWrongCredentialsBeforeInvokingService() throws Exception {
         mvc.perform(post("/internal/v1/reservations"))
@@ -43,7 +54,7 @@ class InventoryReserveBoundaryTests {
                         .header("Authorization", "Bearer " + "x".repeat(45))
                         .header("X-Correlation-Id", "trace-1"))
                 .andExpect(status().isUnauthorized());
-        verifyNoInteractions(service);
+        verifyNoInteractions(service, operations);
     }
 
     @Test
@@ -88,6 +99,30 @@ class InventoryReserveBoundaryTests {
         send(path, RESERVE_KEY, COMMAND, body).andExpect(jsonPath("$.error.code").value("VALIDATION_ERROR"));
         send(path.replace("RSV-001", "RSV-002"), COMMIT_KEY, COMMAND, body)
                 .andExpect(jsonPath("$.error.code").value("VALIDATION_ERROR"));
+        verifyNoInteractions(service);
+    }
+
+    @Test
+    void authenticatedForwardRequestsReturnTheSavedSnapshots() throws Exception {
+        var reserveHash = hash("""
+                {"intentId":"%s","items":[{"quantity":1,"sku":"A"}],"operation":"RESERVE","orderId":"ORD-001","reservationId":"RSV-001","storeId":"STORE-1"}""".formatted(INTENT));
+        var savedReserve = new ObjectMapper().readTree("""
+                {"orderId":"ORD-001","reservationId":"RSV-001","status":"RESERVED",
+                 "reservedAt":"2026-12-09T01:02:03Z","reasonCode":null}
+                """);
+        when(operations.replayForwardReserve(any(), any())).thenReturn(Optional.of(savedReserve));
+        send("/internal/v1/reservations", RESERVE_KEY, COMMAND,
+                body(reserveHash, "\"storeId\":\"STORE-1\",\"items\":[{\"sku\":\"A\",\"quantity\":1}]"))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.reservedAt").value("2026-12-09T01:02:03Z"));
+
+        var commitHash = hash("""
+                {"commitId":"COMMIT-001","intentId":"%s","operation":"COMMIT","orderId":"ORD-001","reservationId":"RSV-001"}""".formatted(INTENT));
+        when(operations.replay(any(InventoryOperations.CommandIdentity.class), eq(CommitResult.class)))
+                .thenReturn(Optional.of(new CommitResult("COMMIT", "ORD-001", "RSV-001", "COMMIT-001", "COMMITTED",
+                        Instant.parse("2026-12-09T02:03:04Z"), COMMIT_KEY)));
+        send("/internal/v1/reservations/RSV-001/commit", COMMIT_KEY, COMMAND,
+                body(commitHash, "\"commitId\":\"COMMIT-001\""))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.committedAt").value("2026-12-09T02:03:04Z"));
         verifyNoInteractions(service);
     }
 

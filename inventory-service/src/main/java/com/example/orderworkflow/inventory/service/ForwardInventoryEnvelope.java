@@ -1,6 +1,8 @@
 package com.example.orderworkflow.inventory.service;
 
 import com.example.orderworkflow.inventory.api.InventoryDtos.Item;
+import com.example.orderworkflow.inventory.api.InventoryDtos.ReserveRequest;
+import com.example.orderworkflow.inventory.repository.InventoryOperations.CommandIdentity;
 import com.fasterxml.jackson.core.JsonParser;
 import com.fasterxml.jackson.core.json.JsonWriteFeature;
 import com.fasterxml.jackson.databind.DeserializationFeature;
@@ -29,7 +31,9 @@ public final class ForwardInventoryEnvelope {
 
     private ForwardInventoryEnvelope() {}
 
-    public static void validateReserve(byte[] body, String command, String correlation, String key) {
+    public record Reserve(CommandIdentity identity, String legacyHash) {}
+
+    public static Reserve validateReserve(byte[] body, String command, String correlation, String key) {
         var request = parse(body, Set.of("storeId", "items"));
         var preimage = common(request, command, correlation, "RESERVE");
         if (!("reserve:" + preimage.get("orderId") + ":v1").equals(key)) {
@@ -49,12 +53,17 @@ public final class ForwardInventoryEnvelope {
             }
             input.add(new Item(text(item, "sku", 128), quantity.intValue()));
         }
-        preimage.put("items", InventoryService.normalize(input).stream()
+        var normalized = InventoryService.normalize(input);
+        preimage.put("items", normalized.stream()
                 .map(item -> new TreeMap<>(Map.of("quantity", item.quantity(), "sku", item.sku()))).toList());
-        verifyHash(request, preimage);
+        var identity = identity(request, preimage, key);
+        var legacy = new ReserveRequest(identity.orderId(), identity.reservationId(), (String) preimage.get("storeId"),
+                normalized);
+        return new Reserve(identity, InventoryService.hash(legacy, normalized));
     }
 
-    public static void validateCommit(byte[] body, String command, String correlation, String key, String reservationId) {
+    public static CommandIdentity validateCommit(byte[] body, String command, String correlation, String key,
+            String reservationId) {
         var request = parse(body, Set.of("commitId"));
         var preimage = common(request, command, correlation, "COMMIT");
         Identifiers.require(reservationId, "reservationId");
@@ -65,7 +74,7 @@ public final class ForwardInventoryEnvelope {
             throw invalid("Idempotency-Key does not match Commit identity");
         }
         preimage.put("commitId", identifier(request, "commitId"));
-        verifyHash(request, preimage);
+        return identity(request, preimage, key);
     }
 
     private static JsonNode parse(byte[] body, Set<String> fields) {
@@ -118,7 +127,7 @@ public final class ForwardInventoryEnvelope {
         return value;
     }
 
-    private static void verifyHash(JsonNode request, Map<String, Object> preimage) {
+    private static CommandIdentity identity(JsonNode request, Map<String, Object> preimage, String key) {
         String hash;
         try {
             String canonical = WIRE_JSON.writer().without(JsonWriteFeature.WRITE_HEX_UPPER_CASE)
@@ -131,6 +140,9 @@ public final class ForwardInventoryEnvelope {
         if (!hash.equals(request.path("payloadHash").textValue())) {
             throw new InventoryException(400, "INVALID_PAYLOAD_HASH", "Payload hash does not match the canonical command");
         }
+        return new CommandIdentity((String) preimage.get("operation"), (String) preimage.get("orderId"),
+                (String) preimage.get("reservationId"), request.path("commandId").textValue(),
+                (String) preimage.get("intentId"), key, hash, "canonical-v1");
     }
 
     private static InventoryException invalid(String message) {

@@ -24,6 +24,10 @@ import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
 
 import com.example.orderworkflow.inventory.api.InventoryDtos.*;
+import com.example.orderworkflow.inventory.api.InventoryContractResponses.ReserveResponse;
+import com.example.orderworkflow.inventory.repository.InventoryOperations;
+import com.example.orderworkflow.inventory.repository.InventoryOperations.CommandIdentity;
+import com.example.orderworkflow.inventory.service.InventoryException;
 import com.example.orderworkflow.inventory.service.InventoryService;
 
 import static org.assertj.core.api.Assertions.*;
@@ -45,6 +49,7 @@ class InventoryReserveIntegrationTests {
     @Autowired TestRestTemplate http;
     @Autowired JdbcTemplate jdbc;
     @Autowired InventoryService service;
+    @Autowired InventoryOperations operations;
 
     @BeforeEach
     void seedIsolatedDatabase() {
@@ -53,6 +58,53 @@ class InventoryReserveIntegrationTests {
         stock("STORE-A", "ITEM", 8);
         stock("STORE-A", "EMPTY", 0);
         stock("STORE-B", "ITEM", 20);
+    }
+
+    @Test
+    void forwardReplayUsesTheStoredVersionWithoutChangingStockOrJournal() {
+        var request = request("STORE-A", "ITEM", 2);
+        String reserveKey = key(request);
+        var legacy = service.reserve(request, reserveKey);
+        var legacyHash = jdbc.queryForObject("SELECT payload_hash FROM inventory_operations WHERE idempotency_key = ?",
+                String.class, reserveKey);
+        var reservation = request.reservationId();
+        var canonical = new CommandIdentity("RESERVE", request.orderId(), reservation,
+                "00000002-0000-4000-8000-000000000007", "00000001-0000-4000-8000-000000000007",
+                reserveKey, "a".repeat(64), "canonical-v1");
+        assertThatThrownBy(() -> operations.replayForwardReserve(canonical, legacyHash))
+                .isInstanceOfSatisfying(InventoryException.class,
+                        failure -> assertThat(failure.code()).isEqualTo("RESERVE_HISTORY_UNAVAILABLE"));
+        assertThat(jdbc.queryForObject("SELECT hash_schema_version FROM inventory_operations WHERE idempotency_key = ?",
+                String.class, reserveKey)).isNull();
+
+        jdbc.update("UPDATE inventory_operations SET hash_schema_version = 'legacy-reserve-v1' WHERE idempotency_key = ?",
+                reserveKey);
+        var stock = jdbc.queryForList("SELECT to_jsonb(i)::text FROM inventory i ORDER BY product_id", String.class);
+        var journal = jdbc.queryForList("SELECT to_jsonb(o)::text FROM inventory_operations o", String.class);
+        var replay = operations.replayForwardReserve(canonical, legacyHash).orElseThrow();
+        assertThat(replay.path("reservationId").asText()).isEqualTo(reservation);
+        assertThat(replay.path("status").asText()).isEqualTo(legacy.status());
+        assertThatThrownBy(() -> operations.replayForwardReserve(canonical, "b".repeat(64)))
+                .isInstanceOfSatisfying(InventoryException.class,
+                        failure -> assertThat(failure.code()).isEqualTo("IDEMPOTENCY_KEY_CONFLICT"));
+        assertThat(jdbc.queryForList("SELECT to_jsonb(o)::text FROM inventory_operations o", String.class))
+                .isEqualTo(journal);
+
+        jdbc.update("DELETE FROM inventory_operations WHERE idempotency_key = ?", reserveKey);
+        operations.save(canonical, 1, null, null, legacy.status(),
+                new ReserveResponse(reservation, request.orderId(), legacy.status(), legacy.createdAt(), null));
+        var canonicalJournal = jdbc.queryForList("SELECT to_jsonb(o)::text FROM inventory_operations o", String.class);
+        assertThat(operations.replayForwardReserve(canonical, legacyHash).orElseThrow()).isEqualTo(replay);
+        var other = new CommandIdentity(canonical.operation(), canonical.orderId(), canonical.reservationId(),
+                "00000002-0000-4000-8000-000000000008", canonical.intentId(), reserveKey, canonical.hash(),
+                canonical.hashVersion());
+        assertThatThrownBy(() -> operations.replayForwardReserve(other, legacyHash))
+                .isInstanceOfSatisfying(InventoryException.class,
+                        failure -> assertThat(failure.code()).isEqualTo("IDEMPOTENCY_KEY_CONFLICT"));
+        assertThat(jdbc.queryForList("SELECT to_jsonb(o)::text FROM inventory_operations o", String.class))
+                .isEqualTo(canonicalJournal);
+        assertThat(jdbc.queryForList("SELECT to_jsonb(i)::text FROM inventory i ORDER BY product_id", String.class))
+                .isEqualTo(stock);
     }
 
     @Test
