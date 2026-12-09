@@ -29,10 +29,20 @@ public class CanonicalCaptureReplayRepository {
     /** verifiedPrincipalId must come from trusted Order authority, never from the wire body. */
     @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
     public Optional<JsonNode> replay(CanonicalCaptureCommand command, String verifiedPrincipalId) {
+        return lookup(command, verifiedPrincipalId, true);
+    }
+
+    /** First-write lookup. A missing binding goes through preparation and its independent scope checks. */
+    @Transactional(readOnly = true)
+    public Optional<JsonNode> findReplay(CanonicalCaptureCommand command, String verifiedPrincipalId) {
+        return lookup(command, verifiedPrincipalId, false);
+    }
+
+    private Optional<JsonNode> lookup(CanonicalCaptureCommand command, String verifiedPrincipalId, boolean requireBinding) {
         if (verifiedPrincipalId == null || !verifiedPrincipalId.equals(command.ownerPrincipalId())) {
             throw notFound();
         }
-        var binding = jdbc.query("""
+        var bindings = jdbc.query("""
                 SELECT a.command_id, a.intent_id, a.idempotency_key, a.payload_hash, a.hash_schema_version,
                        o.amount, o.currency, a.status
                 FROM payment_obligations o
@@ -43,8 +53,12 @@ public class CanonicalCaptureReplayRepository {
                     AND a.attempt_id = ? AND o.owner_principal_id = ?
                 """, (rs, row) -> new Binding(rs.getObject(1, UUID.class), rs.getObject(2, UUID.class),
                 rs.getString(3), rs.getString(4), rs.getString(5), rs.getBigDecimal(6), rs.getString(7), rs.getString(8)),
-                command.orderId(), command.obligationId(), command.attemptId(), verifiedPrincipalId)
-                .stream().findFirst().orElseThrow(CanonicalCaptureReplayRepository::notFound);
+                command.orderId(), command.obligationId(), command.attemptId(), verifiedPrincipalId);
+        if (bindings.isEmpty()) {
+            if (requireBinding) throw notFound();
+            return Optional.empty();
+        }
+        var binding = bindings.get(0);
 
         if (!binding.commandId().equals(command.commandId()) || !binding.intentId().equals(command.intentId())
                 || !binding.key().equals(command.idempotencyKey()) || !binding.hash().equals(command.payloadHash())

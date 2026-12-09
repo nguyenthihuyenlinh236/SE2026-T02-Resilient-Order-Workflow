@@ -36,6 +36,13 @@ public class PaymentEffectRepository {
     private record Attempt(UUID id, String paymentId, int ordinal, UUID commandId, UUID intentId,
             String key, String hash, String hashVersion, String status, String debitEvidence, boolean retryable) {}
 
+    /** Serialize a Capture replay check and any subsequent write with other Capture transactions. */
+    @Transactional(propagation = Propagation.MANDATORY)
+    public void lockCaptureWriter(String orderId, String verifiedPrincipalId) {
+        mode.requireCanonicalWriter(orderId);
+        lockAccount(verifiedPrincipalId);
+    }
+
     /** Internal primitive for an already verified Order grant and the accepted invocation of this transaction. */
     @Transactional(propagation = Propagation.MANDATORY)
     public String prepareCapture(CanonicalCaptureCommand command, String verifiedPrincipalId,

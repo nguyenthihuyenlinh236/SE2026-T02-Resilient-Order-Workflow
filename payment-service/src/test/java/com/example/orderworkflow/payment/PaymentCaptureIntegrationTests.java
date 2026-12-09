@@ -50,6 +50,7 @@ import com.example.orderworkflow.payment.repository.PaymentEffectRepository;
 import com.example.orderworkflow.payment.repository.PaymentWriteModeRepository;
 import com.example.orderworkflow.payment.service.PaymentCaptureService;
 import com.example.orderworkflow.payment.service.CanonicalCaptureCommand;
+import com.example.orderworkflow.payment.service.CanonicalCaptureService;
 import com.example.orderworkflow.payment.service.PaymentException;
 import com.fasterxml.jackson.databind.ObjectMapper;
 
@@ -656,6 +657,45 @@ class PaymentCaptureIntegrationTests {
         assertThat(jdbc.queryForObject("SELECT balance FROM mock_accounts", Integer.class)).isZero();
         assertThat(jdbc.queryForList("SELECT direction FROM payment_ledger", String.class)).containsExactly("DEBIT");
         assertThat(jdbc.queryForList("SELECT operation FROM operation_journal", String.class)).containsExactly("CAPTURE");
+    }
+
+    @Test
+    void canonicalCaptureRollsBackPreparationAndDebitOnJournalFailureAndReplaysAfterRetry() {
+        var database = migratedDatabase("canonical_capture_transaction", "7");
+        var jdbc = new JdbcTemplate(database);
+        var tx = new TransactionTemplate(new DataSourceTransactionManager(database));
+        var mode = new PaymentWriteModeRepository(jdbc);
+        tx.executeWithoutResult(status -> mode.cutOverToCanonical());
+        jdbc.update("INSERT INTO mock_accounts VALUES ('ACCT-1', 'OWNER-1', 'VND', 100, 0)");
+        var service = new CanonicalCaptureService(new PaymentEffectRepository(jdbc, mode),
+                new CanonicalCaptureReplayRepository(jdbc, new ObjectMapper()));
+        UUID obligation = UUID.randomUUID();
+        UUID attempt = UUID.randomUUID();
+        var command = new CanonicalCaptureCommand(UUID.randomUUID(), "trace", UUID.randomUUID(), UUID.randomUUID(),
+                1, "a".repeat(64), "ORDER-1", obligation, attempt, "OWNER-1", "75.00", "VND",
+                "payment:capture:" + obligation + ":" + attempt + ":v1");
+        var invocation = new PaymentEffectRepository.Invocation(command.commandId(), command.intentId(), "TX-1", 1);
+        var grant = new CanonicalCaptureService.VerifiedCapture("OWNER-1", command.payloadHash(), 1, invocation);
+        jdbc.execute("ALTER TABLE operation_journal ADD CONSTRAINT reject_capture_fixture CHECK (operation <> 'CAPTURE')");
+        assertThatThrownBy(() -> tx.execute(status -> service.capture(command, grant)))
+                .isInstanceOf(DataIntegrityViolationException.class).hasStackTraceContaining("reject_capture_fixture");
+        assertThat(jdbc.queryForObject("SELECT balance FROM mock_accounts", Integer.class)).isEqualTo(100);
+        for (String table : List.of("payment_obligations", "payment_attempts", "payment_ledger", "operation_journal")) {
+            assertThat(jdbc.queryForObject("SELECT count(*) FROM " + table, Integer.class)).isZero();
+        }
+        jdbc.execute("ALTER TABLE operation_journal DROP CONSTRAINT reject_capture_fixture");
+        var retry = new CanonicalCaptureService.VerifiedCapture("OWNER-1", command.payloadHash(), 1,
+                new PaymentEffectRepository.Invocation(command.commandId(), command.intentId(), "TX-2", 1));
+        var saved = tx.execute(status -> service.capture(command, retry));
+        assertThat(saved.path("status").asText()).isEqualTo("SUCCEEDED");
+        assertThat(saved.path("debitEvidence").asText()).isEqualTo("POSTED");
+        assertThat(saved.size()).isEqualTo(14);
+        var replay = tx.execute(status -> service.capture(command, retry));
+        assertThat(replay).isEqualTo(saved);
+        assertThat(jdbc.queryForObject("SELECT balance FROM mock_accounts", Integer.class)).isEqualTo(25);
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM payment_ledger", Integer.class)).isOne();
+        assertThat(jdbc.queryForObject("SELECT target_transaction_id FROM operation_journal", String.class))
+                .isEqualTo("TX-2");
     }
 
     @Test
