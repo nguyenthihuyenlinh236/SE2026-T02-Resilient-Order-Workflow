@@ -659,6 +659,55 @@ class PaymentCaptureIntegrationTests {
     }
 
     @Test
+    void capturePreparationHydratesVerifiedGuardAndReusesOnlyTheSameOpenAttempt() {
+        var database = migratedDatabase("capture_prepare", "7");
+        var jdbc = new JdbcTemplate(database);
+        var tx = new TransactionTemplate(new DataSourceTransactionManager(database));
+        var mode = new PaymentWriteModeRepository(jdbc);
+        var effects = new PaymentEffectRepository(jdbc, mode);
+        jdbc.update("INSERT INTO mock_accounts VALUES ('ACCT-1', 'OWNER-1', 'VND', 100, 0)");
+        UUID obligation = UUID.randomUUID();
+        UUID attempt = UUID.randomUUID();
+        UUID commandId = UUID.randomUUID();
+        UUID intentId = UUID.randomUUID();
+        String hash = "a".repeat(64);
+        var command = new CanonicalCaptureCommand(commandId, "trace", intentId, UUID.randomUUID(), 1, hash,
+                "ORDER-1", obligation, attempt, "OWNER-1", "100.00", "VND",
+                "payment:capture:" + obligation + ":" + attempt + ":v1");
+        var invocation = new PaymentEffectRepository.Invocation(commandId, intentId, "TX-PREPARE", 1);
+        assertThatThrownBy(() -> tx.execute(status -> effects.prepareCapture(command, "OWNER-1", hash, 1, invocation)))
+                .isInstanceOf(IllegalStateException.class).hasMessageContaining("writes are disabled");
+        tx.executeWithoutResult(status -> {
+            mode.cutOverToCanonical();
+            effects.lockClosureScope("ORDER-1", obligation, "OWNER-1", attempt);
+        });
+        assertThatThrownBy(() -> tx.execute(status -> effects.prepareCapture(command, "OTHER", hash, 1, invocation)))
+                .isInstanceOf(IllegalStateException.class).hasMessageContaining("verified Order grant");
+        assertThatThrownBy(() -> tx.execute(status -> effects.prepareCapture(command, "OWNER-1", hash, 2, invocation)))
+                .isInstanceOf(IllegalStateException.class).hasMessageContaining("Previous Attempt");
+        assertThat(jdbc.queryForObject("SELECT status FROM payment_obligations", String.class)).isEqualTo("GUARD_ONLY");
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM payment_attempts", Integer.class)).isZero();
+
+        String paymentId = tx.execute(status -> effects.prepareCapture(command, "OWNER-1", hash, 1, invocation));
+        String repeated = tx.execute(status -> effects.prepareCapture(command, "OWNER-1", hash, 1,
+                new PaymentEffectRepository.Invocation(commandId, intentId, "TX-RETRY", 1)));
+        assertThat(repeated).isEqualTo(paymentId);
+        assertThat(jdbc.queryForObject("SELECT status FROM payment_obligations", String.class)).isEqualTo("ACTIVE");
+        assertThat(jdbc.queryForObject("SELECT status FROM payment_attempts", String.class)).isEqualTo("IN_PROGRESS");
+        UUID newAttempt = UUID.randomUUID();
+        var second = new CanonicalCaptureCommand(UUID.randomUUID(), "trace", UUID.randomUUID(), command.claimToken(),
+                1, hash, "ORDER-1", obligation, newAttempt, "OWNER-1", "100", "VND",
+                "payment:capture:" + obligation + ":" + newAttempt + ":v1");
+        var secondInvocation = new PaymentEffectRepository.Invocation(second.commandId(), second.intentId(), "TX-2", 1);
+        assertThatThrownBy(() -> tx.execute(status -> effects.prepareCapture(second, "OWNER-1", hash, 2, secondInvocation)))
+                .isInstanceOf(IllegalStateException.class).hasMessageContaining("Previous Attempt");
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM payment_attempts", Integer.class)).isOne();
+        assertThat(jdbc.queryForObject("SELECT balance FROM mock_accounts", Integer.class)).isEqualTo(100);
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM payment_ledger", Integer.class)).isZero();
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM operation_journal", Integer.class)).isZero();
+    }
+
+    @Test
     void captureReplayRequiresVerifiedBindingAndReturnsOnlyTheStoredFinalSnapshot() throws Exception {
         var fixture = effectFixture("canonical_capture_replay", 200);
         var attempt = insertAttempt(fixture.jdbc(), fixture.obligation(), 1, false);
