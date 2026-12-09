@@ -15,6 +15,7 @@ import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.test.web.client.TestRestTemplate;
+import org.springframework.context.annotation.Import;
 import org.springframework.http.*;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.test.context.DynamicPropertyRegistry;
@@ -32,9 +33,11 @@ import com.example.orderworkflow.inventory.service.InventoryService;
 
 import static org.assertj.core.api.Assertions.*;
 
+@Import(LegacyReserveFixture.class)
 @Testcontainers
 @SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT, properties = {
-        "spring.flyway.enabled=true", "spring.sql.init.mode=never", "management.health.rabbit.enabled=false"})
+        "spring.flyway.enabled=true", "spring.sql.init.mode=never", "management.health.rabbit.enabled=false",
+        "INVENTORY_INTERNAL_ORDER_TOKEN=order_service_test_token_012345678901234567890"})
 class InventoryReserveIntegrationTests {
     @Container
     static final PostgreSQLContainer<?> POSTGRES = new PostgreSQLContainer<>("postgres:16");
@@ -58,6 +61,47 @@ class InventoryReserveIntegrationTests {
         stock("STORE-A", "ITEM", 8);
         stock("STORE-A", "EMPTY", 0);
         stock("STORE-B", "ITEM", 20);
+    }
+
+    @Test
+    void runtimeReserveRoutesCannotCreateStockEffectsBeforeGateWiring() throws Exception {
+        var request = request("STORE-A", "ITEM", 2);
+        var headers = new HttpHeaders();
+        headers.setContentType(MediaType.APPLICATION_JSON);
+        headers.set("Idempotency-Key", key(request));
+        var stock = jdbc.queryForList("SELECT to_jsonb(i)::text FROM inventory i ORDER BY product_id", String.class);
+        for (String path : List.of("/api/v1/inventory/reservations", "/internal/v1/reservations")) {
+            var response = http.exchange(path, HttpMethod.POST, new HttpEntity<>(request, headers), String.class);
+            assertThat(response.getStatusCode()).isEqualTo(HttpStatus.UNAUTHORIZED);
+        }
+        headers.setBearerAuth("order_service_test_token_012345678901234567890");
+        var legacy = http.exchange("/api/v1/inventory/reservations", HttpMethod.POST,
+                new HttpEntity<>(request, headers), ApiError.class);
+        assertThat(legacy.getStatusCode()).isEqualTo(HttpStatus.SERVICE_UNAVAILABLE);
+        assertThat(legacy.getBody().code()).isEqualTo("SERVICE_UNAVAILABLE");
+        String intent = "00000001-0000-4000-8000-000000000007";
+        String command = "00000002-0000-4000-8000-000000000007";
+        String preimage = """
+                {"intentId":"%s","items":[{"quantity":2,"sku":"ITEM"}],"operation":"RESERVE","orderId":"%s","reservationId":"%s","storeId":"STORE-A"}"""
+                .formatted(intent, request.orderId(), request.reservationId());
+        String hash = java.util.HexFormat.of().formatHex(java.security.MessageDigest.getInstance("SHA-256")
+                .digest(preimage.getBytes(java.nio.charset.StandardCharsets.UTF_8)));
+        String canonicalBody = """
+                {"orderId":"%s","reservationId":"%s","storeId":"STORE-A","items":[{"sku":"ITEM","quantity":2}],
+                 "commandId":"%s","correlationId":"trace-1","intentId":"%s",
+                 "claimToken":"00000003-0000-4000-8000-000000000007","generation":1,"payloadHash":"%s"}
+                """.formatted(request.orderId(), request.reservationId(), command, intent, hash);
+        headers.set("X-Command-Id", command);
+        headers.set("X-Correlation-Id", "trace-1");
+        var canonical = http.exchange("/internal/v1/reservations", HttpMethod.POST,
+                new HttpEntity<>(canonicalBody, headers), ContractErrorResponse.class);
+        assertThat(canonical.getStatusCode()).isEqualTo(HttpStatus.SERVICE_UNAVAILABLE);
+        assertThat(canonical.getBody().error().code()).isEqualTo("SERVICE_UNAVAILABLE");
+        assertThat(jdbc.queryForList("SELECT to_jsonb(i)::text FROM inventory i ORDER BY product_id", String.class))
+                .isEqualTo(stock);
+        for (String table : List.of("inventory_order_guards", "reservations", "reservation_items", "inventory_operations")) {
+            assertThat(jdbc.queryForObject("SELECT count(*) FROM " + table, Integer.class)).isZero();
+        }
     }
 
     @Test
@@ -189,7 +233,7 @@ class InventoryReserveIntegrationTests {
                 new ReserveRequest(request.orderId(), request.reservationId(), "STORE-A", List.of(new Item("ITEM", 3))),
                 new ReserveRequest(request.orderId(), UUID.randomUUID().toString(), "STORE-A", request.items()),
                 new ReserveRequest(request.orderId(), request.reservationId(), "STORE-B", request.items()))) {
-            var response = http.exchange("/api/v1/inventory/reservations", HttpMethod.POST,
+            var response = http.exchange(LegacyReserveFixture.LEGACY, HttpMethod.POST,
                     entity(changed, key(request)), ApiError.class);
             assertThat(response.getStatusCode()).isEqualTo(HttpStatus.CONFLICT);
             assertThat(response.getBody().code()).isEqualTo("IDEMPOTENCY_KEY_CONFLICT");
@@ -203,7 +247,7 @@ class InventoryReserveIntegrationTests {
         var first = request("STORE-A", "ITEM", 2);
         post(first);
         var second = new ReserveRequest(UUID.randomUUID().toString(), first.reservationId(), "STORE-A", first.items());
-        var response = http.exchange("/api/v1/inventory/reservations", HttpMethod.POST,
+        var response = http.exchange(LegacyReserveFixture.LEGACY, HttpMethod.POST,
                 entity(second, key(second)), ApiError.class);
         assertThat(response.getStatusCode()).isEqualTo(HttpStatus.CONFLICT);
         assertThat(response.getBody().code()).isEqualTo("RESERVATION_ID_CONFLICT");
@@ -345,7 +389,7 @@ class InventoryReserveIntegrationTests {
     }
 
     private void assertBadRequest(Object body, String key) {
-        var response = http.exchange("/api/v1/inventory/reservations", HttpMethod.POST, entity(body, key), ApiError.class);
+        var response = http.exchange(LegacyReserveFixture.LEGACY, HttpMethod.POST, entity(body, key), ApiError.class);
         assertThat(response.getStatusCode()).isEqualTo(HttpStatus.BAD_REQUEST);
         assertThat(response.getBody().code()).isEqualTo("INVALID_REQUEST");
         assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM reservations", Integer.class)).isZero();
@@ -354,7 +398,7 @@ class InventoryReserveIntegrationTests {
     }
 
     private ResponseEntity<Reservation> post(ReserveRequest request) {
-        return http.exchange("/api/v1/inventory/reservations", HttpMethod.POST, entity(request, key(request)), Reservation.class);
+        return http.exchange(LegacyReserveFixture.LEGACY, HttpMethod.POST, entity(request, key(request)), Reservation.class);
     }
 
     private HttpEntity<?> entity(Object body, String key) {

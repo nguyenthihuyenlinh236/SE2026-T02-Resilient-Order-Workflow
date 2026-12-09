@@ -18,6 +18,7 @@ import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.test.web.client.TestRestTemplate;
+import org.springframework.context.annotation.Import;
 import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.http.*;
 import org.springframework.jdbc.core.JdbcTemplate;
@@ -40,6 +41,7 @@ import com.example.orderworkflow.inventory.service.InventoryService;
 import static org.assertj.core.api.Assertions.*;
 import static org.mockito.Mockito.*;
 
+@Import(LegacyReserveFixture.class)
 @Testcontainers
 @SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT, properties = {
         "spring.flyway.enabled=true", "spring.sql.init.mode=never", "management.health.rabbit.enabled=false"})
@@ -292,7 +294,7 @@ class InventoryLifecycleIntegrationTests {
     }
 
     @Test
-    void commitUndoRequireRealAuthorityAndHaveNoHttpEffectRoute() {
+    void commitUndoRequireRealAuthorityAndLegacyRoutesCannotApplyEffects() {
         var request = new ReserveRequest("ORD-53", "RES-53", "STORE", List.of(new Item("A", 3)));
         inventory.reserve(request, reserveKey(request));
         var command = commitCommand("CMD-COMMIT");
@@ -308,11 +310,11 @@ class InventoryLifecycleIntegrationTests {
         assertError(() -> transaction.executeWithoutResult(ignored -> withoutGate.undo(undo, "COMMIT-53", "UNDO-53", "expiry")),
                 409, "GATE_DENIED");
 
-        for (String prefix : List.of("/internal/v1", "/api/v1/inventory")) {
-            for (String operation : List.of("commit", "undo-commit")) {
-                assertThat(http.postForEntity(prefix + "/reservations/RES-53/" + operation, "{}", String.class).getStatusCode())
-                        .isEqualTo(HttpStatus.NOT_FOUND);
-            }
+        assertThat(http.postForEntity("/internal/v1/reservations/RES-53/commit", "{}", String.class).getStatusCode())
+                .isEqualTo(HttpStatus.UNAUTHORIZED);
+        for (String path : List.of("/api/v1/inventory/reservations/RES-53/commit",
+                "/api/v1/inventory/reservations/RES-53/undo-commit", "/internal/v1/reservations/RES-53/undo-commit")) {
+            assertThat(http.postForEntity(path, "{}", String.class).getStatusCode()).isEqualTo(HttpStatus.NOT_FOUND);
         }
         assertThat(inventory.reservation(request.reservationId()).status()).isEqualTo("COMMITTED");
         assertThat(inventory.stock("STORE", "A").availableQuantity()).isEqualTo(7);
@@ -382,7 +384,7 @@ class InventoryLifecycleIntegrationTests {
     @ValueSource(strings = {"/api/v1/inventory"})
     void reservationRoutesSupportReserveLookupReleaseAndReplay(String prefix) {
         var request = reserveRequest();
-        var reserved = http.exchange(prefix + "/reservations", HttpMethod.POST,
+        var reserved = http.exchange(LegacyReserveFixture.LEGACY, HttpMethod.POST,
                 entity(request, reserveKey(request)), Reservation.class);
         assertThat(reserved.getStatusCode()).isEqualTo(HttpStatus.OK);
         assertThat(reserved.getBody().status()).isEqualTo("RESERVED");
@@ -394,7 +396,7 @@ class InventoryLifecycleIntegrationTests {
                 HttpMethod.POST, entity(body, releaseKey(request)), ReleaseResult.class);
         assertThat(released.getStatusCode()).isEqualTo(HttpStatus.OK);
         assertThat(released.getBody().status()).isEqualTo("RELEASED");
-        var replay = http.exchange(prefix + "/reservations", HttpMethod.POST,
+        var replay = http.exchange(LegacyReserveFixture.LEGACY, HttpMethod.POST,
                 entity(request, reserveKey(request)), Reservation.class);
         assertThat(replay.getStatusCode()).isEqualTo(HttpStatus.OK);
         assertThat(replay.getBody()).isEqualTo(reserved.getBody());
@@ -425,7 +427,7 @@ class InventoryLifecycleIntegrationTests {
         headers.setContentType(MediaType.APPLICATION_JSON);
         headers.set("Idempotency-Key", reserveKey(request));
         headers.set("X-Correlation-Id", "corr-validation-001");
-        var response = http.exchange("/internal/v1/reservations", HttpMethod.POST,
+        var response = http.exchange(LegacyReserveFixture.INTERNAL, HttpMethod.POST,
                 new HttpEntity<>(invalid, headers), ContractErrorResponse.class);
         assertThat(response.getStatusCode()).isEqualTo(HttpStatus.BAD_REQUEST);
         var error = response.getBody().error();
@@ -441,7 +443,7 @@ class InventoryLifecycleIntegrationTests {
         var malformed = http.getForEntity("/internal/v1/reservations/by-order/invalid!id", ContractErrorResponse.class);
         assertThat(malformed.getStatusCode()).isEqualTo(HttpStatus.BAD_REQUEST);
         assertThat(malformed.getBody().error().code()).isEqualTo("INVALID_IDENTIFIER");
-        var missingHeader = http.postForEntity("/internal/v1/reservations", reserveRequest(), ContractErrorResponse.class);
+        var missingHeader = http.postForEntity(LegacyReserveFixture.INTERNAL, reserveRequest(), ContractErrorResponse.class);
         assertThat(missingHeader.getStatusCode()).isEqualTo(HttpStatus.BAD_REQUEST);
         assertThat(missingHeader.getBody().error().code()).isEqualTo("VALIDATION_ERROR");
     }
@@ -451,7 +453,7 @@ class InventoryLifecycleIntegrationTests {
         var request = reserveRequest();
         inventory.reserve(request, reserveKey(request));
         var changed = new ReserveRequest(request.orderId(), request.reservationId(), request.storeId(), List.of(new Item("A", 9)));
-        var response = http.exchange("/internal/v1/reservations", HttpMethod.POST,
+        var response = http.exchange(LegacyReserveFixture.INTERNAL, HttpMethod.POST,
                 entity(changed, reserveKey(request)), ContractErrorResponse.class);
         assertThat(response.getStatusCode()).isEqualTo(HttpStatus.CONFLICT);
         assertThat(response.getBody().error().code()).isEqualTo("IDEMPOTENCY_KEY_CONFLICT");
@@ -795,7 +797,7 @@ class InventoryLifecycleIntegrationTests {
         String order = "ORD-001" + "x".repeat(length - 7);
         String reservation = "RES-001" + "x".repeat(length - 7);
         var request = new ReserveRequest(order, reservation, "STORE", List.of(new Item("A", 2), new Item("B", 3)));
-        var reserved = http.exchange("/api/v1/inventory/reservations", HttpMethod.POST,
+        var reserved = http.exchange(LegacyReserveFixture.LEGACY, HttpMethod.POST,
                 entity(request, reserveKey(request)), Reservation.class);
         assertThat(reserved.getStatusCode()).isEqualTo(HttpStatus.OK);
         assertThat(reserved.getBody().orderId()).isEqualTo(order);
@@ -816,11 +818,11 @@ class InventoryLifecycleIntegrationTests {
     @ValueSource(strings = {"bad!id", "_leading", "-leading", "has space", "khóa"})
     void invalidStringIdentifiersReturn400WithoutWrites(String id) {
         var request = new ReserveRequest(id, "RES-001", "STORE", List.of(new Item("A", 2)));
-        var response = http.exchange("/internal/v1/reservations", HttpMethod.POST,
+        var response = http.exchange(LegacyReserveFixture.INTERNAL, HttpMethod.POST,
                 entity(request, "reserve:" + id + ":v1"), ContractErrorResponse.class);
         assertThat(response.getStatusCode()).isEqualTo(HttpStatus.BAD_REQUEST);
         var invalidReservation = new ReserveRequest("ORD-001", id, "STORE", request.items());
-        assertThat(http.exchange("/internal/v1/reservations", HttpMethod.POST,
+        assertThat(http.exchange(LegacyReserveFixture.INTERNAL, HttpMethod.POST,
                 entity(invalidReservation, "reserve:ORD-001:v1"), ContractErrorResponse.class).getStatusCode())
                 .isEqualTo(HttpStatus.BAD_REQUEST);
         assertThat(count("inventory_order_guards")).isZero();
@@ -831,7 +833,7 @@ class InventoryLifecycleIntegrationTests {
     void identifiersLongerThan128AreRejectedInBodyAndPath() {
         String tooLong = "x".repeat(129);
         var request = new ReserveRequest(tooLong, "RES-001", "STORE", List.of(new Item("A", 2)));
-        assertThat(http.exchange("/internal/v1/reservations", HttpMethod.POST,
+        assertThat(http.exchange(LegacyReserveFixture.INTERNAL, HttpMethod.POST,
                 entity(request, "reserve:" + tooLong + ":v1"), ContractErrorResponse.class).getStatusCode())
                 .isEqualTo(HttpStatus.BAD_REQUEST);
         var path = http.getForEntity("/internal/v1/reservations/by-order/" + tooLong, ContractErrorResponse.class);
@@ -1001,7 +1003,7 @@ class InventoryLifecycleIntegrationTests {
         var items = java.util.stream.IntStream.range(0, size)
                 .mapToObj(i -> new Item("MISSING-" + i, 1)).toList();
         var request = new ReserveRequest("ORD-100", "RES-100", "STORE", items);
-        var response = http.exchange("/api/v1/inventory/reservations", HttpMethod.POST,
+        var response = http.exchange(LegacyReserveFixture.LEGACY, HttpMethod.POST,
                 entity(request, reserveKey(request)), Reservation.class);
         assertThat(response.getStatusCode()).isEqualTo(HttpStatus.OK);
         assertThat(response.getBody().status()).isEqualTo("REJECTED");
@@ -1015,7 +1017,7 @@ class InventoryLifecycleIntegrationTests {
     void reserveRejects101ItemsBeforeWriting() {
         var items = java.util.stream.IntStream.range(0, 101).mapToObj(i -> new Item("ITEM-" + i, 1)).toList();
         var request = new ReserveRequest("ORD-101", "RES-101", "STORE", items);
-        var response = http.exchange("/internal/v1/reservations", HttpMethod.POST,
+        var response = http.exchange(LegacyReserveFixture.INTERNAL, HttpMethod.POST,
                 entity(request, reserveKey(request)), ContractErrorResponse.class);
         assertThat(response.getStatusCode()).isEqualTo(HttpStatus.BAD_REQUEST);
         assertThat(response.getBody().error().code()).isEqualTo("VALIDATION_ERROR");
@@ -1028,7 +1030,7 @@ class InventoryLifecycleIntegrationTests {
     void reserveRejectsNonIntegerQuantityWithoutWrites(String quantity) {
         String body = "{\"orderId\":\"ORD-QTY\",\"reservationId\":\"RES-QTY\",\"storeId\":\"STORE\","
                 + "\"items\":[{\"sku\":\"A\",\"quantity\":" + quantity + "}]}";
-        var response = http.exchange("/internal/v1/reservations", HttpMethod.POST,
+        var response = http.exchange(LegacyReserveFixture.INTERNAL, HttpMethod.POST,
                 entity(body, "reserve:ORD-QTY:v1"), ContractErrorResponse.class);
         assertThat(response.getStatusCode()).isEqualTo(HttpStatus.BAD_REQUEST);
         assertThat(response.getBody().error().code()).isEqualTo("VALIDATION_ERROR");
@@ -1040,7 +1042,7 @@ class InventoryLifecycleIntegrationTests {
     @Test
     void internalReserveAndLookupUseContractFieldsAndPreserveReplayAfterRelease() {
         var request = reserveRequest();
-        var reserved = http.exchange("/internal/v1/reservations", HttpMethod.POST,
+        var reserved = http.exchange(LegacyReserveFixture.INTERNAL, HttpMethod.POST,
                 entity(request, reserveKey(request)), com.fasterxml.jackson.databind.JsonNode.class);
         assertThat(reserved.getStatusCode()).isEqualTo(HttpStatus.OK);
         var original = reserved.getBody();
@@ -1058,7 +1060,7 @@ class InventoryLifecycleIntegrationTests {
         assertThat(query.getBody().get("idempotencyKey").asText()).isEqualTo(reserveKey(request));
         assertThat(query.getBody().get("status").asText()).isEqualTo("RESERVED");
         release(request);
-        var replay = http.exchange("/internal/v1/reservations", HttpMethod.POST,
+        var replay = http.exchange(LegacyReserveFixture.INTERNAL, HttpMethod.POST,
                 entity(request, reserveKey(request)), com.fasterxml.jackson.databind.JsonNode.class);
         assertThat(replay.getBody()).isEqualTo(original);
         var current = http.getForEntity("/internal/v1/reservations/by-order/" + request.orderId(),
@@ -1076,7 +1078,7 @@ class InventoryLifecycleIntegrationTests {
         var request = new ReserveRequest(base.orderId(), base.reservationId(), "STORE",
                 List.of(new Item(reason.equals("PRODUCT_NOT_FOUND") ? "MISSING" : "A",
                         reason.equals("INVENTORY_NOT_AVAILABLE") ? 11 : 1)));
-        var response = http.exchange("/internal/v1/reservations", HttpMethod.POST,
+        var response = http.exchange(LegacyReserveFixture.INTERNAL, HttpMethod.POST,
                 entity(request, reserveKey(request)), com.fasterxml.jackson.databind.JsonNode.class);
         assertThat(response.getStatusCode()).isEqualTo(HttpStatus.OK);
         assertThat(response.getBody().get("status").asText()).isEqualTo("REJECTED");
@@ -1088,7 +1090,7 @@ class InventoryLifecycleIntegrationTests {
         assertThat(query.getBody().get("reservationId").isNull()).isTrue();
         assertThat(query.getBody().get("reasonCode").asText()).isEqualTo(reason);
         assertThat(query.getBody().get("idempotencyKey").asText()).isEqualTo(reserveKey(request));
-        var replay = http.exchange("/internal/v1/reservations", HttpMethod.POST,
+        var replay = http.exchange(LegacyReserveFixture.INTERNAL, HttpMethod.POST,
                 entity(request, reserveKey(request)), com.fasterxml.jackson.databind.JsonNode.class);
         assertThat(replay.getBody()).isEqualTo(response.getBody());
         assertStock(0);
@@ -1231,7 +1233,7 @@ class InventoryLifecycleIntegrationTests {
     void missingInternalCorrelationIsRejectedBeforeWritesButLegacyRouteStillWorks() {
         var caller = new TestRestTemplate();
         var request = reserveRequest();
-        var response = caller.exchange(http.getRootUri() + "/internal/v1/reservations", HttpMethod.POST,
+        var response = caller.exchange(http.getRootUri() + LegacyReserveFixture.INTERNAL, HttpMethod.POST,
                 entity(request, reserveKey(request)), ContractErrorResponse.class);
         assertThat(response.getStatusCode()).isEqualTo(HttpStatus.BAD_REQUEST);
         assertThat(response.getBody().error().code()).isEqualTo("VALIDATION_ERROR");
@@ -1240,7 +1242,7 @@ class InventoryLifecycleIntegrationTests {
                 .isEqualTo(response.getBody().error().correlationId());
         assertThat(count("inventory_order_guards")).isZero();
         assertThat(count("inventory_operations")).isZero();
-        var legacy = caller.exchange(http.getRootUri() + "/api/v1/inventory/reservations", HttpMethod.POST,
+        var legacy = caller.exchange(http.getRootUri() + LegacyReserveFixture.LEGACY, HttpMethod.POST,
                 entity(request, reserveKey(request)), Reservation.class);
         assertThat(legacy.getStatusCode()).isEqualTo(HttpStatus.OK);
     }
@@ -1254,7 +1256,7 @@ class InventoryLifecycleIntegrationTests {
             headers.set("Idempotency-Key", reserveKey(request));
             headers.set("X-Correlation-Id", "corr-001");
             headers.set(field, "x".repeat(129));
-            var response = http.exchange("/internal/v1/reservations", HttpMethod.POST,
+            var response = http.exchange(LegacyReserveFixture.INTERNAL, HttpMethod.POST,
                     new HttpEntity<>(request, headers), ContractErrorResponse.class);
             assertThat(response.getStatusCode()).isEqualTo(HttpStatus.BAD_REQUEST);
             assertThat(response.getBody().error().code()).isEqualTo("VALIDATION_ERROR");
@@ -1283,7 +1285,7 @@ class InventoryLifecycleIntegrationTests {
     @Test
     void transportCorrelationDoesNotChangeReserveHashOrPersistedSnapshot() {
         var request = reserveRequest();
-        var original = http.exchange("/internal/v1/reservations", HttpMethod.POST,
+        var original = http.exchange(LegacyReserveFixture.INTERNAL, HttpMethod.POST,
                 entity(request, reserveKey(request)), com.fasterxml.jackson.databind.JsonNode.class);
         String hash = jdbc.queryForObject("SELECT payload_hash FROM inventory_operations", String.class);
         String snapshot = jdbc.queryForObject("SELECT response_payload::text FROM inventory_operations", String.class);
@@ -1291,7 +1293,7 @@ class InventoryLifecycleIntegrationTests {
         headers.setContentType(MediaType.APPLICATION_JSON);
         headers.set("Idempotency-Key", reserveKey(request));
         headers.set("X-Correlation-Id", "corr-query-002");
-        var replay = http.exchange("/internal/v1/reservations", HttpMethod.POST,
+        var replay = http.exchange(LegacyReserveFixture.INTERNAL, HttpMethod.POST,
                 new HttpEntity<>(request, headers), com.fasterxml.jackson.databind.JsonNode.class);
         assertThat(replay.getStatusCode()).isEqualTo(HttpStatus.OK);
         assertThat(replay.getBody()).isEqualTo(original.getBody());
@@ -1335,7 +1337,7 @@ class InventoryLifecycleIntegrationTests {
         // A cancellation guard alone does not fabricate a Reservation resource.
         assertThat(http.getForEntity("/internal/v1/reservations/by-order/" + request.orderId(),
                 ContractErrorResponse.class).getStatusCode()).isEqualTo(HttpStatus.NOT_FOUND);
-        var late = http.exchange("/internal/v1/reservations", HttpMethod.POST,
+        var late = http.exchange(LegacyReserveFixture.INTERNAL, HttpMethod.POST,
                 entity(request, reserveKey(request)), com.fasterxml.jackson.databind.JsonNode.class);
         assertThat(late.getStatusCode()).isEqualTo(HttpStatus.OK);
         assertThat(late.getBody().get("status").asText()).isEqualTo("REJECTED");
@@ -1344,7 +1346,7 @@ class InventoryLifecycleIntegrationTests {
         var cancelReplay = http.exchange(cancelPath, HttpMethod.POST,
                 entity(cancelBody, cancelKey(request.orderId())), CancelResult.class);
         assertThat(cancelReplay.getBody()).isEqualTo(cancelled.getBody());
-        var reserveReplay = http.exchange("/internal/v1/reservations", HttpMethod.POST,
+        var reserveReplay = http.exchange(LegacyReserveFixture.INTERNAL, HttpMethod.POST,
                 entity(request, reserveKey(request)), com.fasterxml.jackson.databind.JsonNode.class);
         assertThat(reserveReplay.getBody()).isEqualTo(late.getBody());
         var current = http.getForEntity("/internal/v1/reservations/by-order/" + request.orderId(),
@@ -1366,7 +1368,7 @@ class InventoryLifecycleIntegrationTests {
         assertThat(missing.getBody().error().code()).isEqualTo("RESERVATION_NOT_FOUND");
         assertThat(count("inventory_order_guards")).isZero();
         assertThat(count("inventory_operations")).isZero();
-        var reserved = http.exchange("/internal/v1/reservations", HttpMethod.POST,
+        var reserved = http.exchange(LegacyReserveFixture.INTERNAL, HttpMethod.POST,
                 entity(request, reserveKey(request)), com.fasterxml.jackson.databind.JsonNode.class);
         assertThat(reserved.getStatusCode()).isEqualTo(HttpStatus.OK);
         assertThat(reserved.getBody().get("status").asText()).isEqualTo("RESERVED");
@@ -1387,14 +1389,14 @@ class InventoryLifecycleIntegrationTests {
         var cancelBody = new CancelRequest(request.orderId(), "EXPIRED");
         String cancelPath = "/internal/v1/orders/" + request.orderId() + "/cancel";
         var results = concurrently(List.of(
-                () -> http.exchange("/internal/v1/reservations", HttpMethod.POST,
+                () -> http.exchange(LegacyReserveFixture.INTERNAL, HttpMethod.POST,
                         entity(request, reserveKey(request)), com.fasterxml.jackson.databind.JsonNode.class),
                 () -> http.exchange(cancelPath, HttpMethod.POST,
                         entity(cancelBody, cancelKey(request.orderId())), CancelResult.class)));
         for (Object result : results) {
             assertThat(((ResponseEntity<?>) result).getStatusCode()).isEqualTo(HttpStatus.OK);
         }
-        var reserveReplay = http.exchange("/internal/v1/reservations", HttpMethod.POST,
+        var reserveReplay = http.exchange(LegacyReserveFixture.INTERNAL, HttpMethod.POST,
                 entity(request, reserveKey(request)), com.fasterxml.jackson.databind.JsonNode.class);
         var cancelReplay = http.exchange(cancelPath, HttpMethod.POST,
                 entity(cancelBody, cancelKey(request.orderId())), CancelResult.class);
@@ -1440,7 +1442,7 @@ class InventoryLifecycleIntegrationTests {
             var target = field.equals("sku") ? json.get("items").get(0) : json;
             ((com.fasterxml.jackson.databind.node.ObjectNode) target).set(field, mapper.readTree(scalar));
             String key = field.equals("orderId") ? "reserve:" + scalar + ":v1" : reserveKey(request);
-            var response = http.exchange("/internal/v1/reservations", HttpMethod.POST,
+            var response = http.exchange(LegacyReserveFixture.INTERNAL, HttpMethod.POST,
                     entity(json.toString(), key), ContractErrorResponse.class);
             assertThat(response.getStatusCode()).as("field %s with %s", field, scalar).isEqualTo(HttpStatus.BAD_REQUEST);
             assertThat(response.getBody().error().code()).isEqualTo("VALIDATION_ERROR");
@@ -1475,12 +1477,12 @@ class InventoryLifecycleIntegrationTests {
     @Test
     void numericLookingStringIdentifierRemainsValidAndReplays() {
         var request = new ReserveRequest("123", "456", "STORE", List.of(new Item("A", 2)));
-        var first = http.exchange("/internal/v1/reservations", HttpMethod.POST,
+        var first = http.exchange(LegacyReserveFixture.INTERNAL, HttpMethod.POST,
                 entity(request, reserveKey(request)), com.fasterxml.jackson.databind.JsonNode.class);
         assertThat(first.getStatusCode()).isEqualTo(HttpStatus.OK);
         assertThat(first.getBody().get("orderId").isTextual()).isTrue();
         assertThat(first.getBody().get("orderId").asText()).isEqualTo("123");
-        var replay = http.exchange("/internal/v1/reservations", HttpMethod.POST,
+        var replay = http.exchange(LegacyReserveFixture.INTERNAL, HttpMethod.POST,
                 entity(request, reserveKey(request)), com.fasterxml.jackson.databind.JsonNode.class);
         assertThat(replay.getBody()).isEqualTo(first.getBody());
         assertThat(count("inventory_operations")).isEqualTo(1);
@@ -1498,7 +1500,7 @@ class InventoryLifecycleIntegrationTests {
         Object body = operation.equals("RELEASE")
                 ? new InternalReleaseRequest("cmd-db-failure", request.orderId(), "corr-001") : request;
         String path = operation.equals("RELEASE")
-                ? "/internal/v1/reservations/" + request.reservationId() + "/release" : "/internal/v1/reservations";
+                ? "/internal/v1/reservations/" + request.reservationId() + "/release" : LegacyReserveFixture.INTERNAL;
         String key = operation.equals("RELEASE") ? releaseKey(request) : reserveKey(request);
         // Fail after stock/resource changes, at the command snapshot insert.
         jdbc.execute("CREATE FUNCTION test_http_snapshot_failure() RETURNS trigger LANGUAGE plpgsql AS $$ "
