@@ -20,6 +20,8 @@ import java.util.concurrent.locks.LockSupport;
 
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.flywaydb.core.Flyway;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
@@ -657,6 +659,86 @@ class PaymentCaptureIntegrationTests {
         assertThat(jdbc.queryForObject("SELECT balance FROM mock_accounts", Integer.class)).isZero();
         assertThat(jdbc.queryForList("SELECT direction FROM payment_ledger", String.class)).containsExactly("DEBIT");
         assertThat(jdbc.queryForList("SELECT operation FROM operation_journal", String.class)).containsExactly("CAPTURE");
+    }
+
+    @Test
+    void canonicalDuplicateCommandsSerializeAndReturnOneDebitSnapshot() throws Exception {
+        var f = effectFixture("canonical_same_command_race", 200);
+        var service = new CanonicalCaptureService(f.effects(),
+                new CanonicalCaptureReplayRepository(f.jdbc(), new ObjectMapper()));
+        UUID attempt = UUID.randomUUID();
+        var command = new CanonicalCaptureCommand(UUID.randomUUID(), "trace", UUID.randomUUID(), UUID.randomUUID(),
+                1, "a".repeat(64), "ORDER-1", f.obligation(), attempt, "OWNER-1", "100.00", "VND",
+                "payment:capture:" + f.obligation() + ":" + attempt + ":v1");
+        var firstGrant = captureGrant(command, "TX-FIRST", 1);
+        var duplicateGrant = captureGrant(command, "TX-DUPLICATE", 1);
+        var competingPid = new CompletableFuture<Integer>();
+        var executor = Executors.newSingleThreadExecutor();
+        try {
+            var firstResult = f.tx().execute(status -> {
+                var snapshot = service.capture(command, firstGrant);
+                var duplicate = executor.submit(() -> f.tx().execute(next -> {
+                    competingPid.complete(f.jdbc().queryForObject("SELECT pg_backend_pid()", Integer.class));
+                    return service.capture(command, duplicateGrant);
+                }));
+                awaitBlockedByCurrentTransaction(f.jdbc(), competingPid.orTimeout(10, TimeUnit.SECONDS).join());
+                return Map.entry(snapshot, duplicate);
+            });
+            assertThat(firstResult.getValue().get(15, TimeUnit.SECONDS)).isEqualTo(firstResult.getKey());
+        } finally {
+            executor.shutdownNow();
+        }
+        assertThat(f.jdbc().queryForObject("SELECT balance FROM mock_accounts", Integer.class)).isEqualTo(100);
+        assertThat(f.jdbc().queryForObject("SELECT count(*) FROM payment_attempts", Integer.class)).isOne();
+        assertThat(f.jdbc().queryForObject("SELECT count(*) FROM payment_ledger", Integer.class)).isOne();
+        assertThat(f.jdbc().queryForList("SELECT target_transaction_id FROM operation_journal", String.class))
+                .containsExactly("TX-FIRST");
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"same-attempt", "different-attempt", "newer-generation"})
+    void capturePreparationAppliesTheTombstoneOnlyToItsAttemptCommandAndGeneration(String scenario) {
+        var f = effectFixture("capture_fence_" + scenario.replace('-', '_'), 100);
+        UUID closedAttempt = UUID.randomUUID();
+        UUID commandId = UUID.randomUUID();
+        f.jdbc().update("""
+                INSERT INTO closure_journal (closure_id, idempotency_key, obligation_id, operation,
+                    attempt_id, command_id, request_hash, status, closed_at)
+                VALUES ('CLOSE-FENCE', 'closure-fence-key', ?, 'CAPTURE', ?, ?, repeat('c', 64),
+                    'NO_EFFECT', clock_timestamp())
+                """, f.obligation(), closedAttempt, commandId);
+        f.jdbc().update("""
+                INSERT INTO closure_tombstones (closure_id, obligation_id, operation, attempt_id,
+                    command_id, request_hash, closed_generation, no_effect_at)
+                VALUES ('CLOSE-FENCE', ?, 'CAPTURE', ?, ?, repeat('c', 64), 3, clock_timestamp())
+                """, f.obligation(), closedAttempt, commandId);
+        UUID attempt = scenario.equals("different-attempt") ? UUID.randomUUID() : closedAttempt;
+        long generation = scenario.equals("newer-generation") ? 4 : 3;
+        var command = new CanonicalCaptureCommand(commandId, "trace", UUID.randomUUID(), UUID.randomUUID(),
+                generation, "a".repeat(64), "ORDER-1", f.obligation(), attempt, "OWNER-1", "100.00", "VND",
+                "payment:capture:" + f.obligation() + ":" + attempt + ":v1");
+        var grant = captureGrant(command, "TX-FENCE", 1);
+        if (scenario.equals("same-attempt")) {
+            assertThatThrownBy(() -> f.tx().execute(status -> f.effects().prepareCapture(command,
+                    grant.principalId(), grant.payloadHash(), grant.ordinal(), grant.invocation())))
+                    .isInstanceOf(IllegalStateException.class).hasMessageContaining("closed for this generation");
+            assertThat(f.jdbc().queryForObject("SELECT count(*) FROM payment_attempts", Integer.class)).isZero();
+        } else {
+            // A fixture grant isolates the Payment fence. This does not imply Order would grant it.
+            f.tx().execute(status -> f.effects().prepareCapture(command, grant.principalId(), grant.payloadHash(),
+                    grant.ordinal(), grant.invocation()));
+            assertThat(f.jdbc().queryForObject("SELECT attempt_id FROM payment_attempts", UUID.class)).isEqualTo(attempt);
+        }
+        assertThat(f.jdbc().queryForObject("SELECT balance FROM mock_accounts", Integer.class)).isEqualTo(100);
+        assertThat(f.jdbc().queryForObject("SELECT count(*) FROM payment_ledger", Integer.class)).isZero();
+        assertThat(f.jdbc().queryForObject("SELECT count(*) FROM operation_journal", Integer.class)).isZero();
+    }
+
+    private static CanonicalCaptureService.VerifiedCapture captureGrant(CanonicalCaptureCommand command,
+            String targetTransactionId, int ordinal) {
+        return new CanonicalCaptureService.VerifiedCapture(command.ownerPrincipalId(), command.payloadHash(), ordinal,
+                new PaymentEffectRepository.Invocation(command.commandId(), command.intentId(),
+                        targetTransactionId, command.generation()));
     }
 
     @Test
