@@ -121,16 +121,21 @@ public class InventoryOperations {
 
     public void save(CommandIdentity command, long generation, String commitId, String undoId, String status,
             Object response) {
+        save(command, generation, commitId, undoId, status, null, response);
+    }
+
+    public void save(CommandIdentity command, long generation, String commitId, String undoId, String status,
+            String reasonCode, Object response) {
         try {
             int inserted = jdbc.update("""
                     INSERT INTO inventory_operations
                         (idempotency_key, order_id, operation, reservation_id, command_id, intent_id, generation,
-                         payload_hash, hash_schema_version, status, commit_id, undo_id, response_code, response_payload)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 200, CAST(? AS jsonb))
+                         payload_hash, hash_schema_version, status, commit_id, undo_id, reason_code, response_code, response_payload)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 200, CAST(? AS jsonb))
                     ON CONFLICT DO NOTHING
                     """, command.key(), command.orderId(), command.operation(), command.reservationId(),
                     command.commandId(), command.intentId(), generation, command.hash(), command.hashVersion(),
-                    status, commitId, undoId, mapper.writeValueAsString(response));
+                    status, commitId, undoId, reasonCode, mapper.writeValueAsString(response));
             if (inserted != 1) {
                 throw commandConflict();
             }

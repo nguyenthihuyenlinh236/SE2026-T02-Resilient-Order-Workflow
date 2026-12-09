@@ -45,6 +45,14 @@ public class InventoryService {
                     "Original Reserve response is unavailable; query the Reservation instead");
         }
 
+        String reason = lockReserveStock(request, items);
+        allocateReserveStock(request, items, reason);
+        var result = repository.insert(request, key, hash, items, reason);
+        operations.save(request.orderId(), key, "RESERVE", hash, result);
+        return result;
+    }
+
+    String lockReserveStock(ReserveRequest request, List<Item> items) {
         String reason = repository.cancelled(request.orderId()) ? "ORDER_CANCELLED" : null;
         // Consistent lock order across all multi-product requests prevents lock cycles.
         for (Item item : reason == null ? items : List.<Item>of()) {
@@ -54,10 +62,11 @@ public class InventoryService {
                 reason = "INSUFFICIENT_STOCK";
             }
         }
+        return reason;
+    }
+
+    void allocateReserveStock(ReserveRequest request, List<Item> items, String reason) {
         if (reason == null) { items.forEach(item -> repository.allocate(request.storeId(), item)); }
-        var result = repository.insert(request, key, hash, items, reason);
-        operations.save(request.orderId(), key, "RESERVE", hash, result);
-        return result;
     }
 
     @Transactional(readOnly = true)

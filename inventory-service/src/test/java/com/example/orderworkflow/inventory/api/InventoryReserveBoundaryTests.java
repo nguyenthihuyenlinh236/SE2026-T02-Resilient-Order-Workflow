@@ -1,24 +1,25 @@
 package com.example.orderworkflow.inventory.api;
 
 import static org.mockito.Mockito.verifyNoInteractions;
-import static org.mockito.Mockito.when;
+import static org.mockito.Mockito.doReturn;
+import static org.mockito.Mockito.doThrow;
 import static org.mockito.ArgumentMatchers.any;
-import static org.mockito.ArgumentMatchers.eq;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.header;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
 import com.example.orderworkflow.inventory.service.InventoryService;
-import com.example.orderworkflow.inventory.repository.InventoryOperations;
+import com.example.orderworkflow.inventory.service.InventoryException;
+import com.example.orderworkflow.inventory.service.InventoryForwardService;
 import com.example.orderworkflow.inventory.service.InventoryCommitService.CommitResult;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.util.HexFormat;
-import java.util.Optional;
 import java.time.Instant;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.BeforeEach;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.autoconfigure.web.servlet.WebMvcTest;
 import org.springframework.http.MediaType;
@@ -41,7 +42,14 @@ class InventoryReserveBoundaryTests {
     private InventoryService service;
 
     @MockitoBean
-    private InventoryOperations operations;
+    private InventoryForwardService forward;
+
+    @BeforeEach
+    void unavailableByDefault() {
+        var unavailable = new InventoryException(503, "SERVICE_UNAVAILABLE", "Order Gate is unavailable");
+        doThrow(unavailable).when(forward).reserve(any());
+        doThrow(unavailable).when(forward).commit(any());
+    }
 
     @Test
     void canonicalReserveRejectsMissingAndWrongCredentialsBeforeInvokingService() throws Exception {
@@ -54,7 +62,7 @@ class InventoryReserveBoundaryTests {
                         .header("Authorization", "Bearer " + "x".repeat(45))
                         .header("X-Correlation-Id", "trace-1"))
                 .andExpect(status().isUnauthorized());
-        verifyNoInteractions(service, operations);
+        verifyNoInteractions(service, forward);
     }
 
     @Test
@@ -110,16 +118,15 @@ class InventoryReserveBoundaryTests {
                 {"orderId":"ORD-001","reservationId":"RSV-001","status":"RESERVED",
                  "reservedAt":"2026-12-09T01:02:03Z","reasonCode":null}
                 """);
-        when(operations.replayForwardReserve(any(), any())).thenReturn(Optional.of(savedReserve));
+        doReturn(savedReserve).when(forward).reserve(any());
         send("/internal/v1/reservations", RESERVE_KEY, COMMAND,
                 body(reserveHash, "\"storeId\":\"STORE-1\",\"items\":[{\"sku\":\"A\",\"quantity\":1}]"))
                 .andExpect(status().isOk()).andExpect(jsonPath("$.reservedAt").value("2026-12-09T01:02:03Z"));
 
         var commitHash = hash("""
                 {"commitId":"COMMIT-001","intentId":"%s","operation":"COMMIT","orderId":"ORD-001","reservationId":"RSV-001"}""".formatted(INTENT));
-        when(operations.replay(any(InventoryOperations.CommandIdentity.class), eq(CommitResult.class)))
-                .thenReturn(Optional.of(new CommitResult("COMMIT", "ORD-001", "RSV-001", "COMMIT-001", "COMMITTED",
-                        Instant.parse("2026-12-09T02:03:04Z"), COMMIT_KEY)));
+        doReturn(new CommitResult("COMMIT", "ORD-001", "RSV-001", "COMMIT-001", "COMMITTED",
+                Instant.parse("2026-12-09T02:03:04Z"), COMMIT_KEY)).when(forward).commit(any());
         send("/internal/v1/reservations/RSV-001/commit", COMMIT_KEY, COMMAND,
                 body(commitHash, "\"commitId\":\"COMMIT-001\""))
                 .andExpect(status().isOk()).andExpect(jsonPath("$.committedAt").value("2026-12-09T02:03:04Z"));

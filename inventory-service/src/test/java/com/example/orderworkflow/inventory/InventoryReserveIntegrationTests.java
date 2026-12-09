@@ -20,6 +20,7 @@ import org.springframework.http.*;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
+import org.springframework.test.context.bean.override.mockito.MockitoSpyBean;
 import org.testcontainers.containers.PostgreSQLContainer;
 import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
@@ -29,9 +30,15 @@ import com.example.orderworkflow.inventory.api.InventoryContractResponses.Reserv
 import com.example.orderworkflow.inventory.repository.InventoryOperations;
 import com.example.orderworkflow.inventory.repository.InventoryOperations.CommandIdentity;
 import com.example.orderworkflow.inventory.service.InventoryException;
+import com.example.orderworkflow.inventory.service.InventoryForwardService;
+import com.example.orderworkflow.inventory.service.ForwardInventoryEnvelope;
+import com.example.orderworkflow.inventory.service.OrderGateClient;
 import com.example.orderworkflow.inventory.service.InventoryService;
 
 import static org.assertj.core.api.Assertions.*;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.doAnswer;
 
 @Import(LegacyReserveFixture.class)
 @Testcontainers
@@ -53,6 +60,8 @@ class InventoryReserveIntegrationTests {
     @Autowired JdbcTemplate jdbc;
     @Autowired InventoryService service;
     @Autowired InventoryOperations operations;
+    @Autowired InventoryForwardService forward;
+    @MockitoSpyBean OrderGateClient gate;
 
     @BeforeEach
     void seedIsolatedDatabase() {
@@ -61,6 +70,65 @@ class InventoryReserveIntegrationTests {
         stock("STORE-A", "ITEM", 8);
         stock("STORE-A", "EMPTY", 0);
         stock("STORE-B", "ITEM", 20);
+    }
+
+    @Test
+    void forwardReserveAndCommitRequireFreshGateUnderLockBeforeWritingAndReplayWithoutGate() {
+        var request = request("STORE-A", "ITEM", 2);
+        var reserveIdentity = new CommandIdentity("RESERVE", request.orderId(), request.reservationId(),
+                "00000002-0000-4000-8000-000000000007", "00000001-0000-4000-8000-000000000007",
+                key(request), "a".repeat(64), "canonical-v1");
+        var fence = new ForwardInventoryEnvelope.Fence("trace-1", UUID.randomUUID(), 1);
+        var reserve = new ForwardInventoryEnvelope.Reserve(reserveIdentity, "b".repeat(64), request, fence);
+        var commitIdentity = new CommandIdentity("COMMIT", request.orderId(), request.reservationId(),
+                "00000002-0000-4000-8000-000000000008", "00000001-0000-4000-8000-000000000008",
+                "inventory:commit:" + request.orderId() + ":" + request.reservationId() + ":v1",
+                "c".repeat(64), "canonical-v1");
+        var commit = new ForwardInventoryEnvelope.Commit(commitIdentity, "COMMIT-001", fence);
+        var calls = new ArrayList<OrderGateClient.Invocation>();
+        doAnswer(call -> {
+            var invocation = call.<OrderGateClient.Invocation>getArgument(0);
+            calls.add(invocation);
+            boolean reserving = invocation.operation() == OrderGateClient.Operation.RESERVE;
+            assertThat(jdbc.queryForObject("SELECT count(*) FROM inventory_operations", Integer.class))
+                    .isEqualTo(reserving ? 0 : 1);
+            assertThat(service.stock("STORE-A", "ITEM").availableQuantity()).isEqualTo(reserving ? 8 : 6);
+            assertThat(jdbc.queryForObject(
+                    "SELECT sold_quantity FROM inventory WHERE store_id = 'STORE-A' AND sku = 'ITEM'", Integer.class))
+                    .isZero();
+            try (var observer = jdbc.getDataSource().getConnection(); var statement = observer.createStatement()) {
+                assertThatThrownBy(() -> statement.executeQuery("""
+                        SELECT product_id FROM inventory WHERE store_id = 'STORE-A' AND sku = 'ITEM' FOR UPDATE NOWAIT
+                        """)).isInstanceOfSatisfying(java.sql.SQLException.class,
+                        error -> assertThat(error.getSQLState()).isEqualTo("55P03"));
+            }
+            if (calls.size() % 2 == 1) {
+                throw new InventoryException(409, "GATE_DENIED", "Fixture denial");
+            }
+            return null;
+        }).when(gate).requireAccepted(any(), eq("trace-1"));
+
+        assertThatThrownBy(() -> forward.reserve(reserve)).isInstanceOf(InventoryException.class);
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM inventory_order_guards", Integer.class)).isZero();
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM reservations", Integer.class)).isZero();
+        assertThat(service.stock("STORE-A", "ITEM").availableQuantity()).isEqualTo(8);
+        var reserved = forward.reserve(reserve);
+        assertThat(forward.reserve(reserve)).isEqualTo(reserved);
+        assertThatThrownBy(() -> forward.commit(commit)).isInstanceOf(InventoryException.class);
+        assertThat(service.reservation(request.reservationId()).status()).isEqualTo("RESERVED");
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM inventory_operations", Integer.class)).isOne();
+        var committed = forward.commit(commit);
+        assertThat(forward.commit(commit)).isEqualTo(committed);
+        assertThat(committed.status()).isEqualTo("COMMITTED");
+        assertThat(service.stock("STORE-A", "ITEM").availableQuantity()).isEqualTo(6);
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM inventory_operations", Integer.class)).isEqualTo(2);
+        assertThat(calls).extracting(OrderGateClient.Invocation::operation).containsExactly(
+                OrderGateClient.Operation.RESERVE, OrderGateClient.Operation.RESERVE,
+                OrderGateClient.Operation.COMMIT, OrderGateClient.Operation.COMMIT);
+        assertThat(calls).extracting(OrderGateClient.Invocation::invocationId).doesNotHaveDuplicates();
+        assertThat(calls).extracting(OrderGateClient.Invocation::targetTransactionId).doesNotHaveDuplicates();
+        assertThat(calls).extracting(OrderGateClient.Invocation::payloadHash)
+                .containsExactly(reserveIdentity.hash(), reserveIdentity.hash(), commitIdentity.hash(), commitIdentity.hash());
     }
 
     @Test

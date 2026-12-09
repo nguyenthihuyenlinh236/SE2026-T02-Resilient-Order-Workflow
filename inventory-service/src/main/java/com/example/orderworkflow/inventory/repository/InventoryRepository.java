@@ -30,6 +30,10 @@ public class InventoryRepository {
                 String.class, orderId);
     }
 
+    public void setLocalLockTimeout(long milliseconds) {
+        jdbc.queryForObject("SELECT set_config('lock_timeout', ?, true)", String.class, milliseconds + "ms");
+    }
+
     public Optional<Stock> stock(UUID productId, boolean lock) {
         return jdbc.query("SELECT *, on_hand_quantity - reserved_quantity - sold_quantity - other_commitments AS available "
                 + "FROM inventory WHERE product_id = ?" + (lock ? " FOR UPDATE" : ""),
@@ -161,10 +165,16 @@ public class InventoryRepository {
     }
 
     public Reservation insert(ReserveRequest request, String key, String hash, List<Item> items, String reason) {
+        return insert(request, key, hash, items, reason, null);
+    }
+
+    public Reservation insert(ReserveRequest request, String key, String hash, List<Item> items, String reason,
+            Long generation) {
         String id = request.reservationId();
         jdbc.update("INSERT INTO reservations(reservation_id, order_id, reserve_key, payload_hash, status, "
-                        + "rejection_reason, store_id) VALUES (?, ?, ?, ?, ?, ?, ?)",
-                id, request.orderId(), key, hash, reason == null ? "RESERVED" : "REJECTED", reason, request.storeId());
+                        + "rejection_reason, store_id, generation) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                id, request.orderId(), key, hash, reason == null ? "RESERVED" : "REJECTED", reason, request.storeId(),
+                generation);
         for (Item item : items) {
             jdbc.update("INSERT INTO reservation_items(reservation_id, sku, product_id, quantity) "
                             + "VALUES (?, ?, (SELECT product_id FROM inventory WHERE store_id = ? AND sku = ?), ?)",

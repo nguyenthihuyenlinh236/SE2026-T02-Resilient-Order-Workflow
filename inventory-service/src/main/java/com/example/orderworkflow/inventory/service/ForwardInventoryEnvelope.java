@@ -19,19 +19,22 @@ import java.util.HexFormat;
 import java.util.Map;
 import java.util.Set;
 import java.util.TreeMap;
+import java.util.UUID;
 import java.util.regex.Pattern;
 
 public final class ForwardInventoryEnvelope {
     private static final ObjectMapper WIRE_JSON = new ObjectMapper()
             .enable(JsonParser.Feature.STRICT_DUPLICATE_DETECTION)
             .enable(DeserializationFeature.FAIL_ON_TRAILING_TOKENS);
-    private static final Pattern UUID = Pattern.compile("[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}");
+    private static final Pattern UUID_FORMAT = Pattern.compile("[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}");
     private static final Set<String> COMMON = Set.of("orderId", "reservationId", "commandId", "correlationId",
             "intentId", "claimToken", "generation", "payloadHash");
 
     private ForwardInventoryEnvelope() {}
 
-    public record Reserve(CommandIdentity identity, String legacyHash) {}
+    public record Fence(String correlationId, UUID claimToken, long generation) {}
+    public record Reserve(CommandIdentity identity, String legacyHash, ReserveRequest request, Fence fence) {}
+    public record Commit(CommandIdentity identity, String commitId, Fence fence) {}
 
     public static Reserve validateReserve(byte[] body, String command, String correlation, String key) {
         var request = parse(body, Set.of("storeId", "items"));
@@ -59,10 +62,10 @@ public final class ForwardInventoryEnvelope {
         var identity = identity(request, preimage, key);
         var legacy = new ReserveRequest(identity.orderId(), identity.reservationId(), (String) preimage.get("storeId"),
                 normalized);
-        return new Reserve(identity, InventoryService.hash(legacy, normalized));
+        return new Reserve(identity, InventoryService.hash(legacy, normalized), legacy, fence(request, correlation));
     }
 
-    public static CommandIdentity validateCommit(byte[] body, String command, String correlation, String key,
+    public static Commit validateCommit(byte[] body, String command, String correlation, String key,
             String reservationId) {
         var request = parse(body, Set.of("commitId"));
         var preimage = common(request, command, correlation, "COMMIT");
@@ -73,8 +76,14 @@ public final class ForwardInventoryEnvelope {
         if (!("inventory:commit:" + preimage.get("orderId") + ":" + reservationId + ":v1").equals(key)) {
             throw invalid("Idempotency-Key does not match Commit identity");
         }
-        preimage.put("commitId", identifier(request, "commitId"));
-        return identity(request, preimage, key);
+        String commitId = identifier(request, "commitId");
+        preimage.put("commitId", commitId);
+        return new Commit(identity(request, preimage, key), commitId, fence(request, correlation));
+    }
+
+    private static Fence fence(JsonNode request, String correlation) {
+        return new Fence(correlation, UUID.fromString(request.path("claimToken").textValue()),
+                request.path("generation").longValue());
     }
 
     private static JsonNode parse(byte[] body, Set<String> fields) {
@@ -99,8 +108,8 @@ public final class ForwardInventoryEnvelope {
             throw new InventoryException(400, "HEADER_BODY_MISMATCH", "Command and correlation headers must match the body");
         }
         String intent = text(request, "intentId", 128);
-        if (!UUID.matcher(commandId).matches() || !UUID.matcher(intent).matches()
-                || !UUID.matcher(text(request, "claimToken", 128)).matches()) {
+        if (!UUID_FORMAT.matcher(commandId).matches() || !UUID_FORMAT.matcher(intent).matches()
+                || !UUID_FORMAT.matcher(text(request, "claimToken", 128)).matches()) {
             throw invalid("commandId, intentId and claimToken must be canonical UUIDs");
         }
         var generation = request.path("generation");
