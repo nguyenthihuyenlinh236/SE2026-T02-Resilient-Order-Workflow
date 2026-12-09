@@ -7,6 +7,7 @@ import org.springframework.beans.factory.annotation.Value;
 import org.springframework.transaction.interceptor.TransactionAspectSupport;
 import java.time.Instant;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
 
@@ -50,28 +51,39 @@ public class SagaRepository {
         return id;
     }
 
-    // Bootstrap belongs to the originating Create Order transaction. Subsequent
-    // steps are inserted with their canonical intent, under Saga fencing.
+    // Create initializes branch permission. SEND and Gate still require a live claim and dispatch right.
     @Transactional(propagation = Propagation.MANDATORY)
-    public UUID insertInitialReserveStep(UUID sagaId, String correlationId, String key,
-            String sagaPayload, String requestPayload) {
-        var saga = findById(sagaId).flatMap(row -> persistence.lock(row.orderId()))
-                .filter(row -> row.id().equals(sagaId) && row.claim().generation() == 0)
-                .orElseThrow(() -> new IllegalStateException("Reserve bootstrap is no longer available"));
-        UUID id = UUID.randomUUID();
-        int inserted = jdbc.update("""
-                INSERT INTO saga_steps(step_id,saga_id,operation,command_id,correlation_id,idempotency_key,
-                    saga_payload,request_payload,payload_hash,status)
-                SELECT ?,s.saga_id,'RESERVE',?,?,?,CAST(? AS jsonb),CAST(? AS jsonb),
-                    encode(sha256(convert_to(CAST(? AS jsonb)::text,'UTF8')),'hex'),'NOT_STARTED'
-                FROM sagas s JOIN orders o ON o.order_id=s.order_id
-                WHERE s.saga_id=? AND s.status='RUNNING' AND s.branch='SUCCESS'
-                    AND s.generation=0 AND s.claim_token IS NULL AND o.status='PENDING'
+    public void bootstrapReserve(String orderId, String owner, String reservationId, String storeId,
+            List<Map<String, Object>> items) {
+        var saga = persistence.lock(orderId)
+                .orElseThrow(() -> new IllegalStateException("Reserve bootstrap requires an Order and Saga"));
+        int initialized = jdbc.update("""
+                UPDATE sagas s SET forward_dispatch_open=TRUE
+                FROM orders o JOIN users u ON u.principal_id=o.owner_principal_id
+                WHERE s.saga_id=? AND s.order_id=o.order_id AND o.order_id=? AND o.owner_principal_id=?
+                    AND o.xmin=pg_current_xact_id()::xid AND s.xmin=pg_current_xact_id()::xid
+                    AND u.status='ACTIVE' AND 'CUSTOMER'=ANY(u.roles)
+                    AND o.status='PENDING' AND o.consent_status='VERIFIED'
+                    AND o.reservation_id=? AND o.store_id=?
+                    AND s.status='RUNNING' AND s.branch='SUCCESS' AND s.current_operation='RESERVE'
+                    AND s.generation=0 AND s.claim_token IS NULL AND s.lease_until IS NULL
+                    AND NOT s.forward_dispatch_open
                     AND NOT EXISTS (SELECT 1 FROM saga_intents i WHERE i.saga_id=s.saga_id)
-                """, id, UUID.randomUUID(),
-                correlationId, key, sagaPayload, requestPayload, requestPayload, saga.id());
-        if (inserted != 1) throw new IllegalStateException("Reserve bootstrap is no longer available");
-        return id;
+                    AND NOT EXISTS (SELECT 1 FROM saga_steps st WHERE st.saga_id=s.saga_id)
+                """, saga.id(), orderId, owner, reservationId, storeId);
+        if (initialized != 1) {
+            throw new IllegalStateException("Reserve bootstrap is no longer available");
+        }
+
+        UUID intentId = UUID.randomUUID();
+        UUID commandId = UUID.randomUUID();
+        var preimage = json.createObjectNode()
+                .put("operation", "RESERVE").put("orderId", orderId).put("reservationId", reservationId)
+                .put("storeId", storeId).put("intentId", intentId.toString());
+        preimage.set("items", json.valueToTree(items));
+        persistence.insertIntent(saga, new SagaPersistenceRepository.Intent(intentId, "RESERVE", commandId,
+                "reserve:" + orderId + ":v1", CanonicalJson.encode(preimage), CanonicalJson.sha256(preimage),
+                "canonical-v1"));
     }
 
     public Optional<Saga> findByOrderId(String orderId) {
