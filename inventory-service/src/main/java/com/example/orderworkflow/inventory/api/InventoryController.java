@@ -31,13 +31,6 @@ public class InventoryController {
     @GetMapping("/operations")
     public OperationResult operation(@RequestParam String idempotencyKey) { return lifecycle.operation(idempotencyKey); }
 
-    @PostMapping("/reservations")
-    public Object reserve(@Valid @RequestBody ReserveRequest request,
-            @RequestHeader("Idempotency-Key") String key, HttpServletRequest http) {
-        var result = service.reserve(request, key);
-        return internal(http) ? InventoryContractResponses.reserve(result) : result;
-    }
-
     @GetMapping("/products/{productId}")
     public Stock stock(@PathVariable UUID productId) { return service.stock(productId); }
 

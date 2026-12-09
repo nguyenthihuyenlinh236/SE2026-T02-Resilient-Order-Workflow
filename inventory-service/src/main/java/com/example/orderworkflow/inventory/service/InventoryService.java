@@ -31,15 +31,7 @@ public class InventoryService {
 
     @Transactional
     public Reservation reserve(ReserveRequest request, String key) {
-        if (request == null || request.orderId() == null) { throw invalid("orderId is required"); }
-        Identifiers.require(request.orderId(), "orderId");
-        Identifiers.require(request.reservationId(), "reservationId");
-        if (request.reservationId() == null || request.storeId() == null || request.storeId().isBlank()
-                || request.storeId().length() > 100) { throw invalid("reservationId and storeId are required"); }
-        if (!("reserve:" + request.orderId() + ":v1").equals(key)) {
-            throw invalid("Idempotency-Key must be reserve:{orderId}:v1");
-        }
-        List<Item> items = normalize(request.items());
+        List<Item> items = validateReserve(request, key);
         String hash = hash(request, items);
         repository.lockOrder(request.orderId());
         var saved = operations.replay(key, "RESERVE", hash, Reservation.class);
@@ -66,6 +58,25 @@ public class InventoryService {
         var result = repository.insert(request, key, hash, items, reason);
         operations.save(request.orderId(), key, "RESERVE", hash, result);
         return result;
+    }
+
+    @Transactional(readOnly = true)
+    public Reservation replayLegacyReserve(ReserveRequest request, String key) {
+        var items = validateReserve(request, key);
+        return operations.replayVerifiedLegacyReserve(key, hash(request, items), Reservation.class)
+                .orElseThrow(() -> new InventoryException(503, "SERVICE_UNAVAILABLE", "Forward Reserve is unavailable"));
+    }
+
+    private List<Item> validateReserve(ReserveRequest request, String key) {
+        if (request == null || request.orderId() == null) { throw invalid("orderId is required"); }
+        Identifiers.require(request.orderId(), "orderId");
+        Identifiers.require(request.reservationId(), "reservationId");
+        if (request.reservationId() == null || request.storeId() == null || request.storeId().isBlank()
+                || request.storeId().length() > 100) { throw invalid("reservationId and storeId are required"); }
+        if (!("reserve:" + request.orderId() + ":v1").equals(key)) {
+            throw invalid("Idempotency-Key must be reserve:{orderId}:v1");
+        }
+        return normalize(request.items());
     }
 
     @Transactional(readOnly = true)

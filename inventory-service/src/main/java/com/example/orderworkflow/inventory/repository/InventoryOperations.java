@@ -34,6 +34,29 @@ public class InventoryOperations {
         catch (JsonProcessingException e) { throw new IllegalStateException("Invalid persisted command response", e); }
     }
 
+    public <T> Optional<T> replayVerifiedLegacyReserve(String key, String hash, Class<T> type) {
+        return jdbc.query("""
+                SELECT operation, command_id, hash_schema_version, payload_hash, response_payload::text
+                FROM inventory_operations WHERE idempotency_key = ?
+                """, (rs, row) -> {
+            if (!"RESERVE".equals(rs.getString("operation")) || rs.getString("command_id") != null) {
+                throw commandConflict();
+            }
+            if (!"legacy-reserve-v1".equals(rs.getString("hash_schema_version"))) {
+                throw new InventoryException(409, "RESERVE_HISTORY_UNAVAILABLE",
+                        "The stored Reserve hash version cannot be verified");
+            }
+            if (!hash.equals(rs.getString("payload_hash"))) {
+                throw commandConflict();
+            }
+            try {
+                return mapper.readValue(rs.getString("response_payload"), type);
+            } catch (JsonProcessingException e) {
+                throw new IllegalStateException("Invalid persisted Reserve response", e);
+            }
+        }, key).stream().findFirst();
+    }
+
     public void save(String orderId, String key, String operation, String hash, Object response) {
         try {
             jdbc.update("INSERT INTO inventory_operations(idempotency_key, order_id, operation, payload_hash, response_code, response_payload) "
