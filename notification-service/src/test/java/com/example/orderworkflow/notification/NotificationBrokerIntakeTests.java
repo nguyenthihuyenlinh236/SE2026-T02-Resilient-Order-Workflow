@@ -619,6 +619,181 @@ class NotificationBrokerIntakeTests {
         }
     }
 
+    @Test
+    void orderPublisherReplaysSameWireEventAfterCrashBeforeMark(@TempDir Path directory) throws Exception {
+        Path jar = Path.of("../order-service/target/order-service-0.0.1-SNAPSHOT.jar").toAbsolutePath();
+        if ("true".equalsIgnoreCase(System.getenv("CI"))) {
+            assertThat(jar).as("Order boot jar from the Maven reactor").isRegularFile();
+        }
+        org.junit.jupiter.api.Assumptions.assumeTrue(Files.isRegularFile(jar),
+                "Run Maven verify from the reactor to build the Order executable first");
+        String orderDbUrl = POSTGRES.getJdbcUrl().replace("/notification_db", "/order_db");
+        try (var server = adminDatabase(); var sql = server.createStatement()) {
+            sql.execute("CREATE DATABASE order_db");
+        }
+        var event = (ObjectNode) NotificationEventValidatorTests.fixture("order-confirmed.json");
+        UUID eventId = UUID.randomUUID();
+        UUID commandId = UUID.randomUUID();
+        event.put("eventId", eventId.toString()).put("commandId", commandId.toString());
+        String orderId = event.path("aggregateId").asText();
+
+        try (var app = startApp("test", runtimeProperties(directory));
+             var admin = connect("test-admin", ADMIN_PASSWORD);
+             var observer = admin.createChannel();
+             var database = DriverManager.getConnection(orderDbUrl, POSTGRES.getUsername(), POSTGRES.getPassword());
+             var sql = database.createStatement()) {
+            String observe = observer.queueDeclare().getQueue();
+            observer.queueBind(observe, "row.events.v1", "order.confirmed.v1");
+            long before = ackCount();
+            Process first = orderProcess(jar, orderDbUrl, directory.resolve("order-first.log"));
+            GetResponse initial;
+            String orderBefore;
+            try {
+                await(() -> scalar(sql, "SELECT to_regclass('public.flyway_schema_history')::text") != null);
+                await(() -> scalar(sql, """
+                        SELECT installed_rank::text FROM flyway_schema_history
+                        WHERE ltrim(version, '0') = '10' AND success
+                        """) != null);
+                sql.execute("""
+                        CREATE FUNCTION test_suppress_publish_mark() RETURNS trigger LANGUAGE plpgsql AS $$
+                        BEGIN
+                            IF NEW.publish_status = 'PUBLISHED' THEN RETURN NULL; END IF;
+                            RETURN NEW;
+                        END;
+                        $$
+                        """);
+                sql.execute("""
+                        CREATE TRIGGER test_suppress_publish_mark BEFORE UPDATE OF publish_status ON outbox_events
+                        FOR EACH ROW EXECUTE FUNCTION test_suppress_publish_mark()
+                        """);
+                seedOrderOutbox(database, event, eventId, commandId);
+                orderBefore = scalar(sql, "SELECT to_jsonb(o)::text FROM orders o");
+                initial = observe(observer, observe);
+                await(() -> inboxFor(eventId.toString()) == 1 && ackCount() > before);
+                assertThat(scalar(sql, "SELECT publish_status FROM outbox_events")).isEqualTo("NEW");
+                assertThat(scalar(sql, "SELECT attempt_count::text FROM outbox_events")).isEqualTo("1");
+            } finally {
+                stopOrder(first);
+            }
+
+            sql.execute("DROP TRIGGER test_suppress_publish_mark ON outbox_events");
+            // Advance only the test's lease clock so the second process can reclaim immediately.
+            sql.execute("""
+                    UPDATE outbox_events SET lease_until = clock_timestamp() - interval '1 second',
+                        next_attempt_at = clock_timestamp()
+                    """);
+            Process restarted = orderProcess(jar, orderDbUrl, directory.resolve("order-restarted.log"));
+            try {
+                var replay = observe(observer, observe);
+                assertThat(initial.getProps().getMessageId()).isEqualTo(eventId.toString());
+                assertThat(replay.getProps().getMessageId()).isEqualTo(eventId.toString());
+                assertThat(replay.getBody()).isEqualTo(initial.getBody());
+                var wire = CanonicalNotificationJson.MAPPER.readTree(replay.getBody());
+                assertThat(wire).isEqualTo(event);
+                assertThat(wire.path("payloadHash").asText()).isEqualTo(CanonicalNotificationJson.hash(wire.path("payload")));
+                assertThat(replay.getEnvelope().getRoutingKey()).isEqualTo("order.confirmed.v1");
+                await(() -> "PUBLISHED".equals(scalar(sql, "SELECT publish_status FROM outbox_events"))
+                        && ackCount() >= before + 2);
+                assertThat(scalar(sql, "SELECT attempt_count::text FROM outbox_events")).isEqualTo("2");
+                assertThat(inboxFor(eventId.toString())).isEqualTo(1);
+                try (var notificationDb = adminDatabase()) {
+                    assertThat(snapshot(notificationDb, "notification_tasks", eventId.toString())).hasSize(1);
+                    assertThat(quarantineCount(notificationDb, eventId.toString())).isZero();
+                }
+                assertThat(scalar(sql, "SELECT to_jsonb(o)::text FROM orders o")).isEqualTo(orderBefore);
+                assertThat(scalar(sql, "SELECT status FROM orders o")).isEqualTo("CONFIRMED");
+                assertThat(scalar(sql, "SELECT count(*)::text FROM outbox_events")).isEqualTo("1");
+            } finally {
+                stopOrder(restarted);
+            }
+        }
+    }
+
+    private static Process orderProcess(Path jar, String databaseUrl, Path log) throws IOException {
+        var command = List.of(Path.of(System.getProperty("java.home"), "bin", "java").toString(),
+                "-jar", jar.toString(), "--server.port=0",
+                "--spring.datasource.url=" + databaseUrl,
+                "--spring.datasource.username=" + POSTGRES.getUsername(),
+                "--spring.datasource.password=" + POSTGRES.getPassword(),
+                "--spring.rabbitmq.host=" + RABBIT.getHost(),
+                "--spring.rabbitmq.port=" + RABBIT.getMappedPort(5672),
+                "--spring.rabbitmq.username=order-outbox-publisher",
+                "--spring.rabbitmq.password=" + PUBLISHER_PASSWORD,
+                "--order.outbox.publisher.enabled=true",
+                "--order.outbox.publisher.lease=30s");
+        return new ProcessBuilder(command).redirectErrorStream(true).redirectOutput(log.toFile()).start();
+    }
+
+    private static void stopOrder(Process order) throws InterruptedException {
+        order.destroyForcibly();
+        assertThat(order.waitFor(10, java.util.concurrent.TimeUnit.SECONDS)).isTrue();
+    }
+
+    private static String scalar(java.sql.Statement statement, String query) throws SQLException {
+        try (var rows = statement.executeQuery(query)) {
+            return rows.next() ? rows.getString(1) : null;
+        }
+    }
+
+    private static GetResponse observe(Channel observer, String queue) throws Exception {
+        for (int attempt = 0; attempt < 300; attempt++) {
+            var delivery = observer.basicGet(queue, true);
+            if (delivery != null) {
+                return delivery;
+            }
+            Thread.sleep(100);
+        }
+        throw new AssertionError("Expected a copy on the test observer queue from the real Order Publisher");
+    }
+
+    private static void seedOrderOutbox(java.sql.Connection db, JsonNode event, UUID eventId, UUID commandId)
+            throws SQLException {
+        var at = OffsetDateTime.parse(event.path("occurredAt").asText());
+        String orderId = event.path("aggregateId").asText();
+        String correlation = event.path("correlationId").asText();
+        long version = event.path("aggregateVersion").asLong();
+        db.setAutoCommit(false);
+        try (var order = db.prepareStatement("""
+                INSERT INTO orders(order_id, customer_id, client_id, store_id, status, total_amount, currency,
+                    reservation_id, correlation_id, created_at, updated_at, expire_at, version, confirmed_at, terminal_at)
+                VALUES (?, 'fixture-buyer', 'fixture-client', 'fixture-store', 'CONFIRMED', 1, 'VND',
+                    ?, ?, ?, ?, ?, ?, ?, ?)
+                """);
+             var outbox = db.prepareStatement("""
+                INSERT INTO outbox_events(event_id,event_type,order_id,aggregate_id,aggregate_version,command_id,
+                    correlation_id,occurred_at,payload,payload_hash,envelope,exchange_name,routing_key,next_attempt_at,created_at)
+                VALUES (?, 'OrderConfirmed', ?, ?, ?, ?, ?, ?, CAST(? AS jsonb), ?, CAST(? AS jsonb),
+                    'row.events.v1','order.confirmed.v1',clock_timestamp(),?)
+                """)) {
+            order.setString(1, orderId);
+            order.setString(2, "fixture-reservation-" + orderId);
+            order.setString(3, correlation);
+            order.setObject(4, at.minusMinutes(1));
+            order.setObject(5, at);
+            order.setObject(6, at.plusMinutes(1));
+            order.setLong(7, version);
+            order.setObject(8, at);
+            order.setObject(9, at);
+            order.executeUpdate();
+            outbox.setObject(1, eventId);
+            outbox.setString(2, orderId);
+            outbox.setString(3, orderId);
+            outbox.setLong(4, version);
+            outbox.setObject(5, commandId);
+            outbox.setString(6, correlation);
+            outbox.setObject(7, at);
+            outbox.setString(8, event.path("payload").toString());
+            outbox.setString(9, event.path("payloadHash").asText());
+            outbox.setString(10, event.toString());
+            outbox.setObject(11, at);
+            outbox.executeUpdate();
+            db.commit();
+        } finally {
+            db.rollback();
+            db.setAutoCommit(true);
+        }
+    }
+
     private long count(String table) {
         return jdbc.sql("SELECT count(*) FROM notification." + table).query(Long.class).single();
     }
