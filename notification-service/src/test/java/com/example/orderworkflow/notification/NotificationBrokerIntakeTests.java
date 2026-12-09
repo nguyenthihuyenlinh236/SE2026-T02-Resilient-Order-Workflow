@@ -10,6 +10,15 @@ import static org.mockito.Mockito.timeout;
 import static org.mockito.Mockito.verify;
 
 import java.io.IOException;
+import java.net.URI;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.Base64;
+import java.util.LinkedHashMap;
+import java.util.Map;
 import java.security.SecureRandom;
 import java.sql.DriverManager;
 import java.sql.SQLException;
@@ -26,8 +35,11 @@ import com.rabbitmq.client.ConnectionFactory;
 import com.rabbitmq.client.Delivery;
 import com.rabbitmq.client.GetResponse;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.boot.builder.SpringApplicationBuilder;
 import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.context.ConfigurableApplicationContext;
 import org.springframework.boot.test.context.TestConfiguration;
 import org.springframework.context.annotation.Bean;
 import org.springframework.jdbc.core.simple.JdbcClient;
@@ -61,6 +73,7 @@ class NotificationBrokerIntakeTests {
     static final GenericContainer<?> RABBIT = new GenericContainer<>(
             "rabbitmq:4.4.1-management@sha256:096d7dbf919aa460f19c26ae553e2fd970cc3f468710402a4a980a8944de6173")
             .withNetwork(NETWORK).withNetworkAliases("rabbitmq").withExposedPorts(5672, 15672)
+            .withEnv("RABBITMQ_SERVER_ADDITIONAL_ERL_ARGS", "-rabbit collect_statistics_interval 1000")
             .withEnv("RABBITMQ_DEFAULT_USER", "test-admin").withEnv("RABBITMQ_DEFAULT_PASS", ADMIN_PASSWORD)
             .waitingFor(Wait.forHttp("/api/overview").forPort(15672).withBasicCredentials("test-admin", ADMIN_PASSWORD));
 
@@ -364,6 +377,217 @@ class NotificationBrokerIntakeTests {
             Thread.sleep(100);
         }
         throw new AssertionError("Timed out waiting for recovery condition");
+    }
+
+    @Test
+    void springRuntimeQuarantinesBothConflictsBeforeAck(@TempDir Path directory) throws Exception {
+        var original = (ObjectNode) NotificationEventValidatorTests.fixture("order-confirmed.json");
+        String id = UUID.randomUUID().toString();
+        original.put("eventId", id);
+        var payloadConflict = original.deepCopy();
+        ((ObjectNode) payloadConflict.path("payload")).put("testOptional", "payload-conflict");
+        payloadConflict.put("payloadHash", CanonicalNotificationJson.hash(payloadConflict.path("payload")));
+        var envelopeConflict = original.deepCopy().put("commandId", "changed-command");
+        long tasksBefore = count("notification_tasks");
+
+        try (var app = startApp("test", runtimeProperties(directory));
+             var publisher = connect("order-outbox-publisher", PUBLISHER_PASSWORD);
+             var output = publisher.createChannel();
+             var database = adminDatabase();
+             var locker = adminDatabase();
+             var lock = locker.createStatement()) {
+            assertThat(app.getBeansOfType(NotificationConsumer.class)).hasSize(1);
+            output.confirmSelect();
+            long originalAckCount = ackCount();
+            publish(output, original);
+            await(() -> inboxFor(id) == 1 && ackCount() > originalAckCount);
+            var inboxBefore = snapshot(database, "inbox_messages", id);
+            var tasksSnapshot = snapshot(database, "notification_tasks", id);
+            assertThat(tasksSnapshot).hasSize(1);
+
+            for (var candidate : List.of(payloadConflict, envelopeConflict)) {
+                long before = quarantineCount(database, id);
+                long acksBefore = ackCount();
+                locker.setAutoCommit(false);
+                lock.execute("LOCK TABLE notification.notification_quarantine IN ACCESS EXCLUSIVE MODE");
+                try {
+                    publish(output, candidate);
+                    await(() -> queueStats().path("messages_unacknowledged").asInt() == 1);
+                    assertThat(ackCount()).isEqualTo(acksBefore);
+                } finally {
+                    locker.commit();
+                }
+                await(() -> quarantineCount(database, id) == before + 1);
+                await(() -> ackCount() == acksBefore + 1);
+            }
+            assertThat(snapshot(database, "inbox_messages", id)).isEqualTo(inboxBefore);
+            assertThat(snapshot(database, "notification_tasks", id)).isEqualTo(tasksSnapshot);
+            assertThat(count("notification_tasks")).isEqualTo(tasksBefore + 1);
+            verifyConflictEvidence(database, original, payloadConflict);
+            verifyConflictEvidence(database, original, envelopeConflict);
+        }
+    }
+
+    @Test
+    void springRuntimeRecoversAfterDatabaseConnectionsAreTerminated(@TempDir Path directory) throws Exception {
+        var first = (ObjectNode) NotificationEventValidatorTests.fixture("order-failed.json");
+        var second = (ObjectNode) NotificationEventValidatorTests.fixture("order-expired.json");
+        String firstId = UUID.randomUUID().toString();
+        String secondId = UUID.randomUUID().toString();
+        first.put("eventId", firstId);
+        second.put("eventId", secondId);
+        try (var app = startApp("demo", runtimeProperties(directory));
+             var publisher = connect("order-outbox-publisher", PUBLISHER_PASSWORD);
+             var output = publisher.createChannel();
+             var database = adminDatabase();
+             var sql = database.createStatement()) {
+            output.confirmSelect();
+            await(() -> consumerPrefetch() == 1);
+            long acksBefore = ackCount();
+            long redeliveriesBefore = queueStats().path("message_stats").path("redeliver").asLong();
+            sql.execute("ALTER ROLE notification_app NOLOGIN");
+            try {
+                sql.execute("SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE usename = 'notification_app'");
+                assertThatThrownBy(() -> DriverManager.getConnection(POSTGRES.getJdbcUrl(),
+                        "notification_app", APP_PASSWORD)).isInstanceOf(SQLException.class);
+                publish(output, first);
+                publish(output, second);
+                await(() -> queueStats().path("messages_ready").asInt() == 2
+                        && queueStats().path("consumers").asInt(-1) == 0
+                        && queueStats().path("message_stats").path("redeliver").asLong() > redeliveriesBefore);
+                assertThat(ackCount()).isEqualTo(acksBefore);
+                assertThat(snapshot(database, "inbox_messages", firstId)).isEmpty();
+                assertThat(snapshot(database, "inbox_messages", secondId)).isEmpty();
+            } finally {
+                sql.execute("ALTER ROLE notification_app LOGIN");
+            }
+            await(() -> inboxFor(firstId) == 1 && inboxFor(secondId) == 1);
+            await(() -> queueStats().path("messages").asInt(-1) == 0 && ackCount() >= acksBefore + 2);
+            assertThat(snapshot(database, "notification_tasks", firstId)).hasSize(1);
+            assertThat(snapshot(database, "notification_tasks", secondId)).hasSize(1);
+        }
+    }
+
+    @Test
+    void rejectsInvalidConfigurationAndKeepsProductionDisabled(@TempDir Path directory) throws Exception {
+        var valid = runtimeProperties(directory);
+        for (String invalidCase : List.of("password", "retention", "key-file")) {
+            var invalid = new LinkedHashMap<>(valid);
+            invalid.remove("notification.consumer." + invalidCase);
+            assertThatThrownBy(() -> startApp("test", invalid)).hasRootCauseInstanceOf(IllegalArgumentException.class);
+        }
+        Files.writeString(directory.resolve("key"), "not base64!");
+        assertThatThrownBy(() -> startApp("test", valid)).hasRootCauseInstanceOf(IllegalArgumentException.class);
+        try (var prod = startApp("production", valid)) {
+            assertThat(prod.getBeansOfType(NotificationConsumer.class)).isEmpty();
+        }
+    }
+
+    private static Map<String, String> runtimeProperties(Path directory) throws IOException {
+        Path keyFile = directory.resolve("key");
+        Files.writeString(keyFile, Base64.getEncoder().encodeToString(KEY));
+        return Map.ofEntries(
+                Map.entry("notification.consumer.enabled", "true"),
+                Map.entry("notification.consumer.host", RABBIT.getHost()),
+                Map.entry("notification.consumer.port", RABBIT.getMappedPort(5672).toString()),
+                Map.entry("notification.consumer.password", CONSUMER_PASSWORD),
+                Map.entry("notification.consumer.prefetch", "1"),
+                Map.entry("notification.consumer.retention", "10m"),
+                Map.entry("notification.consumer.inline-limit", "2048"),
+                Map.entry("notification.consumer.key-id", "test-v1"),
+                Map.entry("notification.consumer.key-file", keyFile.toString()),
+                Map.entry("notification.consumer.channels", "internal"));
+    }
+
+    private static ConfigurableApplicationContext startApp(String profile, Map<String, String> settings) {
+        var arguments = new LinkedHashMap<>(settings);
+        arguments.put("spring.datasource.url", POSTGRES.getJdbcUrl());
+        arguments.put("spring.datasource.username", "notification_app");
+        arguments.put("spring.datasource.password", APP_PASSWORD);
+        arguments.put("spring.datasource.hikari.connection-timeout", "500");
+        arguments.put("spring.flyway.user", "notification_migrator");
+        arguments.put("spring.flyway.password", MIGRATION_PASSWORD);
+        return new SpringApplicationBuilder(NotificationApplication.class).profiles(profile).run(
+                arguments.entrySet().stream().map(entry -> "--" + entry.getKey() + "=" + entry.getValue())
+                        .toArray(String[]::new));
+    }
+
+    private static JsonNode queueStats() throws Exception {
+        return management("/api/queues/%2F/" + QUEUE);
+    }
+
+    private static long ackCount() throws Exception {
+        return queueStats().path("message_stats").path("ack").asLong();
+    }
+
+    private static int consumerPrefetch() throws Exception {
+        for (JsonNode consumer : management("/api/consumers/%2F")) {
+            if (QUEUE.equals(consumer.path("queue").path("name").asText())) {
+                return consumer.path("prefetch_count").asInt(-1);
+            }
+        }
+        return -1;
+    }
+
+    private static final HttpClient HTTP = HttpClient.newHttpClient();
+
+    private static JsonNode management(String path) throws Exception {
+        var uri = URI.create("http://" + RABBIT.getHost() + ":" + RABBIT.getMappedPort(15672) + path);
+        var credentials = Base64.getEncoder().encodeToString(
+                ("test-admin:" + ADMIN_PASSWORD).getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        var response = HTTP.send(HttpRequest.newBuilder(uri).header("Authorization", "Basic " + credentials).build(),
+                HttpResponse.BodyHandlers.ofString());
+        assertThat(response.statusCode()).isEqualTo(200);
+        return CanonicalNotificationJson.MAPPER.readTree(response.body());
+    }
+
+    private static List<String> snapshot(java.sql.Connection database, String table, String id) throws SQLException {
+        String query = switch (table) {
+            case "inbox_messages" -> "SELECT to_jsonb(i)::text FROM notification.inbox_messages i WHERE event_id = ?";
+            case "notification_tasks" -> """
+                    SELECT to_jsonb(t)::text FROM notification.notification_tasks t
+                    JOIN notification.inbox_messages i USING (inbox_id)
+                    WHERE i.event_id = ? ORDER BY t.task_id
+                    """;
+            default -> throw new IllegalArgumentException("Unsupported snapshot table");
+        };
+        try (var statement = database.prepareStatement(query)) {
+            statement.setString(1, id);
+            try (var result = statement.executeQuery()) {
+                var rows = new java.util.ArrayList<String>();
+                while (result.next()) {
+                    rows.add(result.getString(1));
+                }
+                return rows;
+            }
+        }
+    }
+
+    private static void verifyConflictEvidence(java.sql.Connection database, JsonNode original, JsonNode conflict)
+            throws Exception {
+        String originalEnvelope = CanonicalNotificationJson.hash(original);
+        String observedEnvelope = CanonicalNotificationJson.hash(conflict);
+        try (var statement = database.prepareStatement("""
+                SELECT original_hash, observed_hash, amqp_metadata::text, encrypted_raw_body, fingerprint, byte_size
+                FROM notification.notification_quarantine
+                WHERE event_id = ? AND amqp_metadata->>'observed_envelope_hash' = ?
+                """)) {
+            statement.setString(1, original.path("eventId").asText());
+            statement.setString(2, observedEnvelope);
+            try (var rows = statement.executeQuery()) {
+                assertThat(rows.next()).isTrue();
+                assertThat(rows.getString(1)).isEqualTo(original.path("payloadHash").asText());
+                assertThat(rows.getString(2)).isEqualTo(conflict.path("payloadHash").asText());
+                var metadata = CanonicalNotificationJson.MAPPER.readTree(rows.getString(3));
+                assertThat(metadata.path("original_envelope_hash").asText()).isEqualTo(originalEnvelope);
+                assertThat(metadata.path("body_event_id").asText()).isEqualTo(original.path("eventId").asText());
+                assertThat(metadata.path("message_id").asText()).isEqualTo(original.path("eventId").asText());
+                assertThat(metadata.path("correlation_id").asText()).isEqualTo(conflict.path("correlationId").asText());
+                assertThat(new QuarantineCipher("test-v1", KEY).restore(rows.getBytes(4), rows.getString(5),
+                        rows.getLong(6))).isEqualTo(NotificationEventValidatorTests.delivery(conflict).getBody());
+                assertThat(rows.next()).isFalse();
+            }
+        }
     }
 
     private long count(String table) {

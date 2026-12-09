@@ -105,7 +105,7 @@ class NotificationConsumer {
                     event -> channels.stream().map(name -> new TaskRepository.PlannedTask(
                             event.eventType(), name, event.payload().toString(), now)).toList());
             if (result.outcome() == NotificationDeliveryHandler.Outcome.QUARANTINE_REQUIRED) {
-                quarantine.persist(delivery, result.reason(), now, retainUntil);
+                quarantine.persist(delivery, result, now, retainUntil);
                 channel.basicAck(delivery.getEnvelope().getDeliveryTag(), false);
             }
         }

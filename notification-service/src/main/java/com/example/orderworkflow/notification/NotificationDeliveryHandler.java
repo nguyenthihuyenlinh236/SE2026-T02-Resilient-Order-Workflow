@@ -16,7 +16,10 @@ import org.springframework.transaction.support.TransactionSynchronizationManager
 public class NotificationDeliveryHandler {
     public static final String CONSUMER_NAME = "notification.order-events.v1";
     public enum Outcome { ACK_NEW, ACK_DUPLICATE, QUARANTINE_REQUIRED }
-    public record Result(Outcome outcome, String reason) {
+    record Conflict(NotificationEventValidator.Event observed, InboxRepository.Hashes original) {
+    }
+
+    public record Result(Outcome outcome, String reason, Conflict conflict) {
     }
 
     private final NotificationEventValidator validator;
@@ -45,18 +48,18 @@ public class NotificationDeliveryHandler {
         try {
             event = validator.validate(delivery);
         } catch (NotificationEventValidator.Rejected rejected) {
-            return new Result(Outcome.QUARANTINE_REQUIRED, rejected.failure().name());
+            return new Result(Outcome.QUARANTINE_REQUIRED, rejected.failure().name(), null);
         }
         List<TaskRepository.PlannedTask> plan = List.copyOf(planner.apply(event));
         var disposition = plan.isEmpty() ? InboxRepository.Disposition.IGNORED : InboxRepository.Disposition.ACCEPTED;
         var entry = new InboxRepository.Entry(UUID.randomUUID(), CONSUMER_NAME, event.eventId(),
                 event.eventType(), event.schemaVersion(), event.payloadHash(), event.envelopeHash(), null,
                 receivedAt, OffsetDateTime.now(java.time.ZoneOffset.UTC), retainUntil, disposition);
-        var result = intake.persist(entry, plan);
-        if (result == InboxRepository.Result.CONFLICT) {
-            return new Result(Outcome.QUARANTINE_REQUIRED, "IDENTITY_CONFLICT");
+        var result = intake.persistWithEvidence(entry, plan);
+        if (result.result() == InboxRepository.Result.CONFLICT) {
+            return new Result(Outcome.QUARANTINE_REQUIRED, "IDENTITY_CONFLICT", new Conflict(event, result.originalConflictHashes()));
         }
         channel.basicAck(delivery.getEnvelope().getDeliveryTag(), false);
-        return new Result(result == InboxRepository.Result.NEW ? Outcome.ACK_NEW : Outcome.ACK_DUPLICATE, null);
+        return new Result(result.result() == InboxRepository.Result.NEW ? Outcome.ACK_NEW : Outcome.ACK_DUPLICATE, null, null);
     }
 }

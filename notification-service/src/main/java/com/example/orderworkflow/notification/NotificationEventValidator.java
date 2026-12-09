@@ -21,7 +21,7 @@ public class NotificationEventValidator {
 
     public enum Failure { INVALID_ENVELOPE, UNSUPPORTED_VERSION, PAYLOAD_HASH_MISMATCH, BROKER_METADATA_MISMATCH }
     public record Event(String eventId, String eventType, int schemaVersion, String payloadHash,
-                        String envelopeHash, JsonNode payload) {
+                        String envelopeHash, String correlationId, JsonNode payload) {
     }
 
     public static final class Rejected extends Exception {
@@ -58,8 +58,9 @@ public class NotificationEventValidator {
                     && aggregateVersion.isIntegralNumber() && aggregateVersion.canConvertToLong()
                     && aggregateVersion.longValue() > 0);
             JsonNode command = envelope.path("commandId");
-            require(command.isNull() || command.isTextual() && !command.textValue().isBlank());
-            String correlation = text(envelope, "correlationId");
+            require(command.isNull() || validTracingId(command));
+            require(validTracingId(envelope.path("correlationId")));
+            String correlation = envelope.get("correlationId").textValue();
             String type = text(envelope, "eventType");
             Terminal terminal = switch (type) {
                 case "OrderConfirmed" -> new Terminal("CONFIRMED", "confirmedAt", "order.confirmed.v1");
@@ -80,7 +81,7 @@ public class NotificationEventValidator {
                 throw new Rejected(Failure.PAYLOAD_HASH_MISMATCH);
             }
             validateMetadata(delivery, id, correlation, type, terminal.routingKey());
-            return new Event(id, type, 1, payloadHash, CanonicalNotificationJson.hash(envelope), payload);
+            return new Event(id, type, 1, payloadHash, CanonicalNotificationJson.hash(envelope), correlation, payload);
         } catch (IOException | DateTimeParseException invalid) {
             throw new Rejected(Failure.INVALID_ENVELOPE);
         }
@@ -105,6 +106,11 @@ public class NotificationEventValidator {
         String value = text(node, name);
         require(value.endsWith("Z"));
         return Instant.parse(value);
+    }
+
+    private static boolean validTracingId(JsonNode value) {
+        return value.isTextual() && !value.textValue().isBlank()
+                && value.textValue().codePointCount(0, value.textValue().length()) <= 128;
     }
 
     private static String text(JsonNode node, String name) throws Rejected {

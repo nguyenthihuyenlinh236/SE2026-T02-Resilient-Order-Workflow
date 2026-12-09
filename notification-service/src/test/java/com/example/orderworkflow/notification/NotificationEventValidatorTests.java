@@ -19,6 +19,27 @@ class NotificationEventValidatorTests {
     private final NotificationEventValidator validator = new NotificationEventValidator();
 
     @Test
+    void tracingIdsKeepTheirValueAndEnforceTheContractBoundary() throws Exception {
+        ObjectNode body = (ObjectNode) fixture("order-confirmed.json");
+        String boundary = " " + "a".repeat(126) + " ";
+        for (String field : new String[] {"commandId", "correlationId"}) {
+            ObjectNode candidate = body.deepCopy().put(field, boundary);
+            var valid = validator.validate(delivery(candidate));
+            assertThat(valid.envelopeHash()).isEqualTo(CanonicalNotificationJson.hash(candidate));
+            for (String invalid : new String[] {" ", "a".repeat(129)}) {
+                candidate.put(field, invalid);
+                rejected(delivery(candidate), NotificationEventValidator.Failure.INVALID_ENVELOPE);
+            }
+            candidate.put(field, 7);
+            rejected(delivery(candidate), NotificationEventValidator.Failure.INVALID_ENVELOPE);
+            candidate.remove(field);
+            rejected(delivery(candidate), NotificationEventValidator.Failure.INVALID_ENVELOPE);
+        }
+        validator.validate(delivery(body.deepCopy().putNull("commandId")));
+        rejected(delivery(body.deepCopy().putNull("correlationId")), NotificationEventValidator.Failure.INVALID_ENVELOPE);
+    }
+
+    @Test
     void matchesAllCanonicalHashesAndIgnoresDeliveryMetadata() throws Exception {
         JsonNode manifest = fixture("manifest.json");
         for (JsonNode entry : manifest.withArray("cases")) {
