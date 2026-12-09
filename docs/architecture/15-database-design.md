@@ -21,6 +21,8 @@ Phạm vi gồm ERD, Data Dictionary, khóa và ràng buộc, index, transaction
 
 Identifier có CHECK `^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$`; UUID dạng chuỗi vẫn hợp lệ. PK và mọi cột tham chiếu cùng ID phải dùng cùng kiểu/giới hạn, kể cả Outbox/Inbox. `product_id` tiếp tục là UUID nội bộ Inventory; không dùng thay SKU trong Reserve.
 
+Kiểu wire của Saga canonical theo API14 §3.1.1: `intentId`, `commandId`, `attemptId`, Payment `obligationId`, `claimToken`, `invocationId` và Gate `decisionId` là JSON string UUID lowercase canonical. Kiểu vật lý theo schema của từng service: PostgreSQL `uuid` hoặc chuỗi UUID canonical nguyên dạng trong cột `varchar` hiện có. PK/FK và quy tắc nullable giữ theo thiết kế lưu trữ hiện hành. Identifier nghiệp vụ, event/legacy commandId, Operator decisionId và ID cục bộ tiếp tục dùng quy tắc tương ứng. Replay legacy giữ nguyên identity, hash và snapshot theo phiên bản đã lưu.
+
 ## 3. Tổng quan quyền sở hữu
 
 | Database | Bảng | Trách nhiệm |
@@ -777,6 +779,8 @@ erDiagram
 
 ### 14.1. Order: ownership, obligation, intent và evidence
 
+Order sở hữu UUID của intent, command, Attempt, Payment Obligation, claim và Gate decision. Các khóa/tham chiếu kỹ thuật tương ứng của Order có kiểu PostgreSQL `uuid` theo migration hiện hành, kể cả invocation UUID do destination sinh. Order serialize nguyên giá trị thành chuỗi UUID canonical khi trao đổi, kể cả con trỏ current Attempt khi có giá trị.
+
 Giữ `orders` làm aggregate root nhưng tách collection có cardinality nhiều để tránh hai nguồn trạng thái:
 
 | Bảng | Khóa/ràng buộc chính | Trách nhiệm |
@@ -797,6 +801,8 @@ Confirm transaction khóa `orders→sagas→obligations/evidence`, lấy DB cloc
 Compensation lưu `compensation_reason`, `manual_intervention_required`, `next_action_at`; Order chỉ FAILED khi mọi obligation đóng theo D-14. Pricing snapshot nằm ở `order_items.unit_price/currency` và `orders.total_amount`; consent/principal/method nằm trên Order. Recovery không đọc lại catalog hoặc session.
 
 ### 14.2. Payment obligation, Attempt, ledger và closure
+
+Payment nhận và lưu nguyên UUID canonical của Payment Obligation, Attempt, intent và command do Order cấp theo kiểu cột hiện có. Capture gắn đúng Attempt; Refund tham chiếu successful Capture Attempt và không sinh Attempt mới. Capture Closure giữ nguyên obligation/Attempt/command/owner, còn `resourceId` trên wire là null. Các identity ledger/account cục bộ giữ quy tắc riêng.
 
 | Bảng | Trường/ràng buộc bắt buộc |
 |---|---|
@@ -829,6 +835,8 @@ Một refund logic toàn phần khóa account → obligation → successful Atte
 
 ### 14.3. Inventory COMMITTED, journal và guard
 
+Các cột `inventory_operations.command_id` và `intent_id` hiện là `varchar(128)` theo Inventory V007, đủ để lưu nguyên 36 ký tự của UUID canonical. `operation_id` là identity của journal; Commit/Undo, resource và closure IDs giữ Identifier theo API14. Inventory dùng `attemptId: null` trên các schema wire yêu cầu trường này.
+
 `reservations` bổ sung `commit_id`, `committed_at`, `undo_id`, `undone_at`, `generation`. `inventory_operations` không còn UNIQUE(order_id, operation) cho mọi thời đại nếu operation có identity riêng; dùng UNIQUE(order_id, operation, command_id) và unique idempotency key. Commit/Release/Cancel/undo/closure đều khóa `inventory_order_guards → reservation → inventory rows theo SKU`.
 
 Physical columns: `inventory(on_hand_quantity,reserved_quantity,sold_quantity,other_commitments)` đều integer non-negative với tổng ≤ on_hand; `reservations` có status CHECK RESERVED/COMMITTED/RELEASED/REJECTED và timestamps phù hợp status; `inventory_operations` có operation_id PK, idempotency_key UNIQUE, command_id, intent_id, generation, payload_hash, final status/reason/response, completed_at và UNIQUE(order_id,operation,command_id). `inventory_closure_tombstones` dùng UNIQUE(order_id,operation,command_id,resource_id) với resource_id NOT NULL (reservationId đã cấp hoặc orderId với Cancel), và tranh cùng guard lock. Phạm vi fencing là ≤ closed_generation. Inventory closure journal theo closure_id PK/idempotency_key UNIQUE, cùng status và snapshot như §14.2, thay obligation/Attempt bằng order_id/resource_id; tombstone tham chiếu closure_id. Index `(status,updated_at)`, journal command/key và guard order_id phục vụ recovery/query.
@@ -857,6 +865,8 @@ Inbox + Task commit cùng transaction trước ACK. Task worker claim/lease/retr
 Quarantine inline raw bytes chỉ đến giới hạn cấu hình; lớn hơn phải ghi nguyên vẹn vào blob/object storage bền vững, mã hóa và lưu `raw_body_ref+checksum+size` trong cùng durability boundary trước ACK. Metadata AMQP cần thiết được redaction, quyền đọc theo least privilege và audit; không cắt body rồi coi là đã lưu. Nếu storage/quarantine transaction lỗi, consumer pause và không ACK.
 
 ### 14.5. Transaction SQL chuẩn
+
+Gate lưu invocation theo destination transaction và giữ nguyên invocation/decision khi replay. Transaction mới có invocation và target transaction mới. Evidence giữ nguyên `evidenceId` Identifier do nguồn cung cấp và duy trì ánh xạ tới PK UUID nội bộ `verified_evidence.evidence_id` của Order; PK nội bộ phục vụ liên kết lưu trữ/audit, còn wire và replay dùng identity của nguồn. Canonical intent/command/Attempt references giữ nguyên identity do Order cấp; giữ nullable theo operation và giữ riêng command, Gate, Closure và Evidence hashes.
 
 Confirm không dùng một UPDATE đọc snapshot cũ. Transaction chuẩn: lock Order→Saga→evidence, lấy `clock_timestamp()` sau lock, kiểm Capture SUCCEEDED matching và Reservation COMMITTED matching, rồi update terminal + insert Outbox. SQL §8.2 dùng authoritative Commit evidence theo đúng identity, không dựa vào status projection; kiểm affectedRows và rollback Order/Saga/Outbox nếu sai.
 
