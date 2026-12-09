@@ -45,10 +45,13 @@ import com.example.orderworkflow.payment.api.PaymentDtos.CaptureRequest;
 import com.example.orderworkflow.payment.api.PaymentDtos.CaptureResponse;
 import com.example.orderworkflow.payment.api.PaymentDtos.ErrorResponse;
 import com.example.orderworkflow.payment.repository.CaptureRepository;
+import com.example.orderworkflow.payment.repository.CanonicalCaptureReplayRepository;
 import com.example.orderworkflow.payment.repository.PaymentEffectRepository;
 import com.example.orderworkflow.payment.repository.PaymentWriteModeRepository;
 import com.example.orderworkflow.payment.service.PaymentCaptureService;
+import com.example.orderworkflow.payment.service.CanonicalCaptureCommand;
 import com.example.orderworkflow.payment.service.PaymentException;
+import com.fasterxml.jackson.databind.ObjectMapper;
 
 @Testcontainers
 @ActiveProfiles("demo")
@@ -137,6 +140,8 @@ class PaymentCaptureIntegrationTests {
 
         var legacyCapture = new PaymentCaptureService(new CaptureRepository(legacy), "SUCCEEDED");
         var tx = new TransactionTemplate(new DataSourceTransactionManager(source));
+        // After cutover, the legacy writer trigger rejects even an INSERT that would conflict.
+        tx.executeWithoutResult(status -> new PaymentWriteModeRepository(legacy).cutOverToCanonical());
         for (String status : statuses) {
             String orderId = "ORDER-" + status;
             String key = "payment:capture:" + orderId + ":v1";
@@ -651,6 +656,39 @@ class PaymentCaptureIntegrationTests {
         assertThat(jdbc.queryForObject("SELECT balance FROM mock_accounts", Integer.class)).isZero();
         assertThat(jdbc.queryForList("SELECT direction FROM payment_ledger", String.class)).containsExactly("DEBIT");
         assertThat(jdbc.queryForList("SELECT operation FROM operation_journal", String.class)).containsExactly("CAPTURE");
+    }
+
+    @Test
+    void captureReplayRequiresVerifiedBindingAndReturnsOnlyTheStoredFinalSnapshot() throws Exception {
+        var fixture = effectFixture("canonical_capture_replay", 200);
+        var attempt = insertAttempt(fixture.jdbc(), fixture.obligation(), 1, false);
+        var invocation = captureInvocation(fixture.jdbc(), attempt);
+        String key = "KEY-" + attempt;
+        var command = new CanonicalCaptureCommand(invocation.commandId(), "trace", invocation.intentId(),
+                UUID.randomUUID(), 1, "a".repeat(64), "ORDER-1", fixture.obligation(), attempt, "OWNER-1",
+                "100.0", "VND", key);
+        var mapper = new ObjectMapper();
+        var replay = new CanonicalCaptureReplayRepository(fixture.jdbc(), mapper);
+        assertThat(replay.replay(command, "OWNER-1")).isEmpty();
+        assertThatThrownBy(() -> replay.replay(command, "OTHER"))
+                .isInstanceOfSatisfying(PaymentException.class, e -> assertThat(e.code()).isEqualTo("PAYMENT_NOT_FOUND"));
+
+        fixture.tx().execute(status -> fixture.effects().postCapture("ORDER-1", fixture.obligation(), "OWNER-1",
+                attempt, invocation));
+        String snapshot = fixture.jdbc().queryForObject("SELECT response_snapshot::text FROM operation_journal",
+                String.class);
+        var balance = fixture.jdbc().queryForMap("SELECT balance, version FROM mock_accounts");
+        assertThat(replay.replay(command, "OWNER-1")).contains(mapper.readTree(snapshot));
+        var mismatched = new CanonicalCaptureCommand(command.commandId(), "new-trace", command.intentId(),
+                UUID.randomUUID(), 2, "b".repeat(64), command.orderId(), command.obligationId(), command.attemptId(),
+                command.ownerPrincipalId(), command.amount(), command.currency(), key);
+        assertThatThrownBy(() -> replay.replay(mismatched, "OWNER-1"))
+                .isInstanceOfSatisfying(PaymentException.class,
+                        e -> assertThat(e.code()).isEqualTo("IDEMPOTENCY_KEY_CONFLICT"));
+        assertThat(fixture.jdbc().queryForMap("SELECT balance, version FROM mock_accounts")).isEqualTo(balance);
+        assertThat(fixture.jdbc().queryForObject("SELECT count(*) FROM payment_ledger", Integer.class)).isOne();
+        assertThat(fixture.jdbc().queryForList("SELECT response_snapshot::text FROM operation_journal", String.class))
+                .containsExactly(snapshot);
     }
 
     private record EffectFixture(JdbcTemplate jdbc, TransactionTemplate tx, PaymentEffectRepository effects,
