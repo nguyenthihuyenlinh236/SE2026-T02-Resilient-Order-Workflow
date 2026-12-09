@@ -10,7 +10,12 @@ import java.io.IOException;
 import java.math.BigDecimal;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
+import java.util.HexFormat;
+import java.util.Map;
 import java.util.Set;
+import java.util.TreeMap;
 import java.util.UUID;
 import java.util.regex.Pattern;
 
@@ -67,9 +72,27 @@ public record CanonicalCaptureCommand(UUID commandId, String correlationId, UUID
         if (!"VND".equals(currency)) {
             throw invalid("currency must be VND");
         }
-        return new CanonicalCaptureCommand(commandId, correlation, intent, token, generation.longValue(), hash,
+        var capture = new CanonicalCaptureCommand(commandId, correlation, intent, token, generation.longValue(), hash,
                 identifier(body, "orderId"), obligation, attempt, identifier(body, "ownerPrincipalId"),
                 amount, currency, expectedKey);
+        if (!capture.canonicalHash().equals(hash)) {
+            throw new PaymentException(400, "INVALID_PAYLOAD_HASH", "Payload hash does not match the canonical Capture");
+        }
+        return capture;
+    }
+
+    private String canonicalHash() {
+        var preimage = new TreeMap<>(Map.of(
+                "operation", "CAPTURE", "orderId", orderId, "obligationId", obligationId.toString(),
+                "attemptId", attemptId.toString(), "ownerPrincipalId", ownerPrincipalId,
+                "amount", amount, "currency", currency, "intentId", intentId.toString(),
+                "commandId", commandId.toString()));
+        try {
+            byte[] canonical = JSON.writeValueAsBytes(preimage);
+            return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(canonical));
+        } catch (IOException | NoSuchAlgorithmException e) {
+            throw new IllegalStateException("Cannot hash canonical Capture", e);
+        }
     }
 
     private static JsonNode parseBody(byte[] wire) {
