@@ -866,7 +866,7 @@ Quarantine inline raw bytes chỉ đến giới hạn cấu hình; lớn hơn ph
 
 ### 14.5. Transaction SQL chuẩn
 
-Gate lưu invocation theo destination transaction và giữ nguyên invocation/decision khi replay. Transaction mới có invocation và target transaction mới. Evidence giữ nguyên `evidenceId` Identifier do nguồn cung cấp và duy trì ánh xạ tới PK UUID nội bộ `verified_evidence.evidence_id` của Order; PK nội bộ phục vụ liên kết lưu trữ/audit, còn wire và replay dùng identity của nguồn. Canonical intent/command/Attempt references giữ nguyên identity do Order cấp; giữ nullable theo operation và giữ riêng command, Gate, Closure và Evidence hashes.
+Gate lưu invocation theo destination transaction và giữ nguyên invocation/decision khi replay. Transaction mới có invocation và target transaction mới. Evidence giữ nguyên `evidenceId` Identifier do nguồn cung cấp và duy trì ánh xạ định danh logic `(sourceService, evidenceId)` tới PK UUID nội bộ `verified_evidence.evidence_id` của Order theo yêu cầu B1 tại §14.5.1. PK nội bộ phục vụ liên kết lưu trữ/audit; wire và replay giữ nguyên identity của nguồn. Canonical intent/command/Attempt references giữ nguyên identity do Order cấp; giữ nullable theo operation và giữ riêng command, Gate, Closure và Evidence hashes.
 
 Confirm không dùng một UPDATE đọc snapshot cũ. Transaction chuẩn: lock Order→Saga→evidence, lấy `clock_timestamp()` sau lock, kiểm Capture SUCCEEDED matching và Reservation COMMITTED matching, rồi update terminal + insert Outbox. SQL §8.2 dùng authoritative Commit evidence theo đúng identity, không dựa vào status projection; kiểm affectedRows và rollback Order/Saga/Outbox nếu sai.
 
@@ -882,7 +882,9 @@ Gate là ngoại lệ có chủ ý: Payment/Inventory giữ local transaction/lo
 |---|---|
 | `(source_service, operation, entity_id, resource_version)` | Unique trong stream bằng chứng; cùng original operation cho closure. |
 | `(intent_id, resource_version)` | Unique tại owner; lookup đồng thời xác minh operation/command. |
-| `evidence_id` | Unique cho snapshot, giữ nguyên khi replay, dùng wire Identifier; mapping sang UUID lưu trữ của Order giữ theo §14.5. |
+| `(source_service, evidence_id)` | Identity logic, với wire `evidence_id` unique trong mỗi owner xuyên operation. Hai owner có thể cấp cùng wire ID cho hai snapshot độc lập. |
+
+**Yêu cầu compatibility của B1 tại Order.** Hiện tại `storageId(evidenceId)` chỉ dựa vào wire ID, nên xác thực source sau khi đọc PK chưa đủ để lưu hai bằng chứng hợp lệ cùng wire ID. B1 phải phân giải và dedupe theo cặp authenticated source/wire ID, kể cả khi có ghi đồng thời, và giữ đúng source isolation. Khi tìm bản ghi legacy theo UUID lưu trữ cũ, chỉ nhận record nếu source đã xác thực và wire ID gốc trong envelope cùng khớp; row của source khác không được coi là duplicate hay conflict của caller. Giữ nguyên UUID lưu trữ đã cấp cho cả wire ID UUID và non-UUID, các tham chiếu audit và exact replay của original envelope. Không rewrite lịch sử. B0 chỉ quy định kết quả compatibility, chưa chọn thuật toán ánh xạ mới hoặc thay đổi schema.
 
 | Operation | entity_id | Nguồn authoritative |
 |---|---|---|
