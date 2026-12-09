@@ -36,11 +36,14 @@ import com.rabbitmq.client.Delivery;
 import com.rabbitmq.client.GetResponse;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.api.extension.ExtendWith;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.builder.SpringApplicationBuilder;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.context.ConfigurableApplicationContext;
 import org.springframework.boot.test.context.TestConfiguration;
+import org.springframework.boot.test.system.CapturedOutput;
+import org.springframework.boot.test.system.OutputCaptureExtension;
 import org.springframework.context.annotation.Bean;
 import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.test.context.DynamicPropertyRegistry;
@@ -56,6 +59,7 @@ import org.testcontainers.utility.MountableFile;
 
 @SpringBootTest
 @Testcontainers
+@ExtendWith(OutputCaptureExtension.class)
 class NotificationBrokerIntakeTests {
     private static final String QUEUE = "row.notification.order-events.v1";
     private static final String ADMIN_PASSWORD = UUID.randomUUID().toString();
@@ -429,7 +433,8 @@ class NotificationBrokerIntakeTests {
     }
 
     @Test
-    void springRuntimeRecoversAfterDatabaseConnectionsAreTerminated(@TempDir Path directory) throws Exception {
+    void springRuntimeRecoversAfterDatabaseConnectionsAreTerminated(@TempDir Path directory, CapturedOutput logs)
+            throws Exception {
         var first = (ObjectNode) NotificationEventValidatorTests.fixture("order-failed.json");
         var second = (ObjectNode) NotificationEventValidatorTests.fixture("order-expired.json");
         String firstId = UUID.randomUUID().toString();
@@ -455,6 +460,8 @@ class NotificationBrokerIntakeTests {
                 await(() -> queueStats().path("messages_ready").asInt() == 2
                         && queueStats().path("consumers").asInt(-1) == 0
                         && queueStats().path("message_stats").path("redeliver").asLong() > redeliveriesBefore);
+                await(() -> logs.getOut().contains("Notification intake paused; retry in 1 seconds")
+                        && logs.getOut().contains("Notification intake paused; retry in 2 seconds"));
                 assertThat(ackCount()).isEqualTo(acksBefore);
                 assertThat(snapshot(database, "inbox_messages", firstId)).isEmpty();
                 assertThat(snapshot(database, "inbox_messages", secondId)).isEmpty();
