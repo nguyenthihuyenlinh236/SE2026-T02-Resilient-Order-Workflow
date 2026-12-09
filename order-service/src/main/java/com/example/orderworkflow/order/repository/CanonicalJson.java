@@ -26,7 +26,7 @@ public final class CanonicalJson {
         return object;
     }
 
-    static String sha256(JsonNode node) {
+    public static String sha256(JsonNode node) {
         return HexFormat.of().formatHex(digest(encode(node)));
     }
 
@@ -38,7 +38,7 @@ public final class CanonicalJson {
         }
     }
 
-    static String encode(JsonNode node) {
+    public static String encode(JsonNode node) {
         var result = new StringBuilder();
         write(node, result);
         return result.toString();
