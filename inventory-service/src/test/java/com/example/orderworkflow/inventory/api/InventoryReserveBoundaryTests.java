@@ -17,6 +17,7 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.util.HexFormat;
+import java.util.List;
 import java.time.Instant;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.BeforeEach;
@@ -26,6 +27,7 @@ import org.springframework.http.MediaType;
 import org.springframework.test.context.bean.override.mockito.MockitoBean;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.ResultActions;
+import org.springframework.test.web.servlet.request.MockHttpServletRequestBuilder;
 
 @WebMvcTest(controllers = InventoryReserveController.class, properties =
         "INVENTORY_INTERNAL_ORDER_TOKEN=order_service_test_token_012345678901234567890")
@@ -111,6 +113,36 @@ class InventoryReserveBoundaryTests {
     }
 
     @Test
+    void rejectsAmbiguousAndMalformedTracingBeforeAnyForwardReplay() throws Exception {
+        var reserveHash = hash("""
+                {"intentId":"%s","items":[{"quantity":1,"sku":"A"}],"operation":"RESERVE","orderId":"ORD-001","reservationId":"RSV-001","storeId":"STORE-1"}""".formatted(INTENT));
+        var reserveBody = body(reserveHash, "\"storeId\":\"STORE-1\",\"items\":[{\"sku\":\"A\",\"quantity\":1}]");
+        var commitHash = hash("""
+                {"commitId":"COMMIT-001","intentId":"%s","operation":"COMMIT","orderId":"ORD-001","reservationId":"RSV-001"}""".formatted(INTENT));
+        var commitBody = body(commitHash, "\"commitId\":\"COMMIT-001\"");
+
+        assertTracingRejected("/internal/v1/reservations", RESERVE_KEY, reserveBody);
+        assertTracingRejected("/internal/v1/reservations/RSV-001/commit", COMMIT_KEY, commitBody);
+        verifyNoInteractions(service, forward);
+    }
+
+    private void assertTracingRejected(String path, String key, String body) throws Exception {
+        for (String field : List.of("X-Correlation-Id", "X-Command-Id", "Idempotency-Key")) {
+            String value = switch (field) {
+                case "X-Correlation-Id" -> "trace-1";
+                case "X-Command-Id" -> COMMAND;
+                default -> key;
+            };
+            mvc.perform(forwardRequest(path, key, COMMAND, body).header(field, value))
+                    .andExpect(status().isBadRequest()).andExpect(jsonPath("$.error.code").value("VALIDATION_ERROR"));
+        }
+        mvc.perform(forwardRequest(path, key, COMMAND, "tracé", body.replace("trace-1", "tracé")))
+                .andExpect(status().isBadRequest()).andExpect(jsonPath("$.error.code").value("VALIDATION_ERROR"));
+        send(path, "wrong-key", COMMAND, body.replace("trace-1", "trace-other"))
+                .andExpect(status().isBadRequest()).andExpect(jsonPath("$.error.code").value("HEADER_BODY_MISMATCH"));
+    }
+
+    @Test
     void authenticatedForwardRequestsReturnTheSavedSnapshots() throws Exception {
         var reserveHash = hash("""
                 {"intentId":"%s","items":[{"quantity":1,"sku":"A"}],"operation":"RESERVE","orderId":"ORD-001","reservationId":"RSV-001","storeId":"STORE-1"}""".formatted(INTENT));
@@ -134,10 +166,20 @@ class InventoryReserveBoundaryTests {
     }
 
     private ResultActions send(String path, String key, String command, String body) throws Exception {
-        return mvc.perform(post(path).contentType(MediaType.APPLICATION_JSON).content(body)
+        return mvc.perform(forwardRequest(path, key, command, body));
+    }
+
+    private static MockHttpServletRequestBuilder forwardRequest(
+            String path, String key, String command, String body) {
+        return forwardRequest(path, key, command, "trace-1", body);
+    }
+
+    private static MockHttpServletRequestBuilder forwardRequest(
+            String path, String key, String command, String correlation, String body) {
+        return post(path).contentType(MediaType.APPLICATION_JSON).content(body)
                 .header("Authorization", "Bearer order_service_test_token_012345678901234567890")
-                .header("X-Correlation-Id", "trace-1").header("X-Command-Id", command)
-                .header("Idempotency-Key", key));
+                .header("X-Correlation-Id", correlation).header("X-Command-Id", command)
+                .header("Idempotency-Key", key);
     }
 
     private static String body(String hash, String fields) {

@@ -1,5 +1,6 @@
 package com.example.orderworkflow.inventory.service;
 
+import com.example.orderworkflow.inventory.api.InventoryTracing;
 import com.example.orderworkflow.inventory.api.InventoryDtos.Item;
 import com.example.orderworkflow.inventory.api.InventoryDtos.ReserveRequest;
 import com.example.orderworkflow.inventory.repository.InventoryOperations.CommandIdentity;
@@ -106,6 +107,9 @@ public final class ForwardInventoryEnvelope {
         String correlationId = text(request, "correlationId", 128);
         if (!commandId.equals(command) || !correlationId.equals(correlation)) {
             throw new InventoryException(400, "HEADER_BODY_MISMATCH", "Command and correlation headers must match the body");
+        }
+        if (!InventoryTracing.validHeader(correlationId) || !correlationId.equals(correlationId.strip())) {
+            throw invalid("correlationId must contain printable ASCII without surrounding whitespace");
         }
         String intent = text(request, "intentId", 128);
         if (!UUID_FORMAT.matcher(commandId).matches() || !UUID_FORMAT.matcher(intent).matches()

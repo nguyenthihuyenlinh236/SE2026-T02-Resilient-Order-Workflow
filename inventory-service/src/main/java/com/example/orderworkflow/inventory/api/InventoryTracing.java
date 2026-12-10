@@ -23,19 +23,32 @@ public class InventoryTracing implements WebMvcConfigurer {
         registry.addInterceptor(new HandlerInterceptor() {
             @Override
             public boolean preHandle(HttpServletRequest request, HttpServletResponse response, Object handler) {
-                String correlation = request.getHeader(CORRELATION_HEADER);
+                String correlation = singleHeader(request, CORRELATION_HEADER);
                 if (!validHeader(correlation)) {
                     throw new InventoryException(400, "INVALID_REQUEST",
                             "X-Correlation-Id is required and must contain 1 to 128 printable ASCII characters");
                 }
                 response.setHeader(CORRELATION_HEADER, correlation);
-                String command = request.getHeader(COMMAND_HEADER);
+                String command = singleHeader(request, COMMAND_HEADER);
                 if (command != null && !validHeader(command)) {
                     throw new InventoryException(400, "INVALID_REQUEST",
                             "X-Command-Id must contain 1 to 128 printable ASCII characters when provided");
                 }
+                if ("POST".equals(request.getMethod())) {
+                    singleHeader(request, "Idempotency-Key");
+                }
                 return true;
             }
         }).addPathPatterns("/internal/v1/**");
+    }
+
+    private static String singleHeader(HttpServletRequest request, String name) {
+        var values = request.getHeaders(name);
+        if (!values.hasMoreElements()) return null;
+        String value = values.nextElement();
+        if (values.hasMoreElements()) {
+            throw new InventoryException(400, "VALIDATION_ERROR", name + " must appear at most once");
+        }
+        return value;
     }
 }
