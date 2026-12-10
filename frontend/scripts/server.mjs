@@ -16,6 +16,13 @@ const files = new Map([
     ['src/' + name + '.js', 'text/javascript; charset=utf-8']]),
 ]);
 
+if (mode === 'mock') {
+  for (const path of ['src/checkout/mock-view.js', 'src/checkout/presentation.js']) {
+    files.set('/' + path, [path, 'text/javascript; charset=utf-8']);
+  }
+  files.set('/__fixture/checkout.js', ['mock/checkout.js', 'text/javascript; charset=utf-8']);
+}
+
 const handle = async (request, response) => {
   if (mode === 'real' && request.url.startsWith('/api/')) {
     await proxy(request, response);

@@ -49,3 +49,9 @@ Mở `http://127.0.0.1:3000/`. `DEMO-STORE` có sản phẩm đặt được và
 | NFR-12, #59 | `src/shop.js`, `src/views.js`, `index.html`, `styles.css`. Kiểm trình duyệt keyboard/focus và lỗi mạng. |
 
 Kết quả backend CI thuộc workflow Maven; frontend Node và kiểm TLS thật được chạy local và ghi riêng tại PR. Checkout/Create, Order status, payment retry và HP/demo acceptance thuộc checkpoint khác.
+
+## #61 D1 — UI mẫu checkout và trạng thái
+
+Trong mock loopback, thêm sản phẩm có thể đặt vào giỏ, rồi chọn **Xem checkout mẫu**. Form trình bày cửa hàng, sản phẩm, giá tham khảo, phương thức và consent. **Xem tình huống mẫu** mở các snapshot API14 về tiếp nhận 202, Order/Attempt và quyền thử thanh toán lại. Nút thử lại chỉ xuất hiện khi fixture trả boolean true, và đang vô hiệu hóa trong checkpoint trình bày.
+
+`mock/checkout.js` chỉ do server mock phục vụ; real mode giữ nguyên #60. Build loại các module checkout mẫu. `test/checkout-presentation.test.js` kiểm 202, UNKNOWN, Order status và cả hai nhánh permission. Create/payment mutation, polling qua session, double-click, replay key/request và session recovery chờ [technical review §17.3](https://github.com/nguyenthihuyenlinh236/SE2026-T02-Resilient-Order-Workflow/issues/61#issuecomment-7591863882). Chưa có tích hợp Order/Payment thật hoặc HP/E2E.
