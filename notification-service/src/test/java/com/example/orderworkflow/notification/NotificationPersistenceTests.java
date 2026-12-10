@@ -236,9 +236,9 @@ class NotificationPersistenceTests {
                 .isNotNegative();
         try (var connection = DriverManager.getConnection(POSTGRES.getJdbcUrl(), APP, APP_PASSWORD);
              var statement = connection.createStatement()) {
-            for (String sql : List.of("UPDATE notification.notification_tasks SET status = 'FAILED'",
+            for (String sql : List.of("UPDATE notification.notification_tasks SET notification_id = notification_id",
                     "DELETE FROM notification.notification_tasks",
-                    "INSERT INTO notification.notification_attempts DEFAULT VALUES")) {
+                    "INSERT INTO notification.notification_attempts (outcome) VALUES ('SENT')")) {
                 assertThatThrownBy(() -> statement.execute(sql))
                         .isInstanceOfSatisfying(SQLException.class,
                                 error -> assertThat(error.getSQLState()).isEqualTo("42501"));
@@ -285,7 +285,7 @@ class NotificationPersistenceTests {
         String quarantineBefore = upgrade.sql(quarantineSql).param("id", quarantineId).query(String.class).single();
 
         Flyway latest = configuration.target("latest").load();
-        assertThat(latest.migrate().migrationsExecuted).isEqualTo(1);
+        assertThat(latest.migrate().migrationsExecuted).isEqualTo(3);
         latest.validate();
         assertThat(latest.migrate().migrationsExecuted).isZero();
         assertThat(upgrade.sql(checksumSql).query(Integer.class).single()).isEqualTo(checksum);

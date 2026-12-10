@@ -22,8 +22,14 @@ public class NotificationIntakeService {
      */
     @Transactional(isolation = Isolation.READ_COMMITTED)
     public InboxRepository.Result persist(InboxRepository.Entry entry, List<TaskRepository.PlannedTask> plan) {
-        InboxRepository.Result result = inbox.insertOrClassify(entry);
-        if (result == InboxRepository.Result.NEW) {
+        return persistWithEvidence(entry, plan).result();
+    }
+
+    @Transactional(isolation = Isolation.READ_COMMITTED)
+    public InboxRepository.Classification persistWithEvidence(InboxRepository.Entry entry,
+                                                              List<TaskRepository.PlannedTask> plan) {
+        var result = inbox.classify(entry);
+        if (result.result() == InboxRepository.Result.NEW) {
             if (entry.disposition() == InboxRepository.Disposition.IGNORED && !plan.isEmpty()) {
                 throw new IllegalArgumentException("An ignored Inbox entry cannot create tasks");
             }

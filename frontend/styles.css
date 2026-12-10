@@ -1,0 +1,51 @@
+:root {
+  color-scheme: light;
+  font-family: system-ui, sans-serif;
+  color: #182d2a;
+  background: #f4f7f4;
+  --ink: #182d2a;
+  --accent: #075b46;
+  --line: #a4b4aa;
+}
+* { box-sizing: border-box; }
+body { margin: 0; }
+.masthead {
+  background: #12352e;
+  color: #fff;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: .8rem;
+  padding: .9rem max(1rem, calc((100vw - 68rem) / 2));
+}
+.brand { font-weight: 700; letter-spacing: .02em; }
+nav { display: flex; flex-wrap: wrap; align-items: center; gap: .6rem; }
+nav button { color: #fff; background: transparent; border-color: #8faaa3; }
+main { max-width: 70rem; margin: 3rem auto; padding: 0 1rem; }
+h1 { font-size: clamp(1.8rem, 4vw, 3rem); margin: 0 0 .5rem; line-height: 1.1; }
+h2 { margin: .2rem 0; font-size: 1.25rem; }
+p { line-height: 1.5; }
+button, input, select { font: inherit; }
+button, input, select { border: 1px solid var(--line); border-radius: .55rem; min-height: 2.75rem; padding: .45rem .8rem; }
+input, select { background: #fff; color: var(--ink); }
+button { color: var(--accent); background: #fff; cursor: pointer; font-weight: 650; }
+button.primary { background: var(--accent); color: #fff; border-color: var(--accent); }
+button:disabled { opacity: .62; cursor: default; }
+:focus-visible { outline: 3px solid #b65c13; outline-offset: 3px; }
+.skip { position: absolute; transform: translateY(-200%); padding: .6rem; background: white; color: var(--ink); }
+.skip:focus { transform: translateY(0); }
+.store { display: flex; align-items: center; flex-wrap: wrap; gap: .65rem; margin: 1.5rem 0; }
+.grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 17rem), 1fr)); gap: 1rem; }
+.card, .auth, .summary, .state { background: white; border: 1px solid #d1dcd3; border-radius: 1rem; padding: 1.2rem; }
+.auth { max-width: 28rem; margin: 0 auto; }
+.auth form { display: grid; gap: .65rem; }
+.auth button { margin-top: .5rem; }
+.controls { display: flex; align-items: center; flex-wrap: wrap; gap: .55rem; margin-top: .8rem; }
+.controls input { width: 7.5rem; }
+.controls label { width: 100%; }
+.notice { min-height: 1.5rem; margin: 1rem 0; }
+.error { color: #8d260d; }
+.price { font-weight: 750; }
+.summary { margin-top: 1rem; }
+@media (max-width: 40rem) { main { margin-top: 1.5rem; } }

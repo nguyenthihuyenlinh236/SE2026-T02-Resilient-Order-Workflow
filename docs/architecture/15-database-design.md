@@ -866,13 +866,39 @@ Quarantine inline raw bytes chỉ đến giới hạn cấu hình; lớn hơn ph
 
 ### 14.5. Transaction SQL chuẩn
 
-Gate lưu invocation theo destination transaction và giữ nguyên invocation/decision khi replay. Transaction mới có invocation và target transaction mới. Evidence giữ nguyên `evidenceId` Identifier do nguồn cung cấp và duy trì ánh xạ tới PK UUID nội bộ `verified_evidence.evidence_id` của Order; PK nội bộ phục vụ liên kết lưu trữ/audit, còn wire và replay dùng identity của nguồn. Canonical intent/command/Attempt references giữ nguyên identity do Order cấp; giữ nullable theo operation và giữ riêng command, Gate, Closure và Evidence hashes.
+Gate lưu invocation theo destination transaction và giữ nguyên invocation/decision khi replay. Transaction mới có invocation và target transaction mới. Evidence giữ nguyên `evidenceId` Identifier do nguồn cung cấp và duy trì ánh xạ định danh logic `(sourceService, evidenceId)` tới PK UUID nội bộ `verified_evidence.evidence_id` của Order theo yêu cầu B1 tại §14.5.1. PK nội bộ phục vụ liên kết lưu trữ/audit; wire và replay giữ nguyên identity của nguồn. Canonical intent/command/Attempt references giữ nguyên identity do Order cấp; giữ nullable theo operation và giữ riêng command, Gate, Closure và Evidence hashes.
 
 Confirm không dùng một UPDATE đọc snapshot cũ. Transaction chuẩn: lock Order→Saga→evidence, lấy `clock_timestamp()` sau lock, kiểm Capture SUCCEEDED matching và Reservation COMMITTED matching, rồi update terminal + insert Outbox. SQL §8.2 dùng authoritative Commit evidence theo đúng identity, không dựa vào status projection; kiểm affectedRows và rollback Order/Saga/Outbox nếu sai.
 
 Gate là ngoại lệ có chủ ý: Payment/Inventory giữ local transaction/lock qua HTTP Gate ngắn; Order Gate dùng transaction riêng và không callback. Gate timeout/lock timeout rollback destination transaction. Closure/compensation dùng operation Gate riêng.
 
 `saga_intents(intent_id PK,saga_id FK,operation,command_id,business_key,payload_hash,status,attempt_id,dispatch_generation,dispatch_authorized_at,created_at)` có UNIQUE(saga_id,operation,command_id). `gate_invocations(invocation_id PK,intent_id FK,target_transaction_id,generation,claim_token_hash,decision,reason_code,decided_at)` có UNIQUE(intent_id,target_transaction_id); ACCEPTED chỉ hợp lệ cho đúng target transaction và generation. `verified_evidence(evidence_id PK,source_service,order_id,intent_id,operation,command_id,attempt_id,resource_id,entity_id,evidence_version,command_payload_hash,evidence_hash,status,reason_code,amount,currency,observed_at,received_at)` unique theo source/operation/entity/version. `saga_audit(audit_id PK,order_id,actor,action,reason,evidence_ids,created_at)` là append-only.
+
+#### 14.5.1. B0 — Lịch sử proof tại owner (thiết kế logic)
+
+`journal_proof_history` là tên đề xuất cho projection append-only của authoritative operation/closure journal trong chính DB owner. Projection lưu đủ immutable lookup và proof snapshot API14 §13.4, gồm original intent/command/key/hash, result hoặc closure/tombstone, evidenceId/version/hash/observedAt. Authority cho stock, ledger và guard vẫn nằm ở các journal/record tương ứng. Không có cross-database FK hoặc query. B0 chưa quy định DDL, migration hay triển khai adapter.
+
+| Identity logic | Quy tắc |
+|---|---|
+| `(source_service, operation, entity_id, resource_version)` | Unique trong stream bằng chứng; cùng original operation cho closure. |
+| `(intent_id, resource_version)` | Unique tại owner; lookup đồng thời xác minh operation/command. |
+| `(source_service, evidence_id)` | Identity logic, với wire `evidence_id` unique trong mỗi owner xuyên operation. Hai owner có thể cấp cùng wire ID cho hai snapshot độc lập. |
+
+**Yêu cầu compatibility của B1 tại Order.** Hiện tại `storageId(evidenceId)` chỉ dựa vào wire ID, nên xác thực source sau khi đọc PK chưa đủ để lưu hai bằng chứng hợp lệ cùng wire ID. B1 phải phân giải và dedupe theo cặp authenticated source/wire ID, kể cả khi có ghi đồng thời, và giữ đúng source isolation. Khi tìm bản ghi legacy theo UUID lưu trữ cũ, chỉ nhận record nếu source đã xác thực và wire ID gốc trong envelope cùng khớp; row của source khác không được coi là duplicate hay conflict của caller. Giữ nguyên UUID lưu trữ đã cấp cho cả wire ID UUID và non-UUID, các tham chiếu audit và exact replay của original envelope. Không rewrite lịch sử. B0 chỉ quy định kết quả compatibility, chưa chọn thuật toán ánh xạ mới hoặc thay đổi schema.
+
+| Operation | entity_id | Nguồn authoritative |
+|---|---|---|
+| CAPTURE | attemptId | Payment Attempt, obligation/ledger và operation journal |
+| REFUND | refundId | Refund journal và successful Capture/ledger binding |
+| RESERVE / COMMIT / RELEASE / UNDO_COMMIT | reservationId | Inventory operation journal và reservation/stock guard |
+| CANCEL | orderId | Inventory Order guard và Cancel journal |
+| Closure | entity của original operation | Closure journal và tombstone khi NO_EFFECT, cùng stream với operation gốc |
+
+Theo `OrderEvidenceIntake.readStream`, Order đọc cùng source/operation theo entity **hoặc** intent, rồi yêu cầu cả entity lẫn intent khớp. Giữ một intent/command gốc ổn định trong mỗi stream được phép; retry, query và closure không sinh stream thay thế. Nếu xuất hiện trường hợp nghiệp vụ hợp lệ với nhiều intent dùng cùng source/operation/entity, báo mâu thuẫn theo AGENTS §13 trước khi mở compatibility; không reset counter hoặc che conflict bằng version mới.
+
+Cấp version từ 1 dưới canonical owner lock, trong cùng local transaction với effect, observation hoặc guard/tombstone và ghi immutable snapshot. Commit mới mới xuất bản version; rollback không để lại proof/version đã commit, replay không cấp version mới. Version là số nguyên không âm tối đa 64 chữ số trên wire, độc lập với timestamp và fencing generation. Không giả lập version 0, backfill metadata chưa xác minh, đổi hash hoặc rewrite identity legacy.
+
+Giữ proof còn cần cho open obligation, retry, in-flight command, reconciliation, investigation và backup/replay theo [policy #67](../quality/issue-67/retention-policy.md). Q-04 và retention threshold vẫn TBD. Restore effect/journal/guard/proof/counter từ boundary nhất quán trước khi mở ingress. Missing history hoặc counter/proof mismatch sau restore phải fail closed; tránh tái dùng version/cùng evidence ID với nội dung khác.
 
 ### 14.6. Migration plan bổ sung
 
