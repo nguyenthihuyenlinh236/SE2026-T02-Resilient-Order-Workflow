@@ -46,6 +46,20 @@ public class InventoryOperations {
         });
     }
 
+    public <T> Optional<T> replayHistoricalLifecycle(String key, String operation, String orderId, String hash,
+            Class<T> type) {
+        return snapshot(key).map(saved -> {
+            var stored = saved.identity();
+            if (!operation.equals(stored.operation()) || !orderId.equals(stored.orderId())
+                    || stored.commandId() != null || stored.intentId() != null || !hash.equals(stored.hash())
+                    || (stored.hashVersion() != null
+                        && !("CANCEL".equals(operation) && "legacy-cancel-v1".equals(stored.hashVersion())))) {
+                throw commandConflict();
+            }
+            return readSnapshot(saved, type);
+        });
+    }
+
     public Optional<JsonNode> replayForwardReserve(CommandIdentity command, String legacyHash) {
         return snapshot(command.key()).map(saved -> {
             var stored = saved.identity();

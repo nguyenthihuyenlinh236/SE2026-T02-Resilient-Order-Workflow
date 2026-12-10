@@ -392,7 +392,7 @@ class InventoryLifecycleIntegrationTests {
         assertThat(found.getStatusCode()).isEqualTo(HttpStatus.OK);
         assertThat(found.getBody()).isEqualTo(reserved.getBody());
         var body = new ReleaseRequest(request.orderId(), request.reservationId(), "FAILED");
-        var released = http.exchange(prefix + "/reservations/" + request.reservationId() + "/release",
+        var released = http.exchange(prefix + "/test-fixtures/reservations/" + request.reservationId() + "/release",
                 HttpMethod.POST, entity(body, releaseKey(request)), ReleaseResult.class);
         assertThat(released.getStatusCode()).isEqualTo(HttpStatus.OK);
         assertThat(released.getBody().status()).isEqualTo("RELEASED");
@@ -555,13 +555,13 @@ class InventoryLifecycleIntegrationTests {
     void cancelHttpEndpointValidatesPathAndPersistsOperation() {
         String order = UUID.randomUUID().toString();
         var body = new CancelRequest(order, "EXPIRED");
-        String path = "/api/v1/inventory/orders/" + order + "/cancel";
+        String path = "/api/v1/inventory/test-fixtures/orders/" + order + "/cancel";
         var response = http.exchange(path, HttpMethod.POST, entity(body, cancelKey(order)), CancelResult.class);
         assertThat(response.getStatusCode()).isEqualTo(HttpStatus.OK);
         assertThat(response.getBody().reservationStatus()).isEqualTo("NOT_CREATED");
         assertThat(response.getBody()).isEqualTo(cancel(order));
         assertThat(lifecycle.operation(cancelKey(order)).operation()).isEqualTo("CANCEL");
-        assertThat(http.exchange("/api/v1/inventory/orders/" + UUID.randomUUID().toString() + "/cancel", HttpMethod.POST,
+        assertThat(http.exchange("/api/v1/inventory/test-fixtures/orders/" + UUID.randomUUID().toString() + "/cancel", HttpMethod.POST,
                 entity(body, cancelKey(order)), ApiError.class).getStatusCode()).isEqualTo(HttpStatus.BAD_REQUEST);
         assertThat(count("inventory_order_guards")).isEqualTo(1);
     }
@@ -804,7 +804,7 @@ class InventoryLifecycleIntegrationTests {
         assertThat(reserved.getBody().reservationId()).isEqualTo(reservation);
         var found = http.getForEntity("/api/v1/inventory/reservations/by-order/" + order, Reservation.class);
         assertThat(found.getBody()).isEqualTo(reserved.getBody());
-        var released = http.exchange("/api/v1/inventory/reservations/" + reservation + "/release", HttpMethod.POST,
+        var released = http.exchange("/api/v1/inventory/test-fixtures/reservations/" + reservation + "/release", HttpMethod.POST,
                 entity(new ReleaseRequest(order, reservation, "FAILED"), releaseKey(request)), ReleaseResult.class);
         assertThat(released.getStatusCode()).isEqualTo(HttpStatus.OK);
         assertThat(released.getBody().reservationId()).isEqualTo(reservation);
@@ -1101,7 +1101,7 @@ class InventoryLifecycleIntegrationTests {
         var request = reserveRequest();
         inventory.reserve(request, reserveKey(request));
         var body = new InternalReleaseRequest("cmd-release-001", request.orderId(), "corr-001");
-        var response = http.exchange("/internal/v1/reservations/" + request.reservationId() + "/release",
+        var response = http.exchange("/internal/v1/test-fixtures/reservations/" + request.reservationId() + "/release",
                 HttpMethod.POST, entity(body, releaseKey(request)), com.fasterxml.jackson.databind.JsonNode.class);
         assertThat(response.getStatusCode()).isEqualTo(HttpStatus.OK);
         var original = response.getBody();
@@ -1112,7 +1112,7 @@ class InventoryLifecycleIntegrationTests {
         assertThat(original.get("status").asText()).isEqualTo("RELEASED");
         assertThat(java.time.Instant.parse(original.get("releasedAt").asText())).isNotNull();
         for (int i = 0; i < 3; i++) {
-            var replay = http.exchange("/internal/v1/reservations/" + request.reservationId() + "/release",
+            var replay = http.exchange("/internal/v1/test-fixtures/reservations/" + request.reservationId() + "/release",
                     HttpMethod.POST, entity(body, releaseKey(request)), com.fasterxml.jackson.databind.JsonNode.class);
             assertThat(replay.getStatusCode()).isEqualTo(HttpStatus.OK);
             assertThat(replay.getBody()).isEqualTo(original);
@@ -1129,7 +1129,7 @@ class InventoryLifecycleIntegrationTests {
                 new InternalReleaseRequest("cmd-001", request.orderId(), "corr-001"), releaseKey(request));
         for (var changed : List.of(new InternalReleaseRequest("cmd-002", request.orderId(), "corr-001"),
                 new InternalReleaseRequest("cmd-001", request.orderId(), "corr-002"))) {
-            var response = http.exchange("/internal/v1/reservations/" + request.reservationId() + "/release",
+            var response = http.exchange("/internal/v1/test-fixtures/reservations/" + request.reservationId() + "/release",
                     HttpMethod.POST, entity(changed, releaseKey(request)), ContractErrorResponse.class);
             assertThat(response.getStatusCode()).isEqualTo(HttpStatus.CONFLICT);
             assertThat(response.getBody().error().code()).isEqualTo("IDEMPOTENCY_KEY_CONFLICT");
@@ -1142,7 +1142,7 @@ class InventoryLifecycleIntegrationTests {
     @ValueSource(strings = {"{}", "{\"commandId\":\"cmd-001\",\"orderId\":\"ORD-001\"}",
             "{\"commandId\":\"cmd-001\",\"orderId\":\"ORD-001\",\"correlationId\":\"corr-001\",\"reason\":\"FAILED\"}"})
     void malformedInternalReleaseCannotCreateGuardOrOperation(String body) {
-        var response = http.exchange("/internal/v1/reservations/RES-001/release", HttpMethod.POST,
+        var response = http.exchange("/internal/v1/test-fixtures/reservations/RES-001/release", HttpMethod.POST,
                 entity(body, "inventory:release:ORD-001:RES-001:v1"), ContractErrorResponse.class);
         assertThat(response.getStatusCode()).isEqualTo(HttpStatus.BAD_REQUEST);
         assertThat(response.getBody().error().code()).isEqualTo("VALIDATION_ERROR");
@@ -1308,12 +1308,12 @@ class InventoryLifecycleIntegrationTests {
         var request = reserveRequest();
         inventory.reserve(request, reserveKey(request));
         var body = new InternalReleaseRequest("cmd-001", request.orderId(), "corr-001");
-        var first = http.exchange("/internal/v1/reservations/" + request.reservationId() + "/release", HttpMethod.POST,
+        var first = http.exchange("/internal/v1/test-fixtures/reservations/" + request.reservationId() + "/release", HttpMethod.POST,
                 entity(body, releaseKey(request)), com.fasterxml.jackson.databind.JsonNode.class);
         String hash = jdbc.queryForObject("SELECT payload_hash FROM inventory_operations WHERE operation = 'RELEASE'", String.class);
         String reordered = "{ \"correlationId\": \"corr-001\", \"orderId\": \"" + request.orderId()
                 + "\", \"commandId\": \"cmd-001\" }";
-        var replay = http.exchange("/internal/v1/reservations/" + request.reservationId() + "/release", HttpMethod.POST,
+        var replay = http.exchange("/internal/v1/test-fixtures/reservations/" + request.reservationId() + "/release", HttpMethod.POST,
                 entity(reordered, releaseKey(request)), com.fasterxml.jackson.databind.JsonNode.class);
         assertThat(first.getStatusCode()).isEqualTo(HttpStatus.OK);
         assertThat(replay.getStatusCode()).isEqualTo(HttpStatus.OK);
@@ -1327,7 +1327,7 @@ class InventoryLifecycleIntegrationTests {
     @Test
     void internalCancelBeforeLateReserveKeepsOriginalCancelAndRejectionSnapshots() {
         var request = reserveRequest();
-        String cancelPath = "/internal/v1/orders/" + request.orderId() + "/cancel";
+        String cancelPath = "/internal/v1/test-fixtures/orders/" + request.orderId() + "/cancel";
         var cancelBody = new CancelRequest(request.orderId(), "EXPIRED");
         var cancelled = http.exchange(cancelPath, HttpMethod.POST,
                 entity(cancelBody, cancelKey(request.orderId())), CancelResult.class);
@@ -1360,7 +1360,7 @@ class InventoryLifecycleIntegrationTests {
     @Test
     void internalRelease404DoesNotCancelOrderOrCacheFailureBeforeLateReserve() {
         var request = reserveRequest();
-        String path = "/internal/v1/reservations/" + request.reservationId() + "/release";
+        String path = "/internal/v1/test-fixtures/reservations/" + request.reservationId() + "/release";
         var body = new InternalReleaseRequest("cmd-release-late", request.orderId(), "corr-001");
         var missing = http.exchange(path, HttpMethod.POST,
                 entity(body, releaseKey(request)), ContractErrorResponse.class);
@@ -1387,7 +1387,7 @@ class InventoryLifecycleIntegrationTests {
     void internalReserveAndCancelRaceLeavesNoActiveStockAndBothCommandsReplay() throws Exception {
         var request = reserveRequest();
         var cancelBody = new CancelRequest(request.orderId(), "EXPIRED");
-        String cancelPath = "/internal/v1/orders/" + request.orderId() + "/cancel";
+        String cancelPath = "/internal/v1/test-fixtures/orders/" + request.orderId() + "/cancel";
         var results = concurrently(List.of(
                 () -> http.exchange(LegacyReserveFixture.INTERNAL, HttpMethod.POST,
                         entity(request, reserveKey(request)), com.fasterxml.jackson.databind.JsonNode.class),
@@ -1411,9 +1411,9 @@ class InventoryLifecycleIntegrationTests {
     void internalReleaseAndCancelRaceKeepOneReleaseTimestampAndReturnStockOnce() throws Exception {
         var request = reserveRequest();
         inventory.reserve(request, reserveKey(request));
-        String releasePath = "/internal/v1/reservations/" + request.reservationId() + "/release";
+        String releasePath = "/internal/v1/test-fixtures/reservations/" + request.reservationId() + "/release";
         var releaseBody = new InternalReleaseRequest("cmd-release-race", request.orderId(), "corr-001");
-        String cancelPath = "/internal/v1/orders/" + request.orderId() + "/cancel";
+        String cancelPath = "/internal/v1/test-fixtures/orders/" + request.orderId() + "/cancel";
         var cancelBody = new CancelRequest(request.orderId(), "EXPIRED");
         var results = concurrently(List.of(
                 () -> http.exchange(releasePath, HttpMethod.POST,
@@ -1463,7 +1463,7 @@ class InventoryLifecycleIntegrationTests {
             json.set(field, mapper.readTree(scalar));
             String key = field.equals("orderId")
                     ? "inventory:release:" + scalar + ":" + request.reservationId() + ":v1" : releaseKey(request);
-            var response = http.exchange("/internal/v1/reservations/" + request.reservationId() + "/release",
+            var response = http.exchange("/internal/v1/test-fixtures/reservations/" + request.reservationId() + "/release",
                     HttpMethod.POST, entity(json.toString(), key), ContractErrorResponse.class);
             assertThat(response.getStatusCode()).as("field %s with %s", field, scalar).isEqualTo(HttpStatus.BAD_REQUEST);
             assertThat(response.getBody().error().code()).isEqualTo("VALIDATION_ERROR");
@@ -1500,7 +1500,7 @@ class InventoryLifecycleIntegrationTests {
         Object body = operation.equals("RELEASE")
                 ? new InternalReleaseRequest("cmd-db-failure", request.orderId(), "corr-001") : request;
         String path = operation.equals("RELEASE")
-                ? "/internal/v1/reservations/" + request.reservationId() + "/release" : LegacyReserveFixture.INTERNAL;
+                ? "/internal/v1/test-fixtures/reservations/" + request.reservationId() + "/release" : LegacyReserveFixture.INTERNAL;
         String key = operation.equals("RELEASE") ? releaseKey(request) : reserveKey(request);
         // Fail after stock/resource changes, at the command snapshot insert.
         jdbc.execute("CREATE FUNCTION test_http_snapshot_failure() RETURNS trigger LANGUAGE plpgsql AS $$ "
@@ -1556,7 +1556,7 @@ class InventoryLifecycleIntegrationTests {
     private String reserveKey(ReserveRequest r) { return "reserve:" + r.orderId() + ":v1"; }
     private String releaseKey(ReserveRequest r) { return "inventory:release:" + r.orderId() + ":" + r.reservationId() + ":v1"; }
     private String cancelKey(String order) { return "inventory:cancel:" + order + ":v1"; }
-    private String releasePath(String reservationId) { return "/api/v1/inventory/reservations/" + reservationId + "/release"; }
+    private String releasePath(String reservationId) { return "/api/v1/inventory/test-fixtures/reservations/" + reservationId + "/release"; }
     private ReleaseResult release(ReserveRequest r) {
         return lifecycle.release(r.reservationId(), new ReleaseRequest(r.orderId(), r.reservationId(), "FAILED"), releaseKey(r));
     }

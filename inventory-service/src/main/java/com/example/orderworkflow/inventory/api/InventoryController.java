@@ -25,7 +25,7 @@ public class InventoryController {
     @PostMapping("/orders/{orderId}/cancel")
     public CancelResult cancel(@PathVariable String orderId, @Valid @RequestBody CancelRequest request,
             @RequestHeader("Idempotency-Key") String key) {
-        return lifecycle.cancel(orderId, request, key);
+        return lifecycle.replayCancel(orderId, request, key);
     }
 
     @GetMapping("/operations")

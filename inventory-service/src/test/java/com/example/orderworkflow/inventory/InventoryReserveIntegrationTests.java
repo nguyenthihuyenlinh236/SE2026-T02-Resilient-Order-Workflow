@@ -31,6 +31,7 @@ import com.example.orderworkflow.inventory.repository.InventoryOperations;
 import com.example.orderworkflow.inventory.repository.InventoryOperations.CommandIdentity;
 import com.example.orderworkflow.inventory.service.InventoryException;
 import com.example.orderworkflow.inventory.service.InventoryForwardService;
+import com.example.orderworkflow.inventory.service.InventoryLifecycleService;
 import com.example.orderworkflow.inventory.service.ForwardInventoryEnvelope;
 import com.example.orderworkflow.inventory.service.OrderGateClient;
 import com.example.orderworkflow.inventory.service.InventoryService;
@@ -61,6 +62,7 @@ class InventoryReserveIntegrationTests {
     @Autowired InventoryService service;
     @Autowired InventoryOperations operations;
     @Autowired InventoryForwardService forward;
+    @Autowired InventoryLifecycleService lifecycle;
     @MockitoSpyBean OrderGateClient gate;
 
     @BeforeEach
@@ -70,6 +72,93 @@ class InventoryReserveIntegrationTests {
         stock("STORE-A", "ITEM", 8);
         stock("STORE-A", "EMPTY", 0);
         stock("STORE-B", "ITEM", 20);
+    }
+
+    @Test
+    void compensationRoutesRequireOrderAuthAndCannotWriteWithoutGate() {
+        var request = request("STORE-A", "ITEM", 2);
+        var identity = new CommandIdentity("RESERVE", request.orderId(), request.reservationId(),
+                UUID.randomUUID().toString(), UUID.randomUUID().toString(), key(request),
+                "a".repeat(64), "canonical-v1");
+        var fence = new ForwardInventoryEnvelope.Fence("trace-1", UUID.randomUUID(), 1);
+        doAnswer(call -> null).when(gate).requireAccepted(any(), eq("trace-1"));
+        assertThat(forward.reserve(new ForwardInventoryEnvelope.Reserve(identity, "b".repeat(64), request, fence))
+                .path("status").asText()).isEqualTo("RESERVED");
+        var before = compensationState();
+        String release = "inventory:release:" + request.orderId() + ":" + request.reservationId() + ":v1";
+        for (String prefix : List.of("/internal/v1", "/api/v1/inventory")) {
+            Object body = prefix.equals("/internal/v1")
+                    ? new InternalReleaseRequest("cmd", request.orderId(), "trace-1")
+                    : new ReleaseRequest(request.orderId(), request.reservationId(), "FAILED");
+            assertCompensationBlocked(prefix + "/reservations/" + request.reservationId() + "/release",
+                    body, release);
+            assertCompensationBlocked(prefix + "/orders/" + request.orderId() + "/cancel",
+                    new CancelRequest(request.orderId(), "FAILED"), "inventory:cancel:" + request.orderId() + ":v1");
+            assertCompensationBlocked(prefix + "/orders/ORDER-BEFORE-RESERVE/cancel",
+                    new CancelRequest("ORDER-BEFORE-RESERVE", "FAILED"), "inventory:cancel:ORDER-BEFORE-RESERVE:v1");
+        }
+        assertThat(compensationState()).isEqualTo(before);
+    }
+
+    private void assertCompensationBlocked(String path, Object body, String key) {
+        assertThat(compensationPost(path, body, key, null, String.class).getStatusCode())
+                .isEqualTo(HttpStatus.UNAUTHORIZED);
+        assertThat(compensationPost(path, body, key, "x".repeat(45), String.class).getStatusCode())
+                .isEqualTo(HttpStatus.UNAUTHORIZED);
+        assertThat(compensationPost(path, body, key, "order_service_test_token_012345678901234567890", String.class)
+                .getStatusCode()).isEqualTo(HttpStatus.CONFLICT);
+    }
+
+    @Test
+    void authenticatedCompensationReplaysOnlyMatchingHistoricalSnapshots() {
+        var request = request("STORE-A", "ITEM", 2);
+        service.reserve(request, key(request));
+        var release = new ReleaseRequest(request.orderId(), request.reservationId(), "FAILED");
+        String releaseKey = "inventory:release:" + request.orderId() + ":" + request.reservationId() + ":v1";
+        var savedRelease = lifecycle.release(request.reservationId(), release, releaseKey);
+        var internalRequest = request("STORE-A", "ITEM", 2);
+        service.reserve(internalRequest, key(internalRequest));
+        var internalRelease = new InternalReleaseRequest("cmd-internal", internalRequest.orderId(), "trace-1");
+        String internalKey = "inventory:release:" + internalRequest.orderId() + ":"
+                + internalRequest.reservationId() + ":v1";
+        var savedInternal = lifecycle.releaseInternal(internalRequest.reservationId(), internalRelease, internalKey);
+        var cancel = new CancelRequest("ORDER-HISTORY", "FAILED");
+        String cancelKey = "inventory:cancel:ORDER-HISTORY:v1";
+        var savedCancel = lifecycle.cancel("ORDER-HISTORY", cancel, cancelKey);
+        String token = "order_service_test_token_012345678901234567890";
+        var before = compensationState();
+        String releasePath = "/api/v1/inventory/reservations/" + request.reservationId() + "/release";
+        assertThat(compensationPost(releasePath, release, releaseKey, token, ReleaseResult.class).getBody())
+                .isEqualTo(savedRelease);
+        var replayedInternal = compensationPost("/internal/v1/reservations/" + internalRequest.reservationId() + "/release",
+                internalRelease, internalKey, token,
+                com.example.orderworkflow.inventory.api.InventoryContractResponses.ReleaseResponse.class);
+        assertThat(replayedInternal.getStatusCode()).isEqualTo(HttpStatus.OK);
+        assertThat(replayedInternal.getBody().releasedAt()).isEqualTo(savedInternal.releasedAt());
+        var conflict = compensationPost(releasePath,
+                new ReleaseRequest(request.orderId(), request.reservationId(), "EXPIRED"), releaseKey, token, ApiError.class);
+        assertThat(conflict.getStatusCode()).isEqualTo(HttpStatus.CONFLICT);
+        assertThat(conflict.getBody().code()).isEqualTo("IDEMPOTENCY_KEY_CONFLICT");
+        for (String prefix : List.of("/internal/v1", "/api/v1/inventory")) {
+            assertThat(compensationPost(prefix + "/orders/ORDER-HISTORY/cancel", cancel, cancelKey, token, CancelResult.class)
+                    .getBody()).isEqualTo(savedCancel);
+        }
+        assertThat(compensationState()).isEqualTo(before);
+    }
+
+    private <T> ResponseEntity<T> compensationPost(String path, Object body, String key, String token, Class<T> type) {
+        var headers = new HttpHeaders();
+        headers.setContentType(MediaType.APPLICATION_JSON);
+        headers.set("Idempotency-Key", key);
+        headers.set("X-Correlation-Id", "trace-1");
+        if (token != null) headers.setBearerAuth(token);
+        return http.exchange(path, HttpMethod.POST, new HttpEntity<>(body, headers), type);
+    }
+
+    private List<List<String>> compensationState() {
+        return List.of("inventory", "inventory_order_guards", "reservations", "reservation_items", "inventory_operations")
+                .stream().map(table -> jdbc.queryForList("SELECT to_jsonb(t)::text FROM " + table
+                        + " t ORDER BY to_jsonb(t)::text", String.class)).toList();
     }
 
     @Test

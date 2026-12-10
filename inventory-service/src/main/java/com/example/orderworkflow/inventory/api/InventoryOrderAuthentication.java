@@ -45,6 +45,9 @@ class InventoryOrderAuthentication implements WebMvcConfigurer {
                 return true;
             }
         }).addPathPatterns("/api/v1/inventory/reservations", "/internal/v1/reservations",
-                "/internal/v1/reservations/{reservationId}/commit").order(-1);
+                "/internal/v1/reservations/{reservationId}/commit",
+                "/internal/v1/reservations/{reservationId}/release",
+                "/api/v1/inventory/reservations/{reservationId}/release",
+                "/internal/v1/orders/{orderId}/cancel", "/api/v1/inventory/orders/{orderId}/cancel").order(-1);
     }
 }
