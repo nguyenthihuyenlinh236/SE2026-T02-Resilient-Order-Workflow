@@ -15,6 +15,7 @@ import org.springframework.web.bind.annotation.RestController;
 
 import com.example.orderworkflow.payment.api.PaymentDtos.CaptureRequest;
 import com.example.orderworkflow.payment.api.PaymentDtos.CaptureResponse;
+import com.example.orderworkflow.payment.repository.CanonicalCaptureReplayRepository;
 import com.example.orderworkflow.payment.service.CanonicalCaptureCommand;
 import com.example.orderworkflow.payment.service.PaymentCaptureService;
 import com.example.orderworkflow.payment.service.PaymentException;
@@ -26,25 +27,29 @@ public class PaymentController {
             Set.of("commandId", "orderId", "amount", "currency", "correlationId");
 
     private final PaymentCaptureService service;
+    private final CanonicalCaptureReplayRepository replay;
     private final ObjectMapper json;
     private final Validator validator;
 
-    public PaymentController(PaymentCaptureService service, ObjectMapper json, Validator validator) {
+    public PaymentController(PaymentCaptureService service, CanonicalCaptureReplayRepository replay,
+            ObjectMapper json, Validator validator) {
         this.service = service;
+        this.replay = replay;
         this.json = json;
         this.validator = validator;
     }
 
     @PostMapping("/captures")
-    public CaptureResponse capture(@RequestBody byte[] wire,
+    public Object capture(@RequestBody byte[] wire,
             @RequestHeader(PaymentOrderAuthentication.COMMAND) String command,
             @RequestHeader(PaymentOrderAuthentication.CORRELATION) String correlation,
             @RequestHeader("Idempotency-Key") String key) throws JsonProcessingException {
         var body = CanonicalCaptureCommand.readObject(wire);
         if (body.size() != LEGACY_CAPTURE_FIELDS.size()
                 || LEGACY_CAPTURE_FIELDS.stream().anyMatch(field -> !body.has(field))) {
-            CanonicalCaptureCommand.parse(body, command, correlation, key);
-            throw new PaymentException(503, "SERVICE_UNAVAILABLE", "Canonical Capture authority is unavailable");
+            var capture = CanonicalCaptureCommand.parse(body, command, correlation, key);
+            return replay.replayForAuthenticatedOrder(capture).orElseThrow(() ->
+                    new PaymentException(503, "SERVICE_UNAVAILABLE", "Canonical Capture authority is unavailable"));
         }
         var request = json.treeToValue(body, CaptureRequest.class);
         var violations = validator.validate(request);

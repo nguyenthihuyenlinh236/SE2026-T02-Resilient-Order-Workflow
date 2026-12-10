@@ -892,6 +892,7 @@ class PaymentCaptureIntegrationTests {
         var mapper = new ObjectMapper();
         var replay = new CanonicalCaptureReplayRepository(fixture.jdbc(), mapper);
         assertThat(replay.replay(command, "OWNER-1")).isEmpty();
+        assertThat(replay.replayForAuthenticatedOrder(command)).isEmpty();
         String paymentId = "PAY-" + attempt;
         var pending = replay.queryByPaymentId(paymentId, "OWNER-1");
         assertThat(pending).isEqualTo(replay.queryByIdempotencyKey(key, "OWNER-1"));
@@ -919,6 +920,7 @@ class PaymentCaptureIntegrationTests {
                 String.class);
         var balance = fixture.jdbc().queryForMap("SELECT balance, version FROM mock_accounts");
         assertThat(replay.replay(command, "OWNER-1")).contains(mapper.readTree(snapshot));
+        assertThat(replay.replayForAuthenticatedOrder(command)).contains(mapper.readTree(snapshot));
         assertThat(replay.queryByPaymentId(paymentId, "OWNER-1")).isEqualTo(mapper.readTree(snapshot));
         assertThat(replay.queryByIdempotencyKey(key, "OWNER-1")).isEqualTo(mapper.readTree(snapshot));
         var mismatched = new CanonicalCaptureCommand(command.commandId(), "new-trace", command.intentId(),
@@ -927,6 +929,16 @@ class PaymentCaptureIntegrationTests {
         assertThatThrownBy(() -> replay.replay(mismatched, "OWNER-1"))
                 .isInstanceOfSatisfying(PaymentException.class,
                         e -> assertThat(e.code()).isEqualTo("IDEMPOTENCY_KEY_CONFLICT"));
+        assertThatThrownBy(() -> replay.replayForAuthenticatedOrder(mismatched))
+                .isInstanceOfSatisfying(PaymentException.class,
+                        e -> assertThat(e.code()).isEqualTo("IDEMPOTENCY_KEY_CONFLICT"));
+        var wrongPrincipal = new CanonicalCaptureCommand(command.commandId(), command.correlationId(),
+                command.intentId(), command.claimToken(), command.generation(), command.payloadHash(),
+                command.orderId(), command.obligationId(), command.attemptId(), "OTHER",
+                command.amount(), command.currency(), command.idempotencyKey());
+        assertThatThrownBy(() -> replay.replayForAuthenticatedOrder(wrongPrincipal))
+                .isInstanceOfSatisfying(PaymentException.class,
+                        e -> assertThat(e.code()).isEqualTo("PAYMENT_NOT_FOUND"));
         assertThat(fixture.jdbc().queryForMap("SELECT balance, version FROM mock_accounts")).isEqualTo(balance);
         assertThat(fixture.jdbc().queryForObject("SELECT count(*) FROM payment_ledger", Integer.class)).isOne();
         assertThat(fixture.jdbc().queryForList("SELECT response_snapshot::text FROM operation_journal", String.class))
