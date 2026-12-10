@@ -1,29 +1,42 @@
 import http from 'node:http';
+import https from 'node:https';
+import { createProxy } from './proxy.mjs';
 import { readFile } from 'node:fs/promises';
 
-if (process.env.FRONTEND_MODE !== 'mock') {
-  throw new Error('Set FRONTEND_MODE=mock to start the local catalog scaffold.');
-}
+const mode = process.env.FRONTEND_MODE;
+if (mode !== 'mock' && mode !== 'real') throw new Error('Set FRONTEND_MODE to mock or real.');
+const proxy = mode === 'real' ? createProxy(process.env) : undefined;
+const root = new URL(mode === 'mock' ? '../' : '../dist/', import.meta.url);
 
-const fixtures = JSON.parse(await readFile(new URL('../mock/catalog.json', import.meta.url)));
+const fixtures = mode === 'mock' ? JSON.parse(await readFile(new URL('../mock/catalog.json', import.meta.url))) : null;
 const files = new Map([
   ['/', ['index.html', 'text/html; charset=utf-8']],
   ['/styles.css', ['styles.css', 'text/css; charset=utf-8']],
-  ...['app', 'cart', 'catalog', 'shop', 'views'].map(name => ['/src/' + name + '.js',
+  ...['app', 'auth', 'cart', 'catalog', 'shop', 'views'].map(name => ['/src/' + name + '.js',
     ['src/' + name + '.js', 'text/javascript; charset=utf-8']]),
 ]);
 
-http.createServer(async (request, response) => {
+const handle = async (request, response) => {
+  if (mode === 'real' && request.url.startsWith('/api/')) {
+    await proxy(request, response);
+    return;
+  }
   if (request.method !== 'GET') {
     response.writeHead(405).end();
     return;
   }
-  const url = new URL(request.url, 'http://localhost');
-  if (url.pathname === '/__fixture/mode') {
+  let url;
+  try {
+    url = new URL(request.url, 'http://localhost');
+  } catch {
+    response.writeHead(400).end();
+    return;
+  }
+  if (mode === 'mock' && url.pathname === '/__fixture/mode') {
     response.writeHead(200, { 'Cache-Control': 'no-store' }).end('catalog-scaffold');
     return;
   }
-  if (url.pathname === '/__fixture/catalog') {
+  if (mode === 'mock' && url.pathname === '/__fixture/catalog') {
     const storeId = url.searchParams.get('storeId');
     const item = Object.hasOwn(fixtures, storeId) ? fixtures[storeId] : undefined;
     if (!item) {
@@ -44,9 +57,15 @@ http.createServer(async (request, response) => {
     return;
   }
   try {
-    const body = await readFile(new URL('../' + entry[0], import.meta.url));
+    const body = await readFile(new URL(entry[0], root));
     response.writeHead(200, { 'Content-Type': entry[1], 'X-Content-Type-Options': 'nosniff' }).end(body);
   } catch {
     response.writeHead(500).end();
   }
-}).listen(Number(process.env.PORT ?? 3000), '127.0.0.1');
+};
+const server = mode === 'real'
+  ? https.createServer({ key: await readFile(process.env.FRONTEND_TLS_KEY),
+    cert: await readFile(process.env.FRONTEND_TLS_CERT), requestTimeout: 10000 }, handle)
+  : http.createServer(handle);
+server.listen(Number(process.env.PORT ?? (mode === 'real' ? new URL(process.env.FRONTEND_ORIGIN).port || 443 : 3000)),
+  '127.0.0.1');

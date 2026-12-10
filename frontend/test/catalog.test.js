@@ -35,3 +35,13 @@ test('a network failure is propagated without manufacturing catalog data', async
   const catalog = createCatalog(() => { throw new TypeError('offline'); });
   await assert.rejects(catalog.load('DEMO-STORE'), /offline/);
 });
+
+test('catalog rejects wrong currency, non-string version, bad money and duplicate or blank SKU', () => {
+  const source = data['DEMO-STORE'];
+  for (const patch of [{ currency: 'USD' }, { priceVersion: 4 }, { priceVersion: ' ' },
+    { items: [source.items[0], source.items[0]] },
+    ...['0', '00.10', '1.001', '1000000000000', '1e2'].map(unitPrice => ({ items: [{ ...source.items[0], unitPrice }] })),
+    { items: [{ ...source.items[0], sku: ' ' }] }]) {
+    assert.throws(() => parseCatalog({ ...source, ...patch }, source.storeId), TypeError);
+  }
+});

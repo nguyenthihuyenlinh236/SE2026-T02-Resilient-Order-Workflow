@@ -3,11 +3,19 @@ export function validStore(value) {
 }
 
 export function parseCatalog(data, storeId) {
-  if (data?.storeId !== storeId || !/^[A-Z]{3}$/.test(data.currency) || !data.priceVersion
+  const validPrice = price => typeof price === 'string'
+    && /^(0|[1-9][0-9]{0,11})(\.[0-9]{1,2})?$/.test(price) && /[1-9]/.test(price);
+  const skus = new Set();
+  if (data?.storeId !== storeId || data.currency !== 'VND'
+      || typeof data.priceVersion !== 'string' || !data.priceVersion.trim()
       || !Array.isArray(data.items)
-      || data.items.some(item => typeof item.sku !== 'string' || typeof item.name !== 'string'
-        || typeof item.unitPrice !== 'string' || !/^\d+(\.\d+)?$/.test(item.unitPrice)
-        || typeof item.availableForOrder !== 'boolean')) {
+      || data.items.some(item => {
+        if (!item || typeof item.sku !== 'string' || !item.sku.trim() || skus.has(item.sku)
+            || typeof item.name !== 'string' || !item.name.trim() || !validPrice(item.unitPrice)
+            || typeof item.availableForOrder !== 'boolean') return true;
+        skus.add(item.sku);
+        return false;
+      })) {
     throw new TypeError('Danh mục trả về không đúng định dạng.');
   }
   return data;
@@ -23,6 +31,7 @@ export function createCatalog(request) {
       const response = await request('/api/v1/catalog/items?' + new URLSearchParams({ storeId }), {
         signal, headers: prior ? { 'If-None-Match': prior.etag } : {},
       });
+      if (signal?.aborted) throw signal.reason;
       if (response.status === 304 && prior) return prior.data;
       const data = parseCatalog(await response.json(), storeId);
       if (signal?.aborted) throw signal.reason;

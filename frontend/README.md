@@ -1,8 +1,8 @@
 # Frontend #60
 
-Checkpoint hiện tại là Catalog và giỏ hàng với fixture cục bộ. HTML, CSS và ES modules chạy trực tiếp trên trình duyệt. Node.js 22+ chạy scripts, HTTP fixture và kiểm thử. Stack này không thêm dependency runtime hoặc bundler. [Plan stack/auth boundary đang chờ review](https://github.com/nguyenthihuyenlinh236/SE2026-T02-Resilient-Order-Workflow/issues/60#issuecomment-7557159100).
+Đăng nhập, Catalog và giỏ hàng dùng HTML, CSS và ES modules. Node.js 22+ chạy scripts và HTTPS proxy. Không cần framework hay dependency JavaScript. [Plan đã duyệt](https://github.com/nguyenthihuyenlinh236/SE2026-T02-Resilient-Order-Workflow/issues/60#issuecomment-7557641632)
 
-## Chạy từ clean checkout
+## Kiểm tra từ clean checkout
 
 ```sh
 cd frontend
@@ -10,19 +10,42 @@ npm ci
 npm run lint
 npm test
 npm run build
+```
+
+Node tests cần OpenSSL để tạo chứng chỉ TLS tạm cho proxy test. `dist/` chỉ chứa file trình duyệt. HTTP fixture và HTTPS proxy chạy qua `npm run dev`.
+
+## Chạy với Order thật
+
+Chuẩn bị Order HTTPS theo cấu hình backend đã tích hợp của #75/#91, bật cookie Secure, và nạp tài khoản và dữ liệu Catalog bằng cơ chế demo/test của Order. Cả trình duyệt và Node phải tin chứng chỉ của endpoint tương ứng. Giữ private key, CA và credential kiểm thử ngoài repo.
+
+```sh
+FRONTEND_MODE=real \
+FRONTEND_ORIGIN=https://localhost:3443 \
+FRONTEND_TLS_KEY=/path/to/frontend-key.pem \
+FRONTEND_TLS_CERT=/path/to/frontend-cert.pem \
+ORDER_UPSTREAM=https://localhost:3444 \
+ORDER_CA_FILE=/path/to/test-ca.pem \
+npm run dev
+```
+
+Mở đúng `FRONTEND_ORIGIN`; server chỉ lắng nghe loopback. Omit `ORDER_CA_FILE` nếu Node đã tin CA upstream. Proxy chỉ chuyển năm route public thuộc #60. Nó kiểm Origin phía trình duyệt trước khi chuyển sang Origin cố định của Order, xác minh TLS, giữ từng Set-Cookie, ETag và correlation header, giới hạn body và timeout, và từ chối redirect upstream. Response private dùng no-store. Khi Order lỗi, UI báo lỗi tiếng Việt và vẫn ở real mode.
+
+CSRF token chỉ ở bộ nhớ. Sau login 204, lấy token mới trước GET me. Sau logout/401, hủy tải Catalog, bỏ giỏ/cache và dữ liệu phiên. Nếu backend trả mã CSRF cụ thể, UI hướng dẫn tải lại biểu mẫu. Backend hiện trả `FORBIDDEN` cho cả CSRF và một số lỗi quyền, nên UI dùng thông báo chung cho mã đó và không đoán nguyên nhân hoặc tự gửi lại POST.
+
+## Chạy mock
+
+```sh
 FRONTEND_MODE=mock npm run dev
 ```
 
-Mở `http://127.0.0.1:3000/`. `DEMO-STORE` có sản phẩm đặt được và không đặt được. `EMPTY-STORE` trả danh mục trống. Fixture nằm trong `mock/`, được phục vụ bởi server loopback khi bật `FRONTEND_MODE=mock` tường minh. Build `dist/` không chứa fixture hoặc server. Catalog và giỏ dùng state trong bộ nhớ. Tổng tiền trên màn hình chỉ để tham khảo.
+Mở `http://127.0.0.1:3000/`. `DEMO-STORE` có sản phẩm đặt được và không đặt được. `EMPTY-STORE` trả danh mục trống. Chế độ này chỉ phục vụ fixture Catalog/giỏ hàng, không cung cấp phiên đăng nhập giả. Dữ liệu giá và tổng chỉ hiển thị tham khảo.
 
-Backend Auth #75 và Catalog #91 đã tích hợp trên `dev`. Cấu hình proxy HTTPS và giao diện login/CSRF/me/logout phụ thuộc review plan §17.3. Cách chạy hiện tại chỉ dùng fixture và không gửi request tới Order. Chưa có kết quả kiểm tra cookie, CSRF, correlation hoặc Catalog qua frontend và backend thật.
+## Truy vết kiểm thử
 
-## Truy vết và kiểm thử
-
-| Yêu cầu | File và bằng chứng |
+| Yêu cầu | File và ca kiểm |
 |---|---|
-| FR-01/02, API14 §4 và §13.1 | `src/cart.js`, `src/catalog.js`, `test/`. Số lượng nguyên dương, từ chối nhập sai và vượt ngưỡng, giỏ riêng theo cửa hàng, tổng decimal chính xác để hiển thị, fixture theo schema và ETag theo cửa hàng. AC-01.1 Create thuộc checkpoint sau. |
-| NFR-12, wireframe #59 | `src/shop.js`, `src/views.js`, `index.html`, `styles.css`. Chromium headless trên viewport 390×844 kiểm loading, submit số lượng bằng Enter, thông báo và focus khi nhập sai, tổng giỏ, store trống, lỗi mạng giữ giỏ, và kích thước ngang. |
-| FR-16, API14 §3.4.1/13.1, AC-12.1 | Pending review auth boundary. Cần test bootstrap, login/logout/me, token rotation, expiry/401/403, cookies và correlation trên proxy sang backend thật. |
+| FR-01/02, API14 §4/13.1 | `src/cart.js`, `src/catalog.js`, các test cùng tên. Số lượng nguyên dương, tràn, tách store, giá VND decimal đúng giới hạn, SKU duy nhất, giá tham khảo, ETag/304. |
+| FR-16, API14 §3.4.1/13.1, AC-12.1 phần auth | `src/auth.js`, `src/app.js`, `scripts/proxy.mjs`, `test/auth.test.js`, `test/proxy.test.js`. Bootstrap/rotation, không retry mutation, abort response cũ, TLS, cookie, header, allowlist và redirect/body guard. |
+| NFR-12, #59 | `src/shop.js`, `src/views.js`, `index.html`, `styles.css`. Kiểm trình duyệt keyboard/focus và lỗi mạng. |
 
-Fixture không phải bằng chứng HP hoặc nghiệm thu demo. Checkout, Create, Order status và payment retry dành cho #61.
+Kết quả backend CI thuộc workflow Maven; frontend Node và kiểm TLS thật được chạy local và ghi riêng tại PR. Checkout/Create, Order status, payment retry và HP/demo acceptance thuộc checkpoint khác.
