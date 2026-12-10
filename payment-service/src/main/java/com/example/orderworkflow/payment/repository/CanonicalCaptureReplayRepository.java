@@ -1,0 +1,156 @@
+package com.example.orderworkflow.payment.repository;
+
+import static com.example.orderworkflow.payment.api.PaymentDtos.IDENTIFIER_PATTERN;
+
+import com.example.orderworkflow.payment.service.CanonicalCaptureCommand;
+import com.example.orderworkflow.payment.service.PaymentException;
+import com.fasterxml.jackson.core.JsonProcessingException;
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import java.math.BigDecimal;
+import java.time.Instant;
+import java.util.Optional;
+import java.util.UUID;
+import java.util.regex.Pattern;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.stereotype.Repository;
+import org.springframework.transaction.annotation.Isolation;
+import org.springframework.transaction.annotation.Transactional;
+
+@Repository
+public class CanonicalCaptureReplayRepository {
+    private static final Pattern IDENTIFIER = Pattern.compile(IDENTIFIER_PATTERN);
+    private static final Pattern KEY = Pattern.compile("[!-~]{1,512}");
+    private static final String BINDINGS = """
+            SELECT a.payment_id, o.order_id, o.obligation_id, a.attempt_id, a.command_id, a.intent_id,
+                   a.idempotency_key, a.payload_hash, a.hash_schema_version, o.amount, o.currency, a.status,
+                   a.reason_code, a.created_at
+            FROM payment_obligations o
+            JOIN mock_accounts m ON m.account_id = o.account_id AND m.principal_id = o.owner_principal_id
+                AND m.currency = o.currency
+            JOIN payment_attempts a ON a.obligation_id = o.obligation_id
+            WHERE o.status = 'ACTIVE' AND o.owner_principal_id = ?
+            """;
+
+    private record Binding(String paymentId, String orderId, UUID obligationId, UUID attemptId,
+            UUID commandId, UUID intentId, String key, String hash, String hashVersion,
+            BigDecimal amount, String currency, String status, String reasonCode, Instant createdAt) {}
+
+    private final JdbcTemplate jdbc;
+    private final ObjectMapper json;
+
+    public CanonicalCaptureReplayRepository(JdbcTemplate jdbc, ObjectMapper json) {
+        this.jdbc = jdbc;
+        this.json = json;
+    }
+
+    /** verifiedPrincipalId must come from trusted Order authority, never from the wire body. */
+    @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
+    public Optional<JsonNode> replay(CanonicalCaptureCommand command, String verifiedPrincipalId) {
+        return lookup(command, verifiedPrincipalId, true);
+    }
+
+    /** First-write lookup. A missing binding goes through preparation and its independent scope checks. */
+    @Transactional(readOnly = true)
+    public Optional<JsonNode> findReplay(CanonicalCaptureCommand command, String verifiedPrincipalId) {
+        return lookup(command, verifiedPrincipalId, false);
+    }
+
+    @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
+    public JsonNode queryByPaymentId(String paymentId, String verifiedPrincipalId) {
+        if (paymentId == null || !IDENTIFIER.matcher(paymentId).matches()) {
+            throw new PaymentException(400, "INVALID_IDENTIFIER", "paymentId is invalid");
+        }
+        return query(" AND a.payment_id = ?", paymentId, verifiedPrincipalId);
+    }
+
+    @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
+    public JsonNode queryByIdempotencyKey(String key, String verifiedPrincipalId) {
+        if (key == null || !KEY.matcher(key).matches()) {
+            throw new PaymentException(400, "VALIDATION_ERROR", "Capture query key is invalid");
+        }
+        return query(" AND a.idempotency_key = ?", key, verifiedPrincipalId);
+    }
+
+    private JsonNode query(String predicate, String value, String verifiedPrincipalId) {
+        if (verifiedPrincipalId == null || !IDENTIFIER.matcher(verifiedPrincipalId).matches()) throw notFound();
+        var binding = findBinding(predicate, verifiedPrincipalId, value)
+                .filter(attempt -> "canonical-v1".equals(attempt.hashVersion()))
+                .orElseThrow(CanonicalCaptureReplayRepository::notFound);
+        if (isFinal(binding)) return finalSnapshot(binding);
+        return json.createObjectNode()
+                .put("paymentId", binding.paymentId()).put("orderId", binding.orderId())
+                .put("obligationId", binding.obligationId().toString()).put("attemptId", binding.attemptId().toString())
+                .put("commandId", binding.commandId().toString()).put("status", binding.status())
+                .put("reasonCode", binding.reasonCode()).put("retryable", false).putNull("debitEvidence")
+                .put("amount", binding.amount().toPlainString()).put("currency", binding.currency())
+                .put("createdAt", binding.createdAt().toString()).putNull("capturedAt").put("idempotencyKey", binding.key());
+    }
+
+    private Optional<JsonNode> lookup(CanonicalCaptureCommand command, String verifiedPrincipalId, boolean requireBinding) {
+        if (verifiedPrincipalId == null || !verifiedPrincipalId.equals(command.ownerPrincipalId())) {
+            throw notFound();
+        }
+        var matched = findBinding(" AND o.order_id = ? AND o.obligation_id = ? AND a.attempt_id = ?",
+                verifiedPrincipalId, command.orderId(), command.obligationId(), command.attemptId());
+        if (matched.isEmpty()) {
+            if (requireBinding) throw notFound();
+            return Optional.empty();
+        }
+        var binding = matched.get();
+
+        if (!binding.commandId().equals(command.commandId()) || !binding.intentId().equals(command.intentId())
+                || !binding.key().equals(command.idempotencyKey()) || !binding.hash().equals(command.payloadHash())
+                || !"canonical-v1".equals(binding.hashVersion())
+                || binding.amount().compareTo(new BigDecimal(command.amount())) != 0
+                || !binding.currency().equals(command.currency())) {
+            throw conflict();
+        }
+        return isFinal(binding) ? Optional.of(finalSnapshot(binding)) : Optional.empty();
+    }
+
+    private Optional<Binding> findBinding(String predicate, Object... parameters) {
+        // Predicates are fixed SQL fragments from the repository methods above.
+        return jdbc.query(BINDINGS + predicate, (rs, row) -> new Binding(rs.getString("payment_id"),
+                rs.getString("order_id"), rs.getObject("obligation_id", UUID.class),
+                rs.getObject("attempt_id", UUID.class), rs.getObject("command_id", UUID.class),
+                rs.getObject("intent_id", UUID.class), rs.getString("idempotency_key"), rs.getString("payload_hash"),
+                rs.getString("hash_schema_version"), rs.getBigDecimal("amount"), rs.getString("currency"),
+                rs.getString("status"), rs.getString("reason_code"), rs.getTimestamp("created_at").toInstant()),
+                parameters).stream().findFirst();
+    }
+
+    private static boolean isFinal(Binding binding) {
+        return "SUCCEEDED".equals(binding.status()) || "FAILED".equals(binding.status());
+    }
+
+    private JsonNode finalSnapshot(Binding binding) {
+        var snapshot = jdbc.query("""
+                SELECT command_id, intent_id, request_hash, hash_schema_version, final_status, response_snapshot::text
+                FROM operation_journal
+                WHERE idempotency_key = ? AND owner_service = 'payment-service' AND operation = 'CAPTURE'
+                """, (rs, row) -> {
+            if (!binding.commandId().equals(rs.getObject(1, UUID.class))
+                    || !binding.intentId().equals(rs.getObject(2, UUID.class))
+                    || !binding.hash().equals(rs.getString(3)) || !binding.hashVersion().equals(rs.getString(4))
+                    || !binding.status().equals(rs.getString(5))) {
+                throw conflict();
+            }
+            try {
+                return json.readTree(rs.getString(6));
+            } catch (JsonProcessingException e) {
+                throw new IllegalStateException("Invalid stored Capture snapshot", e);
+            }
+        }, binding.key()).stream().findFirst();
+        return snapshot.orElseThrow(() ->
+                new PaymentException(503, "SERVICE_UNAVAILABLE", "Final Capture snapshot unavailable"));
+    }
+
+    private static PaymentException notFound() {
+        return new PaymentException(404, "PAYMENT_NOT_FOUND", "Payment Capture was not found");
+    }
+
+    private static PaymentException conflict() {
+        return new PaymentException(409, "IDEMPOTENCY_KEY_CONFLICT", "Capture identity conflicts with the stored command");
+    }
+}
