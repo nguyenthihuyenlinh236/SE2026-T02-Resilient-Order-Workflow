@@ -336,13 +336,14 @@ class OrderMigrationIntegrationTests {
         var version = configuration.load().info().all();
         boolean hasReservedMigration = java.util.Arrays.stream(version)
                 .anyMatch(migration -> MigrationVersion.fromVersion("11").equals(migration.getVersion()));
-        var before = configuration.target(MigrationVersion.fromVersion(hasReservedMigration ? "11" : "10")).load();
+        var target = MigrationVersion.fromVersion(hasReservedMigration ? "11" : "10");
+        var before = configuration.target(target).load();
         before.migrate();
-        assertThat(before.info().current().getVersion().getVersion()).isIn("10", "11");
+        assertThat(before.info().current().getVersion()).isEqualTo(target);
 
         var after = configuration.target(MigrationVersion.LATEST).load();
         after.migrate();
-        assertThat(after.info().current().getVersion().getVersion()).isEqualTo("12");
+        assertThat(after.info().current().getVersion()).isEqualTo(MigrationVersion.fromVersion("12"));
         after.validate();
     }
 

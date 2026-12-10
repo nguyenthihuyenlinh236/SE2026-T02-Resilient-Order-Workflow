@@ -1189,8 +1189,9 @@ class OrderGateAuthorityIntegrationTests {
     @Autowired com.example.orderworkflow.order.repository.PaymentAttemptAuthorization attemptAuthorization;
     @Autowired com.example.orderworkflow.order.repository.ForwardProgress forwardProgress;
 
-    @Test
-    void sendsOnlyAfterDurableAuthorizationAndWaitsForVerifiedEvidence() throws Exception {
+    @ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
+    void sendsOnlyAfterDurableAuthorizationAndWaitsForVerifiedEvidence(boolean expireBeforeConfirm) throws Exception {
         var f = order();
         var reserve = canonicalIntent(f, "RESERVE", Map.of("reservationId", f.reservation(), "storeId", "store",
                 "items", java.util.List.of(Map.of("sku", "SKU-1", "quantity", 1))));
@@ -1223,6 +1224,33 @@ class OrderGateAuthorityIntegrationTests {
                 exchange.getResponseBody().write(response);
             }
         });
+        server.createContext("/internal/v1/payments/captures", exchange -> {
+            try (exchange) {
+                var request = json.readTree(exchange.getRequestBody());
+                var response = json.createObjectNode();
+                for (String field : java.util.List.of("orderId", "obligationId", "attemptId", "commandId", "amount", "currency")) {
+                    response.set(field, request.get(field));
+                }
+                var body = json.writeValueAsBytes(response.put("paymentId", "PAY-" + f.orderId())
+                        .put("status", "SUCCEEDED").put("debitEvidence", "POSTED").put("retryable", false)
+                        .putNull("reasonCode").put("createdAt", Instant.now().toString()).put("capturedAt", Instant.now().toString())
+                        .put("idempotencyKey", exchange.getRequestHeaders().getFirst("Idempotency-Key")));
+                exchange.sendResponseHeaders(200, body.length);
+                exchange.getResponseBody().write(body);
+            }
+        });
+        server.createContext("/internal/v1/reservations/" + f.reservation() + "/commit", exchange -> {
+            try (exchange) {
+                var request = json.readTree(exchange.getRequestBody());
+                var body = json.writeValueAsBytes(json.createObjectNode().put("operation", "COMMIT")
+                        .put("status", "COMMITTED").put("orderId", request.path("orderId").asText())
+                        .put("reservationId", request.path("reservationId").asText())
+                        .put("commitId", request.path("commitId").asText()).put("committedAt", Instant.now().toString())
+                        .put("idempotencyKey", exchange.getRequestHeaders().getFirst("Idempotency-Key")));
+                exchange.sendResponseHeaders(200, body.length);
+                exchange.getResponseBody().write(body);
+            }
+        });
         server.start();
         try {
             var client = new com.example.orderworkflow.order.orchestration.ForwardHttpClient(
@@ -1242,7 +1270,7 @@ class OrderGateAuthorityIntegrationTests {
             var current = persistence.findCurrentAttempt(f.orderId()).orElseThrow();
             assertThat(current.attemptId()).isNotNull();
             var capture = forwardIntent(f, "CAPTURE");
-            send(step(capture), f.claim());
+            assertThat(orchestrator.dispatch(step(capture), f.claim()).httpStatus()).isEqualTo(200);
             UUID captureProof = UUID.randomUUID();
             String payment = "PAY-" + f.orderId();
             var result = captureResult("POSTED", false).put("paymentId", payment);
@@ -1256,19 +1284,23 @@ class OrderGateAuthorityIntegrationTests {
             assertThat(machine.confirm(f.orderId(), f.claim().token(), f.claim().generation()))
                     .isEqualTo(OrderStateMachine.Transition.REJECTED);
             var commit = forwardIntent(f, "COMMIT");
-            send(step(commit), f.claim());
+            assertThat(orchestrator.dispatch(step(commit), f.claim()).httpStatus()).isEqualTo(200);
             var commitResult = json.createObjectNode().put("commitId", json.readTree(commit.payload()).get("commitId").asText());
             UUID commitProof = UUID.randomUUID();
             assertThat(persistence.recordVerifiedEvidence(f.orderId(), new Evidence(commitProof, commit.id(),
                     commit.commandId(), null, f.reservation(), INVENTORY, "COMMIT", f.reservation(), "1", "COMMITTED",
                     commitResult.toString(), commit.hash(), "e".repeat(64), "canonical-v1", null, null, null, Instant.now())))
                     .isTrue();
-            assertThat(forwardProgress.advance(f.orderId(), f.claim().token(), f.claim().generation(), commitProof)).isTrue();
+            if (expireBeforeConfirm) {
+                jdbc.update("UPDATE orders SET expire_at=clock_timestamp() WHERE order_id=?", f.orderId());
+            }
+            assertThat(forwardProgress.advance(f.orderId(), f.claim().token(), f.claim().generation(), commitProof))
+                    .isEqualTo(!expireBeforeConfirm);
             assertThat(forwardProgress.advance(f.orderId(), f.claim().token(), f.claim().generation(), commitProof)).isFalse();
             assertThat(jdbc.queryForObject("SELECT status FROM orders WHERE order_id=?", String.class, f.orderId()))
-                    .isEqualTo("CONFIRMED");
+                    .isEqualTo(expireBeforeConfirm ? "PENDING" : "CONFIRMED");
             assertThat(jdbc.queryForObject("SELECT count(*) FROM outbox_events WHERE aggregate_id=?",
-                    Integer.class, f.orderId())).isOne();
+                    Integer.class, f.orderId())).isEqualTo(expireBeforeConfirm ? 0 : 1);
         } finally {
             server.stop(0);
         }
