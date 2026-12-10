@@ -850,8 +850,24 @@ class PaymentCaptureIntegrationTests {
         var invocation = new PaymentEffectRepository.Invocation(commandId, intentId, "TX-PREPARE", 1);
         assertThatThrownBy(() -> tx.execute(status -> effects.prepareCapture(command, "OWNER-1", hash, 1, invocation)))
                 .isInstanceOf(IllegalStateException.class).hasMessageContaining("writes are disabled");
+        tx.executeWithoutResult(status -> mode.cutOverToCanonical());
+        assertThatThrownBy(() -> tx.executeWithoutResult(status ->
+                effects.lockCaptureForGate(command, "OTHER", hash, 1)))
+                .isInstanceOf(IllegalStateException.class).hasMessageContaining("verified Order grant");
         tx.executeWithoutResult(status -> {
-            mode.cutOverToCanonical();
+            effects.lockCaptureForGate(command, "OWNER-1", hash, 1);
+            assertThat(jdbc.queryForObject("""
+                    SELECT status = 'GUARD_ONLY' AND account_id IS NULL AND amount IS NULL AND currency IS NULL
+                    FROM payment_obligations WHERE obligation_id = ?
+                    """, Boolean.class, obligation)).isTrue();
+            for (String table : List.of("payment_attempts", "payment_ledger", "operation_journal")) {
+                assertThat(jdbc.queryForObject("SELECT count(*) FROM " + table, Integer.class)).isZero();
+            }
+            assertThat(jdbc.queryForObject("SELECT balance FROM mock_accounts", Integer.class)).isEqualTo(100);
+            status.setRollbackOnly();
+        });
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM payment_obligations", Integer.class)).isZero();
+        tx.executeWithoutResult(status -> {
             effects.lockClosureScope("ORDER-1", obligation, "OWNER-1", attempt);
         });
         assertThatThrownBy(() -> tx.execute(status -> effects.prepareCapture(command, "OTHER", hash, 1, invocation)))
@@ -878,6 +894,41 @@ class PaymentCaptureIntegrationTests {
         assertThat(jdbc.queryForObject("SELECT balance FROM mock_accounts", Integer.class)).isEqualTo(100);
         assertThat(jdbc.queryForObject("SELECT count(*) FROM payment_ledger", Integer.class)).isZero();
         assertThat(jdbc.queryForObject("SELECT count(*) FROM operation_journal", Integer.class)).isZero();
+    }
+
+    @Test
+    void capturePreflightSerializesWithClosureWhenObligationDoesNotExist() throws Exception {
+        var f = effectFixture("capture_gate_scope_race", 100);
+        var obligation = UUID.randomUUID();
+        var attempt = UUID.randomUUID();
+        var command = new CanonicalCaptureCommand(UUID.randomUUID(), "trace", UUID.randomUUID(), UUID.randomUUID(),
+                1, "a".repeat(64), "ORDER-GATE-RACE", obligation, attempt, "OWNER-1", "100.00", "VND",
+                "payment:capture:" + obligation + ":" + attempt + ":v1");
+        var competingPid = new CompletableFuture<Integer>();
+        var executor = Executors.newSingleThreadExecutor();
+        try {
+            var closure = f.tx().execute(status -> {
+                f.effects().lockCaptureForGate(command, "OWNER-1", command.payloadHash(), 1);
+                var pending = executor.submit(() -> f.tx().executeWithoutResult(next -> {
+                    competingPid.complete(f.jdbc().queryForObject("SELECT pg_backend_pid()", Integer.class));
+                    f.effects().lockClosureScope(command.orderId(), obligation, "OWNER-1", attempt);
+                }));
+                awaitBlockedByCurrentTransaction(f.jdbc(), competingPid.orTimeout(10, TimeUnit.SECONDS).join());
+                status.setRollbackOnly();
+                return pending;
+            });
+            closure.get(15, TimeUnit.SECONDS);
+        } finally {
+            executor.shutdownNow();
+        }
+        assertThat(f.jdbc().queryForObject("""
+                SELECT status = 'GUARD_ONLY' AND account_id IS NULL AND amount IS NULL AND currency IS NULL
+                FROM payment_obligations WHERE obligation_id = ?
+                """, Boolean.class, obligation)).isTrue();
+        assertThat(f.jdbc().queryForObject("SELECT count(*) FROM payment_attempts", Integer.class)).isZero();
+        assertThat(f.jdbc().queryForObject("SELECT balance FROM mock_accounts", Integer.class)).isEqualTo(100);
+        assertThat(f.jdbc().queryForObject("SELECT count(*) FROM payment_ledger", Integer.class)).isZero();
+        assertThat(f.jdbc().queryForObject("SELECT count(*) FROM operation_journal", Integer.class)).isZero();
     }
 
     @Test
