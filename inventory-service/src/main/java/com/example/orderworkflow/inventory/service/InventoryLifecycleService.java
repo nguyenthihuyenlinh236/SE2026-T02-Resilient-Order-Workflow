@@ -26,6 +26,17 @@ public class InventoryLifecycleService {
 
     @Transactional
     public ReleaseResult release(String pathId, ReleaseRequest request, String key) {
+        String hash = releaseHash(pathId, request, key);
+        return completeRelease(request.orderId(), pathId, key, hash);
+    }
+
+    @Transactional(readOnly = true)
+    public ReleaseResult replayRelease(String pathId, ReleaseRequest request, String key) {
+        String hash = releaseHash(pathId, request, key);
+        return historicalRelease(request.orderId(), pathId, key, hash);
+    }
+
+    private static String releaseHash(String pathId, ReleaseRequest request, String key) {
         Identifiers.require(pathId, "reservationId");
         if (request == null || request.orderId() == null || request.reservationId() == null
                 || !request.reservationId().equals(pathId)) { throw invalid("Order and matching Reservation IDs are required"); }
@@ -35,12 +46,22 @@ public class InventoryLifecycleService {
         if (!("inventory:release:" + request.orderId() + ":" + request.reservationId() + ":v1").equals(key)) {
             throw invalid("Invalid Release idempotency key");
         }
-        String hash = hash(List.of("RELEASE", request.orderId(), request.reservationId(), request.reason()));
-        return completeRelease(request.orderId(), pathId, key, hash);
+        return hash(List.of("RELEASE", request.orderId(), request.reservationId(), request.reason()));
     }
 
     @Transactional
     public ReleaseResult releaseInternal(String pathId, InternalReleaseRequest request, String key) {
+        String hash = internalReleaseHash(pathId, request, key);
+        return completeRelease(request.orderId(), pathId, key, hash);
+    }
+
+    @Transactional(readOnly = true)
+    public ReleaseResult replayInternalRelease(String pathId, InternalReleaseRequest request, String key) {
+        String hash = internalReleaseHash(pathId, request, key);
+        return historicalRelease(request.orderId(), pathId, key, hash);
+    }
+
+    private static String internalReleaseHash(String pathId, InternalReleaseRequest request, String key) {
         Identifiers.require(pathId, "reservationId");
         if (request == null) { throw invalid("Release request is required"); }
         Identifiers.require(request.orderId(), "orderId");
@@ -51,9 +72,18 @@ public class InventoryLifecycleService {
         }
         // The new body is hashed in full, with an explicit schema discriminator.
         // Never reinterpret an old reason-based hash as this new request.
-        String hash = hash(List.of("RELEASE_INTERNAL_V1", request.orderId(), pathId,
+        return hash(List.of("RELEASE_INTERNAL_V1", request.orderId(), pathId,
                 request.commandId(), request.correlationId()));
-        return completeRelease(request.orderId(), pathId, key, hash);
+    }
+
+    private ReleaseResult historicalRelease(String orderId, String reservationId, String key, String hash) {
+        var saved = operations.replayHistoricalLifecycle(key, "RELEASE", orderId, hash, ReleaseResult.class)
+                .orElseThrow(InventoryLifecycleService::compensationUnavailable);
+        if (!orderId.equals(saved.orderId()) || !reservationId.equals(saved.reservationId())
+                || !key.equals(saved.idempotencyKey()) || !"RELEASED".equals(saved.status()) || saved.releasedAt() == null) {
+            throw compensationUnavailable();
+        }
+        return saved;
     }
 
     private ReleaseResult completeRelease(String orderId, String reservationId, String key, String hash) {
@@ -88,6 +118,26 @@ public class InventoryLifecycleService {
 
     @Transactional
     public CancelResult cancel(String pathId, CancelRequest request, String key) {
+        String hash = cancelHash(pathId, request, key);
+        repository.lockOrder(request.orderId());
+        var saved = operations.replay(key, "CANCEL", hash, CancelResult.class);
+        if (saved.isPresent()) { return saved.get(); }
+        return completeCancel(request.orderId(), key, hash);
+    }
+
+    @Transactional(readOnly = true)
+    public CancelResult replayCancel(String pathId, CancelRequest request, String key) {
+        String hash = cancelHash(pathId, request, key);
+        var saved = operations.replayHistoricalLifecycle(key, "CANCEL", pathId, hash, CancelResult.class)
+                .orElseThrow(InventoryLifecycleService::compensationUnavailable);
+        if (!pathId.equals(saved.orderId()) || !key.equals(saved.idempotencyKey())
+                || !"CANCELLATION_RECORDED".equals(saved.status()) || saved.cancelledAt() == null) {
+            throw compensationUnavailable();
+        }
+        return saved;
+    }
+
+    private static String cancelHash(String pathId, CancelRequest request, String key) {
         Identifiers.require(pathId, "orderId");
         if (request == null || request.orderId() == null || !request.orderId().equals(pathId)) {
             throw invalid("Matching Order ID is required");
@@ -96,11 +146,11 @@ public class InventoryLifecycleService {
         if (!("inventory:cancel:" + request.orderId() + ":v1").equals(key)) {
             throw invalid("Invalid Cancel idempotency key");
         }
-        String hash = hash(List.of("CANCEL", request.orderId(), request.reason()));
-        repository.lockOrder(request.orderId());
-        var saved = operations.replay(key, "CANCEL", hash, CancelResult.class);
-        if (saved.isPresent()) { return saved.get(); }
-        var reservation = repository.byOrder(request.orderId());
+        return hash(List.of("CANCEL", request.orderId(), request.reason()));
+    }
+
+    private CancelResult completeCancel(String orderId, String key, String hash) {
+        var reservation = repository.byOrder(orderId);
         String status = "NOT_CREATED";
         String reservationId = null;
         if (reservation.isPresent()) {
@@ -113,10 +163,14 @@ public class InventoryLifecycleService {
                 status = "RELEASED";
             }
         }
-        var cancelledAt = repository.cancelOrder(request.orderId());
-        var result = new CancelResult(request.orderId(), key, "CANCELLATION_RECORDED", reservationId, status, cancelledAt);
-        operations.save(request.orderId(), key, "CANCEL", hash, result);
+        var cancelledAt = repository.cancelOrder(orderId);
+        var result = new CancelResult(orderId, key, "CANCELLATION_RECORDED", reservationId, status, cancelledAt);
+        operations.save(orderId, key, "CANCEL", hash, result);
         return result;
+    }
+
+    private static InventoryException compensationUnavailable() {
+        return new InventoryException(409, "GATE_DENIED", "Compensation authority is unavailable");
     }
 
     private static void rejectCommitted(Reservation reservation) {

@@ -25,18 +25,11 @@ public class InventoryController {
     @PostMapping("/orders/{orderId}/cancel")
     public CancelResult cancel(@PathVariable String orderId, @Valid @RequestBody CancelRequest request,
             @RequestHeader("Idempotency-Key") String key) {
-        return lifecycle.cancel(orderId, request, key);
+        return lifecycle.replayCancel(orderId, request, key);
     }
 
     @GetMapping("/operations")
     public OperationResult operation(@RequestParam String idempotencyKey) { return lifecycle.operation(idempotencyKey); }
-
-    @PostMapping("/reservations")
-    public Object reserve(@Valid @RequestBody ReserveRequest request,
-            @RequestHeader("Idempotency-Key") String key, HttpServletRequest http) {
-        var result = service.reserve(request, key);
-        return internal(http) ? InventoryContractResponses.reserve(result) : result;
-    }
 
     @GetMapping("/products/{productId}")
     public Stock stock(@PathVariable UUID productId) { return service.stock(productId); }
@@ -51,8 +44,7 @@ public class InventoryController {
 
     @GetMapping("/reservations/by-order/{orderId}")
     public Object reservationByOrder(@PathVariable String orderId, HttpServletRequest http) {
-        var result = service.lookup(orderId, null);
-        return internal(http) ? InventoryContractResponses.reservation(result) : result;
+        return internal(http) ? service.currentByOrder(orderId) : service.lookup(orderId, null);
     }
 
     private static boolean internal(HttpServletRequest http) {

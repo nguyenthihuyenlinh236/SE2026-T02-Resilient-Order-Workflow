@@ -15,13 +15,13 @@ public class InventoryReleaseController {
     @PostMapping("/internal/v1/reservations/{reservationId}/release")
     public ReleaseResponse release(@PathVariable String reservationId,
             @Valid @RequestBody InternalReleaseRequest request, @RequestHeader("Idempotency-Key") String key) {
-        var result = lifecycle.releaseInternal(reservationId, request, key);
+        var result = lifecycle.replayInternalRelease(reservationId, request, key);
         return new ReleaseResponse(result.reservationId(), result.orderId(), result.status(), result.releasedAt());
     }
 
     @PostMapping("/api/v1/inventory/reservations/{reservationId}/release")
     public ReleaseResult legacyRelease(@PathVariable String reservationId,
             @Valid @RequestBody ReleaseRequest request, @RequestHeader("Idempotency-Key") String key) {
-        return lifecycle.release(reservationId, request, key);
+        return lifecycle.replayRelease(reservationId, request, key);
     }
 }
