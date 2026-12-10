@@ -662,6 +662,54 @@ class PaymentCaptureIntegrationTests {
     }
 
     @Test
+    void independentlyAuthorizedRetryDebitsOnceAndKeepsFailedAttemptReplay() {
+        var f = effectFixture("canonical_capture_business_retry", 50);
+        var service = new CanonicalCaptureService(f.effects(),
+                new CanonicalCaptureReplayRepository(f.jdbc(), new ObjectMapper()));
+
+        var first = retryCommand(f.obligation(), "a");
+        var failed = f.tx().execute(status -> service.capture(first, captureGrant(first, "TX-FAILED", 1)));
+        assertThat(failed.path("status").asText()).isEqualTo("FAILED");
+        assertThat(failed.path("debitEvidence").asText()).isEqualTo("NO_DEBIT");
+        assertThat(failed.path("retryable").asBoolean()).isTrue();
+        assertThat(f.jdbc().queryForObject("SELECT balance FROM mock_accounts", Integer.class)).isEqualTo(50);
+        assertThat(f.jdbc().queryForObject("SELECT count(*) FROM payment_ledger", Integer.class)).isZero();
+
+        // Set up sufficient funds in the fixture before an independently authorized business retry.
+        f.jdbc().update("UPDATE mock_accounts SET balance = 150 WHERE account_id = 'ACCT-1'");
+        var second = retryCommand(f.obligation(), "b");
+        assertThatThrownBy(() -> f.tx().execute(status ->
+                service.capture(second, captureGrant(first, "TX-WRONG-GRANT", 1))))
+                .isInstanceOf(PaymentException.class).hasMessageContaining("verified Order grant");
+        var succeeded = f.tx().execute(status -> service.capture(second, captureGrant(second, "TX-SUCCESS", 2)));
+        assertThat(succeeded.path("status").asText()).isEqualTo("SUCCEEDED");
+        assertThat(succeeded.path("debitEvidence").asText()).isEqualTo("POSTED");
+
+        var third = retryCommand(f.obligation(), "c");
+        assertThatThrownBy(() -> f.tx().execute(status ->
+                service.capture(third, captureGrant(third, "TX-BLOCKED", 3))))
+                .isInstanceOf(IllegalStateException.class).hasMessageContaining("successful Attempt");
+        var replay = f.tx().execute(status -> service.capture(first, captureGrant(first, "TX-REPLAY", 1)));
+        assertThat(replay).isEqualTo(failed);
+        assertThat(f.jdbc().queryForObject("SELECT balance FROM mock_accounts", Integer.class)).isEqualTo(50);
+        assertThat(f.jdbc().queryForObject("SELECT successful_attempt_id FROM payment_obligations", UUID.class))
+                .isEqualTo(second.attemptId());
+        assertThat(f.jdbc().queryForList("SELECT attempt_id FROM payment_ledger WHERE direction = 'DEBIT'", UUID.class))
+                .containsExactly(second.attemptId());
+        assertThat(f.jdbc().queryForList("SELECT attempt_id FROM payment_attempts ORDER BY ordinal", UUID.class))
+                .containsExactly(first.attemptId(), second.attemptId());
+        assertThat(f.jdbc().queryForList("SELECT target_transaction_id FROM operation_journal", String.class))
+                .containsExactlyInAnyOrder("TX-FAILED", "TX-SUCCESS");
+    }
+
+    private static CanonicalCaptureCommand retryCommand(UUID obligation, String hashCharacter) {
+        UUID attempt = UUID.randomUUID();
+        return new CanonicalCaptureCommand(UUID.randomUUID(), "trace", UUID.randomUUID(), UUID.randomUUID(),
+                1, hashCharacter.repeat(64), "ORDER-1", obligation, attempt, "OWNER-1", "100.00", "VND",
+                "payment:capture:" + obligation + ":" + attempt + ":v1");
+    }
+
+    @Test
     void canonicalDuplicateCommandsSerializeAndReturnOneDebitSnapshot() throws Exception {
         var f = effectFixture("canonical_same_command_race", 200);
         var service = new CanonicalCaptureService(f.effects(),
