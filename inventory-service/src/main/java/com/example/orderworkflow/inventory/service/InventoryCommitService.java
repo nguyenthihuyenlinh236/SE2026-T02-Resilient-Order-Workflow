@@ -57,6 +57,10 @@ public class InventoryCommitService {
     @Transactional
     public CommitResult commit(Command command, String commitId) {
         var identity = identity(command, commitId, COMMIT, Map.of());
+        return commitLocked(command, commitId, identity, () -> requireAuthority(COMMIT, command));
+    }
+
+    CommitResult commitLocked(Command command, String commitId, CommandIdentity identity, Runnable requireGate) {
         repository.lockOrder(command.orderId());
         var replay = operations.replay(identity, CommitResult.class);
         if (replay.isPresent()) {
@@ -67,7 +71,7 @@ public class InventoryCommitService {
             throw new InventoryException(409, "RESERVATION_NOT_RESERVED", "Only an active reservation can be committed");
         }
         var items = repository.lockReservationStock(command.reservationId(), reservation.storeId());
-        requireAuthority(COMMIT, command);
+        requireGate.run();
         Instant committedAt = repository.commitStock(command.reservationId(), reservation.storeId(), items,
                 commitId, command.generation());
         var result = new CommitResult(COMMIT, command.orderId(), command.reservationId(), commitId,
