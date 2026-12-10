@@ -15,22 +15,37 @@ import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.test.web.client.TestRestTemplate;
+import org.springframework.context.annotation.Import;
 import org.springframework.http.*;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
+import org.springframework.test.context.bean.override.mockito.MockitoSpyBean;
 import org.testcontainers.containers.PostgreSQLContainer;
 import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
 
 import com.example.orderworkflow.inventory.api.InventoryDtos.*;
+import com.example.orderworkflow.inventory.api.InventoryContractResponses.ReserveResponse;
+import com.example.orderworkflow.inventory.repository.InventoryOperations;
+import com.example.orderworkflow.inventory.repository.InventoryOperations.CommandIdentity;
+import com.example.orderworkflow.inventory.service.InventoryException;
+import com.example.orderworkflow.inventory.service.InventoryForwardService;
+import com.example.orderworkflow.inventory.service.InventoryLifecycleService;
+import com.example.orderworkflow.inventory.service.ForwardInventoryEnvelope;
+import com.example.orderworkflow.inventory.service.OrderGateClient;
 import com.example.orderworkflow.inventory.service.InventoryService;
 
 import static org.assertj.core.api.Assertions.*;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.doAnswer;
 
+@Import(LegacyReserveFixture.class)
 @Testcontainers
 @SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT, properties = {
-        "spring.flyway.enabled=true", "spring.sql.init.mode=never", "management.health.rabbit.enabled=false"})
+        "spring.flyway.enabled=true", "spring.sql.init.mode=never", "management.health.rabbit.enabled=false",
+        "INVENTORY_INTERNAL_ORDER_TOKEN=order_service_test_token_012345678901234567890"})
 class InventoryReserveIntegrationTests {
     @Container
     static final PostgreSQLContainer<?> POSTGRES = new PostgreSQLContainer<>("postgres:16");
@@ -45,6 +60,10 @@ class InventoryReserveIntegrationTests {
     @Autowired TestRestTemplate http;
     @Autowired JdbcTemplate jdbc;
     @Autowired InventoryService service;
+    @Autowired InventoryOperations operations;
+    @Autowired InventoryForwardService forward;
+    @Autowired InventoryLifecycleService lifecycle;
+    @MockitoSpyBean OrderGateClient gate;
 
     @BeforeEach
     void seedIsolatedDatabase() {
@@ -53,6 +72,287 @@ class InventoryReserveIntegrationTests {
         stock("STORE-A", "ITEM", 8);
         stock("STORE-A", "EMPTY", 0);
         stock("STORE-B", "ITEM", 20);
+    }
+
+    @Test
+    void compensationRoutesRequireOrderAuthAndCannotWriteWithoutGate() {
+        var request = request("STORE-A", "ITEM", 2);
+        var identity = new CommandIdentity("RESERVE", request.orderId(), request.reservationId(),
+                UUID.randomUUID().toString(), UUID.randomUUID().toString(), key(request),
+                "a".repeat(64), "canonical-v1");
+        var fence = new ForwardInventoryEnvelope.Fence("trace-1", UUID.randomUUID(), 1);
+        doAnswer(call -> null).when(gate).requireAccepted(any(), eq("trace-1"));
+        assertThat(forward.reserve(new ForwardInventoryEnvelope.Reserve(identity, "b".repeat(64), request, fence))
+                .path("status").asText()).isEqualTo("RESERVED");
+        var before = compensationState();
+        String release = "inventory:release:" + request.orderId() + ":" + request.reservationId() + ":v1";
+        for (String prefix : List.of("/internal/v1", "/api/v1/inventory")) {
+            Object body = prefix.equals("/internal/v1")
+                    ? new InternalReleaseRequest("cmd", request.orderId(), "trace-1")
+                    : new ReleaseRequest(request.orderId(), request.reservationId(), "FAILED");
+            assertCompensationBlocked(prefix + "/reservations/" + request.reservationId() + "/release",
+                    body, release);
+            assertCompensationBlocked(prefix + "/orders/" + request.orderId() + "/cancel",
+                    new CancelRequest(request.orderId(), "FAILED"), "inventory:cancel:" + request.orderId() + ":v1");
+            assertCompensationBlocked(prefix + "/orders/ORDER-BEFORE-RESERVE/cancel",
+                    new CancelRequest("ORDER-BEFORE-RESERVE", "FAILED"), "inventory:cancel:ORDER-BEFORE-RESERVE:v1");
+        }
+        assertThat(compensationState()).isEqualTo(before);
+    }
+
+    private void assertCompensationBlocked(String path, Object body, String key) {
+        assertThat(compensationPost(path, body, key, null, String.class).getStatusCode())
+                .isEqualTo(HttpStatus.UNAUTHORIZED);
+        assertThat(compensationPost(path, body, key, "x".repeat(45), String.class).getStatusCode())
+                .isEqualTo(HttpStatus.UNAUTHORIZED);
+        assertThat(compensationPost(path, body, key, "order_service_test_token_012345678901234567890", String.class)
+                .getStatusCode()).isEqualTo(HttpStatus.CONFLICT);
+    }
+
+    @Test
+    void authenticatedCompensationReplaysOnlyMatchingHistoricalSnapshots() {
+        var request = request("STORE-A", "ITEM", 2);
+        service.reserve(request, key(request));
+        var release = new ReleaseRequest(request.orderId(), request.reservationId(), "FAILED");
+        String releaseKey = "inventory:release:" + request.orderId() + ":" + request.reservationId() + ":v1";
+        var savedRelease = lifecycle.release(request.reservationId(), release, releaseKey);
+        var internalRequest = request("STORE-A", "ITEM", 2);
+        service.reserve(internalRequest, key(internalRequest));
+        var internalRelease = new InternalReleaseRequest("cmd-internal", internalRequest.orderId(), "trace-1");
+        String internalKey = "inventory:release:" + internalRequest.orderId() + ":"
+                + internalRequest.reservationId() + ":v1";
+        var savedInternal = lifecycle.releaseInternal(internalRequest.reservationId(), internalRelease, internalKey);
+        var cancel = new CancelRequest("ORDER-HISTORY", "FAILED");
+        String cancelKey = "inventory:cancel:ORDER-HISTORY:v1";
+        var savedCancel = lifecycle.cancel("ORDER-HISTORY", cancel, cancelKey);
+        String token = "order_service_test_token_012345678901234567890";
+        var before = compensationState();
+        String releasePath = "/api/v1/inventory/reservations/" + request.reservationId() + "/release";
+        assertThat(compensationPost(releasePath, release, releaseKey, token, ReleaseResult.class).getBody())
+                .isEqualTo(savedRelease);
+        var replayedInternal = compensationPost("/internal/v1/reservations/" + internalRequest.reservationId() + "/release",
+                internalRelease, internalKey, token,
+                com.example.orderworkflow.inventory.api.InventoryContractResponses.ReleaseResponse.class);
+        assertThat(replayedInternal.getStatusCode()).isEqualTo(HttpStatus.OK);
+        assertThat(replayedInternal.getBody().releasedAt()).isEqualTo(savedInternal.releasedAt());
+        var conflict = compensationPost(releasePath,
+                new ReleaseRequest(request.orderId(), request.reservationId(), "EXPIRED"), releaseKey, token, ApiError.class);
+        assertThat(conflict.getStatusCode()).isEqualTo(HttpStatus.CONFLICT);
+        assertThat(conflict.getBody().code()).isEqualTo("IDEMPOTENCY_KEY_CONFLICT");
+        for (String prefix : List.of("/internal/v1", "/api/v1/inventory")) {
+            assertThat(compensationPost(prefix + "/orders/ORDER-HISTORY/cancel", cancel, cancelKey, token, CancelResult.class)
+                    .getBody()).isEqualTo(savedCancel);
+        }
+        var released = query("/internal/v1/reservations/by-order/" + request.orderId(), token).getBody();
+        assertThat(released.path("status").asText()).isEqualTo("RELEASED");
+        assertThat(released.path("reservedAt").asText()).endsWith("Z");
+        assertThat(released.path("committedAt").isNull()).isTrue();
+        assertThat(java.time.Instant.parse(released.path("releasedAt").asText())).isEqualTo(savedRelease.releasedAt());
+        assertThat(query("/internal/v1/inventory/operations/by-idempotency-key/" + key(request).replace(":", "%3A"), token)
+                .getStatusCode()).isEqualTo(HttpStatus.NOT_FOUND);
+        assertThat(compensationState()).isEqualTo(before);
+    }
+
+    private <T> ResponseEntity<T> compensationPost(String path, Object body, String key, String token, Class<T> type) {
+        var headers = new HttpHeaders();
+        headers.setContentType(MediaType.APPLICATION_JSON);
+        headers.set("Idempotency-Key", key);
+        headers.set("X-Correlation-Id", "trace-1");
+        if (token != null) headers.setBearerAuth(token);
+        return http.exchange(path, HttpMethod.POST, new HttpEntity<>(body, headers), type);
+    }
+
+    private List<List<String>> compensationState() {
+        return List.of("inventory", "inventory_order_guards", "reservations", "reservation_items", "inventory_operations")
+                .stream().map(table -> jdbc.queryForList("SELECT to_jsonb(t)::text FROM " + table
+                        + " t ORDER BY to_jsonb(t)::text", String.class)).toList();
+    }
+
+    @Test
+    void forwardReserveAndCommitRequireFreshGateUnderLockBeforeWritingAndReplayWithoutGate() {
+        var request = request("STORE-A", "ITEM", 2);
+        var reserveIdentity = new CommandIdentity("RESERVE", request.orderId(), request.reservationId(),
+                "00000002-0000-4000-8000-000000000007", "00000001-0000-4000-8000-000000000007",
+                key(request), "a".repeat(64), "canonical-v1");
+        var fence = new ForwardInventoryEnvelope.Fence("trace-1", UUID.randomUUID(), 1);
+        var reserve = new ForwardInventoryEnvelope.Reserve(reserveIdentity, "b".repeat(64), request, fence);
+        var commitIdentity = new CommandIdentity("COMMIT", request.orderId(), request.reservationId(),
+                "00000002-0000-4000-8000-000000000008", "00000001-0000-4000-8000-000000000008",
+                "inventory:commit:" + request.orderId() + ":" + request.reservationId() + ":v1",
+                "c".repeat(64), "canonical-v1");
+        var commit = new ForwardInventoryEnvelope.Commit(commitIdentity, "COMMIT-001", fence);
+        var calls = new ArrayList<OrderGateClient.Invocation>();
+        doAnswer(call -> {
+            var invocation = call.<OrderGateClient.Invocation>getArgument(0);
+            calls.add(invocation);
+            boolean reserving = invocation.operation() == OrderGateClient.Operation.RESERVE;
+            assertThat(jdbc.queryForObject("SELECT count(*) FROM inventory_operations", Integer.class))
+                    .isEqualTo(reserving ? 0 : 1);
+            assertThat(service.stock("STORE-A", "ITEM").availableQuantity()).isEqualTo(reserving ? 8 : 6);
+            assertThat(jdbc.queryForObject(
+                    "SELECT sold_quantity FROM inventory WHERE store_id = 'STORE-A' AND sku = 'ITEM'", Integer.class))
+                    .isZero();
+            try (var observer = jdbc.getDataSource().getConnection(); var statement = observer.createStatement()) {
+                assertThatThrownBy(() -> statement.executeQuery("""
+                        SELECT product_id FROM inventory WHERE store_id = 'STORE-A' AND sku = 'ITEM' FOR UPDATE NOWAIT
+                        """)).isInstanceOfSatisfying(java.sql.SQLException.class,
+                        error -> assertThat(error.getSQLState()).isEqualTo("55P03"));
+            }
+            if (calls.size() % 2 == 1) {
+                throw new InventoryException(409, "GATE_DENIED", "Fixture denial");
+            }
+            return null;
+        }).when(gate).requireAccepted(any(), eq("trace-1"));
+
+        assertThatThrownBy(() -> forward.reserve(reserve)).isInstanceOf(InventoryException.class);
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM inventory_order_guards", Integer.class)).isZero();
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM reservations", Integer.class)).isZero();
+        assertThat(service.stock("STORE-A", "ITEM").availableQuantity()).isEqualTo(8);
+        var reserved = forward.reserve(reserve);
+        assertThat(forward.reserve(reserve)).isEqualTo(reserved);
+        String query = "/internal/v1/inventory/operations";
+        String resource = "/internal/v1/reservations/by-order/" + request.orderId();
+        String byKey = query + "/by-idempotency-key/" + reserveIdentity.key().replace(":", "%3A");
+        assertThat(query(resource, null).getStatusCode()).isEqualTo(HttpStatus.UNAUTHORIZED);
+        assertThat(query(byKey, "x".repeat(45)).getStatusCode()).isEqualTo(HttpStatus.UNAUTHORIZED);
+        String token = "order_service_test_token_012345678901234567890";
+        var saved = query(byKey, token).getBody();
+        assertThat(saved.size()).isEqualTo(10);
+        assertThat(saved.path("responsePayload")).isEqualTo(reserved);
+        assertThat(saved.path("intentId").asText()).isEqualTo(reserveIdentity.intentId());
+        assertThat(saved.path("completedAt").asText()).endsWith("Z");
+        assertThat(query(query + "/" + saved.path("operationId").asText(), token).getBody()).isEqualTo(saved);
+        var current = query(resource, token).getBody();
+        assertThat(current.size()).isEqualTo(8);
+        assertThat(current.path("status").asText()).isEqualTo("RESERVED");
+        assertThat(current.path("reservedAt")).isEqualTo(reserved.path("reservedAt"));
+        assertThat(current.path("committedAt").isNull()).isTrue();
+        assertThat(current.path("releasedAt").isNull()).isTrue();
+        assertThatThrownBy(() -> forward.commit(commit)).isInstanceOf(InventoryException.class);
+        assertThat(service.reservation(request.reservationId()).status()).isEqualTo("RESERVED");
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM inventory_operations", Integer.class)).isOne();
+        var committed = forward.commit(commit);
+        assertThat(forward.commit(commit)).isEqualTo(committed);
+        assertThat(committed.status()).isEqualTo("COMMITTED");
+        var currentCommitted = query(resource, token).getBody();
+        assertThat(currentCommitted.path("status").asText()).isEqualTo("COMMITTED");
+        assertThat(currentCommitted.path("reservedAt")).isEqualTo(current.path("reservedAt"));
+        assertThat(java.time.Instant.parse(currentCommitted.path("committedAt").asText()))
+                .isEqualTo(committed.committedAt());
+        assertThat(query(byKey, token).getBody()).isEqualTo(saved);
+        var commitJournal = query(query + "/by-idempotency-key/" + commitIdentity.key().replace(":", "%3A"), token)
+                .getBody();
+        assertThat(commitJournal.path("status").asText()).isEqualTo("COMMITTED");
+        assertThat(query(query + "/" + UUID.randomUUID(), token).getStatusCode()).isEqualTo(HttpStatus.NOT_FOUND);
+        assertThat(query(query + "/by-idempotency-key/invalid%20key", token).getStatusCode())
+                .isEqualTo(HttpStatus.BAD_REQUEST);
+        assertThat(query(query + "/by-idempotency-key/" + reserveIdentity.key().replace(":", "%253A"), token)
+                .getStatusCode()).isEqualTo(HttpStatus.NOT_FOUND);
+        assertThat(service.stock("STORE-A", "ITEM").availableQuantity()).isEqualTo(6);
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM inventory_operations", Integer.class)).isEqualTo(2);
+        assertThat(calls).extracting(OrderGateClient.Invocation::operation).containsExactly(
+                OrderGateClient.Operation.RESERVE, OrderGateClient.Operation.RESERVE,
+                OrderGateClient.Operation.COMMIT, OrderGateClient.Operation.COMMIT);
+        assertThat(calls).extracting(OrderGateClient.Invocation::invocationId).doesNotHaveDuplicates();
+        assertThat(calls).extracting(OrderGateClient.Invocation::targetTransactionId).doesNotHaveDuplicates();
+        assertThat(calls).extracting(OrderGateClient.Invocation::payloadHash)
+                .containsExactly(reserveIdentity.hash(), reserveIdentity.hash(), commitIdentity.hash(), commitIdentity.hash());
+    }
+
+    private ResponseEntity<com.fasterxml.jackson.databind.JsonNode> query(String path, String token) {
+        var headers = new HttpHeaders();
+        headers.set("X-Correlation-Id", "trace-1");
+        if (token != null) headers.setBearerAuth(token);
+        return http.exchange(java.net.URI.create(http.getRootUri() + path), HttpMethod.GET,
+                new HttpEntity<>(headers), com.fasterxml.jackson.databind.JsonNode.class);
+    }
+
+    @Test
+    void runtimeReserveRoutesCannotCreateStockEffectsBeforeGateWiring() throws Exception {
+        var request = request("STORE-A", "ITEM", 2);
+        var headers = new HttpHeaders();
+        headers.setContentType(MediaType.APPLICATION_JSON);
+        headers.set("Idempotency-Key", key(request));
+        var stock = jdbc.queryForList("SELECT to_jsonb(i)::text FROM inventory i ORDER BY product_id", String.class);
+        for (String path : List.of("/api/v1/inventory/reservations", "/internal/v1/reservations")) {
+            var response = http.exchange(path, HttpMethod.POST, new HttpEntity<>(request, headers), String.class);
+            assertThat(response.getStatusCode()).isEqualTo(HttpStatus.UNAUTHORIZED);
+        }
+        headers.setBearerAuth("order_service_test_token_012345678901234567890");
+        var legacy = http.exchange("/api/v1/inventory/reservations", HttpMethod.POST,
+                new HttpEntity<>(request, headers), ApiError.class);
+        assertThat(legacy.getStatusCode()).isEqualTo(HttpStatus.SERVICE_UNAVAILABLE);
+        assertThat(legacy.getBody().code()).isEqualTo("SERVICE_UNAVAILABLE");
+        String intent = "00000001-0000-4000-8000-000000000007";
+        String command = "00000002-0000-4000-8000-000000000007";
+        String preimage = """
+                {"intentId":"%s","items":[{"quantity":2,"sku":"ITEM"}],"operation":"RESERVE","orderId":"%s","reservationId":"%s","storeId":"STORE-A"}"""
+                .formatted(intent, request.orderId(), request.reservationId());
+        String hash = java.util.HexFormat.of().formatHex(java.security.MessageDigest.getInstance("SHA-256")
+                .digest(preimage.getBytes(java.nio.charset.StandardCharsets.UTF_8)));
+        String canonicalBody = """
+                {"orderId":"%s","reservationId":"%s","storeId":"STORE-A","items":[{"sku":"ITEM","quantity":2}],
+                 "commandId":"%s","correlationId":"trace-1","intentId":"%s",
+                 "claimToken":"00000003-0000-4000-8000-000000000007","generation":1,"payloadHash":"%s"}
+                """.formatted(request.orderId(), request.reservationId(), command, intent, hash);
+        headers.set("X-Command-Id", command);
+        headers.set("X-Correlation-Id", "trace-1");
+        var canonical = http.exchange("/internal/v1/reservations", HttpMethod.POST,
+                new HttpEntity<>(canonicalBody, headers), ContractErrorResponse.class);
+        assertThat(canonical.getStatusCode()).isEqualTo(HttpStatus.SERVICE_UNAVAILABLE);
+        assertThat(canonical.getBody().error().code()).isEqualTo("SERVICE_UNAVAILABLE");
+        assertThat(jdbc.queryForList("SELECT to_jsonb(i)::text FROM inventory i ORDER BY product_id", String.class))
+                .isEqualTo(stock);
+        for (String table : List.of("inventory_order_guards", "reservations", "reservation_items", "inventory_operations")) {
+            assertThat(jdbc.queryForObject("SELECT count(*) FROM " + table, Integer.class)).isZero();
+        }
+    }
+
+    @Test
+    void forwardReplayUsesTheStoredVersionWithoutChangingStockOrJournal() {
+        var request = request("STORE-A", "ITEM", 2);
+        String reserveKey = key(request);
+        var legacy = service.reserve(request, reserveKey);
+        var legacyHash = jdbc.queryForObject("SELECT payload_hash FROM inventory_operations WHERE idempotency_key = ?",
+                String.class, reserveKey);
+        var reservation = request.reservationId();
+        var canonical = new CommandIdentity("RESERVE", request.orderId(), reservation,
+                "00000002-0000-4000-8000-000000000007", "00000001-0000-4000-8000-000000000007",
+                reserveKey, "a".repeat(64), "canonical-v1");
+        assertThatThrownBy(() -> operations.replayForwardReserve(canonical, legacyHash))
+                .isInstanceOfSatisfying(InventoryException.class,
+                        failure -> assertThat(failure.code()).isEqualTo("RESERVE_HISTORY_UNAVAILABLE"));
+        assertThat(jdbc.queryForObject("SELECT hash_schema_version FROM inventory_operations WHERE idempotency_key = ?",
+                String.class, reserveKey)).isNull();
+
+        jdbc.update("UPDATE inventory_operations SET hash_schema_version = 'legacy-reserve-v1' WHERE idempotency_key = ?",
+                reserveKey);
+        var stock = jdbc.queryForList("SELECT to_jsonb(i)::text FROM inventory i ORDER BY product_id", String.class);
+        var journal = jdbc.queryForList("SELECT to_jsonb(o)::text FROM inventory_operations o", String.class);
+        var replay = operations.replayForwardReserve(canonical, legacyHash).orElseThrow();
+        assertThat(replay.path("reservationId").asText()).isEqualTo(reservation);
+        assertThat(replay.path("status").asText()).isEqualTo(legacy.status());
+        assertThatThrownBy(() -> operations.replayForwardReserve(canonical, "b".repeat(64)))
+                .isInstanceOfSatisfying(InventoryException.class,
+                        failure -> assertThat(failure.code()).isEqualTo("IDEMPOTENCY_KEY_CONFLICT"));
+        assertThat(jdbc.queryForList("SELECT to_jsonb(o)::text FROM inventory_operations o", String.class))
+                .isEqualTo(journal);
+
+        jdbc.update("DELETE FROM inventory_operations WHERE idempotency_key = ?", reserveKey);
+        operations.save(canonical, 1, null, null, legacy.status(),
+                new ReserveResponse(reservation, request.orderId(), legacy.status(), legacy.createdAt(), null));
+        var canonicalJournal = jdbc.queryForList("SELECT to_jsonb(o)::text FROM inventory_operations o", String.class);
+        assertThat(operations.replayForwardReserve(canonical, legacyHash).orElseThrow()).isEqualTo(replay);
+        var other = new CommandIdentity(canonical.operation(), canonical.orderId(), canonical.reservationId(),
+                "00000002-0000-4000-8000-000000000008", canonical.intentId(), reserveKey, canonical.hash(),
+                canonical.hashVersion());
+        assertThatThrownBy(() -> operations.replayForwardReserve(other, legacyHash))
+                .isInstanceOfSatisfying(InventoryException.class,
+                        failure -> assertThat(failure.code()).isEqualTo("IDEMPOTENCY_KEY_CONFLICT"));
+        assertThat(jdbc.queryForList("SELECT to_jsonb(o)::text FROM inventory_operations o", String.class))
+                .isEqualTo(canonicalJournal);
+        assertThat(jdbc.queryForList("SELECT to_jsonb(i)::text FROM inventory i ORDER BY product_id", String.class))
+                .isEqualTo(stock);
     }
 
     @Test
@@ -137,7 +437,7 @@ class InventoryReserveIntegrationTests {
                 new ReserveRequest(request.orderId(), request.reservationId(), "STORE-A", List.of(new Item("ITEM", 3))),
                 new ReserveRequest(request.orderId(), UUID.randomUUID().toString(), "STORE-A", request.items()),
                 new ReserveRequest(request.orderId(), request.reservationId(), "STORE-B", request.items()))) {
-            var response = http.exchange("/api/v1/inventory/reservations", HttpMethod.POST,
+            var response = http.exchange(LegacyReserveFixture.LEGACY, HttpMethod.POST,
                     entity(changed, key(request)), ApiError.class);
             assertThat(response.getStatusCode()).isEqualTo(HttpStatus.CONFLICT);
             assertThat(response.getBody().code()).isEqualTo("IDEMPOTENCY_KEY_CONFLICT");
@@ -151,7 +451,7 @@ class InventoryReserveIntegrationTests {
         var first = request("STORE-A", "ITEM", 2);
         post(first);
         var second = new ReserveRequest(UUID.randomUUID().toString(), first.reservationId(), "STORE-A", first.items());
-        var response = http.exchange("/api/v1/inventory/reservations", HttpMethod.POST,
+        var response = http.exchange(LegacyReserveFixture.LEGACY, HttpMethod.POST,
                 entity(second, key(second)), ApiError.class);
         assertThat(response.getStatusCode()).isEqualTo(HttpStatus.CONFLICT);
         assertThat(response.getBody().code()).isEqualTo("RESERVATION_ID_CONFLICT");
@@ -293,7 +593,7 @@ class InventoryReserveIntegrationTests {
     }
 
     private void assertBadRequest(Object body, String key) {
-        var response = http.exchange("/api/v1/inventory/reservations", HttpMethod.POST, entity(body, key), ApiError.class);
+        var response = http.exchange(LegacyReserveFixture.LEGACY, HttpMethod.POST, entity(body, key), ApiError.class);
         assertThat(response.getStatusCode()).isEqualTo(HttpStatus.BAD_REQUEST);
         assertThat(response.getBody().code()).isEqualTo("INVALID_REQUEST");
         assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM reservations", Integer.class)).isZero();
@@ -302,7 +602,7 @@ class InventoryReserveIntegrationTests {
     }
 
     private ResponseEntity<Reservation> post(ReserveRequest request) {
-        return http.exchange("/api/v1/inventory/reservations", HttpMethod.POST, entity(request, key(request)), Reservation.class);
+        return http.exchange(LegacyReserveFixture.LEGACY, HttpMethod.POST, entity(request, key(request)), Reservation.class);
     }
 
     private HttpEntity<?> entity(Object body, String key) {

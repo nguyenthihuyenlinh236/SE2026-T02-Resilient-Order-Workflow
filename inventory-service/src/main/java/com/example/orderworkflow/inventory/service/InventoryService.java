@@ -13,6 +13,7 @@ import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
 import com.example.orderworkflow.inventory.api.InventoryDtos.Item;
+import com.example.orderworkflow.inventory.api.InventoryContractResponses.ReservationResponse;
 import com.example.orderworkflow.inventory.api.InventoryDtos.Reservation;
 import com.example.orderworkflow.inventory.api.InventoryDtos.ReserveRequest;
 import com.example.orderworkflow.inventory.api.InventoryDtos.Stock;
@@ -31,15 +32,7 @@ public class InventoryService {
 
     @Transactional
     public Reservation reserve(ReserveRequest request, String key) {
-        if (request == null || request.orderId() == null) { throw invalid("orderId is required"); }
-        Identifiers.require(request.orderId(), "orderId");
-        Identifiers.require(request.reservationId(), "reservationId");
-        if (request.reservationId() == null || request.storeId() == null || request.storeId().isBlank()
-                || request.storeId().length() > 100) { throw invalid("reservationId and storeId are required"); }
-        if (!("reserve:" + request.orderId() + ":v1").equals(key)) {
-            throw invalid("Idempotency-Key must be reserve:{orderId}:v1");
-        }
-        List<Item> items = normalize(request.items());
+        List<Item> items = validateReserve(request, key);
         String hash = hash(request, items);
         repository.lockOrder(request.orderId());
         var saved = operations.replay(key, "RESERVE", hash, Reservation.class);
@@ -53,6 +46,14 @@ public class InventoryService {
                     "Original Reserve response is unavailable; query the Reservation instead");
         }
 
+        String reason = lockReserveStock(request, items);
+        allocateReserveStock(request, items, reason);
+        var result = repository.insert(request, key, hash, items, reason);
+        operations.save(request.orderId(), key, "RESERVE", hash, result);
+        return result;
+    }
+
+    String lockReserveStock(ReserveRequest request, List<Item> items) {
         String reason = repository.cancelled(request.orderId()) ? "ORDER_CANCELLED" : null;
         // Consistent lock order across all multi-product requests prevents lock cycles.
         for (Item item : reason == null ? items : List.<Item>of()) {
@@ -62,10 +63,30 @@ public class InventoryService {
                 reason = "INSUFFICIENT_STOCK";
             }
         }
+        return reason;
+    }
+
+    void allocateReserveStock(ReserveRequest request, List<Item> items, String reason) {
         if (reason == null) { items.forEach(item -> repository.allocate(request.storeId(), item)); }
-        var result = repository.insert(request, key, hash, items, reason);
-        operations.save(request.orderId(), key, "RESERVE", hash, result);
-        return result;
+    }
+
+    @Transactional(readOnly = true)
+    public Reservation replayLegacyReserve(ReserveRequest request, String key) {
+        var items = validateReserve(request, key);
+        return operations.replayVerifiedLegacyReserve(key, hash(request, items), Reservation.class)
+                .orElseThrow(() -> new InventoryException(503, "SERVICE_UNAVAILABLE", "Forward Reserve is unavailable"));
+    }
+
+    private List<Item> validateReserve(ReserveRequest request, String key) {
+        if (request == null || request.orderId() == null) { throw invalid("orderId is required"); }
+        Identifiers.require(request.orderId(), "orderId");
+        Identifiers.require(request.reservationId(), "reservationId");
+        if (request.reservationId() == null || request.storeId() == null || request.storeId().isBlank()
+                || request.storeId().length() > 100) { throw invalid("reservationId and storeId are required"); }
+        if (!("reserve:" + request.orderId() + ":v1").equals(key)) {
+            throw invalid("Idempotency-Key must be reserve:{orderId}:v1");
+        }
+        return normalize(request.items());
     }
 
     @Transactional(readOnly = true)
@@ -87,6 +108,12 @@ public class InventoryService {
     public Reservation reservation(String id) {
         Identifiers.require(id, "reservationId");
         return repository.byId(id).orElseThrow(InventoryService::notFound);
+    }
+
+    @Transactional(readOnly = true)
+    public ReservationResponse currentByOrder(String orderId) {
+        Identifiers.require(orderId, "orderId");
+        return repository.currentByOrder(orderId).orElseThrow(InventoryService::notFound);
     }
 
     @Transactional(readOnly = true)
@@ -112,7 +139,7 @@ public class InventoryService {
         return quantities.entrySet().stream().map(e -> new Item(e.getKey(), e.getValue())).toList();
     }
 
-    private static String hash(ReserveRequest request, List<Item> items) {
+    static String hash(ReserveRequest request, List<Item> items) {
         try {
             // JSON structure avoids delimiter collisions in arbitrary store/SKU strings.
             byte[] payload = new ObjectMapper().writeValueAsBytes(List.of("RESERVE", request.orderId().toString(),
