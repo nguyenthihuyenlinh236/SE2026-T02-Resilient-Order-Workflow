@@ -1140,6 +1140,47 @@ class PaymentCaptureIntegrationTests {
     }
 
     @Test
+    void canonicalCaptureChecksEnvelopeBeforeAuthorityAndDoesNotWrite() {
+        String command = "00000002-0000-4000-8000-000000000004";
+        String obligation = "00000004-0000-4000-8000-000000000001";
+        String attempt = "00000003-0000-4000-8000-000000000001";
+        String key = "payment:capture:" + obligation + ":" + attempt + ":v1";
+        String hash = "3ae753ef9fc173a5d0ad5e38a196a779bd3cd593435ea8519145c222a688ccdf";
+        String body = """
+                {"commandId":"%s","correlationId":"trace-1","intentId":"00000001-0000-4000-8000-000000000004",
+                 "claimToken":"abcdef01-0000-4000-8000-000000000001","generation":7,"payloadHash":"%s",
+                 "orderId":"ORD-001","obligationId":"%s","attemptId":"%s","ownerPrincipalId":"USER-001",
+                 "amount":"250000.00","currency":"VND"}
+                """.formatted(command, hash, obligation, attempt);
+        assertCanonicalCaptureError(body, headers(key, command, "trace-1"),
+                HttpStatus.SERVICE_UNAVAILABLE, "SERVICE_UNAVAILABLE");
+        assertCanonicalCaptureError(body.replace("250000.00", "250000.0"), headers(key, command, "trace-1"),
+                HttpStatus.BAD_REQUEST, "INVALID_PAYLOAD_HASH");
+        assertCanonicalCaptureError(body.replace("abcdef01", "ABCDEF01"), headers(key, command, "trace-1"),
+                HttpStatus.BAD_REQUEST, "VALIDATION_ERROR");
+        assertCanonicalCaptureError(body.replace("\"generation\":7", "\"generation\":7.0"),
+                headers(key, command, "trace-1"), HttpStatus.BAD_REQUEST, "VALIDATION_ERROR");
+        assertCanonicalCaptureError(body, headers(key.replace(attempt, command), command, "trace-1"),
+                HttpStatus.BAD_REQUEST, "VALIDATION_ERROR");
+        assertCanonicalCaptureError(body.replace(hash, "a".repeat(64)), headers(key, command, "trace-2"),
+                HttpStatus.BAD_REQUEST, "HEADER_BODY_MISMATCH");
+        assertCanonicalCaptureError(body.replace("\"generation\":7", "\"generation\":7,\"generation\":7"),
+                headers(key, command, "trace-1"), HttpStatus.BAD_REQUEST, "VALIDATION_ERROR");
+
+        assertThat(count()).isZero();
+        for (String table : List.of("payment_obligations", "payment_attempts", "payment_ledger", "operation_journal")) {
+            assertThat(jdbc.queryForObject("SELECT count(*) FROM " + table, Integer.class)).isZero();
+        }
+    }
+
+    private void assertCanonicalCaptureError(String body, HttpHeaders headers, HttpStatus status, String code) {
+        var response = http.exchange("/internal/v1/payments/captures", HttpMethod.POST,
+                new HttpEntity<>(body, headers), ErrorResponse.class);
+        assertThat(response.getStatusCode()).isEqualTo(status);
+        assertThat(response.getBody().error().code()).isEqualTo(code);
+    }
+
+    @Test
     void captureRejectsMissingWrongAndRepeatedCredentialsBeforeWriting() {
         String orderId = "ORDER-AUTH";
         for (var credentials : List.of(List.<String>of(), List.of("Bearer " + "x".repeat(43)),
