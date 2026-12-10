@@ -3,6 +3,8 @@ import { acceptedView, orderView } from './presentation.js';
 import { button, element } from '../views.js';
 import { displayPrice, total } from '../cart.js';
 
+let demo;
+
 export async function showMockCheckout({ screen, lines, storeId, currency, back }) {
   const previous = screen.firstElementChild;
   const panel = element('section');
@@ -12,24 +14,35 @@ export async function showMockCheckout({ screen, lines, storeId, currency, back 
   const details = element('article', undefined, { class: 'state', 'aria-live': 'polite', hidden: '' });
   const fixture = await import('/__fixture/checkout.js');
   if (screen.firstElementChild !== previous) return;
-  const mock = fixture.createCheckoutMock();
-  const coordinator = createCoordinator({ request: mock.request, onOrder: showOrder,
-    onExpired: () => {
+  if (!demo) {
+    const mock = fixture.createCheckoutMock();
+    demo = { mock, listeners: undefined, acceptedOrder: undefined };
+    demo.coordinator = createCoordinator({ request: mock.request,
+      onOrder: order => demo.listeners?.order(order),
+      onExpired: () => demo.listeners?.expired(),
+      onReadError: () => demo.listeners?.readError(),
+    });
+  }
+  const { mock, coordinator } = demo;
+  const listeners = {
+    order: showOrder,
+    expired() {
       details.hidden = true;
       details.replaceChildren();
       notice.textContent = 'Phiên mô phỏng đã hết hạn.';
       submit.disabled = true;
     },
-    onReadError: () => {
+    readError() {
       notice.textContent = 'Không tải được đơn mẫu. Vui lòng thử lại.';
       details.hidden = true;
       details.replaceChildren();
     },
-  });
+  };
+  demo.listeners = listeners;
   coordinator.setSession({ principalId: 'fixture-customer', csrf: 'fixture-only' });
-  let orderId;
+  let orderId = demo.acceptedOrder;
   let busy = false;
-  let canSendCreate = true;
+  let canSendCreate = !orderId;
   const consent = element('input', undefined, { id: 'mock-consent', type: 'checkbox', required: '' });
   const submit = element('button', 'Xác nhận đặt hàng', { type: 'submit', disabled: '' });
   const method = element('select', undefined, { id: 'mock-payment-method' });
@@ -56,6 +69,7 @@ export async function showMockCheckout({ screen, lines, storeId, currency, back 
       if (result.kind === 'accepted') {
         if (result.operation === 'create') canSendCreate = false;
         orderId = result.body.orderId;
+        demo.acceptedOrder = orderId;
         notice.textContent = 'Đã tiếp nhận yêu cầu. Đơn hàng đang được xử lý.';
         details.hidden = false;
         details.replaceChildren(element('h2', 'Đã tiếp nhận yêu cầu'), element('p', orderId),
@@ -89,7 +103,10 @@ export async function showMockCheckout({ screen, lines, storeId, currency, back 
 
   function leave() {
     observer.disconnect();
-    coordinator.setSession(undefined);
+    if (demo.listeners === listeners) {
+      demo.listeners = undefined;
+      coordinator.setSession(undefined);
+    }
   }
 
   const observer = new MutationObserver(() => { if (!panel.isConnected) leave(); });
@@ -119,6 +136,11 @@ export async function showMockCheckout({ screen, lines, storeId, currency, back 
   panel.append(element('label', 'Tình huống theo dõi mẫu', { for: scenario.id }), scenario);
   screen.replaceChildren(panel);
   observer.observe(screen, { childList: true });
+  if (orderId) {
+    details.hidden = false;
+    details.append(element('p', 'Đã tiếp nhận yêu cầu.'), button('Theo dõi đơn hàng', () => coordinator.poll(orderId)));
+  }
+  sync();
   heading.focus();
 }
 
