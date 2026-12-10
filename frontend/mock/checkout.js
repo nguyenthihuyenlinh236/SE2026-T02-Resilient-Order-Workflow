@@ -24,11 +24,48 @@ export const checkoutFixture = Object.freeze({
   retry: { ...order, canRetryPayment: true, retryReason: null,
     attempts: [{ ...attempt, status: 'FAILED', reasonCode: 'PROVIDER_DECLINED', retryable: true }] },
   confirmed: { ...order, status: 'CONFIRMED', canRetryPayment: false, retryReason: null,
-    attempts: [{ ...attempt, status: 'SUCCEEDED' }] },
+    attempts: [{ ...attempt, status: 'SUCCEEDED', paymentId: 'PAY-FIXTURE-001' }] },
+  compensating: { ...order, status: 'COMPENSATING', canRetryPayment: false, retryReason: null,
+    attempts: [{ ...attempt, status: 'IN_PROGRESS' }] },
   expiring: { ...order, status: 'EXPIRING', canRetryPayment: false, retryReason: null,
     attempts: [{ ...attempt, status: 'IN_PROGRESS' }] },
-  expired: { ...order, status: 'EXPIRED', canRetryPayment: false, retryReason: null,
+  expired: { ...order, status: 'EXPIRED', reservationStatus: 'RELEASED', canRetryPayment: false, retryReason: null,
     attempts: [{ ...attempt, status: 'FAILED' }] },
-  failed: { ...order, status: 'FAILED', canRetryPayment: false, retryReason: null,
+  failed: { ...order, status: 'FAILED', reservationStatus: 'RELEASED', canRetryPayment: false, retryReason: null,
     attempts: [{ ...attempt, status: 'FAILED' }] },
 });
+
+export function createCheckoutMock() {
+  const operations = new Map();
+  let current = 'unknown';
+  let loseResponse = false;
+  return {
+    scenario(value) { current = value; },
+    loseNextResponse() { loseResponse = true; },
+    async request(route, options) {
+      options.signal?.throwIfAborted();
+      if (options.method === 'GET') {
+        return route === '/api/v1/orders/' + orderId
+          ? Response.json(checkoutFixture[current])
+          : Response.json({ error: { code: 'ORDER_NOT_FOUND' } }, { status: 404 });
+      }
+      const idempotencyKey = options.headers['Idempotency-Key'];
+      const prior = operations.get(idempotencyKey);
+      if (prior && (prior.body !== options.body || prior.route !== route)) {
+        return Response.json({ error: { code: 'IDEMPOTENCY_KEY_CONFLICT' } }, { status: 409 });
+      }
+      const payload = route === '/api/v1/orders' ? accepted : {
+        orderId, obligationId: order.obligationId,
+        attemptId: '00000003-0000-4000-8000-000000000003',
+        commandId: '00000002-0000-4000-8000-000000000008', status: 'NOT_STARTED',
+        reasonCode: null, amount: order.totalAmount, currency: 'VND', acceptedAt: createdAt,
+      };
+      operations.set(idempotencyKey, { route, body: options.body, payload });
+      if (loseResponse) {
+        loseResponse = false;
+        throw new TypeError('Mất kết nối trong mô phỏng.');
+      }
+      return Response.json(prior?.payload ?? payload, { status: 202 });
+    },
+  };
+}

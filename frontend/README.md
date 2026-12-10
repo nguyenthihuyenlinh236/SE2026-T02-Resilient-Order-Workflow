@@ -50,8 +50,16 @@ Mở `http://127.0.0.1:3000/`. `DEMO-STORE` có sản phẩm đặt được và
 
 Kết quả backend CI thuộc workflow Maven; frontend Node và kiểm TLS thật được chạy local và ghi riêng tại PR. Checkout/Create, Order status, payment retry và HP/demo acceptance thuộc checkpoint khác.
 
-## #61 D1 — UI mẫu checkout và trạng thái
+## #61 D1 — Checkout, trạng thái và retry mô phỏng
 
-Trong mock loopback, thêm sản phẩm có thể đặt vào giỏ, rồi chọn **Xem checkout mẫu**. Form trình bày cửa hàng, sản phẩm, giá tham khảo, phương thức và consent. **Xem tình huống mẫu** mở các snapshot API14 về tiếp nhận 202, Order/Attempt và quyền thử thanh toán lại. Nút thử lại chỉ xuất hiện khi fixture trả boolean true, và đang vô hiệu hóa trong checkpoint trình bày.
+Trong mock loopback, thêm sản phẩm vào giỏ, sau đó chọn **Xem checkout mẫu**. Chọn consent, xác nhận, rồi theo dõi tình huống đơn mẫu. Chọn **Mô phỏng mất phản hồi** để kiểm gửi lại thủ công cùng request. Retry hiển thị khi fixture GET trả boolean `canRetryPayment=true`. HTTP status, body và lỗi mạng của #61 do transport fixture tạo trong trình duyệt. Các thao tác này không gửi HTTP POST sang Order.
 
-`mock/checkout.js` chỉ do server mock phục vụ; real mode giữ nguyên #60. Build loại các module checkout mẫu. `test/checkout-presentation.test.js` kiểm 202, UNKNOWN, Order status và cả hai nhánh permission. Create/payment mutation, polling qua session, double-click, replay key/request và session recovery chờ [technical review §17.3](https://github.com/nguyenthihuyenlinh236/SE2026-T02-Resilient-Order-Workflow/issues/61#issuecomment-7591863882). Chưa có tích hợp Order/Payment thật hoặc HP/E2E.
+`src/checkout/coordinator.js` giữ một operation đang chờ theo principal đã xác minh trong mock, với cùng key và serialized body khi gửi lại. 401/đổi phiên hủy in-flight/poll và ẩn dữ liệu cũ. Chỉ session mới cùng principal, token mới và hành động thủ công mới được gửi lại. Pending chỉ trong bộ nhớ. Reload hoặc đóng tab làm mất nó. Poll GET mock có một request đang chạy, dừng khi navigation, mất phiên hoặc terminal.
+
+| Yêu cầu | Kiểm thử |
+|---|---|
+| API14 §4.1 / checkout | `checkout-coordinator.test.js`: consent, double-click, lost response, cùng key/body, không có amount/principal. |
+| API14 §4.2 / #59 / NFR-12 | `checkout-presentation.test.js`, `checkout-coordinator.test.js`: 202 tiếp nhận, Order/Attempt độc lập, UNKNOWN/IN_PROGRESS, COMPENSATING, terminal, polling và abort. |
+| API14 §§13.1–13.2 | Coordinator tests kiểm 401, principal khác, response đến muộn, 409/410 refresh GET, cùng principal/token mới, retry chỉ khi GET cho phép. |
+
+Build loại module checkout mẫu và fixture. Real server giữ nguyên Auth/Catalog #60, không phục vụ fixture hoặc Create/Get/Retry. #26/#45 và quyền tích hợp riêng là dependency cho real Order flow. Checkout này chưa có bằng chứng HP/E2E.

@@ -17,7 +17,7 @@ const files = new Map([
 ]);
 
 if (mode === 'mock') {
-  for (const path of ['src/checkout/mock-view.js', 'src/checkout/presentation.js']) {
+  for (const path of ['src/checkout/mock-view.js', 'src/checkout/presentation.js', 'src/checkout/coordinator.js']) {
     files.set('/' + path, [path, 'text/javascript; charset=utf-8']);
   }
   files.set('/__fixture/checkout.js', ['mock/checkout.js', 'text/javascript; charset=utf-8']);
