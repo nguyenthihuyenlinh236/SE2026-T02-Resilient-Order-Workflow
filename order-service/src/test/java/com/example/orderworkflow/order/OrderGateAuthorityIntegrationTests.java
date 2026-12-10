@@ -81,6 +81,28 @@ class OrderGateAuthorityIntegrationTests {
     private static final Path KEYSTORE = makeKeyStore();
     private static final HttpClient HTTP = makeClient();
 
+    private static final java.util.concurrent.ConcurrentMap<String, ProofReply> PROOFS =
+            new java.util.concurrent.ConcurrentHashMap<>();
+    private static final java.util.concurrent.ConcurrentMap<String, java.util.concurrent.CyclicBarrier> PROOF_BARRIERS =
+            new java.util.concurrent.ConcurrentHashMap<>();
+    private static final java.util.concurrent.atomic.AtomicInteger FOLLOWED_REDIRECTS =
+            new java.util.concurrent.atomic.AtomicInteger();
+    private static final com.sun.net.httpserver.HttpsServer OWNER = proofServer();
+    private static final java.util.concurrent.ExecutorService OWNER_THREADS = Executors.newCachedThreadPool();
+    private record ProofReply(int status, byte[] body, String service, long bodyDelayMillis) { }
+
+    @org.junit.jupiter.api.BeforeAll
+    static void startOwner() {
+        OWNER.setExecutor(OWNER_THREADS);
+        OWNER.start();
+    }
+
+    @org.junit.jupiter.api.AfterAll
+    static void stopOwner() {
+        OWNER.stop(0);
+        OWNER_THREADS.shutdownNow();
+    }
+
     @DynamicPropertySource
     static void database(DynamicPropertyRegistry properties) {
         properties.add("spring.datasource.url", POSTGRES::getJdbcUrl);
@@ -92,6 +114,15 @@ class OrderGateAuthorityIntegrationTests {
         properties.add("server.ssl.key-store", KEYSTORE::toUri);
         properties.add("server.ssl.key-store-password", () -> TLS_PASSWORD);
         properties.add("server.ssl.key-store-type", () -> "PKCS12");
+        for (String service : java.util.List.of("inventory", "payment")) {
+            properties.add("order.evidence.proof." + service + ".base-url",
+                    () -> "https://localhost:" + OWNER.getAddress().getPort());
+            properties.add("order.evidence.proof." + service + ".bearer-token", () -> service + "-owner-fixture");
+        }
+        properties.add("order.evidence.proof.ssl-bundle", () -> "owner-fixture");
+        properties.add("spring.ssl.bundle.jks.owner-fixture.truststore.location", KEYSTORE::toUri);
+        properties.add("spring.ssl.bundle.jks.owner-fixture.truststore.password", () -> TLS_PASSWORD);
+        properties.add("spring.ssl.bundle.jks.owner-fixture.truststore.type", () -> "PKCS12");
     }
 
     @Autowired JdbcTemplate jdbc;
@@ -99,6 +130,7 @@ class OrderGateAuthorityIntegrationTests {
     @Autowired SagaRepository sagas;
     @Autowired OrderGateAuthority gate;
     @Autowired OrderEvidenceIntake evidence;
+    @Autowired com.example.orderworkflow.order.service.OwnerJournalProofClient ownerProofClient;
     @Autowired OrderStateMachine machine;
     @Autowired PlatformTransactionManager transactions;
     @Autowired ObjectMapper json;
@@ -348,13 +380,13 @@ class OrderGateAuthorityIntegrationTests {
         assertThat(intake(body, capture.intent(), captureResult("POSTED", false)).disposition())
                 .isEqualTo(Disposition.ACCEPTED);
         assertThat(persistence.findCurrentAttempt(f.orderId()).orElseThrow().status()).isEqualTo("NOT_STARTED");
-        assertThat(persistence.applyCaptureEvidence(f.orderId(), f.claim().token(), f.claim().generation(), receiptId))
+        assertThat(persistence.applyCaptureEvidence(f.orderId(), f.claim().token(), f.claim().generation(), storedEvidenceId(PAYMENT, receiptId.toString())))
                 .isTrue();
         send(step(commit), f.claim());
         assertThat(decide(invocation(f, commit, f.claim(), "tx-commit", INVENTORY, null)).decision())
                 .isEqualTo("ACCEPTED");
         // Simulate absent authoritative proof despite an existing COMMIT dispatch marker.
-        jdbc.update("DELETE FROM verified_evidence WHERE evidence_id=?", receiptId);
+        jdbc.update("DELETE FROM verified_evidence WHERE evidence_id=?", storedEvidenceId(PAYMENT, receiptId.toString()));
         assertThat(decide(invocation(f, commit, f.claim(), "tx-commit-proof-missing", INVENTORY, null)).decision())
                 .isEqualTo("DENIED");
         assertThat(intake(body, capture.intent(), captureResult("POSTED", false)).disposition())
@@ -375,7 +407,7 @@ class OrderGateAuthorityIntegrationTests {
                 capture.attempt(), paymentId, "SUCCEEDED", 10);
         assertThat(intake(captureBody, capture.intent(), captureResult("POSTED", false)
                 .put("paymentId", paymentId)).disposition()).isEqualTo(Disposition.ACCEPTED);
-        assertThat(persistence.applyCaptureEvidence(f.orderId(), f.claim().token(), f.claim().generation(), captureEvidence))
+        assertThat(persistence.applyCaptureEvidence(f.orderId(), f.claim().token(), f.claim().generation(), storedEvidenceId(PAYMENT, captureEvidence.toString())))
                 .isTrue();
 
         jdbc.update("UPDATE orders SET expire_at=clock_timestamp() WHERE order_id=?", f.orderId());
@@ -440,7 +472,7 @@ class OrderGateAuthorityIntegrationTests {
         assertThat(jdbc.queryForMap("""
                 SELECT payment_attempt_id,resource_id,entity_id,amount,currency
                 FROM verified_evidence WHERE evidence_id=?
-                """, UUID.fromString(refundEvidenceId)))
+                """, storedEvidenceId(PAYMENT, refundEvidenceId)))
                 .containsEntry("payment_attempt_id", capture.attempt())
                 .containsEntry("resource_id", paymentId)
                 .containsEntry("entity_id", "REF-" + refundEvidenceId)
@@ -539,7 +571,7 @@ class OrderGateAuthorityIntegrationTests {
         assertThat(intake(evidenceBody, capture.intent(), captureResult("POSTED", false)
                 .put("paymentId", "PAY-" + receiptId)).disposition())
                 .isEqualTo(Disposition.ACCEPTED);
-        assertThat(persistence.applyCaptureEvidence(f.orderId(), f.claim().token(), f.claim().generation(), receiptId))
+        assertThat(persistence.applyCaptureEvidence(f.orderId(), f.claim().token(), f.claim().generation(), storedEvidenceId(PAYMENT, receiptId.toString())))
                 .isTrue();
         var commit = canonicalIntent(f, "COMMIT", Map.of("reservationId", f.reservation(), "commitId", "https-commit"));
         assertThat(persistence.insertIntent(f.orderId(), f.claim().token(), f.claim().generation(), commit)).isTrue();
@@ -791,7 +823,7 @@ class OrderGateAuthorityIntegrationTests {
                 captureResult("SUCCEEDED".equals(result) ? "NO_DEBIT" : "POSTED", false).put("paymentId", paymentId)))
                 .isInstanceOfSatisfying(OrderException.class, error -> assertThat(error.status()).isEqualTo(409));
         assertUnchangedIntakeAuthority(f, capture, current, 7L, "NOT_STARTED");
-        assertThat(persistence.applyCaptureEvidence(f.orderId(), current.token(), current.generation(), finalId)).isTrue();
+        assertThat(persistence.applyCaptureEvidence(f.orderId(), current.token(), current.generation(), storedEvidenceId(PAYMENT, finalId.toString()))).isTrue();
         assertThat(persistence.findCurrentAttempt(f.orderId()).orElseThrow().status()).isEqualTo(result);
     }
 
@@ -902,7 +934,7 @@ class OrderGateAuthorityIntegrationTests {
         assertThat(persistence.findOpenObligations(f.orderId())).singleElement().satisfies(obligation -> {
             assertThat(obligation.type()).isEqualTo("PAYMENT_REFUND");
             assertThat(persistence.closeObligation(f.orderId(), claim.token(), claim.generation(), obligation.id(),
-                    refundEvidenceId)).isTrue();
+                    storedEvidenceId(PAYMENT, refundEvidenceId.toString()))).isTrue();
         });
         assertThat(persistence.findOpenObligations(f.orderId())).isEmpty();
         assertThat(machine.completeLateRefund(f.orderId(), claim.token(), claim.generation())).isTrue();
@@ -915,6 +947,321 @@ class OrderGateAuthorityIntegrationTests {
                 .containsEntry("idempotency_key", refundKey).containsEntry("payload_hash", refund.hash());
         assertThat(jdbc.queryForMap("SELECT * FROM orders WHERE order_id=?", f.orderId())).isEqualTo(terminalOrder);
         assertThat(jdbc.queryForList("SELECT * FROM outbox_events WHERE aggregate_id=?", f.orderId())).isEqualTo(outbox);
+    }
+
+    @Test
+    void evidenceHttpScopesSameWireIdToSourceAndReplaysWithoutOwner() throws Exception {
+        var f = order();
+        var capture = capture(f, true);
+        send(step(capture.intent()), f.claim());
+        var inventory = order();
+        var reserve = canonicalIntent(inventory, "RESERVE", Map.of("reservationId", inventory.reservation()));
+        assertThat(persistence.insertIntent(inventory.orderId(), inventory.claim().token(),
+                inventory.claim().generation(), reserve)).isTrue();
+        send(step(reserve), inventory.claim());
+        String id = "shared-" + UUID.randomUUID();
+
+        var paymentEnvelope = envelope(f, capture.intent(), id, PAYMENT, capture.attempt(), null, "SUCCEEDED", 1);
+        var paymentProof = proof(f, capture.intent(), id, PAYMENT, capture.attempt(), null, "SUCCEEDED", 1,
+                captureResult("POSTED", false));
+        PROOFS.put(proofPath(capture.intent(), 1), new ProofReply(200, paymentProof, "payment", 0));
+        var authority = authoritySnapshot(f, capture);
+        var accepted = postEvidence(paymentEnvelope, PAYMENT_TOKEN);
+        assertThat(accepted.statusCode()).isEqualTo(202);
+        assertThat(json.readTree(accepted.body()).path("disposition").asText()).isEqualTo("ACCEPTED");
+        assertThat(getEvidence(id, INVENTORY_TOKEN).statusCode()).isEqualTo(404);
+        PROOFS.remove(proofPath(capture.intent(), 1));
+        var duplicate = postEvidence(paymentEnvelope, PAYMENT_TOKEN);
+        assertThat(duplicate.statusCode()).isEqualTo(202);
+        assertThat(json.readTree(duplicate.body()).path("disposition").asText()).isEqualTo("DUPLICATE");
+        assertThat(json.readTree(duplicate.body()).path("receivedAt"))
+                .isEqualTo(json.readTree(accepted.body()).path("receivedAt"));
+        assertError(postEvidence(paymentEnvelope.deepCopy().put("resourceVersion", 2), PAYMENT_TOKEN),
+                409, "IDEMPOTENCY_KEY_CONFLICT");
+
+        var reserveEnvelope = envelope(inventory, reserve, id, INVENTORY, null, inventory.reservation(), "RESERVED", 1);
+        var reserveResult = json.createObjectNode().put("reservationId", inventory.reservation())
+                .put("orderId", inventory.orderId()).put("status", "RESERVED")
+                .put("reservedAt", "2026-12-05T06:00:00Z").putNull("reasonCode");
+        PROOFS.put(proofPath(reserve, 1), new ProofReply(200, proof(inventory, reserve, id, INVENTORY, null,
+                inventory.reservation(), "RESERVED", 1, reserveResult), "inventory", 0));
+        assertThat(postEvidence(reserveEnvelope, INVENTORY_TOKEN).statusCode()).isEqualTo(202);
+        assertThat(storedEvidenceId(PAYMENT, id)).isNotEqualTo(storedEvidenceId(INVENTORY, id));
+        assertThat(json.readTree(getEvidence(id, PAYMENT_TOKEN).body()).path("evidence")).isEqualTo(json.readTree(wire(paymentEnvelope)));
+        assertThat(json.readTree(getEvidence(id, INVENTORY_TOKEN).body()).path("evidence")).isEqualTo(json.readTree(wire(reserveEnvelope)));
+        assertThat(authoritySnapshot(f, capture)).isEqualTo(authority);
+    }
+
+    @Test
+    void evidenceHttpFailsClosedForMalformedUnavailableAndClosureProof() throws Exception {
+        var f = order();
+        var capture = capture(f, true);
+        var intent = capture.intent();
+        send(step(intent), f.claim());
+        var before = authoritySnapshot(f, capture);
+        String id = "invalid-" + UUID.randomUUID();
+        var candidate = envelope(f, intent, id, PAYMENT, capture.attempt(), null, "SUCCEEDED", 1);
+        String path = proofPath(intent, 1);
+
+        assertError(postEvidence(candidate, PAYMENT_TOKEN), 503, "SERVICE_UNAVAILABLE");
+        assertError(postEvidence(candidate, INVENTORY_TOKEN), 403, "FORBIDDEN");
+        var missing = candidate.deepCopy();
+        missing.remove("commandId");
+        assertError(postEvidence(missing, PAYMENT_TOKEN, intent.commandId().toString()), 400, "VALIDATION_ERROR");
+        assertError(postEvidence(candidate.deepCopy().putNull("commandId"), PAYMENT_TOKEN,
+                intent.commandId().toString()), 400, "HEADER_BODY_MISMATCH");
+        assertError(postEvidence(candidate.deepCopy().put("commandId", "1-1-1-1-1"), PAYMENT_TOKEN,
+                "1-1-1-1-1"), 400, "VALIDATION_ERROR");
+        assertError(postEvidence(candidate, PAYMENT_TOKEN, UUID.randomUUID().toString()), 400, "HEADER_BODY_MISMATCH");
+        var closure = envelope(f, intent, id, PAYMENT, capture.attempt(), null, "NO_EFFECT", 1);
+        assertError(postEvidence(closure, PAYMENT_TOKEN), 503, "SERVICE_UNAVAILABLE");
+
+        var result = captureResult("POSTED", false);
+        byte[] valid = proof(f, intent, id, PAYMENT, capture.attempt(), null, "SUCCEEDED", 1, result);
+        byte[] wrongVersion = proof(f, intent, id, PAYMENT, capture.attempt(), null, "SUCCEEDED", 2, result);
+        PROOFS.put(path, new ProofReply(200, wrongVersion, "payment", 0));
+        assertError(postEvidence(candidate, PAYMENT_TOKEN), 400, "VALIDATION_ERROR");
+        var wrongHash = ((ObjectNode) json.readTree(valid)).put("evidenceHash", "0".repeat(64));
+        PROOFS.put(path, new ProofReply(200, json.writeValueAsBytes(wrongHash), "payment", 0));
+        assertError(postEvidence(candidate, PAYMENT_TOKEN), 400, "INVALID_PAYLOAD_HASH");
+        var extra = (ObjectNode) json.readTree(valid);
+        ((ObjectNode) extra.get("result")).put("unapproved", true);
+        PROOFS.put(path, new ProofReply(200, json.writeValueAsBytes(extra), "payment", 0));
+        assertError(postEvidence(candidate, PAYMENT_TOKEN), 400, "VALIDATION_ERROR");
+        int redirectCount = FOLLOWED_REDIRECTS.get();
+        for (var reply : java.util.List.of(new ProofReply(503, new byte[0], "payment", 0),
+                new ProofReply(302, new byte[0], "payment", 0), new ProofReply(200, new byte[65537], "payment", 0),
+                new ProofReply(200, valid, "payment", 2400))) {
+            PROOFS.put(path, reply);
+            assertError(postEvidence(candidate, PAYMENT_TOKEN), 503, "SERVICE_UNAVAILABLE");
+        }
+        assertThat(FOLLOWED_REDIRECTS.get()).isEqualTo(redirectCount);
+        var facts = new Facts(PAYMENT, f.orderId(), intent.id(), "CAPTURE", intent.commandId(),
+                capture.attempt(), null, "SUCCEEDED", null, new BigDecimal("100.00"), "VND",
+                BigInteger.ONE, intent.hash());
+        assertThatThrownBy(() -> new TransactionTemplate(transactions).executeWithoutResult(
+                tx -> ownerProofClient.read(facts, "evidence-fixture")))
+                .isInstanceOf(IllegalStateException.class).hasMessageContaining("outside");
+        assertThat(getEvidence(id, PAYMENT_TOKEN).statusCode()).isEqualTo(404);
+        assertThat(authoritySnapshot(f, capture)).isEqualTo(before);
+    }
+
+    @Test
+    void concurrentEvidenceWritesResolveSameSourceConflictAndDuplicate() throws Exception {
+        var a = order();
+        var b = order();
+        var first = capture(a, true);
+        var second = capture(b, true);
+        send(step(first.intent()), a.claim());
+        send(step(second.intent()), b.claim());
+        String wireId = "race-" + UUID.randomUUID();
+        var firstBody = envelope(a, first.intent(), wireId, PAYMENT, first.attempt(), null, "SUCCEEDED", 1);
+        var secondBody = envelope(b, second.intent(), wireId, PAYMENT, second.attempt(), null, "SUCCEEDED", 1);
+        PROOFS.put(proofPath(first.intent(), 1), new ProofReply(200,
+                proof(a, first.intent(), wireId, PAYMENT, first.attempt(), null, "SUCCEEDED", 1,
+                        captureResult("POSTED", false)), "payment", 0));
+        PROOFS.put(proofPath(second.intent(), 1), new ProofReply(200,
+                proof(b, second.intent(), wireId, PAYMENT, second.attempt(), null, "SUCCEEDED", 1,
+                        captureResult("POSTED", false)), "payment", 0));
+        var beforeA = authoritySnapshot(a, first);
+        var beforeB = authoritySnapshot(b, second);
+        var ownerBarrier = new java.util.concurrent.CyclicBarrier(2);
+        PROOF_BARRIERS.put(proofPath(first.intent(), 1), ownerBarrier);
+        PROOF_BARRIERS.put(proofPath(second.intent(), 1), ownerBarrier);
+        var pool = Executors.newFixedThreadPool(2);
+        try {
+            var start = new java.util.concurrent.CyclicBarrier(2);
+            var writeA = pool.submit(() -> {
+                start.await(5, java.util.concurrent.TimeUnit.SECONDS);
+                return postEvidence(firstBody, PAYMENT_TOKEN);
+            });
+            var writeB = pool.submit(() -> {
+                start.await(5, java.util.concurrent.TimeUnit.SECONDS);
+                return postEvidence(secondBody, PAYMENT_TOKEN);
+            });
+            var resultA = writeA.get(10, java.util.concurrent.TimeUnit.SECONDS);
+            var resultB = writeB.get(10, java.util.concurrent.TimeUnit.SECONDS);
+            assertThat(java.util.List.of(resultA.statusCode(), resultB.statusCode()))
+                    .containsExactlyInAnyOrder(202, 409);
+            assertError(resultA.statusCode() == 409 ? resultA : resultB, 409, "IDEMPOTENCY_KEY_CONFLICT");
+            PROOFS.remove(proofPath(first.intent(), 1));
+            PROOFS.remove(proofPath(second.intent(), 1));
+            var winner = resultA.statusCode() == 202 ? firstBody : secondBody;
+            var repeatA = pool.submit(() -> postEvidence(winner, PAYMENT_TOKEN));
+            var repeatB = pool.submit(() -> postEvidence(winner, PAYMENT_TOKEN));
+            for (var response : java.util.List.of(repeatA.get(10, java.util.concurrent.TimeUnit.SECONDS),
+                    repeatB.get(10, java.util.concurrent.TimeUnit.SECONDS))) {
+                assertThat(response.statusCode()).isEqualTo(202);
+                assertThat(json.readTree(response.body()).path("disposition").textValue()).isEqualTo("DUPLICATE");
+            }
+        } finally {
+            PROOF_BARRIERS.remove(proofPath(first.intent(), 1));
+            PROOF_BARRIERS.remove(proofPath(second.intent(), 1));
+            pool.shutdownNow();
+        }
+        assertThat(jdbc.queryForObject("""
+                SELECT count(*) FROM verified_evidence
+                WHERE source_service=? AND payload->'_envelope'->>'evidenceId'=?
+                """, Integer.class, PAYMENT, wireId)).isOne();
+        assertThat(authoritySnapshot(a, first)).isEqualTo(beforeA);
+        assertThat(authoritySnapshot(b, second)).isEqualTo(beforeB);
+    }
+
+    @ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans = {true, false})
+    void evidenceHttpReplaysPreexistingWireEnvelopeAndPreservesAuditUuid(boolean uuidWireId) throws Exception {
+        var f = order();
+        var capture = capture(f, true);
+        send(step(capture.intent()), f.claim());
+        var wireId = uuidWireId ? UUID.randomUUID().toString() : "legacy-" + UUID.randomUUID();
+        var pk = uuidWireId ? UUID.fromString(wireId) : oldStorageId(wireId);
+        var request = envelope(f, capture.intent(), wireId, PAYMENT, capture.attempt(), null, "SUCCEEDED", 1);
+        var signed = (ObjectNode) json.readTree(wire(request));
+        var payload = json.createObjectNode().set("_envelope", signed);
+        assertThat(persistence.recordVerifiedEvidence(f.orderId(), new Evidence(pk,
+                capture.intent().id(), capture.intent().commandId(), capture.attempt(), null, PAYMENT, "CAPTURE",
+                capture.attempt().toString(), "1", "SUCCEEDED", payload.toString(), capture.intent().hash(),
+                signed.path("evidenceHash").textValue(), "canonical-v1", null, new BigDecimal("100.00"), "VND",
+                Instant.parse("2026-12-05T06:00:00Z")))).isTrue();
+        jdbc.update("""
+                INSERT INTO saga_audit(audit_id,saga_id,order_id,actor_type,actor_id,action,evidence_ids,correlation_id,happened_at)
+                SELECT gen_random_uuid(),saga_id,order_id,'SYSTEM','test','LEGACY_EVIDENCE',ARRAY[?]::uuid[],'legacy-fixture',now()
+                FROM sagas WHERE order_id=?
+                """, pk, f.orderId());
+        var replay = postEvidence(request, PAYMENT_TOKEN);
+        assertThat(replay.statusCode()).isEqualTo(202);
+        assertThat(json.readTree(replay.body()).path("disposition").textValue()).isEqualTo("DUPLICATE");
+        assertThat(json.readTree(getEvidence(wireId, PAYMENT_TOKEN).body()).path("evidence")).isEqualTo(signed);
+        assertThat(storedEvidenceId(PAYMENT, wireId)).isEqualTo(pk);
+        assertThat(jdbc.queryForObject("SELECT evidence_ids[1] FROM saga_audit WHERE order_id=? AND action='LEGACY_EVIDENCE'",
+                UUID.class, f.orderId())).isEqualTo(pk);
+    }
+
+    private static UUID oldStorageId(String evidenceId) throws Exception {
+        var digest = MessageDigest.getInstance("SHA-256")
+                .digest(("app08:wire-evidence:" + evidenceId).getBytes(StandardCharsets.UTF_8));
+        var bytes = java.nio.ByteBuffer.wrap(digest);
+        return new UUID((bytes.getLong() & 0xffffffffffff0fffL) | 0x8000L,
+                (bytes.getLong() & 0x3fffffffffffffffL) | 0x8000000000000000L);
+    }
+
+    @Test
+    void evidenceHttpBindsUndoIdToPersistedCommandAfterProofLookup() throws Exception {
+        var f = order();
+        var undo = canonicalIntent(f, "UNDO_COMMIT", Map.of("reservationId", f.reservation(),
+                "commitId", "COMMIT-FIXTURE", "undoId", "UNDO-EXPECTED", "reason", "ORDER_EXPIRED"));
+        assertThat(persistence.insertIntent(f.orderId(), f.claim().token(), f.claim().generation(), undo)).isTrue();
+        // Seed a dispatched intent for this boundary fixture. Dispatch authorization itself is tested separately.
+        jdbc.update("""
+                UPDATE saga_intents SET status='DISPATCH_AUTHORIZED',dispatch_generation=issued_generation,
+                    dispatch_authorized_at=now() WHERE intent_id=?
+                """, undo.id());
+        String id = "undo-" + UUID.randomUUID();
+        var request = envelope(f, undo, id, INVENTORY, null, f.reservation(), "RELEASED", 1);
+        var result = json.createObjectNode().put("commitId", "COMMIT-FIXTURE").put("undoId", "WRONG-UNDO");
+        PROOFS.put(proofPath(undo, 1), new ProofReply(200, proof(f, undo, id, INVENTORY, null,
+                f.reservation(), "RELEASED", 1, result), "inventory", 0));
+        assertError(postEvidence(request, INVENTORY_TOKEN), 400, "VALIDATION_ERROR");
+        assertThat(getEvidence(id, INVENTORY_TOKEN).statusCode()).isEqualTo(404);
+        result.put("undoId", "UNDO-EXPECTED");
+        PROOFS.put(proofPath(undo, 1), new ProofReply(200, proof(f, undo, id, INVENTORY, null,
+                f.reservation(), "RELEASED", 1, result), "inventory", 0));
+        assertThat(postEvidence(request, INVENTORY_TOKEN).statusCode()).isEqualTo(202);
+    }
+
+    private static String proofPath(Intent intent, long version) {
+        return "/internal/v1/journal-proofs/" + intent.id() + "/versions/" + version
+                + "?operation=" + intent.operation() + "&commandId=" + intent.commandId();
+    }
+
+    private byte[] proof(Fixture f, Intent intent, String id, String source, UUID attempt, String resource,
+            String status, long version, ObjectNode result) throws Exception {
+        var snapshot = (ObjectNode) json.readTree(wire(envelope(f, intent, id, source, attempt, resource, status, version)));
+        snapshot.put("commandKey", intent.key()).set("result", result);
+        snapshot.putNull("closure").putNull("tombstone");
+        return json.writeValueAsBytes(snapshot);
+    }
+
+    private HttpResponse<String> postEvidence(ObjectNode body, String token) throws Exception {
+        return postEvidence(body, token, body.path("commandId").asText());
+    }
+
+    private HttpResponse<String> postEvidence(ObjectNode body, String token, String command) throws Exception {
+        var request = HttpRequest.newBuilder(uri("/internal/v1/saga/evidence"))
+                .header("Authorization", "Bearer " + token).header("X-Correlation-Id", "evidence-fixture")
+                .header("X-Command-Id", command).header("Idempotency-Key", evidenceKey(body))
+                .header("Content-Type", "application/json").POST(HttpRequest.BodyPublishers.ofByteArray(wire(body))).build();
+        return HTTP.send(request, HttpResponse.BodyHandlers.ofString());
+    }
+
+    private HttpResponse<String> getEvidence(String id, String token) throws Exception {
+        return HTTP.send(HttpRequest.newBuilder(uri("/internal/v1/saga/evidence/" + id))
+                .header("Authorization", "Bearer " + token).header("X-Correlation-Id", "evidence-fixture")
+                .GET().build(), HttpResponse.BodyHandlers.ofString());
+    }
+
+    private static com.sun.net.httpserver.HttpsServer proofServer() {
+        try (var stream = Files.newInputStream(KEYSTORE)) {
+            var store = KeyStore.getInstance("PKCS12");
+            store.load(stream, TLS_PASSWORD.toCharArray());
+            var keys = javax.net.ssl.KeyManagerFactory.getInstance(javax.net.ssl.KeyManagerFactory.getDefaultAlgorithm());
+            keys.init(store, TLS_PASSWORD.toCharArray());
+            var tls = SSLContext.getInstance("TLS");
+            tls.init(keys.getKeyManagers(), null, null);
+            var server = com.sun.net.httpserver.HttpsServer.create(new java.net.InetSocketAddress("localhost", 0), 0);
+            server.setHttpsConfigurator(new com.sun.net.httpserver.HttpsConfigurator(tls));
+            server.createContext("/unexpected-redirect", exchange -> {
+                FOLLOWED_REDIRECTS.incrementAndGet();
+                try (exchange) { exchange.sendResponseHeaders(404, -1); }
+            });
+            server.createContext("/internal/v1/journal-proofs/", exchange -> {
+                try (exchange) {
+                    var reply = PROOFS.get(exchange.getRequestURI().toString());
+                    if (reply == null) {
+                        exchange.sendResponseHeaders(404, -1);
+                        return;
+                    }
+                    if (!"GET".equals(exchange.getRequestMethod())
+                            || !("Bearer " + reply.service() + "-owner-fixture").equals(exchange.getRequestHeaders().getFirst("Authorization"))
+                            || !"evidence-fixture".equals(exchange.getRequestHeaders().getFirst("X-Correlation-Id"))) {
+                        exchange.sendResponseHeaders(403, -1);
+                        return;
+                    }
+                    var barrier = PROOF_BARRIERS.get(exchange.getRequestURI().toString());
+                    if (barrier != null) {
+                        try { barrier.await(1500, java.util.concurrent.TimeUnit.MILLISECONDS); }
+                        catch (InterruptedException interrupted) {
+                            Thread.currentThread().interrupt();
+                            exchange.sendResponseHeaders(503, -1);
+                            return;
+                        } catch (java.util.concurrent.TimeoutException | java.util.concurrent.BrokenBarrierException failure) {
+                            exchange.sendResponseHeaders(503, -1);
+                            return;
+                        }
+                    }
+                    exchange.getResponseHeaders().set("Content-Type", "application/json");
+                    if (reply.status() == 302) {
+                        exchange.getResponseHeaders().set("Location", "/unexpected-redirect");
+                    }
+                    exchange.sendResponseHeaders(reply.status(), reply.body().length);
+                    if (reply.bodyDelayMillis() > 0) {
+                        try { Thread.sleep(reply.bodyDelayMillis()); }
+                        catch (InterruptedException interrupted) { Thread.currentThread().interrupt(); return; }
+                    }
+                    exchange.getResponseBody().write(reply.body());
+                }
+            });
+            return server;
+        } catch (Exception failure) {
+            throw new IllegalStateException("Could not start HTTPS journal fixture", failure);
+        }
+    }
+
+    private UUID storedEvidenceId(String source, String wireId) {
+        return jdbc.queryForObject("""
+                SELECT evidence_id FROM verified_evidence
+                WHERE source_service=? AND payload->'_envelope'->>'evidenceId'=?
+                """, UUID.class, source, wireId);
     }
 
     private ObjectNode wire(Invocation invocation) {
