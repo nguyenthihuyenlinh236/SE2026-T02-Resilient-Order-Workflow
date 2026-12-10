@@ -44,8 +44,7 @@ public class InventoryController {
 
     @GetMapping("/reservations/by-order/{orderId}")
     public Object reservationByOrder(@PathVariable String orderId, HttpServletRequest http) {
-        var result = service.lookup(orderId, null);
-        return internal(http) ? InventoryContractResponses.reservation(result) : result;
+        return internal(http) ? service.currentByOrder(orderId) : service.lookup(orderId, null);
     }
 
     private static boolean internal(HttpServletRequest http) {

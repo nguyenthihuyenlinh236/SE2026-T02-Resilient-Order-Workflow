@@ -1,6 +1,8 @@
 package com.example.orderworkflow.inventory.repository;
 
 import java.util.Optional;
+import java.util.UUID;
+import java.util.regex.Pattern;
 
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Repository;
@@ -9,11 +11,13 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.example.orderworkflow.inventory.api.InventoryContractResponses;
 import com.example.orderworkflow.inventory.api.InventoryDtos.OperationResult;
+import com.example.orderworkflow.inventory.api.InventoryDtos.ForwardOperationResult;
 import com.example.orderworkflow.inventory.api.InventoryDtos.Reservation;
 import com.example.orderworkflow.inventory.service.InventoryException;
 
 @Repository
 public class InventoryOperations {
+    private static final Pattern CANONICAL_UUID = Pattern.compile("[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}");
     public record CommandIdentity(String operation, String orderId, String reservationId, String commandId,
             String intentId, String key, String hash, String hashVersion) {}
 
@@ -174,5 +178,35 @@ public class InventoryOperations {
                         rs.getTimestamp("completed_at").toInstant());
             } catch (JsonProcessingException e) { throw new IllegalStateException("Invalid persisted response", e); }
         }, key).stream().findFirst();
+    }
+
+    public Optional<ForwardOperationResult> findForwardById(UUID operationId) {
+        return findForward("operation_id", operationId);
+    }
+
+    public Optional<ForwardOperationResult> findForwardByKey(String key) {
+        return findForward("idempotency_key", key);
+    }
+
+    private Optional<ForwardOperationResult> findForward(String column, Object value) {
+        // Only the fixed, indexed selectors above can supply the column name.
+        return jdbc.query("""
+                SELECT operation_id, operation, command_id, intent_id, order_id, reservation_id, status,
+                       reason_code, response_payload::text, completed_at
+                FROM inventory_operations
+                WHERE operation IN ('RESERVE', 'COMMIT') AND hash_schema_version = 'canonical-v1'
+                  AND command_id IS NOT NULL AND intent_id IS NOT NULL
+                  AND reservation_id IS NOT NULL AND status IS NOT NULL AND
+                """ + column + " = ?", (rs, row) -> {
+            try {
+                return new ForwardOperationResult(rs.getString("operation_id"), rs.getString("operation"),
+                        rs.getString("command_id"), rs.getString("intent_id"), rs.getString("order_id"),
+                        rs.getString("reservation_id"), rs.getString("status"), rs.getString("reason_code"),
+                        mapper.readTree(rs.getString("response_payload")), rs.getTimestamp("completed_at").toInstant());
+            } catch (JsonProcessingException e) {
+                throw new IllegalStateException("Invalid persisted Forward response", e);
+            }
+        }, value).stream().filter(result -> CANONICAL_UUID.matcher(result.commandId()).matches()
+                && CANONICAL_UUID.matcher(result.intentId()).matches()).findFirst();
     }
 }

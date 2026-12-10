@@ -13,6 +13,7 @@ import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
 import com.example.orderworkflow.inventory.api.InventoryDtos.Item;
+import com.example.orderworkflow.inventory.api.InventoryContractResponses.ReservationResponse;
 import com.example.orderworkflow.inventory.api.InventoryDtos.Reservation;
 import com.example.orderworkflow.inventory.api.InventoryDtos.ReserveRequest;
 import com.example.orderworkflow.inventory.api.InventoryDtos.Stock;
@@ -107,6 +108,12 @@ public class InventoryService {
     public Reservation reservation(String id) {
         Identifiers.require(id, "reservationId");
         return repository.byId(id).orElseThrow(InventoryService::notFound);
+    }
+
+    @Transactional(readOnly = true)
+    public ReservationResponse currentByOrder(String orderId) {
+        Identifiers.require(orderId, "orderId");
+        return repository.currentByOrder(orderId).orElseThrow(InventoryService::notFound);
     }
 
     @Transactional(readOnly = true)

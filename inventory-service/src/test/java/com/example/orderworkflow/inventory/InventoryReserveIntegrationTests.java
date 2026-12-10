@@ -143,6 +143,13 @@ class InventoryReserveIntegrationTests {
             assertThat(compensationPost(prefix + "/orders/ORDER-HISTORY/cancel", cancel, cancelKey, token, CancelResult.class)
                     .getBody()).isEqualTo(savedCancel);
         }
+        var released = query("/internal/v1/reservations/by-order/" + request.orderId(), token).getBody();
+        assertThat(released.path("status").asText()).isEqualTo("RELEASED");
+        assertThat(released.path("reservedAt").asText()).endsWith("Z");
+        assertThat(released.path("committedAt").isNull()).isTrue();
+        assertThat(java.time.Instant.parse(released.path("releasedAt").asText())).isEqualTo(savedRelease.releasedAt());
+        assertThat(query("/internal/v1/inventory/operations/by-idempotency-key/" + key(request).replace(":", "%3A"), token)
+                .getStatusCode()).isEqualTo(HttpStatus.NOT_FOUND);
         assertThat(compensationState()).isEqualTo(before);
     }
 
@@ -203,12 +210,44 @@ class InventoryReserveIntegrationTests {
         assertThat(service.stock("STORE-A", "ITEM").availableQuantity()).isEqualTo(8);
         var reserved = forward.reserve(reserve);
         assertThat(forward.reserve(reserve)).isEqualTo(reserved);
+        String query = "/internal/v1/inventory/operations";
+        String resource = "/internal/v1/reservations/by-order/" + request.orderId();
+        String byKey = query + "/by-idempotency-key/" + reserveIdentity.key().replace(":", "%3A");
+        assertThat(query(resource, null).getStatusCode()).isEqualTo(HttpStatus.UNAUTHORIZED);
+        assertThat(query(byKey, "x".repeat(45)).getStatusCode()).isEqualTo(HttpStatus.UNAUTHORIZED);
+        String token = "order_service_test_token_012345678901234567890";
+        var saved = query(byKey, token).getBody();
+        assertThat(saved.size()).isEqualTo(10);
+        assertThat(saved.path("responsePayload")).isEqualTo(reserved);
+        assertThat(saved.path("intentId").asText()).isEqualTo(reserveIdentity.intentId());
+        assertThat(saved.path("completedAt").asText()).endsWith("Z");
+        assertThat(query(query + "/" + saved.path("operationId").asText(), token).getBody()).isEqualTo(saved);
+        var current = query(resource, token).getBody();
+        assertThat(current.size()).isEqualTo(8);
+        assertThat(current.path("status").asText()).isEqualTo("RESERVED");
+        assertThat(current.path("reservedAt")).isEqualTo(reserved.path("reservedAt"));
+        assertThat(current.path("committedAt").isNull()).isTrue();
+        assertThat(current.path("releasedAt").isNull()).isTrue();
         assertThatThrownBy(() -> forward.commit(commit)).isInstanceOf(InventoryException.class);
         assertThat(service.reservation(request.reservationId()).status()).isEqualTo("RESERVED");
         assertThat(jdbc.queryForObject("SELECT count(*) FROM inventory_operations", Integer.class)).isOne();
         var committed = forward.commit(commit);
         assertThat(forward.commit(commit)).isEqualTo(committed);
         assertThat(committed.status()).isEqualTo("COMMITTED");
+        var currentCommitted = query(resource, token).getBody();
+        assertThat(currentCommitted.path("status").asText()).isEqualTo("COMMITTED");
+        assertThat(currentCommitted.path("reservedAt")).isEqualTo(current.path("reservedAt"));
+        assertThat(java.time.Instant.parse(currentCommitted.path("committedAt").asText()))
+                .isEqualTo(committed.committedAt());
+        assertThat(query(byKey, token).getBody()).isEqualTo(saved);
+        var commitJournal = query(query + "/by-idempotency-key/" + commitIdentity.key().replace(":", "%3A"), token)
+                .getBody();
+        assertThat(commitJournal.path("status").asText()).isEqualTo("COMMITTED");
+        assertThat(query(query + "/" + UUID.randomUUID(), token).getStatusCode()).isEqualTo(HttpStatus.NOT_FOUND);
+        assertThat(query(query + "/by-idempotency-key/invalid%20key", token).getStatusCode())
+                .isEqualTo(HttpStatus.BAD_REQUEST);
+        assertThat(query(query + "/by-idempotency-key/" + reserveIdentity.key().replace(":", "%253A"), token)
+                .getStatusCode()).isEqualTo(HttpStatus.NOT_FOUND);
         assertThat(service.stock("STORE-A", "ITEM").availableQuantity()).isEqualTo(6);
         assertThat(jdbc.queryForObject("SELECT count(*) FROM inventory_operations", Integer.class)).isEqualTo(2);
         assertThat(calls).extracting(OrderGateClient.Invocation::operation).containsExactly(
@@ -218,6 +257,14 @@ class InventoryReserveIntegrationTests {
         assertThat(calls).extracting(OrderGateClient.Invocation::targetTransactionId).doesNotHaveDuplicates();
         assertThat(calls).extracting(OrderGateClient.Invocation::payloadHash)
                 .containsExactly(reserveIdentity.hash(), reserveIdentity.hash(), commitIdentity.hash(), commitIdentity.hash());
+    }
+
+    private ResponseEntity<com.fasterxml.jackson.databind.JsonNode> query(String path, String token) {
+        var headers = new HttpHeaders();
+        headers.set("X-Correlation-Id", "trace-1");
+        if (token != null) headers.setBearerAuth(token);
+        return http.exchange(java.net.URI.create(http.getRootUri() + path), HttpMethod.GET,
+                new HttpEntity<>(headers), com.fasterxml.jackson.databind.JsonNode.class);
     }
 
     @Test

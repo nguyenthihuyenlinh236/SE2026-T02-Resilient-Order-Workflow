@@ -5,6 +5,7 @@ import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
+import java.util.Set;
 import java.util.regex.Pattern;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.context.annotation.Configuration;
@@ -28,10 +29,23 @@ class InventoryOrderAuthentication implements WebMvcConfigurer {
 
     @Override
     public void addInterceptors(InterceptorRegistry registry) {
-        registry.addInterceptor(new HandlerInterceptor() {
+        registry.addInterceptor(authenticate(Set.of("POST")))
+                .addPathPatterns("/api/v1/inventory/reservations", "/internal/v1/reservations",
+                        "/internal/v1/reservations/{reservationId}/commit",
+                        "/internal/v1/reservations/{reservationId}/release",
+                        "/api/v1/inventory/reservations/{reservationId}/release",
+                        "/internal/v1/orders/{orderId}/cancel", "/api/v1/inventory/orders/{orderId}/cancel").order(-1);
+        registry.addInterceptor(authenticate(Set.of("GET", "HEAD")))
+                .addPathPatterns("/internal/v1/reservations/by-order/{orderId}", "/internal/v1/operations",
+                        "/internal/v1/inventory/operations/{operationId}",
+                        "/internal/v1/inventory/operations/by-idempotency-key/{key}").order(-1);
+    }
+
+    private HandlerInterceptor authenticate(Set<String> methods) {
+        return new HandlerInterceptor() {
             @Override
             public boolean preHandle(HttpServletRequest request, HttpServletResponse response, Object handler) {
-                if (!"POST".equals(request.getMethod())) {
+                if (!methods.contains(request.getMethod())) {
                     return true;
                 }
                 var headers = request.getHeaders(HttpHeaders.AUTHORIZATION);
@@ -44,10 +58,6 @@ class InventoryOrderAuthentication implements WebMvcConfigurer {
                 }
                 return true;
             }
-        }).addPathPatterns("/api/v1/inventory/reservations", "/internal/v1/reservations",
-                "/internal/v1/reservations/{reservationId}/commit",
-                "/internal/v1/reservations/{reservationId}/release",
-                "/api/v1/inventory/reservations/{reservationId}/release",
-                "/internal/v1/orders/{orderId}/cancel", "/api/v1/inventory/orders/{orderId}/cancel").order(-1);
+        };
     }
 }

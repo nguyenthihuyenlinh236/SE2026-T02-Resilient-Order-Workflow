@@ -44,7 +44,8 @@ import static org.mockito.Mockito.*;
 @Import(LegacyReserveFixture.class)
 @Testcontainers
 @SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT, properties = {
-        "spring.flyway.enabled=true", "spring.sql.init.mode=never", "management.health.rabbit.enabled=false"})
+        "spring.flyway.enabled=true", "spring.sql.init.mode=never", "management.health.rabbit.enabled=false",
+        "INVENTORY_INTERNAL_ORDER_TOKEN=order_service_test_token_012345678901234567890"})
 class InventoryLifecycleIntegrationTests {
     @Container
     static final PostgreSQLContainer<?> POSTGRES = new PostgreSQLContainer<>("postgres:16");
@@ -1056,9 +1057,13 @@ class InventoryLifecycleIntegrationTests {
         var query = http.getForEntity("/internal/v1/reservations/by-order/" + request.orderId(),
                 com.fasterxml.jackson.databind.JsonNode.class);
         assertThat(query.getBody().properties()).extracting(java.util.Map.Entry::getKey)
-                .containsExactlyInAnyOrder("reservationId", "orderId", "status", "idempotencyKey", "reasonCode");
+                .containsExactlyInAnyOrder("reservationId", "orderId", "status", "idempotencyKey", "reasonCode",
+                        "reservedAt", "committedAt", "releasedAt");
         assertThat(query.getBody().get("idempotencyKey").asText()).isEqualTo(reserveKey(request));
         assertThat(query.getBody().get("status").asText()).isEqualTo("RESERVED");
+        assertThat(query.getBody().get("reservedAt")).isEqualTo(original.get("reservedAt"));
+        assertThat(query.getBody().get("committedAt").isNull()).isTrue();
+        assertThat(query.getBody().get("releasedAt").isNull()).isTrue();
         release(request);
         var replay = http.exchange(LegacyReserveFixture.INTERNAL, HttpMethod.POST,
                 entity(request, reserveKey(request)), com.fasterxml.jackson.databind.JsonNode.class);
@@ -1067,6 +1072,8 @@ class InventoryLifecycleIntegrationTests {
                 com.fasterxml.jackson.databind.JsonNode.class);
         assertThat(current.getBody().get("status").asText()).isEqualTo("RELEASED");
         assertThat(current.getBody().get("reasonCode").isNull()).isTrue();
+        assertThat(current.getBody().get("reservedAt")).isEqualTo(original.get("reservedAt"));
+        assertThat(current.getBody().get("releasedAt").asText()).endsWith("Z");
         assertStock(0);
     }
 
@@ -1269,11 +1276,12 @@ class InventoryLifecycleIntegrationTests {
     @Test
     void internalQueriesRequireAndEchoCorrelationIncludingOnErrors() {
         var caller = new TestRestTemplate();
-        var missing = caller.getForEntity(http.getRootUri() + "/internal/v1/reservations/by-order/ORD-UNKNOWN",
-                ContractErrorResponse.class);
+        var headers = new HttpHeaders();
+        headers.setBearerAuth("order_service_test_token_012345678901234567890");
+        var missing = caller.exchange(http.getRootUri() + "/internal/v1/reservations/by-order/ORD-UNKNOWN",
+                HttpMethod.GET, new HttpEntity<>(headers), ContractErrorResponse.class);
         assertThat(missing.getStatusCode()).isEqualTo(HttpStatus.BAD_REQUEST);
         String trace = "trace:" + "x".repeat(122);
-        var headers = new HttpHeaders();
         headers.set("X-Correlation-Id", trace);
         var notFound = caller.exchange(http.getRootUri() + "/internal/v1/reservations/by-order/ORD-UNKNOWN",
                 HttpMethod.GET, new HttpEntity<>(headers), ContractErrorResponse.class);
@@ -1545,6 +1553,9 @@ class InventoryLifecycleIntegrationTests {
                 byte[] body, org.springframework.http.client.ClientHttpRequestExecution execution) throws java.io.IOException {
             if (!request.getHeaders().containsKey("X-Correlation-Id")) {
                 request.getHeaders().set("X-Correlation-Id", "corr-001");
+            }
+            if (request.getMethod() == HttpMethod.GET && request.getURI().getPath().startsWith("/internal/v1/")) {
+                request.getHeaders().setBearerAuth("order_service_test_token_012345678901234567890");
             }
             return execution.execute(request, body);
         }

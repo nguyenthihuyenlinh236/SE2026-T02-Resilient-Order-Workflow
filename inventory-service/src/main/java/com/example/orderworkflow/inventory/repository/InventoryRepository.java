@@ -12,6 +12,8 @@ import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Repository;
 
 import com.example.orderworkflow.inventory.api.InventoryDtos.Item;
+import com.example.orderworkflow.inventory.api.InventoryContractResponses;
+import com.example.orderworkflow.inventory.api.InventoryContractResponses.ReservationResponse;
 import com.example.orderworkflow.inventory.api.InventoryDtos.Reservation;
 import com.example.orderworkflow.inventory.api.InventoryDtos.Stock;
 import com.example.orderworkflow.inventory.api.InventoryDtos.ReserveRequest;
@@ -186,6 +188,22 @@ public class InventoryRepository {
     public Optional<Reservation> byId(String id) { return find("reservation_id", id); }
     public Optional<Reservation> byOrder(String id) { return find("order_id", id); }
     public Optional<Reservation> byKey(String key) { return find("reserve_key", key); }
+
+    public Optional<ReservationResponse> currentByOrder(String orderId) {
+        return jdbc.query("""
+                SELECT reservation_id, order_id, store_id, reserve_key, status, rejection_reason,
+                       created_at, committed_at, released_at
+                FROM reservations WHERE order_id = ?
+                """, (rs, row) -> InventoryContractResponses.reservation(new Reservation(rs.getString("reservation_id"),
+                        rs.getString("order_id"), rs.getString("store_id"), rs.getString("reserve_key"),
+                        rs.getString("status"), rs.getString("rejection_reason"), List.of(), timestamp(rs, "created_at")),
+                        timestamp(rs, "committed_at"), timestamp(rs, "released_at")), orderId).stream().findFirst();
+    }
+
+    private static Instant timestamp(ResultSet rs, String field) throws SQLException {
+        var value = rs.getTimestamp(field);
+        return value == null ? null : value.toInstant();
+    }
 
     private Optional<Reservation> find(String column, Object value) {
         // column comes only from the three fixed methods above, never from HTTP input.
