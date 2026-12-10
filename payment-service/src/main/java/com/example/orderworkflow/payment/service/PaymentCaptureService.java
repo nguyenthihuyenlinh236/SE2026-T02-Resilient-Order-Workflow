@@ -5,6 +5,7 @@ import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.util.HexFormat;
 import java.util.Locale;
+import java.util.Optional;
 import java.util.UUID;
 import java.util.regex.Pattern;
 
@@ -36,6 +37,13 @@ public class PaymentCaptureService {
     public CaptureResponse capture(CaptureRequest request, String key) {
         BigDecimal amount = validateRequest(request, key);
         String payloadHash = hash(request, amount);
+        var saved = replayByKey(request.orderId(), key, payloadHash);
+        if (saved.isPresent()) return saved.get();
+        if (repository.findByOrderId(request.orderId()).isPresent()) {
+            // A concurrent writer may have committed between the two reads.
+            return replayByKey(request.orderId(), key, payloadHash)
+                    .orElseThrow(() -> conflict("Order already has a Capture under a different idempotency key"));
+        }
         String paymentId = UUID.randomUUID().toString();
         UUID transactionId = UUID.randomUUID();
 
@@ -44,12 +52,9 @@ public class PaymentCaptureService {
             return response(requiredByKey(key));
         }
 
-        var sameKey = repository.findByIdempotencyKey(key);
+        var sameKey = replayByKey(request.orderId(), key, payloadHash);
         if (sameKey.isPresent()) {
-            if (!sameKey.get().payloadHash().equals(payloadHash)) {
-                throw conflict("Idempotency key was already used with a different payload");
-            }
-            return response(sameKey.get());
+            return sameKey.get();
         }
 
         var sameOrder = repository.findByOrderId(request.orderId());
@@ -57,6 +62,15 @@ public class PaymentCaptureService {
             throw conflict("Order already has a Capture under a different idempotency key");
         }
         throw new IllegalStateException("Capture insert lost without a conflicting record");
+    }
+
+    private Optional<CaptureResponse> replayByKey(String orderId, String key, String payloadHash) {
+        return repository.findByIdempotencyKey(key).map(saved -> {
+            if (!orderId.equals(saved.orderId()) || !payloadHash.equals(saved.payloadHash())) {
+                throw conflict("Idempotency key was already used with a different payload");
+            }
+            return response(saved);
+        });
     }
 
     @Transactional(readOnly = true)
