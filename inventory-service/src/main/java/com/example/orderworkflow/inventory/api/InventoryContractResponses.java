@@ -11,7 +11,7 @@ public final class InventoryContractResponses {
             Instant reservedAt, String reasonCode) { }
 
     public record ReservationResponse(String reservationId, String orderId, String status,
-            String idempotencyKey, String reasonCode) { }
+            String idempotencyKey, String reasonCode, Instant reservedAt, Instant committedAt, Instant releasedAt) { }
 
     public record ReleaseResponse(String reservationId, String orderId, String status, Instant releasedAt) { }
 
@@ -21,9 +21,10 @@ public final class InventoryContractResponses {
                 rejected ? null : result.createdAt(), reason(result));
     }
 
-    public static ReservationResponse reservation(Reservation result) {
+    public static ReservationResponse reservation(Reservation result, Instant committedAt, Instant releasedAt) {
         return new ReservationResponse(result.status().equals("REJECTED") ? null : result.reservationId(),
-                result.orderId(), result.status(), result.reserveKey(), reason(result));
+                result.orderId(), result.status(), result.reserveKey(), reason(result),
+                "REJECTED".equals(result.status()) ? null : result.createdAt(), committedAt, releasedAt);
     }
 
     private static String reason(Reservation result) {
