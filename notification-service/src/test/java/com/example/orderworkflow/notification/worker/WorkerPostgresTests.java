@@ -148,13 +148,14 @@ class WorkerPostgresTests {
     void staleTokenAndExpiredLeaseCannotOverwriteEitherRow() throws Exception {
         var claim = claimFirst();
         var wrong = new WorkerRepository.Claim(claim.taskId(), UUID.randomUUID(), claim.attempt(),
-                claim.notificationId(), claim.snapshot(), false);
+                claim.notificationId(), claim.snapshot(), false, claim.eventId());
         assertThat(repository.complete(wrong, WorkerRepository.Outcome.FAILED, null)).isFalse();
         expire(FIRST_TASK);
         assertThat(repository.complete(claim, WorkerRepository.Outcome.FAILED, null)).isFalse();
         assertThat(status(FIRST_TASK)).isEqualTo("SENDING");
         assertThat(countAttempts(FIRST_TASK)).isEqualTo(1);
-        assertThat(repository.recoverExpired()).contains(1);
+        assertThat(repository.recoverExpired()).contains(new WorkerRepository.Recovery(
+                claim.taskId(), claim.eventId(), 1));
         assertThat(status(FIRST_TASK)).isEqualTo("UNKNOWN");
         makeDue(FIRST_TASK);
         var current = claimFirst();
@@ -262,6 +263,7 @@ class WorkerPostgresTests {
         for (String sql : List.of(
                 "UPDATE notification.notification_tasks SET notification_id = notification_id",
                 "UPDATE notification.notification_tasks SET payload_snapshot = '{}'::jsonb",
+                "UPDATE notification.notification_tasks SET result = '{}'::jsonb",
                 "UPDATE notification.notification_attempts SET retry_not_before = NULL",
                 "UPDATE notification.notification_attempts SET sequence_no = 1",
                 "UPDATE notification.notification_provider_receipts SET snapshot_fingerprint = repeat('a', 64)",
@@ -317,21 +319,28 @@ class WorkerPostgresTests {
     }
 
     @Test
-    void upgradesV002WithoutRewritingRows() throws SQLException {
+    void upgradesV003WithoutRewritingRowsOrKeepingResultWrite() throws SQLException {
         admin("CREATE DATABASE notification_upgrade OWNER notification_migrator");
         String url = POSTGRES.getJdbcUrl().replace("/notification_db", "/notification_upgrade");
         var config = Flyway.configure().dataSource(url, "notification_migrator", MIGRATION_PASSWORD)
                 .defaultSchema("notification");
-        config.target("2").load().migrate();
+        config.target("3").load().migrate();
         var runtime = new DriverManagerDataSource(url, "notification_app", APP_PASSWORD);
         new ResourceDatabasePopulator(new ClassPathResource("worker/seed-d1.sql")).execute(runtime);
         JdbcClient upgraded = JdbcClient.create(runtime);
+        upgraded.sql("""
+                UPDATE notification.notification_tasks SET result = '{"legacy":true}'::jsonb
+                """)
+                .update();
         String original = upgraded.sql("SELECT to_jsonb(t)::text FROM notification.notification_tasks t WHERE task_id = :id")
                 .param("id", FIRST_TASK).query(String.class).single();
         Flyway.configure().dataSource(url, "notification_migrator", MIGRATION_PASSWORD)
                 .defaultSchema("notification").load().migrate();
         assertThat(upgraded.sql("SELECT to_jsonb(t)::text FROM notification.notification_tasks t WHERE task_id = :id")
                 .param("id", FIRST_TASK).query(String.class).single()).isEqualTo(original);
+        assertThatThrownBy(() -> upgraded.sql("UPDATE notification.notification_tasks SET result = NULL").update())
+                .isInstanceOf(DataAccessException.class)
+                .satisfies(error -> assertThat(((SQLException) error.getCause()).getSQLState()).isEqualTo("42501"));
         assertThat(upgraded.sql("SELECT count(*) FROM notification.notification_provider_receipts")
                 .query(Long.class).single()).isZero();
     }

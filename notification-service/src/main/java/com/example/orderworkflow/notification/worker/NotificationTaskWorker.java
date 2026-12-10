@@ -103,7 +103,9 @@ public class NotificationTaskWorker {
         var recovered = repository.recoverExpired();
         if (recovered.isPresent()) {
             recoveryCount.incrementAndGet();
-            warnBackground(recovered.get());
+            var recovery = recovered.get();
+            LOG.info("Notification worker recovered taskId={} eventId={}", recovery.taskId(), safeEventId(recovery.eventId()));
+            warnBackground(recovery.attempt());
             return true;
         }
         var available = repository.claim(policy, lease);
@@ -127,15 +129,19 @@ public class NotificationTaskWorker {
             staleCount.incrementAndGet();
         } else if (outcome == WorkerRepository.Outcome.UNKNOWN || outcome == WorkerRepository.Outcome.RETRYABLE_FAILURE) {
             retryCount.incrementAndGet();
+            LOG.info("Notification worker retry taskId={} eventId={} outcome={}",
+                    claim.taskId(), safeEventId(claim.eventId()), outcome);
             warnBackground(claim.attempt());
         } else if (outcome == WorkerRepository.Outcome.FAILED) {
-            LOG.warn("Notification provider reported a definitive failure requiring intervention");
+            LOG.warn("Notification provider reported a definitive failure taskId={} eventId={}",
+                    claim.taskId(), safeEventId(claim.eventId()));
         }
         return true;
     }
 
     private NotificationProvider.Result resolve(WorkerRepository.Claim claim) {
         if (claim.reconcile()) {
+            LOG.info("Notification worker reconciling taskId={} eventId={}", claim.taskId(), safeEventId(claim.eventId()));
             var result = provider.query(claim.notificationId(), claim.snapshot());
             if (result.state() == NotificationProvider.State.RETRYABLE_FAILURE) {
                 return new NotificationProvider.Result(NotificationProvider.State.UNKNOWN, null);
@@ -145,6 +151,11 @@ public class NotificationTaskWorker {
             }
         }
         return provider.send(claim.notificationId(), claim.snapshot());
+    }
+
+    private static String safeEventId(String eventId) {
+        return eventId != null && eventId.matches("[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}")
+                ? eventId : "[redacted]";
     }
 
     private void warnBackground(int attempt) {
