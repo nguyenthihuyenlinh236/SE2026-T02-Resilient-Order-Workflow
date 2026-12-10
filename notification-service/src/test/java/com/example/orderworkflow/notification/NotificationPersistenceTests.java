@@ -285,7 +285,7 @@ class NotificationPersistenceTests {
         String quarantineBefore = upgrade.sql(quarantineSql).param("id", quarantineId).query(String.class).single();
 
         Flyway latest = configuration.target("latest").load();
-        assertThat(latest.migrate().migrationsExecuted).isEqualTo(2);
+        assertThat(latest.migrate().migrationsExecuted).isEqualTo(3);
         latest.validate();
         assertThat(latest.migrate().migrationsExecuted).isZero();
         assertThat(upgrade.sql(checksumSql).query(Integer.class).single()).isEqualTo(checksum);

@@ -12,10 +12,13 @@ class WorkerRepository {
     enum Outcome { SENT, UNKNOWN, FAILED, RETRYABLE_FAILURE }
 
     record Claim(UUID taskId, UUID token, int attempt, String notificationId,
-                 String snapshot, boolean reconcile) {
+                 String snapshot, boolean reconcile, String eventId) {
     }
 
-    record Pending(UUID taskId, String status, int attempt, String notificationId, String snapshot) {
+    record Pending(UUID taskId, String status, int attempt, String notificationId, String snapshot, String eventId) {
+    }
+
+    record Recovery(UUID taskId, String eventId, int attempt) {
     }
 
     record Lease(UUID claimToken, OffsetDateTime leaseUntil, int attemptCount, String status) {
@@ -36,11 +39,12 @@ class WorkerRepository {
     @Transactional
     public Optional<Claim> claim(WorkerRetryPolicy policy, Duration lease) {
         return jdbc.sql("""
-                SELECT task_id, status, attempt_count AS attempt, notification_id, payload_snapshot::text AS snapshot
-                FROM notification.notification_tasks
-                WHERE status IN ('PENDING', 'UNKNOWN') AND next_attempt_at <= statement_timestamp()
+                SELECT t.task_id, t.status, t.attempt_count AS attempt, t.notification_id,
+                       t.payload_snapshot::text AS snapshot, i.event_id
+                FROM notification.notification_tasks t JOIN notification.inbox_messages i USING (inbox_id)
+                WHERE t.status IN ('PENDING', 'UNKNOWN') AND next_attempt_at <= statement_timestamp()
                 ORDER BY next_attempt_at, task_id
-                LIMIT 1 FOR UPDATE SKIP LOCKED
+                LIMIT 1 FOR UPDATE OF t SKIP LOCKED
                 """).query(Pending.class).optional().map(task -> {
             OffsetDateTime now = now();
             UUID token = UUID.randomUUID();
@@ -58,16 +62,16 @@ class WorkerRepository {
                     """).param("id", task.taskId()).param("attempt", attempt).param("now", now)
                     .param("retry", now.plus(policy.after(attempt))).update());
             return new Claim(task.taskId(), token, attempt, task.notificationId(), task.snapshot(),
-                    "UNKNOWN".equals(task.status()));
+                    "UNKNOWN".equals(task.status()), task.eventId());
         });
     }
 
     @Transactional
-    public Optional<Integer> recoverExpired() {
+    public Optional<Recovery> recoverExpired() {
         return jdbc.sql("""
                 SELECT t.task_id, t.status, t.attempt_count AS attempt, t.notification_id,
-                       t.payload_snapshot::text AS snapshot
-                FROM notification.notification_tasks t
+                       t.payload_snapshot::text AS snapshot, i.event_id
+                FROM notification.notification_tasks t JOIN notification.inbox_messages i USING (inbox_id)
                 WHERE t.status = 'SENDING' AND t.lease_until <= statement_timestamp()
                   AND EXISTS (SELECT 1 FROM notification.notification_attempts a
                     WHERE a.task_id = t.task_id AND a.sequence_no = t.attempt_count
@@ -79,7 +83,7 @@ class WorkerRepository {
             OffsetDateTime now = now();
             finish(task.taskId(), task.attempt(), now, Outcome.UNKNOWN, "LEASE_EXPIRED");
             update(task.taskId(), "UNKNOWN", attempt.retryNotBefore(), null, null, "LEASE_EXPIRED");
-            return task.attempt();
+            return new Recovery(task.taskId(), task.eventId(), task.attempt());
         });
     }
 

@@ -22,6 +22,7 @@ import javax.net.ssl.SSLContext;
 import javax.net.ssl.TrustManagerFactory;
 import com.example.orderworkflow.order.repository.OrderGateAuthority;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
@@ -361,6 +362,10 @@ class OrderAuthIntegrationTests {
                 "invocationId", "decisionId", "decision", "reasonCode", "decidedAt", "generation");
         assertThat(accepted.body()).doesNotContain("claimToken", "payloadHash", "destinationService");
 
+        ObjectNode missingOrderId = (ObjectNode) json.readTree(valid);
+        assertThat(missingOrderId.remove("orderId")).isNotNull();
+        assertThat(missingOrderId.has("orderId")).isFalse();
+
         for (String invalid : List.of(
                 valid + " {}",
                 valid.replaceFirst("\\{", "{\"unknown\":1,"),
@@ -368,9 +373,10 @@ class OrderAuthIntegrationTests {
                 valid.replace("\"generation\":1", "\"generation\":0"),
                 valid.replace("\"attemptId\":\"50000000-0000-0000-0000-000000000001\"",
                         "\"attemptId\":null"),
-                valid.replace("\"orderId\":\"ORD-AUTH\",", ""),
+                json.writeValueAsString(missingOrderId),
                 valid.replace("\"commandId\":\"" + command + "\"",
                         "\"commandId\":\"" + command + "\",\"commandId\":\"" + command + "\""))) {
+            assertThat(invalid).as("negative fixture must differ from the valid request").isNotEqualTo(valid);
             var rejected = internal("POST", GATE, PAYMENT_TOKEN, "corr-contract", command, invalid);
             expect(rejected, 400);
             assertThat(json.readTree(rejected.body()).at("/error/code").asText()).isEqualTo("VALIDATION_ERROR");
