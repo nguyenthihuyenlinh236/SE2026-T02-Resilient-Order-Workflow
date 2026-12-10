@@ -59,8 +59,11 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 @Testcontainers
 @ActiveProfiles("demo")
 @SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT,
-        properties = "management.health.rabbit.enabled=false")
+        properties = {"management.health.rabbit.enabled=false",
+                "PAYMENT_INTERNAL_ORDER_TOKEN=" + PaymentCaptureIntegrationTests.ORDER_TOKEN})
 class PaymentCaptureIntegrationTests {
+    static final String ORDER_TOKEN = "payment_order_credential_for_integration_test_only";
+
     @Container
     static final PostgreSQLContainer<?> POSTGRES = new PostgreSQLContainer<>("postgres:16-alpine")
             .withDatabaseName("payment_db")
@@ -1106,7 +1109,7 @@ class PaymentCaptureIntegrationTests {
     @Test
     void rejectsJsonNumberForAmount() {
         String orderId = "ORDER-NUMBER";
-        var headers = headers(key(orderId));
+        var headers = headers(key(orderId), "cmd-number", "corr-number");
         String body = """
                 {"commandId":"cmd-number","orderId":"ORDER-NUMBER","amount":100.00,
                  "currency":"VND","correlationId":"corr-number"}
@@ -1124,9 +1127,10 @@ class PaymentCaptureIntegrationTests {
         var created = capture("ORDER-006", "700.00", "VND", "cmd-006", "corr-006").getBody();
         assertThat(created).isNotNull();
 
-        var byId = http.getForEntity("/internal/v1/payments/{paymentId}", CaptureResponse.class,
-                created.paymentId());
-        var byKey = http.getForEntity("/internal/v1/payments/by-idempotency-key/{key}",
+        var query = new HttpEntity<Void>(orderHeaders("corr-006"));
+        var byId = http.exchange("/internal/v1/payments/{paymentId}", HttpMethod.GET, query,
+                CaptureResponse.class, created.paymentId());
+        var byKey = http.exchange("/internal/v1/payments/by-idempotency-key/{key}", HttpMethod.GET, query,
                 CaptureResponse.class, created.idempotencyKey());
 
         assertThat(byId.getStatusCode()).isEqualTo(HttpStatus.OK);
@@ -1135,17 +1139,69 @@ class PaymentCaptureIntegrationTests {
         assertThat(byKey.getBody()).isEqualTo(created);
     }
 
+    @Test
+    void captureRejectsMissingWrongAndRepeatedCredentialsBeforeWriting() {
+        String orderId = "ORDER-AUTH";
+        for (var credentials : List.of(List.<String>of(), List.of("Bearer " + "x".repeat(43)),
+                List.of("Bearer " + ORDER_TOKEN, "Bearer " + ORDER_TOKEN))) {
+            var headers = headers(key(orderId), "cmd-auth", "corr-auth");
+            headers.remove(HttpHeaders.AUTHORIZATION);
+            credentials.forEach(value -> headers.add(HttpHeaders.AUTHORIZATION, value));
+            var response = http.exchange("/internal/v1/payments/captures", HttpMethod.POST,
+                    new HttpEntity<>(request(orderId, "100.00", "VND", "cmd-auth", "corr-auth"), headers),
+                    ErrorResponse.class);
+            assertThat(response.getStatusCode()).isEqualTo(HttpStatus.UNAUTHORIZED);
+            assertThat(response.getHeaders().getFirst(HttpHeaders.WWW_AUTHENTICATE)).isEqualTo("Bearer");
+            assertThat(response.getBody().error().code()).isEqualTo("UNAUTHENTICATED");
+        }
+        assertThat(count()).isZero();
+    }
+
+    @Test
+    void captureRejectsAmbiguousTracingAndHeaderBodyMismatchBeforeWriting() {
+        String orderId = "ORDER-TRACE";
+        var body = request(orderId, "100.00", "VND", "cmd-trace", "corr-trace");
+        for (var header : List.of("X-Correlation-Id", "X-Command-Id", "Idempotency-Key")) {
+            var headers = headers(key(orderId), "cmd-trace", "corr-trace");
+            headers.add(header, headers.getFirst(header));
+            var response = http.exchange("/internal/v1/payments/captures", HttpMethod.POST,
+                    new HttpEntity<>(body, headers), ErrorResponse.class);
+            assertThat(response.getStatusCode()).isEqualTo(HttpStatus.BAD_REQUEST);
+            assertThat(response.getBody().error().code()).isEqualTo("VALIDATION_ERROR");
+        }
+        var mismatch = http.exchange("/internal/v1/payments/captures", HttpMethod.POST,
+                new HttpEntity<>(body, headers(key(orderId), "cmd-trace", "corr-other")), ErrorResponse.class);
+        assertThat(mismatch.getStatusCode()).isEqualTo(HttpStatus.BAD_REQUEST);
+        assertThat(mismatch.getBody().error().code()).isEqualTo("HEADER_BODY_MISMATCH");
+        assertThat(mismatch.getBody().error().correlationId()).isEqualTo("corr-other");
+        assertThat(count()).isZero();
+    }
+
+    @Test
+    void captureQueriesRequireOrderCredentialsBeforeReturningStoredResult() {
+        var created = capture("ORDER-QUERY-AUTH", "100.00", "VND", "cmd-query", "corr-query").getBody();
+        assertThat(created).isNotNull();
+        for (String path : List.of("/internal/v1/payments/" + created.paymentId(),
+                "/internal/v1/payments/by-idempotency-key/" + created.idempotencyKey())) {
+            var denied = http.getForEntity(path, ErrorResponse.class);
+            assertThat(denied.getStatusCode()).isEqualTo(HttpStatus.UNAUTHORIZED);
+            assertThat(denied.getBody().error().code()).isEqualTo("UNAUTHENTICATED");
+        }
+    }
+
     private org.springframework.http.ResponseEntity<CaptureResponse> capture(String orderId, String amount,
             String currency, String commandId, String correlationId) {
         return http.exchange("/internal/v1/payments/captures", HttpMethod.POST,
-                new HttpEntity<>(request(orderId, amount, currency, commandId, correlationId), headers(key(orderId))),
+                new HttpEntity<>(request(orderId, amount, currency, commandId, correlationId),
+                        headers(key(orderId), commandId, correlationId)),
                 CaptureResponse.class);
     }
 
     private org.springframework.http.ResponseEntity<ErrorResponse> captureError(String orderId, String amount,
             String currency, String commandId, String correlationId, String key) {
         return http.exchange("/internal/v1/payments/captures", HttpMethod.POST,
-                new HttpEntity<>(request(orderId, amount, currency, commandId, correlationId), headers(key)),
+                new HttpEntity<>(request(orderId, amount, currency, commandId, correlationId),
+                        headers(key, commandId, correlationId)),
                 ErrorResponse.class);
     }
 
@@ -1155,11 +1211,18 @@ class PaymentCaptureIntegrationTests {
                 "currency", currency, "correlationId", correlationId);
     }
 
-    private static HttpHeaders headers(String key) {
-        var headers = new HttpHeaders();
+    private static HttpHeaders headers(String key, String command, String correlation) {
+        var headers = orderHeaders(correlation);
         headers.setContentType(MediaType.APPLICATION_JSON);
         headers.set("Idempotency-Key", key);
-        headers.set("X-Correlation-Id", "corr-test");
+        headers.set("X-Command-Id", command);
+        return headers;
+    }
+
+    private static HttpHeaders orderHeaders(String correlation) {
+        var headers = new HttpHeaders();
+        headers.setBearerAuth(ORDER_TOKEN);
+        headers.set("X-Correlation-Id", correlation);
         return headers;
     }
 

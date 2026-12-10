@@ -55,10 +55,8 @@ public class PaymentErrorHandler {
 
     private static ErrorResponse error(String code, String message, List<ErrorDetail> details,
             HttpServletRequest request, boolean retryable) {
-        String correlationId = request.getHeader("X-Correlation-Id");
-        if (correlationId == null || correlationId.isBlank()) {
-            correlationId = UUID.randomUUID().toString();
-        }
+        var verifiedCorrelation = request.getAttribute(PaymentOrderAuthentication.VERIFIED_CORRELATION);
+        String correlationId = verifiedCorrelation instanceof String correlation ? correlation : UUID.randomUUID().toString();
         return new ErrorResponse(new ErrorBody(code, message, details, correlationId, retryable));
     }
 }
