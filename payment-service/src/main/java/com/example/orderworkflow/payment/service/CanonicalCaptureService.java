@@ -10,6 +10,11 @@ import org.springframework.transaction.annotation.Transactional;
 /** Internal Capture transaction. No HTTP endpoint supplies a grant in this checkpoint. */
 @Service
 public class CanonicalCaptureService {
+    /**
+     * Order authority supplied by a test fixture in the Capture domain/query checkpoint.
+     * The Forward Payment Gate integration (#56) must verify the Order Attempt authority
+     * and bind an ACCEPTED invocation to the same locked Payment transaction before a new effect.
+     */
     public record VerifiedCapture(String principalId, String payloadHash, int ordinal, Invocation invocation) {}
 
     private final PaymentEffectRepository effects;
