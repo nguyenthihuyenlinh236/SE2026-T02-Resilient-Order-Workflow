@@ -36,6 +36,8 @@ import com.rabbitmq.client.Delivery;
 import com.rabbitmq.client.GetResponse;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -705,6 +707,272 @@ class NotificationBrokerIntakeTests {
                 assertThat(scalar(sql, "SELECT count(*)::text FROM outbox_events")).isEqualTo("1");
             } finally {
                 stopOrder(restarted);
+            }
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void workerRecoversAnAckedTaskAcrossProcessDeath(boolean afterReceipt, @TempDir Path directory) throws Exception {
+        Path jar = Path.of("../order-service/target/order-service-0.0.1-SNAPSHOT.jar").toAbsolutePath();
+        if ("true".equalsIgnoreCase(System.getenv("CI"))) {
+            assertThat(jar).as("Order boot jar from the Maven reactor").isRegularFile();
+        }
+        org.junit.jupiter.api.Assumptions.assumeTrue(Files.isRegularFile(jar),
+                "Run Maven verify from the reactor to build the Order executable first");
+        String databaseName = afterReceipt ? "order_worker_after" : "order_worker_before";
+        String url = POSTGRES.getJdbcUrl().replace("/notification_db", "/" + databaseName);
+        try (var database = adminDatabase(); var sql = database.createStatement()) {
+            sql.execute("CREATE DATABASE " + databaseName);
+        }
+
+        var event = (ObjectNode) NotificationEventValidatorTests.fixture("order-confirmed.json");
+        UUID eventId = UUID.randomUUID();
+        UUID command = UUID.randomUUID();
+        String id = eventId.toString();
+        event.put("eventId", id).put("commandId", command.toString());
+        String notificationId = "notification:" + id + ":OrderConfirmed:internal";
+        try (var notificationDb = adminDatabase(); var sql = notificationDb.createStatement();
+             var orderDb = DriverManager.getConnection(url, POSTGRES.getUsername(), POSTGRES.getPassword());
+             var orderSql = orderDb.createStatement()) {
+            long ackBefore = stableAckBaseline();
+            long redeliveryBefore = brokerRedeliveries();
+            var first = notificationProcess(directory, "first", 4);
+            Process publisher = null;
+            long oldPid = first.pid();
+            String orderSnapshot;
+            String outboxSnapshot;
+            String originalReceipt;
+            WorkerState abandoned;
+            try {
+                await(() -> consumerPrefetch() == 1);
+                sql.execute("SELECT pg_advisory_lock(65002)");
+                installWorkerCut(sql, afterReceipt);
+                publisher = orderProcess(jar, url, directory.resolve("order.log"));
+                await(() -> scalar(orderSql, "SELECT to_regclass('public.flyway_schema_history')::text") != null);
+                await(() -> scalar(orderSql, """
+                        SELECT installed_rank::text FROM flyway_schema_history WHERE ltrim(version, '0') = '10' AND success
+                        """) != null);
+                seedOrderOutbox(orderDb, event, eventId, command);
+                await(() -> "PUBLISHED".equals(scalar(orderSql, "SELECT publish_status FROM outbox_events"))
+                        && ackCount() == ackBefore + 1 && inboxFor(id) == 1);
+                await(() -> "true".equals(scalar(sql, """
+                        SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE usename = 'notification_app'
+                            AND wait_event = 'advisory')::text
+                        """)));
+                assertThat(queueStats().path("messages").asInt(-1)).isZero();
+                abandoned = workerState(notificationDb, id);
+                assertThat(abandoned.status()).isEqualTo("SENDING");
+                assertThat(abandoned.attempt()).isEqualTo(1);
+                assertThat(abandoned.token()).isNotNull();
+                assertThat(abandoned.lease()).isAfter(abandoned.started());
+                assertThat(abandoned.retry()).isAfter(abandoned.started());
+                assertThat(abandoned.outcome()).isNull();
+                originalReceipt = receipt(notificationDb, notificationId);
+                if (afterReceipt) assertThat(originalReceipt).isNotNull();
+                else assertThat(originalReceipt).isNull();
+                orderSnapshot = scalar(orderSql, "SELECT to_jsonb(o)::text FROM orders o");
+                assertThat(scalar(orderSql, "SELECT status FROM orders")).isEqualTo("CONFIRMED");
+                outboxSnapshot = scalar(orderSql, "SELECT to_jsonb(o)::text FROM outbox_events o");
+            } finally {
+                stopOrder(first);
+                if (publisher != null) stopOrder(publisher);
+                assertThat(first.isAlive()).isFalse();
+                sql.execute("SELECT pg_advisory_unlock(65002)");
+                removeWorkerCut(sql, afterReceipt);
+            }
+            System.out.printf("D2 cut=%s stopped pid=%d brokerAckDelta=1 receiptCommitted=%s attempt=%d lease=%s retry=%s%n",
+                    afterReceipt ? "after-receipt" : "before-effect", oldPid, originalReceipt != null,
+                    abandoned.attempt(), abandoned.lease(), abandoned.retry());
+            if (!afterReceipt) installOnceOnlyProviderFault(sql);
+            var restarted = notificationProcess(directory, "restarted", 4);
+            try {
+                assertThat(restarted.pid()).isNotEqualTo(oldPid);
+                await(() -> consumerPrefetch() == 1);
+                await(() -> "SENT".equals(workerState(notificationDb, id).status()));
+                assertThat(restarted.isAlive()).isTrue();
+                var complete = workerState(notificationDb, id);
+                assertThat(complete.taskId()).isEqualTo(abandoned.taskId());
+                assertThat(complete.attempt()).isEqualTo(afterReceipt ? 2 : 3);
+                assertThat(complete.token()).isNull();
+                assertThat(complete.lease()).isNull();
+                assertThat(complete.retry()).isEqualTo(abandoned.retry());
+                assertThat(complete.outcome()).isEqualTo("UNKNOWN");
+                String finishedReceipt = receipt(notificationDb, notificationId);
+                assertThat(finishedReceipt).isNotNull();
+                if (afterReceipt) assertThat(finishedReceipt).isEqualTo(originalReceipt);
+                assertThat(snapshot(notificationDb, "notification_tasks", id)).hasSize(1);
+                assertThat(inboxFor(id)).isEqualTo(1);
+                assertThat(ackCount()).isEqualTo(ackBefore + 1);
+                assertThat(brokerRedeliveries()).isEqualTo(redeliveryBefore);
+                assertThat(queueStats().path("messages").asInt(-1)).isZero();
+                assertThat(scalar(orderSql, "SELECT to_jsonb(o)::text FROM orders o")).isEqualTo(orderSnapshot);
+                assertThat(scalar(orderSql, "SELECT to_jsonb(o)::text FROM outbox_events o")).isEqualTo(outboxSnapshot);
+                Path log = directory.resolve("restarted.log");
+                await(() -> Files.readString(log).contains("Notification worker reconciling taskId=" + complete.taskId()
+                        + " eventId=" + id));
+                String logs = Files.readString(log);
+                assertThat(logs).contains("recovered taskId=" + complete.taskId() + " eventId=" + id)
+                        .doesNotContain("Injected provider fixture failure", event.path("payload").toString(),
+                                APP_PASSWORD, CONSUMER_PASSWORD);
+                if (!afterReceipt) {
+                    assertThat(logs).contains("retry taskId=" + complete.taskId() + " eventId=" + id + " outcome=UNKNOWN");
+                }
+                System.out.printf("D2 restarted pid=%d taskId=%s eventId=%s attempts=%d status=SENT ackDelta=1%n",
+                        restarted.pid(), complete.taskId(), id, complete.attempt());
+
+            } finally {
+                stopOrder(restarted);
+                if (!afterReceipt) {
+                    sql.execute("""
+                            DROP TRIGGER d2_fault ON notification.notification_provider_receipts;
+                            DROP FUNCTION notification.d2_fault();
+                            DROP SEQUENCE notification.d2_fault_once
+                            """);
+                }
+            }
+        }
+    }
+
+    @Test
+    void replayFixtureWithinRetentionDoesNotDuplicateDurableWork(@TempDir Path directory) throws Exception {
+        var event = (ObjectNode) NotificationEventValidatorTests.fixture("order-confirmed.json");
+        String id = UUID.randomUUID().toString();
+        event.put("eventId", id);
+        String notificationId = "notification:" + id + ":OrderConfirmed:internal";
+        long before = stableAckBaseline();
+        var runtime = notificationProcess(directory, "replay", 4);
+        try (var database = adminDatabase(); var sender = connect("order-outbox-publisher", PUBLISHER_PASSWORD);
+             var output = sender.createChannel(); var sql = database.createStatement()) {
+            await(() -> consumerPrefetch() == 1);
+            output.confirmSelect();
+            publish(output, event);
+            await(() -> ackCount() == before + 1 && receipt(database, notificationId) != null);
+            await(() -> "SENT".equals(workerState(database, id).status()));
+            var original = workerState(database, id);
+            String originalReceipt = receipt(database, notificationId);
+            var beforeSnapshot = snapshot(database, "inbox_messages", id);
+            assertThat(scalar(sql, "SELECT (retain_until > clock_timestamp())::text FROM notification.inbox_messages "
+                    + "WHERE event_id = '" + id + "'")).isEqualTo("true");
+            assertThat(scalar(sql, "SELECT extract(epoch FROM retain_until-received_at)::integer::text "
+                    + "FROM notification.inbox_messages WHERE event_id = '" + id + "'")).isEqualTo("600");
+            publish(output, event);
+            await(() -> ackCount() == before + 2);
+            assertThat(inboxFor(id)).isEqualTo(1);
+            assertThat(snapshot(database, "inbox_messages", id)).isEqualTo(beforeSnapshot);
+            assertThat(snapshot(database, "notification_tasks", id)).hasSize(1);
+            assertThat(workerState(database, id)).isEqualTo(original);
+            assertThat(receipt(database, notificationId)).isEqualTo(originalReceipt);
+            Path log = directory.resolve("replay.log");
+            await(() -> Files.readString(log).contains("Notification worker metrics pending=0 unknown=0"));
+            assertThat(Files.readAllLines(log).stream().filter(line -> line.contains("worker metrics")))
+                    .allSatisfy(line -> assertThat(line).doesNotContain(id, original.taskId().toString()));
+            System.out.printf("D2 replay fixture retentionSeconds=600 ackDelta=2 eventId=%s taskId=%s attempts=1%n",
+                    id, original.taskId());
+        } finally {
+            stopOrder(runtime);
+        }
+    }
+
+    private static long stableAckBaseline() throws Exception {
+        // Allow the management collector to flush activity from the preceding test.
+        Thread.sleep(1500);
+        return ackCount();
+    }
+
+    private static long brokerRedeliveries() throws Exception {
+        return queueStats().path("message_stats").path("redeliver").asLong();
+    }
+
+    private static void installWorkerCut(java.sql.Statement sql, boolean afterReceipt) throws SQLException {
+        sql.execute("""
+                CREATE FUNCTION notification.d2_cut() RETURNS trigger LANGUAGE plpgsql AS $$
+                BEGIN PERFORM pg_advisory_xact_lock(65002); RETURN NEW; END;
+                $$
+                """);
+        sql.execute(afterReceipt ? """
+                CREATE TRIGGER d2_cut BEFORE UPDATE ON notification.notification_tasks
+                FOR EACH ROW WHEN (NEW.status = 'SENT') EXECUTE FUNCTION notification.d2_cut()
+                """ : """
+                CREATE TRIGGER d2_cut BEFORE INSERT ON notification.notification_provider_receipts
+                FOR EACH ROW EXECUTE FUNCTION notification.d2_cut()
+                """);
+    }
+
+    private static void removeWorkerCut(java.sql.Statement sql, boolean afterReceipt) throws SQLException {
+        sql.execute(afterReceipt ? "DROP TRIGGER IF EXISTS d2_cut ON notification.notification_tasks"
+                : "DROP TRIGGER IF EXISTS d2_cut ON notification.notification_provider_receipts");
+        sql.execute("DROP FUNCTION IF EXISTS notification.d2_cut()");
+    }
+
+    private static void installOnceOnlyProviderFault(java.sql.Statement sql) throws SQLException {
+        sql.execute("""
+                CREATE SEQUENCE notification.d2_fault_once;
+                GRANT USAGE ON SEQUENCE notification.d2_fault_once TO notification_app;
+                CREATE FUNCTION notification.d2_fault() RETURNS trigger LANGUAGE plpgsql AS $$
+                BEGIN
+                  IF nextval('notification.d2_fault_once') = 1 THEN
+                    RAISE EXCEPTION 'Injected provider fixture failure';
+                  END IF;
+                  RETURN NEW;
+                END;
+                $$;
+                CREATE TRIGGER d2_fault BEFORE INSERT ON notification.notification_provider_receipts
+                FOR EACH ROW EXECUTE FUNCTION notification.d2_fault()
+                """);
+    }
+
+    private static Process notificationProcess(Path directory, String name, int leaseSeconds) throws IOException {
+        var properties = new LinkedHashMap<>(runtimeProperties(directory));
+        properties.put("spring.profiles.active", "test");
+        properties.put("spring.datasource.url", POSTGRES.getJdbcUrl());
+        properties.put("spring.datasource.username", "notification_app");
+        properties.put("spring.datasource.password", APP_PASSWORD);
+        properties.put("spring.flyway.user", "notification_migrator");
+        properties.put("spring.flyway.password", MIGRATION_PASSWORD);
+        properties.put("notification.worker.enabled", "true");
+        properties.put("notification.worker.poll-interval", "100ms");
+        properties.put("notification.worker.lease", leaseSeconds + "s");
+        properties.put("logging.level.com.example.orderworkflow.notification.worker", "DEBUG");
+        var command = new java.util.ArrayList<>(List.of(Path.of(System.getProperty("java.home"), "bin", "java").toString(),
+                "-cp", System.getProperty("surefire.test.class.path", System.getProperty("java.class.path")),
+                NotificationApplication.class.getName()));
+        properties.forEach((key, value) -> command.add("--" + key + "=" + value));
+        return new ProcessBuilder(command).redirectErrorStream(true)
+                .redirectOutput(directory.resolve(name + ".log").toFile()).start();
+    }
+
+    private record WorkerState(UUID taskId, String status, int attempt, UUID token, java.time.OffsetDateTime lease,
+                               java.time.OffsetDateTime started, java.time.OffsetDateTime retry, String outcome) {
+    }
+
+    private static WorkerState workerState(java.sql.Connection database, String id) throws SQLException {
+        try (var statement = database.prepareStatement("""
+                SELECT t.task_id, t.status, t.attempt_count, t.claim_token, t.lease_until,
+                       a.started_at, a.retry_not_before, a.outcome
+                FROM notification.notification_tasks t
+                JOIN notification.inbox_messages i USING (inbox_id)
+                JOIN notification.notification_attempts a USING (task_id)
+                WHERE i.event_id = ? AND a.sequence_no = 1
+                """)) {
+            statement.setString(1, id);
+            try (var result = statement.executeQuery()) {
+                if (!result.next()) throw new SQLException("Expected first durable worker attempt");
+                return new WorkerState(result.getObject(1, UUID.class), result.getString(2), result.getInt(3),
+                        result.getObject(4, UUID.class), result.getObject(5, java.time.OffsetDateTime.class),
+                        result.getObject(6, java.time.OffsetDateTime.class),
+                        result.getObject(7, java.time.OffsetDateTime.class), result.getString(8));
+            }
+        }
+    }
+
+    private static String receipt(java.sql.Connection database, String notificationId) throws SQLException {
+        try (var statement = database.prepareStatement("""
+                SELECT receipt_id::text FROM notification.notification_provider_receipts WHERE notification_id = ?
+                """)) {
+            statement.setString(1, notificationId);
+            try (var result = statement.executeQuery()) {
+                return result.next() ? result.getString(1) : null;
             }
         }
     }
