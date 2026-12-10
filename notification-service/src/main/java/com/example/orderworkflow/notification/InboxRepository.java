@@ -19,7 +19,10 @@ public class InboxRepository {
                         Disposition disposition) {
     }
 
-    private record Hashes(String payloadHash, String envelopeDedupeHash) {
+    record Hashes(String payloadHash, String envelopeDedupeHash) {
+    }
+
+    record Classification(Result result, Hashes originalConflictHashes) {
     }
 
     private final JdbcClient jdbc;
@@ -34,6 +37,11 @@ public class InboxRepository {
      */
     @Transactional(propagation = Propagation.MANDATORY)
     public Result insertOrClassify(Entry entry) {
+        return classify(entry).result();
+    }
+
+    @Transactional(propagation = Propagation.MANDATORY)
+    public Classification classify(Entry entry) {
         int inserted = jdbc.sql("""
                 INSERT INTO notification.inbox_messages (
                     inbox_id, consumer_name, event_id, event_type, schema_version, payload_hash,
@@ -52,7 +60,7 @@ public class InboxRepository {
                 .param("retainUntil", entry.retainUntil()).param("disposition", entry.disposition().name())
                 .update();
         if (inserted == 1) {
-            return Result.NEW;
+            return new Classification(Result.NEW, null);
         }
 
         // A separate statement sees the row committed by a concurrent insert at READ COMMITTED.
@@ -65,6 +73,6 @@ public class InboxRepository {
                 .query((row, rowNumber) -> new Hashes(row.getString(1), row.getString(2)))
                 .single();
         return persisted.equals(new Hashes(entry.payloadHash(), entry.envelopeDedupeHash()))
-                ? Result.DUPLICATE : Result.CONFLICT;
+                ? new Classification(Result.DUPLICATE, null) : new Classification(Result.CONFLICT, persisted);
     }
 }

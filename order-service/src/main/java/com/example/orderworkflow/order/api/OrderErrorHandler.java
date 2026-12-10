@@ -12,8 +12,9 @@ import org.springframework.http.ResponseEntity;
 import org.springframework.http.converter.HttpMessageNotReadableException;
 import org.springframework.transaction.CannotCreateTransactionException;
 import org.springframework.transaction.TransactionException;
-import org.springframework.web.bind.MethodArgumentNotValidException;
+import org.springframework.validation.BindException;
 import org.springframework.web.bind.MissingRequestHeaderException;
+import org.springframework.web.HttpMediaTypeNotSupportedException;
 import org.springframework.web.bind.annotation.ExceptionHandler;
 import org.springframework.web.bind.annotation.RestControllerAdvice;
 import org.springframework.web.servlet.resource.NoResourceFoundException;
@@ -35,15 +36,16 @@ public class OrderErrorHandler {
                 exception.status() >= 500);
     }
 
-    @ExceptionHandler(MethodArgumentNotValidException.class)
-    ResponseEntity<ErrorResponse> validation(MethodArgumentNotValidException exception,
+    @ExceptionHandler(BindException.class)
+    ResponseEntity<ErrorResponse> validation(BindException exception,
             HttpServletRequest request) {
         var details = exception.getBindingResult().getFieldErrors().stream()
                 .map(error -> new ErrorDetail(error.getField(), error.getDefaultMessage())).toList();
         return response(400, "VALIDATION_ERROR", "Request validation failed", details, request, false);
     }
 
-    @ExceptionHandler({HttpMessageNotReadableException.class, MissingRequestHeaderException.class})
+    @ExceptionHandler({HttpMessageNotReadableException.class, MissingRequestHeaderException.class,
+            HttpMediaTypeNotSupportedException.class})
     ResponseEntity<ErrorResponse> malformed(Exception exception, HttpServletRequest request) {
         return response(400, "VALIDATION_ERROR", "Request JSON or required headers are invalid",
                 List.of(), request, false);
