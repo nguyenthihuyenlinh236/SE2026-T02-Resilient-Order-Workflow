@@ -47,6 +47,7 @@ class OrderDemoProfileTests {
     @Autowired JdbcTemplate jdbc;
     @Autowired TestRestTemplate http;
     @Autowired OrderService orders;
+    @Autowired org.springframework.security.core.userdetails.UserDetailsService users;
     @Autowired PasswordEncoder encoder;
     @Autowired @Qualifier("seedDemoUser") ApplicationRunner seed;
 
@@ -62,11 +63,13 @@ class OrderDemoProfileTests {
                 SELECT active FROM product_catalog WHERE store_id = 'STORE-001' AND sku = 'SKU-INACTIVE'
                 """, Boolean.class)).isFalse();
 
-        var created = orders.create(new CreateOrderRequest("DEMO-LEGACY-TEST", "STORE-001",
-                        List.of(new ItemRequest("SKU-001", 1))),
-                "DEMO-CLIENT", "demo-profile-startup", "demo-profile-test");
-        assertThat(created.status()).isEqualTo("PENDING");
-        assertThat(http.getForEntity("/api/v1/orders/" + created.orderId(), String.class).getStatusCode())
+        var created = orders.create(new CreateOrderRequest("STORE-001", List.of(new ItemRequest("SKU-001", 1)),
+                        "MOCK_BALANCE", true),
+                (com.example.orderworkflow.order.security.OrderPrincipal) users.loadUserByUsername("demo-auth-test"),
+                "demo-profile-startup", "demo-profile-test");
+        assertThat(created.body().path("status").asText()).isEqualTo("PENDING");
+        assertThat(http.getForEntity("/api/v1/orders/" + created.body().path("orderId").asText(),
+                String.class).getStatusCode())
                 .isEqualTo(HttpStatus.UNAUTHORIZED);
     }
 

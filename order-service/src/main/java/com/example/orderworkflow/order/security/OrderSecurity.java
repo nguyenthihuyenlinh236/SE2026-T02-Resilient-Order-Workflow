@@ -17,10 +17,12 @@ import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.http.HttpMethod;
 import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.security.authentication.AnonymousAuthenticationToken;
 import org.springframework.security.authentication.AuthenticationManager;
 import org.springframework.security.authentication.ProviderManager;
 import org.springframework.security.authentication.dao.DaoAuthenticationProvider;
 import org.springframework.security.config.annotation.web.builders.HttpSecurity;
+import org.springframework.security.core.context.SecurityContextHolder;
 import org.springframework.security.core.userdetails.UserDetailsService;
 import org.springframework.security.core.userdetails.UsernameNotFoundException;
 import org.springframework.security.crypto.factory.PasswordEncoderFactories;
@@ -118,14 +120,22 @@ class OrderSecurity {
                 .exceptionHandling(errors -> errors
                         .authenticationEntryPoint((request, response, error) ->
                                 writeError(json, response, 401, "UNAUTHENTICATED", "Authentication required"))
-                        .accessDeniedHandler((request, response, error) ->
-                                writeError(json, response, 403, "FORBIDDEN", "Access denied")))
+                        .accessDeniedHandler((request, response, error) -> {
+                            var authentication = SecurityContextHolder.getContext().getAuthentication();
+                            if ("POST".equals(request.getMethod()) && "/api/v1/orders".equals(request.getServletPath())
+                                    && (authentication == null || authentication instanceof AnonymousAuthenticationToken)) {
+                                writeError(json, response, 401, "UNAUTHENTICATED", "Authentication required");
+                                return;
+                            }
+                            writeError(json, response, 403, "FORBIDDEN", "Access denied");
+                        }))
                 .authorizeHttpRequests(routes -> routes
                         .requestMatchers(HttpMethod.GET, "/actuator/health").permitAll()
                         .requestMatchers(HttpMethod.GET, "/api/v1/auth/csrf").permitAll()
                         .requestMatchers(HttpMethod.POST, "/api/v1/auth/login", "/api/v1/auth/logout").permitAll()
                         .requestMatchers(HttpMethod.GET, "/api/v1/auth/me").hasAuthority("PUBLIC_CUSTOMER")
-                        // Issue #26 must install owner-scoped Create/Get before exposing these routes.
+                        .requestMatchers(HttpMethod.POST, "/api/v1/orders").hasAuthority("PUBLIC_CUSTOMER")
+                        .requestMatchers(HttpMethod.GET, "/api/v1/catalog/items").hasAuthority("PUBLIC_CUSTOMER")
                         .anyRequest().denyAll())
                 .build();
     }

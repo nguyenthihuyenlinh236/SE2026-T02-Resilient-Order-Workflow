@@ -8,6 +8,8 @@ import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.UUID;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
@@ -18,9 +20,19 @@ import java.util.HexFormat;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
-import org.springframework.context.annotation.Import;
+import org.springframework.security.core.userdetails.UserDetailsService;
+import org.springframework.security.crypto.password.PasswordEncoder;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.support.TransactionTemplate;
+import com.fasterxml.jackson.databind.JsonNode;
+import com.example.orderworkflow.order.security.OrderPrincipal;
+import com.example.orderworkflow.order.service.OrderService;
+import com.example.orderworkflow.order.service.OrderException;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.test.web.client.TestRestTemplate;
+import org.springframework.boot.test.web.server.LocalServerPort;
+import org.springframework.web.util.DefaultUriBuilderFactory;
+import org.springframework.http.client.JdkClientHttpRequestFactory;
 import org.springframework.http.HttpEntity;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpMethod;
@@ -36,12 +48,14 @@ import org.testcontainers.junit.jupiter.Testcontainers;
 import com.example.orderworkflow.order.api.OrderDtos.ErrorResponse;
 import com.example.orderworkflow.order.api.OrderDtos.OrderResponse;
 import com.example.orderworkflow.order.repository.SagaRepository;
+import com.example.orderworkflow.order.repository.OrderGateAuthority;
+import com.example.orderworkflow.order.repository.OrderGateAuthority.Invocation;
 
 @Testcontainers
-@Import(LegacyOrderHttpFixture.class)
 @SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT, properties = {
         "spring.flyway.enabled=true", "spring.sql.init.mode=never",
-        "management.health.rabbit.enabled=false", "order.ttl=15m"})
+        "management.health.rabbit.enabled=false", "order.ttl=15m",
+        "order.auth.login-limit=1000", "order.auth.csrf-limit=1000"})
 class OrderIntegrationTests {
     @Container
     static final PostgreSQLContainer<?> POSTGRES = new PostgreSQLContainer<>("postgres:16-alpine");
@@ -51,14 +65,26 @@ class OrderIntegrationTests {
         properties.add("spring.datasource.url", POSTGRES::getJdbcUrl);
         properties.add("spring.datasource.username", POSTGRES::getUsername);
         properties.add("spring.datasource.password", POSTGRES::getPassword);
+        OrderAuthIntegrationTests.httpsSettings(properties);
     }
 
     @Autowired TestRestTemplate http;
+    @LocalServerPort int port;
     @Autowired JdbcTemplate jdbc;
     @Autowired SagaRepository sagaRepository;
+    @Autowired OrderGateAuthority gate;
+    @Autowired OrderService orders;
+    @Autowired UserDetailsService users;
+    @Autowired PasswordEncoder encoder;
+    @Autowired PlatformTransactionManager transactions;
+
+    private HttpHeaders customerSession;
+    private String passwordHash;
 
     @BeforeEach
     void resetDatabase() {
+        jdbc.execute("DROP TRIGGER IF EXISTS hold_order_insert_trigger ON orders");
+        jdbc.execute("DROP FUNCTION IF EXISTS hold_order_insert()");
         jdbc.execute("DROP TRIGGER IF EXISTS fail_order_item_trigger ON order_items");
         jdbc.execute("DROP FUNCTION IF EXISTS fail_order_item_insert()");
         jdbc.execute("DROP TRIGGER IF EXISTS fail_saga_trigger ON sagas");
@@ -68,6 +94,14 @@ class OrderIntegrationTests {
         jdbc.execute("TRUNCATE saga_audit, saga_obligations, verified_evidence, gate_invocations, "
                 + "saga_attempts, saga_steps, saga_intents, payment_attempts, payment_obligations, "
                 + "sagas, outbox_events, order_items, order_idempotency, idempotency_records, orders, users, product_catalog");
+        if (passwordHash == null) {
+            passwordHash = encoder.encode("order-test-password");
+        }
+        jdbc.update("""
+                INSERT INTO users(principal_id,username,password_hash,display_name,roles,status)
+                VALUES ('CUSTOMER-001','customer-one',?,'Customer One',ARRAY['CUSTOMER'],'ACTIVE'),
+                       ('CUSTOMER-002','customer-two',?,'Customer Two',ARRAY['CUSTOMER'],'ACTIVE')
+                """, passwordHash, passwordHash);
         jdbc.update("""
                 INSERT INTO product_catalog(store_id, sku, product_name, unit_price, currency, active)
                 VALUES ('STORE-001','SKU-001','Product 1',125000.00,'VND',true),
@@ -75,6 +109,9 @@ class OrderIntegrationTests {
                        ('STORE-001','INACTIVE','Inactive',50000.00,'VND',false),
                        ('STORE-002','SKU-001','Other store product',1.00,'VND',true)
                 """);
+        http.getRestTemplate().setRequestFactory(new JdkClientHttpRequestFactory(OrderAuthIntegrationTests.HTTP));
+        http.getRestTemplate().setUriTemplateHandler(new DefaultUriBuilderFactory("https://localhost:" + port));
+        customerSession = login("customer-one");
     }
 
     @Test
@@ -90,6 +127,14 @@ class OrderIntegrationTests {
         assertThat(count("orders")).isOne();
         assertThat(count("sagas")).isOne();
         assertThat(count("saga_steps")).isOne();
+        var consent = jdbc.queryForMap("""
+                SELECT owner_principal_id, payment_method, consent_status, payment_consent_reference,
+                    payment_consent_at=created_at same_timestamp FROM orders
+                """);
+        assertThat(consent).containsEntry("owner_principal_id", "CUSTOMER-001")
+                .containsEntry("payment_method", "MOCK_ACCOUNT").containsEntry("consent_status", "VERIFIED")
+                .containsEntry("same_timestamp", true);
+        assertThat(consent.get("payment_consent_reference").toString()).startsWith("CONSENT-");
         var step = jdbc.queryForMap("SELECT operation,status,idempotency_key,request_payload::text payload FROM saga_steps");
         assertThat(step.get("operation")).isEqualTo("RESERVE");
         assertThat(step.get("status")).isEqualTo("NOT_STARTED");
@@ -117,17 +162,21 @@ class OrderIntegrationTests {
     void getsExistingOrderAndReportsMissingOrInvalidIdentifiers() {
         var created = create("key-get", request(items(item("SKU-001", 1)))).getBody();
 
-        var found = http.getForEntity("/api/v1/orders/{id}", OrderResponse.class, created.orderId());
-        assertThat(found.getStatusCode()).isEqualTo(HttpStatus.OK);
-        assertThat(found.getBody()).isEqualTo(created);
-
-        var missing = http.getForEntity("/api/v1/orders/ORD-missing", ErrorResponse.class);
-        assertThat(missing.getStatusCode()).isEqualTo(HttpStatus.NOT_FOUND);
-        assertThat(missing.getBody().error().code()).isEqualTo("ORDER_NOT_FOUND");
-
-        var invalid = http.getForEntity("/api/v1/orders/bad.id", ErrorResponse.class);
-        assertThat(invalid.getStatusCode()).isEqualTo(HttpStatus.BAD_REQUEST);
-        assertThat(invalid.getBody().error().code()).isEqualTo("INVALID_IDENTIFIER");
+        var found = orders.get(created.orderId(), principal("customer-one"));
+        assertThat(found.orderId()).isEqualTo(created.orderId());
+        assertThat(found.items()).singleElement().satisfies(item -> {
+            assertThat(item.unitPrice()).isEqualTo("125000.00");
+            assertThat(item.lineTotal()).isEqualTo("125000.00");
+        });
+        assertThat(found.consentReference()).startsWith("CONSENT-");
+        assertThat(found.obligationId()).isNotNull();
+        assertThat(found.currentAttemptId()).isNull();
+        assertThat(found.attempts()).isEmpty();
+        assertDenied("ORDER_ACCESS_DENIED", () -> orders.get(created.orderId(), principal("customer-two")));
+        assertDenied("ORDER_NOT_FOUND", () -> orders.get("ORD-missing", principal("customer-one")));
+        assertDenied("INVALID_IDENTIFIER", () -> orders.get("bad.id", principal("customer-one")));
+        assertThat(http.exchange("/api/v1/orders/" + created.orderId(), HttpMethod.GET,
+                new HttpEntity<>(customerSession), JsonNode.class).getStatusCode()).isEqualTo(HttpStatus.FORBIDDEN);
     }
 
     @Test
@@ -141,8 +190,7 @@ class OrderIntegrationTests {
         assertThat(replay.getStatusCode()).isEqualTo(HttpStatus.ACCEPTED);
         assertThat(replay.getBody()).isEqualTo(first.getBody());
         assertThat(replay.getBody().status()).isEqualTo("PENDING");
-        assertThat(http.getForEntity("/api/v1/orders/{id}", OrderResponse.class,
-                first.getBody().orderId()).getBody().status()).isEqualTo("CONFIRMED");
+        assertThat(orders.get(first.getBody().orderId(), principal("customer-one")).status()).isEqualTo("CONFIRMED");
         assertThat(count("orders")).isOne();
         assertThat(count("order_items")).isOne();
     }
@@ -158,11 +206,12 @@ class OrderIntegrationTests {
     }
 
     @Test
-    void sameKeyIsScopedByTechnicalClientIdNotCustomerId() {
+    void sameKeyIsScopedByAuthenticatedPrincipalAndIgnoresForgedHeader() {
         var body = request(items(item("SKU-001", 1)));
         var firstHeaders = headers("shared-key");
-        var secondHeaders = headers("shared-key");
-        secondHeaders.set("X-Client-Id", "CLIENT-002");
+        var secondHeaders = login("customer-two");
+        secondHeaders.set("Idempotency-Key", "shared-key");
+        secondHeaders.set("X-Client-Id", "CUSTOMER-001");
 
         var first = http.exchange("/api/v1/orders", HttpMethod.POST,
                 new HttpEntity<>(body, firstHeaders), OrderResponse.class);
@@ -173,8 +222,8 @@ class OrderIntegrationTests {
         assertThat(second.getStatusCode()).isEqualTo(HttpStatus.ACCEPTED);
         assertThat(second.getBody().orderId()).isNotEqualTo(first.getBody().orderId());
         assertThat(count("orders")).isEqualTo(2);
-        assertThat(jdbc.queryForList("SELECT client_id FROM orders ORDER BY client_id", String.class))
-                .containsExactly("CLIENT-001", "CLIENT-002");
+        assertThat(jdbc.queryForList("SELECT owner_principal_id FROM orders ORDER BY owner_principal_id", String.class))
+                .containsExactly("CUSTOMER-001", "CUSTOMER-002");
     }
 
     @Test
@@ -199,7 +248,7 @@ class OrderIntegrationTests {
             }
             assertThat(ids).hasSize(1);
             assertThat(count("orders")).isOne();
-            assertThat(count("idempotency_records")).isOne();
+            assertThat(count("order_idempotency")).isOne();
             assertThat(count("sagas")).isOne();
             assertThat(count("saga_steps")).isOne();
         } finally {
@@ -211,7 +260,7 @@ class OrderIntegrationTests {
     void malformedRequestsAndUnavailableCatalogAreRejectedWithoutWrites() {
         List<String> invalidJson = List.of(
                 "{}",
-                "{\"customerId\":\"CUSTOMER-001\",\"storeId\":\"STORE-001\",\"items\":[]}",
+                jsonWithItems("[]"),
                 jsonWithItems("[{\"sku\":\"SKU-001\",\"quantity\":0}]"),
                 jsonWithItems("[{\"sku\":\"SKU-001\",\"quantity\":1.5}]"),
                 jsonWithItems("[{\"sku\":\"SKU-001\",\"quantity\":\"1\"}]"),
@@ -228,25 +277,23 @@ class OrderIntegrationTests {
         assertThat(createError("inactive-product", request(items(item("INACTIVE", 1)))).getStatusCode())
                 .isEqualTo(HttpStatus.BAD_REQUEST);
         assertThat(count("orders")).isZero();
-        assertThat(count("idempotency_records")).isZero();
+        assertThat(count("order_idempotency")).isEqualTo(2);
     }
 
     @Test
     void customerStoreAndSkuRejectNonStringJsonScalars() {
+        String valid = jsonWithItems("[{\"sku\":\"SKU-001\",\"quantity\":1}]");
         List<String> invalidJson = List.of(
-                "{\"customerId\":123,\"storeId\":\"STORE-001\","
-                        + "\"items\":[{\"sku\":\"SKU-001\",\"quantity\":1}]}",
-                "{\"customerId\":true,\"storeId\":\"STORE-001\","
-                        + "\"items\":[{\"sku\":\"SKU-001\",\"quantity\":1}]}",
-                "{\"customerId\":\"CUSTOMER-001\",\"storeId\":123,"
-                        + "\"items\":[{\"sku\":\"SKU-001\",\"quantity\":1}]}",
-                "{\"customerId\":\"CUSTOMER-001\",\"storeId\":false,"
-                        + "\"items\":[{\"sku\":\"SKU-001\",\"quantity\":1}]}",
-                "{\"customerId\":\"CUSTOMER-001\",\"storeId\":\"STORE-001\","
-                        + "\"items\":[{\"sku\":123,\"quantity\":1}]}",
-                "{\"customerId\":\"CUSTOMER-001\",\"storeId\":\"STORE-001\","
-                        + "\"items\":[{\"sku\":true,\"quantity\":1}]}");
-
+                valid.replace("{", "{\"customerId\":123,"),
+                valid.replace("{", "{\"amount\":1,"),
+                valid.replace("\"STORE-001\"", "123"),
+                valid.replace("\"SKU-001\"", "true"),
+                valid.replace("\"MOCK_BALANCE\"", "\"MOCK_ACCOUNT\""),
+                valid.replace("true", "\"true\""),
+                valid.replace("true", "false"),
+                valid.replace("true", "null"),
+                valid.replace("\"storeId\":", "\"storeId\":\"REPEATED\",\"storeId\":"),
+                valid + "{}");
         int index = 0;
         for (String json : invalidJson) {
             var response = rawCreate("strict-string-" + index++, json, true);
@@ -254,7 +301,7 @@ class OrderIntegrationTests {
             assertThat(response.getBody().error().code()).isEqualTo("VALIDATION_ERROR");
         }
         assertThat(count("orders")).isZero();
-        assertThat(count("idempotency_records")).isZero();
+        assertThat(count("order_idempotency")).isZero();
     }
 
     @Test
@@ -273,7 +320,7 @@ class OrderIntegrationTests {
         assertThat(failed.getStatusCode()).isEqualTo(HttpStatus.INTERNAL_SERVER_ERROR);
         assertThat(count("orders")).isZero();
         assertThat(count("order_items")).isZero();
-        assertThat(count("idempotency_records")).isZero();
+        assertThat(count("order_idempotency")).isZero();
     }
 
     @Test
@@ -288,7 +335,7 @@ class OrderIntegrationTests {
         assertThat(count("orders")).isZero();
         assertThat(count("order_items")).isZero();
         assertThat(count("sagas")).isZero();
-        assertThat(count("idempotency_records")).isZero();
+        assertThat(count("order_idempotency")).isZero();
     }
 
     @Test
@@ -303,7 +350,10 @@ class OrderIntegrationTests {
         assertThat(count("orders")).isZero();
         assertThat(count("sagas")).isZero();
         assertThat(count("saga_steps")).isZero();
-        assertThat(count("idempotency_records")).isZero();
+        assertThat(count("saga_intents")).isZero();
+        assertThat(count("payment_obligations")).isZero();
+        assertThat(count("saga_attempts")).isZero();
+        assertThat(count("order_idempotency")).isZero();
     }
 
     @Test
@@ -317,11 +367,33 @@ class OrderIntegrationTests {
             assertThat(step.operation()).isEqualTo("RESERVE");
             assertThat(step.requestPayload()).contains("\"SKU-001\"").contains("\"SKU-002\"");
             assertThat(step.requestPayload()).doesNotContain("schemaVersion");
-            String canonical = jdbc.queryForObject("SELECT request_payload::text FROM saga_steps WHERE step_id=?",
-                    String.class, step.stepId());
+            var intent = jdbc.queryForMap("""
+                    SELECT i.intent_id,i.command_id,i.status,i.issued_generation,i.dispatch_generation,
+                        i.dispatch_authorized_at,o.reservation_id,s.forward_dispatch_open,s.claim_token,s.lease_until
+                    FROM saga_intents i JOIN sagas s USING(saga_id) JOIN orders o USING(order_id)
+                    """);
+            String canonical = """
+                    {"intentId":"%s","items":[{"quantity":2,"sku":"SKU-001"},{"quantity":1,"sku":"SKU-002"}],"operation":"RESERVE","orderId":"%s","reservationId":"%s","storeId":"STORE-001"}
+                    """.strip().formatted(intent.get("intent_id"), created.orderId(), intent.get("reservation_id"));
             assertThat(step.payloadHash()).isEqualTo(sha256(canonical));
-            assertThat(jdbc.queryForObject("SELECT saga_payload->>'schemaVersion' FROM saga_steps WHERE step_id=?",
-                    Integer.class, step.stepId())).isEqualTo(1);
+            assertThat(step.commandId()).isEqualTo(intent.get("command_id"));
+            assertThat(intent).containsEntry("status", "AUTHORIZED").containsEntry("issued_generation", 0L)
+                    .containsEntry("forward_dispatch_open", true).containsEntry("claim_token", null)
+                    .containsEntry("lease_until", null).containsEntry("dispatch_generation", null)
+                    .containsEntry("dispatch_authorized_at", null);
+            org.assertj.core.api.Assertions.assertThatThrownBy(() -> sagaRepository.insertAttempt(
+                    step.stepId(), "SEND", UUID.randomUUID(), 1)).isInstanceOf(IllegalStateException.class);
+            org.assertj.core.api.Assertions.assertThatThrownBy(() -> new TransactionTemplate(transactions)
+                    .executeWithoutResult(tx -> sagaRepository.bootstrapReserve(created.orderId(), "CUSTOMER-001",
+                            intent.get("reservation_id").toString(), "STORE-001", List.of(item("SKU-001", 1)))))
+                    .isInstanceOf(IllegalStateException.class);
+            assertThat(count("saga_attempts")).isZero();
+            UUID intentId = (UUID) intent.get("intent_id");
+            var request = new Invocation(UUID.randomUUID(), created.orderId(), intentId, "RESERVE",
+                    step.commandId(), "fresh-target", null, step.payloadHash(), UUID.randomUUID(), 1,
+                    "inventory-service");
+            assertThat(gate.decide("inventory-service", "gate:" + intentId + ":fresh-target:v1",
+                    "corr-test", request).decision()).isEqualTo("DENIED");
         });
     }
 
@@ -345,8 +417,9 @@ class OrderIntegrationTests {
                 ErrorResponse.class);
     }
 
-    private static HttpHeaders headers(String key) {
+    private HttpHeaders headers(String key) {
         var headers = new HttpHeaders();
+        headers.addAll(customerSession);
         headers.setContentType(MediaType.APPLICATION_JSON);
         if (key != null) headers.set("Idempotency-Key", key);
         headers.set("X-Client-Id", "CLIENT-001");
@@ -355,7 +428,7 @@ class OrderIntegrationTests {
     }
 
     private static Map<String, Object> request(List<Map<String, Object>> items) {
-        return Map.of("customerId", "CUSTOMER-001", "storeId", "STORE-001", "items", items);
+        return Map.of("storeId", "STORE-001", "items", items, "paymentMethod", "MOCK_BALANCE", "paymentConsent", true);
     }
 
     @SafeVarargs
@@ -368,7 +441,192 @@ class OrderIntegrationTests {
     }
 
     private static String jsonWithItems(String items) {
-        return "{\"customerId\":\"CUSTOMER-001\",\"storeId\":\"STORE-001\",\"items\":" + items + "}";
+        return "{\"storeId\":\"STORE-001\",\"paymentMethod\":\"MOCK_BALANCE\",\"paymentConsent\":true,\"items\":"
+                + items + "}";
+    }
+
+    @Test
+    void stableCatalogRejectionReplaysAfterProductIsAdded() {
+        var body = request(items(item("MISSING", 1)));
+        var first = createError("stable-rejection", body);
+        jdbc.update("""
+                INSERT INTO product_catalog(store_id,sku,product_name,unit_price,currency)
+                VALUES ('STORE-001','MISSING','Added now',100,'VND')
+                """);
+        var retry = headers("stable-rejection");
+        retry.set("X-Correlation-Id", "new-correlation");
+        var replay = http.exchange("/api/v1/orders", HttpMethod.POST, new HttpEntity<>(body, retry), ErrorResponse.class);
+        assertThat(replay.getStatusCode()).isEqualTo(first.getStatusCode()).isEqualTo(HttpStatus.BAD_REQUEST);
+        assertThat(replay.getBody()).isEqualTo(first.getBody());
+        assertThat(replay.getHeaders().getFirst("X-Correlation-Id")).isEqualTo("corr-test");
+        assertThat(count("orders")).isZero();
+        assertThat(create("new-key", body).getStatusCode()).isEqualTo(HttpStatus.ACCEPTED);
+    }
+
+    @Test
+    void catalogVersionTracksAddEditAndDeleteAndSupportsConditionalGet() {
+        String path = "/api/v1/catalog/items?storeId=STORE-001";
+        var before = http.exchange(path, HttpMethod.GET, new HttpEntity<>(customerSession), JsonNode.class);
+        assertThat(before.getStatusCode()).isEqualTo(HttpStatus.OK);
+        assertThat(before.getBody().path("items").get(0).path("availableForOrder").asBoolean()).isFalse();
+        assertThat(before.getHeaders().getETag()).isEqualTo("\"" + before.getBody().path("priceVersion").asText() + "\"");
+        var conditional = new HttpHeaders();
+        conditional.addAll(customerSession);
+        conditional.setIfNoneMatch(before.getHeaders().getETag());
+        assertThat(http.exchange(path, HttpMethod.GET, new HttpEntity<>(conditional), JsonNode.class).getStatusCode())
+                .isEqualTo(HttpStatus.NOT_MODIFIED);
+        jdbc.update("""
+                INSERT INTO product_catalog(store_id,sku,product_name,unit_price,currency)
+                VALUES ('STORE-001','ADDED','Added',100,'VND')
+                """);
+        var added = http.exchange(path, HttpMethod.GET, new HttpEntity<>(conditional), JsonNode.class);
+        assertThat(added.getStatusCode()).isEqualTo(HttpStatus.OK);
+        assertThat(added.getHeaders().getETag()).isNotEqualTo(before.getHeaders().getETag());
+        jdbc.update("UPDATE product_catalog SET unit_price=200 WHERE store_id='STORE-001' AND sku='ADDED'");
+        var edited = http.exchange(path, HttpMethod.GET, new HttpEntity<>(customerSession), JsonNode.class);
+        assertThat(edited.getHeaders().getETag()).isNotEqualTo(added.getHeaders().getETag());
+        jdbc.update("DELETE FROM product_catalog WHERE store_id='STORE-001' AND sku='ADDED'");
+        assertThat(http.exchange(path, HttpMethod.GET, new HttpEntity<>(customerSession), JsonNode.class)
+                .getHeaders().getETag()).isEqualTo(before.getHeaders().getETag());
+    }
+
+    @Test
+    void legacyScopeNeverGrantsReadOrReplayEvenWhenItMatchesThePrincipal() {
+        jdbc.update("""
+                INSERT INTO orders(order_id,customer_id,client_id,store_id,total_amount,currency,reservation_id,
+                    correlation_id,created_at,updated_at,expire_at)
+                VALUES ('ORD-LEGACY','CUSTOMER-001','CUSTOMER-001','STORE-001',100,'VND','RES-LEGACY',
+                    'legacy-correlation',clock_timestamp(),clock_timestamp(),clock_timestamp()+interval '15 min')
+                """);
+        jdbc.update("""
+                INSERT INTO idempotency_records(scope,idempotency_key,operation,payload_hash,request_payload,
+                    status,response_code,response_payload,resource_id,order_id,completed_at)
+                VALUES ('CUSTOMER-001','legacy-key','CREATE_ORDER',repeat('a',64),'{}','COMPLETED',202,
+                    '{"orderId":"ORD-LEGACY"}','ORD-LEGACY','ORD-LEGACY',clock_timestamp())
+                """);
+        String historic = jdbc.queryForObject("SELECT to_jsonb(i)::text FROM idempotency_records i", String.class);
+        assertDenied("ORDER_ACCESS_DENIED", () -> orders.get("ORD-LEGACY", principal("customer-one")));
+        var result = create("legacy-key", request(items(item("SKU-001", 1))));
+        assertThat(result.getStatusCode()).isEqualTo(HttpStatus.ACCEPTED);
+        assertThat(result.getBody().orderId()).isNotEqualTo("ORD-LEGACY");
+        assertThat(jdbc.queryForObject("SELECT to_jsonb(i)::text FROM idempotency_records i", String.class))
+                .isEqualTo(historic);
+    }
+
+    @Test
+    void transientFailureRollsBackClaimAndAllowsSameKeyToSucceed() {
+        jdbc.execute("""
+                CREATE FUNCTION fail_saga_step_insert() RETURNS trigger LANGUAGE plpgsql AS $$
+                BEGIN RAISE EXCEPTION 'retry transaction' USING ERRCODE='40001'; END $$
+                """);
+        jdbc.execute("""
+                CREATE TRIGGER fail_saga_step_trigger BEFORE INSERT ON saga_steps
+                FOR EACH ROW EXECUTE FUNCTION fail_saga_step_insert()
+                """);
+        var body = request(items(item("SKU-001", 1)));
+        var transientError = createError("transient", body);
+        assertThat(transientError.getStatusCode()).isEqualTo(HttpStatus.SERVICE_UNAVAILABLE);
+        for (String table : List.of("orders", "order_items", "payment_obligations", "sagas", "saga_intents",
+                "saga_steps", "order_idempotency")) {
+            assertThat(count(table)).as(table).isZero();
+        }
+        jdbc.execute("DROP TRIGGER fail_saga_step_trigger ON saga_steps");
+        assertThat(create("transient", body).getStatusCode()).isEqualTo(HttpStatus.ACCEPTED);
+    }
+
+    @Test
+    void catalogUpdateWaitsForCreateToCommitItsPriceSnapshot() throws Exception {
+        jdbc.execute("""
+                CREATE FUNCTION hold_order_insert() RETURNS trigger LANGUAGE plpgsql AS $$
+                BEGIN PERFORM pg_advisory_xact_lock(26001); RETURN NEW; END $$
+                """);
+        jdbc.execute("""
+                CREATE TRIGGER hold_order_insert_trigger BEFORE INSERT ON orders
+                FOR EACH ROW EXECUTE FUNCTION hold_order_insert()
+                """);
+        var executor = Executors.newFixedThreadPool(2);
+        try {
+            var futures = new TransactionTemplate(transactions).execute(tx -> {
+                jdbc.execute("SELECT pg_advisory_xact_lock(26001)");
+                var create = executor.submit(() -> create("locked-price", request(
+                        items(item("SKU-001", 1), item("SKU-002", 1)))));
+                awaitWaitingQuery("advisory", "INSERT INTO orders%");
+                var update = executor.submit(() -> jdbc.update("""
+                        UPDATE product_catalog SET unit_price=10 WHERE store_id='STORE-001' AND sku LIKE 'SKU-%'
+                        """));
+                awaitWaitingQuery("transactionid", "UPDATE product_catalog SET unit_price=10%");
+                return Map.entry(create, update);
+            });
+            var accepted = futures.getKey().get(10, TimeUnit.SECONDS);
+            assertThat(accepted.getStatusCode()).isEqualTo(HttpStatus.ACCEPTED);
+            assertThat(futures.getValue().get(10, TimeUnit.SECONDS)).isEqualTo(2);
+            assertThat(orders.get(accepted.getBody().orderId(), principal("customer-one")).totalAmount())
+                    .isEqualTo("200000.00");
+            var later = create("new-price", request(items(item("SKU-001", 1), item("SKU-002", 1))));
+            assertThat(orders.get(later.getBody().orderId(), principal("customer-one")).totalAmount()).isEqualTo("20.00");
+        } finally {
+            executor.shutdownNow();
+        }
+    }
+
+    private void awaitWaitingQuery(String waitEvent, String queryPattern) {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+        while (System.nanoTime() < deadline) {
+            jdbc.execute("SELECT pg_stat_clear_snapshot()");
+            if (Boolean.TRUE.equals(jdbc.queryForObject("""
+                    SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE wait_event=? AND query LIKE ?)
+                    """, Boolean.class, waitEvent, queryPattern))) {
+                return;
+            }
+            java.util.concurrent.locks.LockSupport.parkNanos(TimeUnit.MILLISECONDS.toNanos(20));
+        }
+        throw new AssertionError("Query did not wait on " + waitEvent + ": " + queryPattern);
+    }
+
+    @Test
+    void rejectsOverflowAndMixedCurrencyWithoutCreatingAnOrder() {
+        assertThat(createError("overflow", request(items(item("SKU-001", Integer.MAX_VALUE),
+                item("SKU-001", 1)))).getStatusCode()).isEqualTo(HttpStatus.BAD_REQUEST);
+        assertThat(createError("order-total", request(items(item("SKU-001", Integer.MAX_VALUE))))
+                .getStatusCode()).isEqualTo(HttpStatus.BAD_REQUEST);
+        jdbc.update("UPDATE product_catalog SET currency='USD' WHERE store_id='STORE-001' AND sku='SKU-002'");
+        assertThat(createError("mixed", request(items(item("SKU-001", 1), item("SKU-002", 1))))
+                .getStatusCode()).isEqualTo(HttpStatus.BAD_REQUEST);
+        assertThat(count("orders")).isZero();
+        assertThat(count("order_idempotency")).isEqualTo(2);
+    }
+
+    private HttpHeaders login(String username) {
+        var bootstrap = http.getForEntity("/api/v1/auth/csrf", JsonNode.class);
+        assertThat(bootstrap.getStatusCode()).isEqualTo(HttpStatus.OK);
+        var headers = new HttpHeaders();
+        headers.setContentType(MediaType.APPLICATION_JSON);
+        headers.set(HttpHeaders.COOKIE, sessionCookie(bootstrap.getHeaders()));
+        headers.set("X-CSRF-TOKEN", bootstrap.getBody().path("token").asText());
+        var login = http.postForEntity("/api/v1/auth/login",
+                new HttpEntity<>(Map.of("username", username, "password", "order-test-password"), headers), Void.class);
+        assertThat(login.getStatusCode()).isEqualTo(HttpStatus.NO_CONTENT);
+        headers.set(HttpHeaders.COOKIE, sessionCookie(login.getHeaders()));
+        headers.remove("X-CSRF-TOKEN");
+        var authenticated = http.exchange("/api/v1/auth/csrf", HttpMethod.GET,
+                new HttpEntity<>(headers), JsonNode.class);
+        assertThat(authenticated.getStatusCode()).isEqualTo(HttpStatus.OK);
+        headers.set("X-CSRF-TOKEN", authenticated.getBody().path("token").asText());
+        return headers;
+    }
+
+    private static String sessionCookie(HttpHeaders headers) {
+        return headers.getOrEmpty(HttpHeaders.SET_COOKIE).stream()
+                .filter(cookie -> cookie.startsWith("ROWSESSION=")).findFirst().orElseThrow().split(";", 2)[0];
+    }
+
+    private OrderPrincipal principal(String username) {
+        return (OrderPrincipal) users.loadUserByUsername(username);
+    }
+
+    private static void assertDenied(String code, Runnable query) {
+        org.assertj.core.api.Assertions.assertThatThrownBy(query::run).isInstanceOfSatisfying(
+                OrderException.class, error -> assertThat(error.code()).isEqualTo(code));
     }
 
     private int count(String table) {
