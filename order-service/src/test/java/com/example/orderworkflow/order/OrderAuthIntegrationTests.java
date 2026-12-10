@@ -20,9 +20,6 @@ import java.util.UUID;
 import java.util.concurrent.atomic.AtomicReference;
 import javax.net.ssl.SSLContext;
 import javax.net.ssl.TrustManagerFactory;
-import com.example.orderworkflow.order.api.OrderDtos.CreateOrderRequest;
-import com.example.orderworkflow.order.api.OrderDtos.ItemRequest;
-import com.example.orderworkflow.order.service.OrderService;
 import com.example.orderworkflow.order.repository.OrderGateAuthority;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.junit.jupiter.api.BeforeEach;
@@ -62,7 +59,7 @@ class OrderAuthIntegrationTests {
     private static final String PAYMENT_TOKEN = randomBearer();
     private static final String TLS_PASSWORD = UUID.randomUUID().toString();
     private static final Path KEYSTORE = makeKeyStore();
-    private static final HttpClient HTTP = makeClient();
+    static final HttpClient HTTP = makeClient();
 
     @Container static final PostgreSQLContainer<?> POSTGRES = new PostgreSQLContainer<>("postgres:16-alpine");
 
@@ -73,6 +70,10 @@ class OrderAuthIntegrationTests {
         registry.add("spring.datasource.password", POSTGRES::getPassword);
         registry.add("ORDER_INTERNAL_INVENTORY_TOKEN", () -> INVENTORY_TOKEN);
         registry.add("ORDER_INTERNAL_PAYMENT_TOKEN", () -> PAYMENT_TOKEN);
+        httpsSettings(registry);
+    }
+
+    static void httpsSettings(DynamicPropertyRegistry registry) {
         registry.add("server.ssl.enabled", () -> true);
         registry.add("server.ssl.key-store", KEYSTORE::toUri);
         registry.add("server.ssl.key-store-password", () -> TLS_PASSWORD);
@@ -82,7 +83,6 @@ class OrderAuthIntegrationTests {
     @Autowired JdbcTemplate jdbc;
     @Autowired ObjectMapper json;
     @Autowired PasswordEncoder encoder;
-    @Autowired OrderService orders;
     @MockitoBean(name = "orderAuthClock") Clock clock;
     @MockitoBean OrderGateAuthority gate;
     @LocalServerPort int port;
@@ -164,18 +164,28 @@ class OrderAuthIntegrationTests {
                 INSERT INTO product_catalog(store_id,sku,product_name,unit_price,currency,active)
                 VALUES ('AUTH-STORE','AUTH-SKU','Auth fixture',100,'VND',true) ON CONFLICT DO NOTHING
                 """);
-        String orderId = orders.create(new CreateOrderRequest("AUTH-LEGACY", "AUTH-STORE",
-                        List.of(new ItemRequest("AUTH-SKU", 1))), "auth-fixture", UUID.randomUUID().toString(),
-                "auth-expiry").orderId();
+        var login = login(bootstrap(null), CUSTOMER, PASSWORD);
+        expect(login, 204);
+        String session = cookieValue(cookie(login, "ROWSESSION"));
+        var authorized = bootstrap(session);
+        String key = UUID.randomUUID().toString();
+        String body = """
+                {"storeId":"AUTH-STORE","items":[{"sku":"AUTH-SKU","quantity":1}],
+                    "paymentMethod":"MOCK_BALANCE","paymentConsent":true}
+                """;
+        var create = HttpRequest.newBuilder(uri("/api/v1/orders"))
+                .header("Content-Type", "application/json").header("Idempotency-Key", key)
+                .header("Cookie", "ROWSESSION=" + session).header("X-CSRF-TOKEN", authorized.token())
+                .POST(HttpRequest.BodyPublishers.ofString(body)).build();
+        var accepted = HTTP.send(create, HttpResponse.BodyHandlers.ofString());
+        expect(accepted, 202);
+        String orderId = json.readTree(accepted.body()).path("orderId").asText();
         var snapshot = durableRows(orderId);
         assertThat(snapshot).hasSize(3);
 
-        var bootstrap = bootstrap(null);
-        var login = login(bootstrap, CUSTOMER, PASSWORD);
-        expect(login, 204);
-        String session = cookieValue(cookie(login, "ROWSESSION"));
         expect(request("GET", AUTH + "/me", session, null, null), 200);
         now.updateAndGet(t -> t.plusSeconds(30));
+        expect(HTTP.send(create, HttpResponse.BodyHandlers.ofString()), 401);
         expect(request("GET", AUTH + "/me", session, null, null), 401);
         var afterExpiry = bootstrap(session);
         expect(request("POST", AUTH + "/logout", afterExpiry.session(), afterExpiry.token(), null), 204);
@@ -217,7 +227,7 @@ class OrderAuthIntegrationTests {
     }
 
     @Test
-    void authenticatedAndAnonymousTrafficCannotReachLegacyOrderAdapter() throws Exception {
+    void customerCreateRequiresCsrfAndLegacyIdentityIsRejected() throws Exception {
         var forged = HttpRequest.newBuilder(uri("/api/v1/orders/ORD-MISSING"))
                 .header("X-Client-Id", "AUTH-A").build();
         expect(HTTP.send(forged, HttpResponse.BodyHandlers.ofString()), 401);
@@ -226,8 +236,15 @@ class OrderAuthIntegrationTests {
         String session = cookieValue(cookie(login, "ROWSESSION"));
         var authorizedSession = bootstrap(session);
         expect(request("GET", "/api/v1/orders/ORD-MISSING", session, null, null), 403);
-        expect(request("POST", "/api/v1/orders", session, authorizedSession.token(),
+        expect(request("POST", "/api/v1/orders", session, null,
                 "{\"customerId\":\"AUTH-LEGACY\"}"), 403);
+        var forgedCreate = HttpRequest.newBuilder(uri("/api/v1/orders"))
+                .header("Content-Type", "application/json").header("Idempotency-Key", "forged-customer")
+                .header("Cookie", "ROWSESSION=" + session).header("X-CSRF-TOKEN", authorizedSession.token())
+                .POST(HttpRequest.BodyPublishers.ofString("{\"customerId\":\"AUTH-LEGACY\"}")).build();
+        expect(HTTP.send(forgedCreate, HttpResponse.BodyHandlers.ofString()), 400);
+        expect(request("POST", "/api/v1/orders", null, null, "{}"), 401);
+        expect(request("GET", "/api/v1/catalog/items?storeId=AUTH-STORE", null, null, null), 401);
     }
 
     @Test
