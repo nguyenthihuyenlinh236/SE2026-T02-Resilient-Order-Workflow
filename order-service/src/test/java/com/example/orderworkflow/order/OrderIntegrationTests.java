@@ -91,7 +91,7 @@ class OrderIntegrationTests {
         jdbc.execute("DROP FUNCTION IF EXISTS fail_saga_insert()");
         jdbc.execute("DROP TRIGGER IF EXISTS fail_saga_step_trigger ON saga_steps");
         jdbc.execute("DROP FUNCTION IF EXISTS fail_saga_step_insert()");
-        jdbc.execute("TRUNCATE saga_audit, saga_obligations, verified_evidence, gate_invocations, "
+        jdbc.execute("TRUNCATE order_payment_attempt_requests, saga_audit, saga_obligations, verified_evidence, gate_invocations, "
                 + "saga_attempts, saga_steps, saga_intents, payment_attempts, payment_obligations, "
                 + "sagas, outbox_events, order_items, order_idempotency, idempotency_records, orders, users, product_catalog");
         if (passwordHash == null) {

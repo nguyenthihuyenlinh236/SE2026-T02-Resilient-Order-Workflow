@@ -328,6 +328,25 @@ class OrderMigrationIntegrationTests {
     }
 
     @Test
+    void addsAttemptReplayAfterExistingMigrations() {
+        String schema = "attempt_replay_" + UUID.randomUUID().toString().replace("-", "");
+        var configuration = Flyway.configure()
+                .dataSource(POSTGRES.getJdbcUrl(), POSTGRES.getUsername(), POSTGRES.getPassword())
+                .schemas(schema).createSchemas(true);
+        var version = configuration.load().info().all();
+        boolean hasReservedMigration = java.util.Arrays.stream(version)
+                .anyMatch(migration -> MigrationVersion.fromVersion("11").equals(migration.getVersion()));
+        var before = configuration.target(MigrationVersion.fromVersion(hasReservedMigration ? "11" : "10")).load();
+        before.migrate();
+        assertThat(before.info().current().getVersion().getVersion()).isIn("10", "11");
+
+        var after = configuration.target(MigrationVersion.LATEST).load();
+        after.migrate();
+        assertThat(after.info().current().getVersion().getVersion()).isEqualTo("12");
+        after.validate();
+    }
+
+    @Test
     void freshMigrationCreatesCanonicalSchema() throws Exception {
         var schema = "fresh_" + UUID.randomUUID().toString().replace("-", "");
         Flyway.configure()
@@ -344,9 +363,9 @@ class OrderMigrationIntegrationTests {
             try (var row = statement.executeQuery("SELECT count(*) FROM information_schema.tables "
                     + "WHERE table_schema=current_schema() AND table_name IN "
                     + "('users','payment_obligations','payment_attempts','saga_intents',"
-                    + "'gate_invocations','verified_evidence','saga_obligations','saga_audit','order_idempotency')")) {
+                    + "'gate_invocations','verified_evidence','saga_obligations','saga_audit','order_idempotency','order_payment_attempt_requests')")) {
                 assertThat(row.next()).isTrue();
-                assertThat(row.getInt(1)).isEqualTo(9);
+                assertThat(row.getInt(1)).isEqualTo(10);
             }
             try (var row = statement.executeQuery("SELECT count(*) FROM information_schema.columns "
                     + "WHERE table_schema=current_schema() AND "

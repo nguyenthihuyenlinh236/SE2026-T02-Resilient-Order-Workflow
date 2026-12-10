@@ -1172,17 +1172,205 @@ class OrderGateAuthorityIntegrationTests {
         return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(bytes));
     }
 
-    private Intent canonicalIntent(Fixture f, String operation, Map<String, String> fields) throws Exception {
+    private Intent canonicalIntent(Fixture f, String operation, Map<String, ?> fields) throws Exception {
         var id = UUID.randomUUID();
         var command = UUID.randomUUID();
-        var preimage = new TreeMap<>(fields);
+        var preimage = new TreeMap<String, Object>(fields);
         preimage.put("operation", operation);
         preimage.put("orderId", f.orderId());
         preimage.put("intentId", id.toString());
         if (Set.of("CAPTURE", "REFUND").contains(operation)) preimage.put("commandId", command.toString());
-        byte[] canonical = json.writeValueAsBytes(preimage);
+        byte[] canonical = com.example.orderworkflow.order.repository.CanonicalJson.encode(json.valueToTree(preimage))
+                .getBytes(StandardCharsets.UTF_8);
         return new Intent(id, operation, command, "key-" + UUID.randomUUID(),
                 new String(canonical, StandardCharsets.UTF_8), digest(canonical), "canonical-v1");
+    }
+
+    @Autowired com.example.orderworkflow.order.repository.PaymentAttemptAuthorization attemptAuthorization;
+    @Autowired com.example.orderworkflow.order.repository.ForwardProgress forwardProgress;
+
+    @Test
+    void sendsOnlyAfterDurableAuthorizationAndWaitsForVerifiedEvidence() throws Exception {
+        var f = order();
+        var reserve = canonicalIntent(f, "RESERVE", Map.of("reservationId", f.reservation(), "storeId", "store",
+                "items", java.util.List.of(Map.of("sku", "SKU-1", "quantity", 1))));
+        assertThat(persistence.insertIntent(f.orderId(), f.claim().token(), f.claim().generation(), reserve)).isTrue();
+        var stepId = step(reserve);
+        var server = com.sun.net.httpserver.HttpsServer.create(new java.net.InetSocketAddress("localhost", 0), 0);
+        var tls = SSLContext.getInstance("TLS");
+        var store = KeyStore.getInstance("PKCS12");
+        try (var stream = Files.newInputStream(KEYSTORE)) {
+            store.load(stream, TLS_PASSWORD.toCharArray());
+        }
+        var keys = javax.net.ssl.KeyManagerFactory.getInstance(javax.net.ssl.KeyManagerFactory.getDefaultAlgorithm());
+        keys.init(store, TLS_PASSWORD.toCharArray());
+        tls.init(keys.getKeyManagers(), null, null);
+        server.setHttpsConfigurator(new com.sun.net.httpserver.HttpsConfigurator(tls));
+        server.createContext("/internal/v1/reservations", exchange -> {
+            try (exchange) {
+                var request = json.readTree(exchange.getRequestBody());
+                boolean authorized = jdbc.queryForObject("""
+                        SELECT count(*) FROM saga_attempts WHERE step_id=? AND kind='SEND'
+                        """, Integer.class, stepId) == 1;
+                boolean valid = authorized && reserve.hash().equals(request.path("payloadHash").asText())
+                        && reserve.commandId().toString().equals(exchange.getRequestHeaders().getFirst("X-Command-Id"))
+                        && reserve.key().equals(exchange.getRequestHeaders().getFirst("Idempotency-Key"))
+                        && f.claim().token().toString().equals(request.path("claimToken").asText());
+                var response = json.writeValueAsBytes(json.createObjectNode().put("orderId", f.orderId())
+                        .put("reservationId", f.reservation()).put("status", "RESERVED")
+                        .put("reservedAt", Instant.now().toString()).putNull("reasonCode"));
+                exchange.sendResponseHeaders(valid ? 200 : 409, response.length);
+                exchange.getResponseBody().write(response);
+            }
+        });
+        server.start();
+        try {
+            var client = new com.example.orderworkflow.order.orchestration.ForwardHttpClient(
+                    URI.create("https://localhost:" + server.getAddress().getPort()),
+                    INVENTORY_TOKEN, Duration.ofSeconds(5), HTTP.sslContext(), json);
+            var orchestrator = new com.example.orderworkflow.order.orchestration.ForwardSagaOrchestrator(
+                    sagas, persistence, client, client);
+            assertThat(orchestrator.dispatch(stepId, f.claim()).httpStatus()).isEqualTo(200);
+            assertThat(forwardProgress.advance(f.orderId(), f.claim().token(), f.claim().generation(),
+                    UUID.randomUUID())).isFalse();
+            assertThat(persistence.findCurrentAttempt(f.orderId()).orElseThrow().attemptId()).isNull();
+            var verified = UUID.randomUUID();
+            assertThat(persistence.recordVerifiedEvidence(f.orderId(), new Evidence(verified, reserve.id(),
+                    reserve.commandId(), null, f.reservation(), INVENTORY, "RESERVE", f.reservation(), "1", "RESERVED",
+                    "{}", reserve.hash(), "c".repeat(64), "canonical-v1", null, null, null, Instant.now()))).isTrue();
+            assertThat(forwardProgress.advance(f.orderId(), f.claim().token(), f.claim().generation(), verified)).isTrue();
+            var current = persistence.findCurrentAttempt(f.orderId()).orElseThrow();
+            assertThat(current.attemptId()).isNotNull();
+            var capture = forwardIntent(f, "CAPTURE");
+            send(step(capture), f.claim());
+            UUID captureProof = UUID.randomUUID();
+            String payment = "PAY-" + f.orderId();
+            var result = captureResult("POSTED", false).put("paymentId", payment);
+            assertThat(persistence.recordVerifiedEvidence(f.orderId(), new Evidence(captureProof, capture.id(),
+                    capture.commandId(), current.attemptId(), payment, PAYMENT, "CAPTURE",
+                    current.attemptId().toString(), "1", "SUCCEEDED", result.toString(), capture.hash(),
+                    "d".repeat(64), "canonical-v1", null, new BigDecimal("100.00"), "VND", Instant.now())))
+                    .isTrue();
+            assertThat(forwardProgress.advance(f.orderId(), f.claim().token(), f.claim().generation(), captureProof))
+                    .isTrue();
+            assertThat(machine.confirm(f.orderId(), f.claim().token(), f.claim().generation()))
+                    .isEqualTo(OrderStateMachine.Transition.REJECTED);
+            var commit = forwardIntent(f, "COMMIT");
+            send(step(commit), f.claim());
+            var commitResult = json.createObjectNode().put("commitId", json.readTree(commit.payload()).get("commitId").asText());
+            UUID commitProof = UUID.randomUUID();
+            assertThat(persistence.recordVerifiedEvidence(f.orderId(), new Evidence(commitProof, commit.id(),
+                    commit.commandId(), null, f.reservation(), INVENTORY, "COMMIT", f.reservation(), "1", "COMMITTED",
+                    commitResult.toString(), commit.hash(), "e".repeat(64), "canonical-v1", null, null, null, Instant.now())))
+                    .isTrue();
+            assertThat(forwardProgress.advance(f.orderId(), f.claim().token(), f.claim().generation(), commitProof)).isTrue();
+            assertThat(forwardProgress.advance(f.orderId(), f.claim().token(), f.claim().generation(), commitProof)).isFalse();
+            assertThat(jdbc.queryForObject("SELECT status FROM orders WHERE order_id=?", String.class, f.orderId()))
+                    .isEqualTo("CONFIRMED");
+            assertThat(jdbc.queryForObject("SELECT count(*) FROM outbox_events WHERE aggregate_id=?",
+                    Integer.class, f.orderId())).isOne();
+        } finally {
+            server.stop(0);
+        }
+    }
+
+    private Intent forwardIntent(Fixture fixture, String operation) {
+        return jdbc.queryForObject("""
+                SELECT i.* FROM saga_intents i JOIN sagas s USING(saga_id)
+                WHERE s.order_id=? AND i.operation=?
+                """, (rs, n) -> new Intent(rs.getObject("intent_id", UUID.class), operation,
+                rs.getObject("command_id", UUID.class), rs.getString("idempotency_key"),
+                rs.getString("request_payload"), rs.getString("payload_hash"), rs.getString("hash_schema_version")),
+                fixture.orderId(), operation);
+    }
+
+    @ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans = {true, false})
+    void manualAttemptCommitsReplayWithoutCreatingSendOrChangingClaim(boolean retainClaim) throws Exception {
+        var f = order();
+        jdbc.update("UPDATE users SET roles=ARRAY['CUSTOMER'] WHERE principal_id=?", f.owner());
+        var old = capture(f, true);
+        send(step(old.intent()), f.claim());
+        var failedId = UUID.randomUUID();
+        var failed = envelope(f, old.intent(), failedId.toString(), PAYMENT, old.attempt(), null, "FAILED", 1);
+        intake(failed, old.intent(), captureResult("NO_DEBIT", true).put("paymentId", "PAY-" + f.orderId()));
+        assertThat(persistence.applyCaptureEvidence(f.orderId(), f.claim().token(), f.claim().generation(), failedId))
+                .isTrue();
+        assertThat(persistence.retryEligibility(f.orderId(), f.owner()).canRetryPayment()).isTrue();
+
+        var principal = org.mockito.Mockito.mock(com.example.orderworkflow.order.security.OrderPrincipal.class);
+        org.mockito.Mockito.when(principal.principalId()).thenReturn(f.owner());
+        org.mockito.Mockito.when(principal.roles()).thenReturn(java.util.List.of("CUSTOMER"));
+        if (!retainClaim) {
+            jdbc.update("UPDATE sagas SET claim_token=NULL,claimed_at=NULL,lease_until=NULL WHERE order_id=?",
+                    f.orderId());
+        }
+        var beforeClaim = jdbc.queryForMap("""
+                SELECT claim_token,claimed_at,lease_until,generation FROM sagas WHERE order_id=?
+                """, f.orderId());
+        var start = new CountDownLatch(1);
+        var workers = Executors.newFixedThreadPool(2);
+        Map.Entry<String, ObjectNode> accepted;
+        try {
+            var requests = new java.util.ArrayList<java.util.concurrent.Future<Map.Entry<String, ObjectNode>>>();
+            for (String key : java.util.List.of("first", "second")) {
+                requests.add(workers.submit(() -> {
+                    start.await();
+                    try {
+                        return Map.entry(key, attemptAuthorization.authorize(principal, f.orderId(), key,
+                                "MOCK_BALANCE", "consent"));
+                    } catch (OrderException conflict) {
+                        assertThat(conflict.status()).isEqualTo(409);
+                        return null;
+                    }
+                }));
+            }
+            start.countDown();
+            var first = requests.get(0).get(10, TimeUnit.SECONDS);
+            var second = requests.get(1).get(10, TimeUnit.SECONDS);
+            assertThat((first == null) != (second == null)).isTrue();
+            accepted = first == null ? second : first;
+        } finally {
+            workers.shutdownNow();
+        }
+        var snapshot = accepted.getValue();
+        UUID next = UUID.fromString(snapshot.path("attemptId").asText());
+        assertThat(snapshot.propertyStream().map(Map.Entry::getKey)).containsExactlyInAnyOrder(
+                "orderId", "attemptId", "obligationId", "commandId", "status", "reasonCode", "amount", "currency", "acceptedAt");
+        assertThat(jdbc.queryForMap("""
+                SELECT claim_token,claimed_at,lease_until,generation FROM sagas WHERE order_id=?
+                """, f.orderId())).isEqualTo(beforeClaim);
+        assertThat(jdbc.queryForObject("""
+                SELECT count(*) FROM saga_intents i JOIN payment_attempts a USING(intent_id)
+                WHERE a.attempt_id=? AND i.status='AUTHORIZED' AND i.dispatch_generation IS NULL
+                  AND i.dispatch_authorized_at IS NULL
+                """, Integer.class, next)).isOne();
+        assertThat(jdbc.queryForObject("""
+                SELECT count(*) FROM saga_attempts t JOIN saga_steps st USING(step_id)
+                JOIN payment_attempts a USING(intent_id) WHERE a.attempt_id=? AND t.kind='SEND'
+                """, Integer.class, next)).isZero();
+        assertThat(persistence.retryEligibility(f.orderId(), f.owner()))
+                .isEqualTo(new SagaPersistenceRepository.RetryEligibility(false, "ATTEMPT_ALREADY_OPEN"));
+        assertThatThrownBy(() -> attemptAuthorization.authorize(principal, f.orderId(), "another", "MOCK_BALANCE", "consent"))
+                .isInstanceOfSatisfying(OrderException.class, error -> assertThat(error.status()).isEqualTo(409));
+
+        var other = order();
+        UUID otherObligation = persistence.findCurrentAttempt(other.orderId()).orElseThrow().obligationId();
+        assertThatThrownBy(() -> jdbc.update("""
+                UPDATE order_payment_attempt_requests SET obligation_id=? WHERE attempt_id=?
+                """, otherObligation, next)).isInstanceOf(org.springframework.dao.DataIntegrityViolationException.class);
+        assertThatThrownBy(() -> jdbc.update("""
+                UPDATE order_payment_attempt_requests SET order_id=?,owner_principal_id=? WHERE attempt_id=?
+                """, other.orderId(), other.owner(), next))
+                .isInstanceOf(org.springframework.dao.DataIntegrityViolationException.class);
+        jdbc.update("UPDATE orders SET expire_at=clock_timestamp() WHERE order_id=?", f.orderId());
+        assertThat(attemptAuthorization.authorize(principal, f.orderId(), accepted.getKey(), "MOCK_BALANCE", "consent"))
+                .isEqualTo(snapshot);
+        assertThatThrownBy(() -> attemptAuthorization.authorize(principal, f.orderId(), accepted.getKey(), "MOCK_BALANCE", "different"))
+                .isInstanceOfSatisfying(OrderException.class, error -> assertThat(error.code()).isEqualTo("IDEMPOTENCY_KEY_CONFLICT"));
+        org.mockito.Mockito.when(principal.principalId()).thenReturn("other-owner");
+        assertThatThrownBy(() -> attemptAuthorization.authorize(principal, f.orderId(), accepted.getKey(), "MOCK_BALANCE", "consent"))
+                .isInstanceOfSatisfying(OrderException.class, error -> assertThat(error.status()).isEqualTo(403));
     }
 
     private record Fixture(String orderId, String reservation, String owner, Claim claim) {}
