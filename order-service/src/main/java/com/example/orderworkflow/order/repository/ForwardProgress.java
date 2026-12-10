@@ -25,6 +25,7 @@ public class ForwardProgress {
         this.json = json;
     }
 
+    /** evidenceId is the local verified_evidence primary key, independent of the owner's wire ID. */
     @Transactional
     public boolean advance(String orderId, UUID token, long generation, UUID evidenceId) {
         var locked = persistence.lock(orderId).filter(s -> s.claimable() && s.owns(token, generation)

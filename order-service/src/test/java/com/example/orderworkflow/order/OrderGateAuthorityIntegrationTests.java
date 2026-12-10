@@ -1326,8 +1326,11 @@ class OrderGateAuthorityIntegrationTests {
         var failedId = UUID.randomUUID();
         var failed = envelope(f, old.intent(), failedId.toString(), PAYMENT, old.attempt(), null, "FAILED", 1);
         intake(failed, old.intent(), captureResult("NO_DEBIT", true).put("paymentId", "PAY-" + f.orderId()));
-        assertThat(persistence.applyCaptureEvidence(f.orderId(), f.claim().token(), f.claim().generation(), failedId))
-                .isTrue();
+        UUID persistedEvidence = jdbc.queryForObject("""
+                SELECT evidence_id FROM verified_evidence WHERE order_id=? AND intent_id=? AND status='FAILED'
+                """, UUID.class, f.orderId(), old.intent().id());
+        assertThat(persistence.applyCaptureEvidence(f.orderId(), f.claim().token(), f.claim().generation(),
+                persistedEvidence)).isTrue();
         assertThat(persistence.retryEligibility(f.orderId(), f.owner()).canRetryPayment()).isTrue();
 
         var principal = org.mockito.Mockito.mock(com.example.orderworkflow.order.security.OrderPrincipal.class);
