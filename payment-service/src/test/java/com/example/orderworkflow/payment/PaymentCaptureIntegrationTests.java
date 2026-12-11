@@ -6,7 +6,11 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
+import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.util.ArrayList;
@@ -14,6 +18,7 @@ import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.TreeMap;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
@@ -31,6 +36,7 @@ import org.springframework.aop.framework.ProxyFactory;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.test.web.client.TestRestTemplate;
+import org.springframework.context.ApplicationContext;
 import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.http.HttpEntity;
 import org.springframework.http.HttpHeaders;
@@ -43,10 +49,12 @@ import org.springframework.jdbc.datasource.DriverManagerDataSource;
 import org.springframework.test.context.ActiveProfiles;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
+import org.springframework.test.web.servlet.setup.MockMvcBuilders;
 import org.springframework.transaction.support.TransactionTemplate;
 import org.springframework.transaction.annotation.AnnotationTransactionAttributeSource;
 import org.springframework.transaction.interceptor.TransactionInterceptor;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
+import org.springframework.web.servlet.HandlerInterceptor;
 import org.testcontainers.containers.PostgreSQLContainer;
 import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
@@ -54,6 +62,8 @@ import org.testcontainers.junit.jupiter.Testcontainers;
 import com.example.orderworkflow.payment.api.PaymentDtos.CaptureRequest;
 import com.example.orderworkflow.payment.api.PaymentDtos.CaptureResponse;
 import com.example.orderworkflow.payment.api.PaymentDtos.ErrorResponse;
+import com.example.orderworkflow.payment.api.PaymentController;
+import com.example.orderworkflow.payment.api.PaymentErrorHandler;
 import com.example.orderworkflow.payment.repository.CaptureRepository;
 import com.example.orderworkflow.payment.repository.CanonicalCaptureReplayRepository;
 import com.example.orderworkflow.payment.repository.PaymentEffectRepository;
@@ -64,6 +74,7 @@ import com.example.orderworkflow.payment.service.CanonicalCaptureService;
 import com.example.orderworkflow.payment.service.PaymentException;
 import com.example.orderworkflow.payment.service.PaymentOrderGateClient;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import jakarta.validation.Validator;
 
 @Testcontainers
 @ActiveProfiles("demo")
@@ -91,6 +102,9 @@ class PaymentCaptureIntegrationTests {
 
     @Autowired
     JdbcTemplate jdbc;
+
+    @Autowired
+    ApplicationContext application;
 
     @BeforeEach
     void clearCaptures() {
@@ -1003,6 +1017,80 @@ class PaymentCaptureIntegrationTests {
         assertThat(f.jdbc().queryForObject("SELECT balance FROM mock_accounts", Integer.class)).isEqualTo(100);
         assertThat(f.jdbc().queryForObject("SELECT count(*) FROM payment_ledger", Integer.class)).isZero();
         assertThat(f.jdbc().queryForObject("SELECT count(*) FROM operation_journal", Integer.class)).isZero();
+    }
+
+    @Test
+    void canonicalCaptureHttpQueriesAndReplayUseStoredSnapshotsWithoutNewWrites() throws Exception {
+        var f = effectFixture("canonical_capture_http_replay", 200);
+        var json = new ObjectMapper();
+        var repository = new CanonicalCaptureReplayRepository(f.jdbc(), json);
+        var legacy = new PaymentCaptureService(new CaptureRepository(f.jdbc()), "IN_PROGRESS");
+        var mvc = MockMvcBuilders.standaloneSetup(
+                        new PaymentController(legacy, repository, json, application.getBean(Validator.class)))
+                .setControllerAdvice(new PaymentErrorHandler())
+                .addInterceptors(application.getBean("paymentOrderAuthentication", HandlerInterceptor.class))
+                .build();
+        UUID attempt = UUID.randomUUID();
+        UUID commandId = UUID.randomUUID();
+        UUID intentId = UUID.randomUUID();
+        String key = "payment:capture:" + f.obligation() + ":" + attempt + ":v1";
+        var business = new TreeMap<>(Map.of(
+                "operation", "CAPTURE", "orderId", "ORDER-1", "obligationId", f.obligation().toString(),
+                "attemptId", attempt.toString(), "commandId", commandId.toString(), "intentId", intentId.toString(),
+                "ownerPrincipalId", "OWNER-1", "amount", "100.00", "currency", "VND"));
+        var wire = json.valueToTree(business);
+        var envelope = (com.fasterxml.jackson.databind.node.ObjectNode) wire;
+        envelope.remove("operation");
+        envelope.put("generation", 1).put("claimToken", UUID.randomUUID().toString()).put("correlationId", "trace")
+                .put("payloadHash", HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256")
+                        .digest(json.writeValueAsBytes(business))));
+        var command = CanonicalCaptureCommand.parse(envelope, commandId.toString(), "trace", key);
+        var invocation = new PaymentEffectRepository.Invocation(commandId, intentId, "TX-HTTP-REPLAY", 1);
+        String paymentId = f.tx().execute(tx ->
+                f.effects().prepareCapture(command, "OWNER-1", command.payloadHash(), 1, invocation));
+        String byId = "/internal/v1/payments/" + paymentId;
+        var byKey = URI.create("/internal/v1/payments/by-idempotency-key/" + key.replace(":", "%3A"));
+        var queryHeaders = orderHeaders("trace");
+
+        var pending = json.readTree(mvc.perform(get(byId).headers(queryHeaders))
+                .andExpect(status().isOk()).andReturn().getResponse().getContentAsByteArray());
+        assertThat(pending.size()).isEqualTo(14);
+        assertThat(pending.path("status").asText()).isEqualTo("IN_PROGRESS");
+        f.jdbc().update("UPDATE payment_attempts SET status = 'UNKNOWN' WHERE attempt_id = ?", attempt);
+        var unknown = json.readTree(mvc.perform(get(byKey).headers(queryHeaders))
+                .andExpect(status().isOk()).andReturn().getResponse().getContentAsByteArray());
+        assertThat(unknown.size()).isEqualTo(14);
+        assertThat(unknown.path("status").asText()).isEqualTo("UNKNOWN");
+        assertThat(unknown.path("debitEvidence").isNull()).isTrue();
+
+        f.jdbc().update("UPDATE payment_attempts SET status = 'IN_PROGRESS' WHERE attempt_id = ?", attempt);
+        f.tx().execute(tx -> f.effects().postCapture("ORDER-1", f.obligation(), "OWNER-1", attempt, invocation));
+        String stored = f.jdbc().queryForObject("SELECT response_snapshot::text FROM operation_journal", String.class);
+        var snapshot = json.readTree(stored);
+        assertThat(snapshot.size()).isEqualTo(14);
+        for (var query : List.of(get(byId), get(byKey))) {
+            var response = mvc.perform(query.headers(queryHeaders)).andExpect(status().isOk()).andReturn().getResponse();
+            assertThat(json.readTree(response.getContentAsByteArray())).isEqualTo(snapshot);
+        }
+        mvc.perform(get(byId)).andExpect(status().isUnauthorized());
+        mvc.perform(get("/internal/v1/payments/NO-SUCH-PAYMENT").headers(queryHeaders)).andExpect(status().isNotFound());
+        var postHeaders = headers(key, commandId.toString(), "trace");
+        var replay = mvc.perform(post("/internal/v1/payments/captures").headers(postHeaders).content(envelope.toString()))
+                .andExpect(status().isOk()).andReturn().getResponse();
+        assertThat(json.readTree(replay.getContentAsByteArray())).isEqualTo(snapshot);
+        var invalidHash = envelope.deepCopy().put("payloadHash", "b".repeat(64));
+        mvc.perform(post("/internal/v1/payments/captures").headers(postHeaders).content(invalidHash.toString()))
+                .andExpect(status().isBadRequest());
+        business.put("ownerPrincipalId", "OTHER");
+        var wrongPrincipal = envelope.deepCopy().put("ownerPrincipalId", "OTHER")
+                .put("payloadHash", HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256")
+                        .digest(json.writeValueAsBytes(business))));
+        mvc.perform(post("/internal/v1/payments/captures").headers(postHeaders).content(wrongPrincipal.toString()))
+                .andExpect(status().isNotFound());
+        assertThat(f.jdbc().queryForObject("SELECT balance FROM mock_accounts", Integer.class)).isEqualTo(100);
+        assertThat(f.jdbc().queryForObject("SELECT count(*) FROM payment_ledger", Integer.class)).isOne();
+        assertThat(f.jdbc().queryForList("SELECT response_snapshot::text FROM operation_journal", String.class))
+                .containsExactly(stored);
     }
 
     @Test
