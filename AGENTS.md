@@ -79,15 +79,15 @@ Năm trạng thái không đồng nghĩa: nội dung được reviewer chấp nh
 
 ### Linh — Order & Saga (`nguyenthihuyenlinh236`)
 
-Authentication/authorization, Order API/migration/State Machine, Saga persistence, Durable Intent, Gate/Evidence, Orchestrator, TTL, retry/reconciliation/recovery, system resilience test, observability, runbook và CI/CD delivery workflow/versioning.
+Authentication/authorization, Order API/migration/State Machine, Saga persistence, Durable Intent, Gate/Evidence, Orchestrator, TTL, retry/reconciliation/recovery, system resilience test và quản lý Project Sync (#79). Linh chịu trách nhiệm evidence kỹ thuật Order/Saga cho O09.
 
 ### Lan Anh — Inventory & Payment (`nguyenlananh290605-sudo`)
 
-Inventory, Commit/Undo, Inventory Gate/Closure, Payment, mock account, Obligation/Attempts/ledger, Capture/Refund, Payment Gate/Closure, component contract tests và fault injection.
+Inventory, Commit/Undo, Inventory Gate/Closure, Payment, mock account, Obligation/Attempts/ledger, Capture/Refund, Payment Gate/Closure, component contract tests, fault injection và tổng hợp observability/Recovery Runbook (O09 #52).
 
 ### Hà — Frontend & Messaging (`vuha410`)
 
-UI/UX, frontend, RabbitMQ topology, Outbox Publisher, Notification Inbox/Task/Quarantine/worker/recovery, Happy Path integration, E2E/demo, retention/replay và Change Request evidence.
+UI/UX, frontend, RabbitMQ topology, Outbox Publisher, Notification Inbox/Task/Quarantine/worker/recovery, Happy Path integration, E2E/demo, retention/replay, Change Request evidence và CI/CD delivery workflow/versioning (O10 #69).
 
 Không làm thay issue của owner khác. Khi interface, schema hoặc file dùng chung thuộc owner khác, ghi dependency, đề xuất thay đổi và phối hợp trước khi sửa. O10 sở hữu delivery workflow và `infra/cd`; H04 vẫn sở hữu Compose/infra gốc, RabbitMQ topology, durable volume và readiness. O10 chỉ dùng overlay additive và phải phối hợp H04, không sửa hoặc chiếm ownership hạ tầng gốc.
 
@@ -103,8 +103,8 @@ Không làm thay issue của owner khác. Khi interface, schema hoặc file dùn
 | O06 | [#50](https://github.com/nguyenthihuyenlinh236/SE2026-T02-Resilient-Order-Workflow/issues/50) | Linh | TTL Worker và Compensation |
 | O07 | [#51](https://github.com/nguyenthihuyenlinh236/SE2026-T02-Resilient-Order-Workflow/issues/51) | Linh | Retry, Reconciliation và Recovery |
 | O08 | [#33](https://github.com/nguyenthihuyenlinh236/SE2026-T02-Resilient-Order-Workflow/issues/33) | Linh | Resilience Testing |
-| O09 | [#52](https://github.com/nguyenthihuyenlinh236/SE2026-T02-Resilient-Order-Workflow/issues/52) | Linh | Observability và Recovery Runbook |
-| O10 | [#69](https://github.com/nguyenthihuyenlinh236/SE2026-T02-Resilient-Order-Workflow/issues/69) | Linh | CI/CD pipeline và quản lý phiên bản triển khai |
+| O09 | [#52](https://github.com/nguyenthihuyenlinh236/SE2026-T02-Resilient-Order-Workflow/issues/52) | Lan Anh | Observability và Recovery Runbook |
+| O10 | [#69](https://github.com/nguyenthihuyenlinh236/SE2026-T02-Resilient-Order-Workflow/issues/69) | Hà | CI/CD pipeline và quản lý phiên bản triển khai |
 | A01 | [#53](https://github.com/nguyenthihuyenlinh236/SE2026-T02-Resilient-Order-Workflow/issues/53) | Lan Anh | Commit và Undo Commit |
 | A02 | [#54](https://github.com/nguyenthihuyenlinh236/SE2026-T02-Resilient-Order-Workflow/issues/54) | Lan Anh | Inventory Gate và Closure |
 | A03 | [#55](https://github.com/nguyenthihuyenlinh236/SE2026-T02-Resilient-Order-Workflow/issues/55) | Lan Anh | Mock Account, Obligation và Ledger |
@@ -125,6 +125,8 @@ Không làm thay issue của owner khác. Khi interface, schema hoặc file dùn
 | H10 | [#67](https://github.com/nguyenthihuyenlinh236/SE2026-T02-Resilient-Order-Workflow/issues/67) | Hà | Retention, Replay và Change Request |
 
 Bảng chỉ giải mã backlog ID và owner; description GitHub mới là scope/AC chi tiết.
+
+Điều chỉnh ownership 10/12/2026: O09 (#52) → Lan Anh; O10 (#69) → Hà. Giữ nguyên backlog ID, dependency, scope và AC. #79 vẫn thuộc Linh theo assignee hiện tại. Mỗi owner cung cấp evidence/log/metric của module mình; O09 tổng hợp, O08 vẫn do Linh phụ trách, H08/H09 vẫn do Hà phụ trách. Chuyển owner không tự cấp READY hay bỏ HOLD; checkpoint/branch hiện có chỉ tiếp quản sau khi xác minh writer đã dừng và WIP §17.2 còn slot. Reviewer độc lập có chuyên môn tương ứng; không tự approve công việc của mình.
 
 ## 6. Complete Dependency Matrix
 

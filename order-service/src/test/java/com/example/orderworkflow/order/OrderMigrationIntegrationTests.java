@@ -305,7 +305,32 @@ class OrderMigrationIntegrationTests {
                     SELECT gen_random_uuid(),intent_id,'old-tx',7,'ACCEPTED',repeat('b',64),repeat('c',64)
                     FROM saga_intents WHERE idempotency_key='old-key'
                     """);
+            configuration.target(MigrationVersion.fromVersion("10")).load().migrate();
+            statement.executeUpdate("""
+                    INSERT INTO verified_evidence(evidence_id, order_id, source_service, operation, entity_id,
+                        evidence_version, intent_id, status, payload, payload_hash, hash_schema_version,
+                        observed_at, command_id, command_payload_hash, evidence_hash, received_at)
+                    SELECT 'abcdabcd-1234-4234-8234-123456789abc', 'old', 'inventory-service', 'RESERVE',
+                        'res', '1', intent_id, 'RESERVED',
+                        '{"_envelope":{"sourceService":"inventory-service","evidenceId":"legacy-wire"}}',
+                        repeat('a',64), 'canonical-v1', now(), command_id, repeat('a',64), repeat('a',64), now()
+                    FROM saga_intents WHERE idempotency_key='old-key'
+                    """);
+            statement.executeUpdate("""
+                    INSERT INTO saga_audit(audit_id,saga_id,order_id,actor_type,actor_id,action,evidence_ids,correlation_id,happened_at)
+                    SELECT gen_random_uuid(),saga_id,order_id,'SYSTEM','test','PRE_V011',
+                        ARRAY['abcdabcd-1234-4234-8234-123456789abc'::uuid],'legacy-fixture',now() FROM sagas WHERE order_id='old'
+                    """);
             configuration.target(MigrationVersion.LATEST).load().migrate();
+            assertThat(count(statement, """
+                    SELECT count(*) FROM verified_evidence e JOIN saga_audit a ON e.evidence_id=ANY(a.evidence_ids)
+                    WHERE a.action='PRE_V011' AND e.evidence_id='abcdabcd-1234-4234-8234-123456789abc'
+                      AND e.payload->'_envelope'->>'evidenceId'='legacy-wire'
+                    """)).isOne();
+            assertThat(count(statement, """
+                    SELECT count(*) FROM pg_indexes WHERE schemaname=current_schema()
+                      AND indexname='verified_evidence_source_wire_id_uq'
+                    """)).isOne();
             try (var rows = statement.executeQuery("""
                     SELECT idempotency_key,issued_generation,dispatch_generation,status FROM saga_intents
                     ORDER BY idempotency_key
