@@ -25,6 +25,7 @@ import org.springframework.security.crypto.password.PasswordEncoder;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.support.TransactionTemplate;
 import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import com.example.orderworkflow.order.security.OrderPrincipal;
 import com.example.orderworkflow.order.service.OrderService;
 import com.example.orderworkflow.order.service.OrderException;
@@ -46,6 +47,7 @@ import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
 
 import com.example.orderworkflow.order.api.OrderDtos.ErrorResponse;
+import com.example.orderworkflow.order.api.OrderDtos.GetOrderResponse;
 import com.example.orderworkflow.order.api.OrderDtos.OrderResponse;
 import com.example.orderworkflow.order.repository.SagaRepository;
 import com.example.orderworkflow.order.repository.OrderGateAuthority;
@@ -74,6 +76,7 @@ class OrderIntegrationTests {
     @Autowired SagaRepository sagaRepository;
     @Autowired OrderGateAuthority gate;
     @Autowired OrderService orders;
+    @Autowired ObjectMapper json;
     @Autowired UserDetailsService users;
     @Autowired PasswordEncoder encoder;
     @Autowired PlatformTransactionManager transactions;
@@ -177,6 +180,115 @@ class OrderIntegrationTests {
         assertDenied("INVALID_IDENTIFIER", () -> orders.get("bad.id", principal("customer-one")));
         assertThat(http.exchange("/api/v1/orders/" + created.orderId(), HttpMethod.GET,
                 new HttpEntity<>(customerSession), JsonNode.class).getStatusCode()).isEqualTo(HttpStatus.FORBIDDEN);
+    }
+
+    @Test
+    void getOrderWireContractKeepsNullableFieldsWithoutDefaultingRetryEligibility() {
+        var created = create("read-wire", request(items(item("SKU-001", 2)))).getBody();
+        var projection = orders.get(created.orderId(), principal("customer-one"));
+        JsonNode response = json.valueToTree(GetOrderResponse.from(projection, false, null));
+
+        assertThat(response.properties()).extracting(Map.Entry::getKey).containsExactlyInAnyOrder(
+                "orderId", "status", "createdAt", "expireAt", "storeId", "items", "totalAmount", "currency",
+                "consentReference", "reservationStatus", "obligationId", "currentAttemptId", "attempts",
+                "canRetryPayment", "retryReason", "correlationId");
+        assertThat(response.path("orderId").textValue()).isEqualTo(created.orderId());
+        assertThat(response.path("status").textValue()).isEqualTo("PENDING");
+        assertThat(response.path("createdAt").textValue()).isEqualTo(created.createdAt().toString());
+        assertThat(response.path("expireAt").textValue()).isEqualTo(created.expireAt().toString());
+        assertThat(response.path("storeId").textValue()).isEqualTo("STORE-001");
+        assertThat(response.path("totalAmount").textValue()).isEqualTo("250000.00");
+        assertThat(response.path("currency").textValue()).isEqualTo("VND");
+        assertThat(response.path("consentReference").textValue()).isEqualTo(projection.consentReference());
+        assertThat(response.path("correlationId").textValue()).isEqualTo(created.correlationId());
+        assertThat(response.path("obligationId").textValue()).isEqualTo(projection.obligationId().toString());
+        assertThat(response.path("currentAttemptId").isNull()).isTrue();
+        assertThat(response.path("attempts").isArray()).isTrue();
+        assertThat(response.path("attempts")).isEmpty();
+        assertThat(response.path("canRetryPayment").booleanValue()).isFalse();
+        assertThat(response.path("retryReason").isNull()).isTrue();
+        assertThat(response.path("reservationStatus").textValue()).isEqualTo("NOT_CREATED");
+        assertThat(response.path("items").get(0)).isEqualTo(json.createObjectNode()
+                .put("sku", "SKU-001").put("quantity", 2).put("unitPrice", "125000.00").put("lineTotal", "250000.00"));
+
+        JsonNode allowed = json.valueToTree(GetOrderResponse.from(projection, true, null));
+        assertThat(allowed.path("canRetryPayment").isBoolean()).isTrue();
+        assertThat(allowed.path("canRetryPayment").booleanValue()).isTrue();
+
+        // Exercise the nullable join with a read-side fixture that has no obligation row.
+        jdbc.update("DELETE FROM payment_obligations WHERE order_id=?", created.orderId());
+        var withoutObligation = orders.get(created.orderId(), principal("customer-one"));
+        JsonNode missing = json.valueToTree(GetOrderResponse.from(withoutObligation, false, null));
+        assertThat(missing.path("obligationId").isNull()).isTrue();
+        assertThat(missing.path("currentAttemptId").isNull()).isTrue();
+        assertThat(missing.path("attempts")).isEmpty();
+    }
+
+    @Test
+    void projectionReadsOnlyTheBoundObligationAndAttemptsWithoutChangingDurableState() {
+        var created = create("read-attempts", request(items(item("SKU-001", 1)))).getBody();
+        var unrelated = create("other-obligation", request(items(item("SKU-002", 1)))).getBody();
+        UUID obligation = orders.get(created.orderId(), principal("customer-one")).obligationId();
+        UUID otherObligation = orders.get(unrelated.orderId(), principal("customer-one")).obligationId();
+        UUID failed = seedAttempt(obligation, 1, "FAILED");
+        UUID current = seedAttempt(obligation, 2, "NOT_STARTED");
+        seedAttempt(otherObligation, 1, "NOT_STARTED");
+        jdbc.update("UPDATE payment_obligations SET current_attempt_id=? WHERE obligation_id=?", current, obligation);
+        jdbc.update("UPDATE orders SET reservation_status='RESERVED' WHERE order_id=?", created.orderId());
+
+        var before = readModelState();
+        var projection = orders.get(created.orderId(), principal("customer-one"));
+        JsonNode response = json.valueToTree(GetOrderResponse.from(projection, false, "ATTEMPT_ALREADY_OPEN"));
+        assertThat(response.path("reservationStatus").textValue()).isEqualTo("RESERVED");
+        assertThat(response.path("obligationId").textValue()).isEqualTo(obligation.toString());
+        assertThat(response.path("currentAttemptId").textValue()).isEqualTo(current.toString());
+        assertThat(response.path("retryReason").textValue()).isEqualTo("ATTEMPT_ALREADY_OPEN");
+        assertThat(response.path("attempts")).containsExactly(
+                json.createObjectNode().put("attemptId", failed.toString()).put("paymentId", "PAY-" + failed)
+                        .put("status", "FAILED").put("reasonCode", "PROVIDER_DECLINED").put("retryable", true),
+                json.createObjectNode().put("attemptId", current.toString()).putNull("paymentId")
+                        .put("status", "NOT_STARTED").putNull("reasonCode").put("retryable", false));
+        assertThat(readModelState()).isEqualTo(before);
+    }
+
+    @Test
+    void orderReadAndPaymentAttemptRoutesRemainClosed() {
+        var created = create("closed-routes", request(items(item("SKU-001", 1)))).getBody();
+        String path = "/api/v1/orders/" + created.orderId();
+        assertDenied("UNAUTHENTICATED", () -> orders.get(created.orderId(), null));
+        assertThat(http.getForEntity(path, ErrorResponse.class).getStatusCode()).isEqualTo(HttpStatus.UNAUTHORIZED);
+        assertThat(http.exchange(path, HttpMethod.GET, new HttpEntity<>(customerSession), ErrorResponse.class)
+                .getStatusCode()).isEqualTo(HttpStatus.FORBIDDEN);
+        assertThat(http.postForEntity(path + "/payment-attempts",
+                new HttpEntity<>("{}", headers("disabled-attempt")), ErrorResponse.class).getStatusCode())
+                .isEqualTo(HttpStatus.FORBIDDEN);
+        assertThat(count("payment_attempts")).isZero();
+    }
+
+    private UUID seedAttempt(UUID obligation, int ordinal, String status) {
+        UUID id = UUID.randomUUID();
+        boolean failed = "FAILED".equals(status);
+        jdbc.update("""
+                INSERT INTO payment_attempts(attempt_id,obligation_id,ordinal,command_id,idempotency_key,
+                    payload_hash,hash_schema_version,status,payment_id,reason_code,retryable,amount,currency,final_at)
+                VALUES (?,?,?,?,?,repeat('a',64),'canonical-v1',?,?,?,?,125000.00,'VND',
+                    CASE WHEN ? THEN clock_timestamp() END)
+                """, id, obligation, ordinal, UUID.randomUUID(), "attempt-" + id, status,
+                failed ? "PAY-" + id : null, failed ? "PROVIDER_DECLINED" : null, failed, failed);
+        return id;
+    }
+
+    private List<String> readModelState() {
+        return jdbc.queryForList("""
+                SELECT to_jsonb(o)::text FROM orders o
+                UNION ALL SELECT to_jsonb(i)::text FROM order_items i
+                UNION ALL SELECT to_jsonb(p)::text FROM payment_obligations p
+                UNION ALL SELECT to_jsonb(a)::text FROM payment_attempts a
+                UNION ALL SELECT to_jsonb(r)::text FROM order_idempotency r
+                UNION ALL SELECT to_jsonb(s)::text FROM sagas s
+                UNION ALL SELECT to_jsonb(e)::text FROM outbox_events e
+                ORDER BY 1
+                """, String.class);
     }
 
     @Test
