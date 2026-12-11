@@ -2,6 +2,10 @@ package com.example.orderworkflow.payment;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.mock;
 
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
@@ -23,6 +27,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.flywaydb.core.Flyway;
+import org.springframework.aop.framework.ProxyFactory;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.test.web.client.TestRestTemplate;
@@ -39,6 +44,9 @@ import org.springframework.test.context.ActiveProfiles;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
 import org.springframework.transaction.support.TransactionTemplate;
+import org.springframework.transaction.annotation.AnnotationTransactionAttributeSource;
+import org.springframework.transaction.interceptor.TransactionInterceptor;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 import org.testcontainers.containers.PostgreSQLContainer;
 import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
@@ -54,6 +62,7 @@ import com.example.orderworkflow.payment.service.PaymentCaptureService;
 import com.example.orderworkflow.payment.service.CanonicalCaptureCommand;
 import com.example.orderworkflow.payment.service.CanonicalCaptureService;
 import com.example.orderworkflow.payment.service.PaymentException;
+import com.example.orderworkflow.payment.service.PaymentOrderGateClient;
 import com.fasterxml.jackson.databind.ObjectMapper;
 
 @Testcontainers
@@ -668,7 +677,7 @@ class PaymentCaptureIntegrationTests {
     void independentlyAuthorizedRetryDebitsOnceAndKeepsFailedAttemptReplay() {
         var f = effectFixture("canonical_capture_business_retry", 50);
         var service = new CanonicalCaptureService(f.effects(),
-                new CanonicalCaptureReplayRepository(f.jdbc(), new ObjectMapper()));
+                new CanonicalCaptureReplayRepository(f.jdbc(), new ObjectMapper()), mock(PaymentOrderGateClient.class));
 
         var first = retryCommand(f.obligation(), "a");
         var failed = f.tx().execute(status -> service.capture(first, captureGrant(first, "TX-FAILED", 1)));
@@ -716,7 +725,7 @@ class PaymentCaptureIntegrationTests {
     void canonicalDuplicateCommandsSerializeAndReturnOneDebitSnapshot() throws Exception {
         var f = effectFixture("canonical_same_command_race", 200);
         var service = new CanonicalCaptureService(f.effects(),
-                new CanonicalCaptureReplayRepository(f.jdbc(), new ObjectMapper()));
+                new CanonicalCaptureReplayRepository(f.jdbc(), new ObjectMapper()), mock(PaymentOrderGateClient.class));
         UUID attempt = UUID.randomUUID();
         var command = new CanonicalCaptureCommand(UUID.randomUUID(), "trace", UUID.randomUUID(), UUID.randomUUID(),
                 1, "a".repeat(64), "ORDER-1", f.obligation(), attempt, "OWNER-1", "100.00", "VND",
@@ -801,7 +810,7 @@ class PaymentCaptureIntegrationTests {
         tx.executeWithoutResult(status -> mode.cutOverToCanonical());
         jdbc.update("INSERT INTO mock_accounts VALUES ('ACCT-1', 'OWNER-1', 'VND', 100, 0)");
         var service = new CanonicalCaptureService(new PaymentEffectRepository(jdbc, mode),
-                new CanonicalCaptureReplayRepository(jdbc, new ObjectMapper()));
+                new CanonicalCaptureReplayRepository(jdbc, new ObjectMapper()), mock(PaymentOrderGateClient.class));
         UUID obligation = UUID.randomUUID();
         UUID attempt = UUID.randomUUID();
         var command = new CanonicalCaptureCommand(UUID.randomUUID(), "trace", UUID.randomUUID(), UUID.randomUUID(),
@@ -829,6 +838,71 @@ class PaymentCaptureIntegrationTests {
         assertThat(jdbc.queryForObject("SELECT count(*) FROM payment_ledger", Integer.class)).isOne();
         assertThat(jdbc.queryForObject("SELECT target_transaction_id FROM operation_journal", String.class))
                 .isEqualTo("TX-2");
+    }
+
+    @Test
+    void forwardCaptureUsesFreshGatePerTransactionAndRollsBackBeforeReplay() {
+        var db = migratedDatabase("capture_forward_transaction", "7");
+        var jdbc = new JdbcTemplate(db);
+        var manager = new DataSourceTransactionManager(db);
+        var mode = new PaymentWriteModeRepository(jdbc);
+        new TransactionTemplate(manager).executeWithoutResult(status -> mode.cutOverToCanonical());
+        jdbc.update("INSERT INTO mock_accounts VALUES ('ACCT-1', 'OWNER-1', 'VND', 175, 0)");
+
+        var command = retryCommand(UUID.randomUUID(), "a");
+        var grant = new CanonicalCaptureService.VerifiedAttempt("OWNER-1", command.payloadHash(), 1);
+        var gate = mock(PaymentOrderGateClient.class);
+        var invocations = new ArrayList<UUID>();
+        var targets = new ArrayList<UUID>();
+        doAnswer(call -> {
+            assertThat(TransactionSynchronizationManager.hasResource(db)).isTrue();
+            assertThat(jdbc.queryForObject("""
+                    SELECT status = 'GUARD_ONLY' AND account_id IS NULL AND amount IS NULL AND currency IS NULL
+                    FROM payment_obligations WHERE obligation_id = ?
+                    """, Boolean.class, command.obligationId())).isTrue();
+            assertThat(jdbc.queryForObject("SELECT balance FROM mock_accounts", Integer.class)).isEqualTo(175);
+            for (String table : List.of("payment_attempts", "payment_ledger", "operation_journal")) {
+                assertThat(jdbc.queryForObject("SELECT count(*) FROM " + table, Integer.class)).isZero();
+            }
+            invocations.add(call.getArgument(1));
+            targets.add(call.getArgument(2));
+            if (invocations.size() == 1) throw new PaymentException(409, "GATE_DENIED", "Denied by fixture");
+            if (invocations.size() == 2) throw new PaymentException(503, "SERVICE_UNAVAILABLE", "Lost fixture response");
+            return null;
+        }).when(gate).requireAccepted(eq(command), any(UUID.class), any(UUID.class));
+
+        var service = new CanonicalCaptureService(new PaymentEffectRepository(jdbc, mode),
+                new CanonicalCaptureReplayRepository(jdbc, new ObjectMapper()), gate);
+        var interceptor = new TransactionInterceptor();
+        interceptor.setTransactionManager(manager);
+        interceptor.setTransactionAttributeSource(new AnnotationTransactionAttributeSource());
+        var proxy = new ProxyFactory(service);
+        proxy.addAdvice(interceptor);
+        var forward = (CanonicalCaptureService) proxy.getProxy();
+
+        var wrongGrant = new CanonicalCaptureService.VerifiedAttempt("OTHER", command.payloadHash(), 1);
+        assertThatThrownBy(() -> forward.captureWithGate(command, wrongGrant))
+                .isInstanceOfSatisfying(PaymentException.class, e -> assertThat(e.code()).isEqualTo("GATE_DENIED"));
+        assertThat(invocations).isEmpty();
+        for (String error : List.of("GATE_DENIED", "SERVICE_UNAVAILABLE")) {
+            assertThatThrownBy(() -> forward.captureWithGate(command, grant))
+                    .isInstanceOfSatisfying(PaymentException.class, e -> assertThat(e.code()).isEqualTo(error));
+            for (String table : List.of("payment_obligations", "payment_attempts", "payment_ledger", "operation_journal")) {
+                assertThat(jdbc.queryForObject("SELECT count(*) FROM " + table, Integer.class)).isZero();
+            }
+            assertThat(jdbc.queryForObject("SELECT balance FROM mock_accounts", Integer.class)).isEqualTo(175);
+        }
+
+        var committed = forward.captureWithGate(command, grant);
+        assertThat(committed.path("status").asText()).isEqualTo("SUCCEEDED");
+        assertThat(forward.captureWithGate(command, grant)).isEqualTo(committed);
+        assertThat(invocations).hasSize(3).doesNotHaveDuplicates();
+        assertThat(targets).hasSize(3).doesNotHaveDuplicates();
+        assertThat(jdbc.queryForObject("SELECT balance FROM mock_accounts", Integer.class)).isEqualTo(75);
+        assertThat(jdbc.queryForList("SELECT attempt_id FROM payment_ledger", UUID.class))
+                .containsExactly(command.attemptId());
+        assertThat(jdbc.queryForList("SELECT target_transaction_id FROM operation_journal", String.class))
+                .containsExactly(targets.get(2).toString());
     }
 
     @Test
