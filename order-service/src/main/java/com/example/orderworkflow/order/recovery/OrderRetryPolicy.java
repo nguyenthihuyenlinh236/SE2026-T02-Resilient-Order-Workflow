@@ -126,7 +126,8 @@ public final class OrderRetryPolicy {
 
     /**
      * Resumes a persisted decision. Ordinary slots retain the stored due time. Payment slots are
-     * checked against their phase, the current window and the budget before they can become due.
+     * checked against their phase, the current window and the budget. Missed payment main slots
+     * advance to the next eligible grid position without consuming an attempt.
      */
     public Decision resume(Operation operation, State state, Decision persisted, Instant now) {
         validate(operation, state, now);
@@ -158,7 +159,7 @@ public final class OrderRetryPolicy {
                 || !offset.equals(interval.multipliedBy(offset.dividedBy(interval)))) {
             throw new IllegalArgumentException("Persisted payment slot is outside its configured phase grid");
         }
-        if (used < limit && (now.isBefore(end) || (now.equals(end) && slot.dueAt().equals(end)))) {
+        if (used < limit && !now.isAfter(slot.dueAt())) {
             return persisted;
         }
         return nextPayment(state, anchor, null, now);

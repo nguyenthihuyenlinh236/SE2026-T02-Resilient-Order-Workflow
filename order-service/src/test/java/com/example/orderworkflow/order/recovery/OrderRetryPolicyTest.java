@@ -82,10 +82,20 @@ class OrderRetryPolicyTest {
         var saved = policy.after(operation, state(1, 0, 0, 0, null), UNKNOWN, null, START, Duration.ZERO);
         var restarted = new OrderRetryPolicy(DEMO);
         var state = state(1, 0, 0, 0, START);
-        assertThat(restarted.resume(operation, state, saved, START.plusSeconds(42))).isEqualTo(saved);
+        Instant restart = START.plusSeconds(42);
+        var resumed = restarted.resume(operation, state, saved, restart);
+        assertSlot(resumed, PAYMENT_FAST_QUERY, START.plusSeconds(45));
+        assertThat(resumed.dueAt(restart)).isFalse();
+        assertThat(restarted.resume(operation, state, saved, restart)).isEqualTo(resumed);
+        assertThat(restarted.resume(operation, state, resumed, restart)).isEqualTo(resumed);
+        assertThat(restarted.resume(operation, state, resumed, START.plusSeconds(45))).isEqualTo(resumed);
+
         var next = restarted.after(operation, state(1, 0, 1, 0, START), QUERY_TIMEOUT,
-                saved.slot(), START.plusSeconds(42), Duration.ZERO);
-        assertSlot(next, PAYMENT_FAST_QUERY, START.plusSeconds(45));
+                resumed.slot(), START.plusSeconds(45), Duration.ZERO);
+        assertSlot(next, PAYMENT_FAST_QUERY, START.plusSeconds(50));
+        assertThat(next.dueAt(START.plusSeconds(45))).isFalse();
+        assertSlot(restarted.resume(operation, state, saved, START.plusSeconds(45)),
+                PAYMENT_FAST_QUERY, START.plusSeconds(50));
         assertSlot(restarted.resume(operation, state, saved, START.plusSeconds(60)),
                 PAYMENT_SLOW_QUERY, START.plusSeconds(90));
         assertSlot(restarted.resume(operation, state, saved, START.plusSeconds(91)),
@@ -100,6 +110,32 @@ class OrderRetryPolicyTest {
         assertThat(restarted.resume(operation, state, finalSlot, START.plusSeconds(600))).isEqualTo(finalSlot);
         assertSlot(restarted.resume(operation, state, finalSlot, START.plusSeconds(600).plusNanos(1)),
                 BACKGROUND_QUERY, START.plusSeconds(900).plusNanos(1));
+    }
+
+    @ParameterizedTest
+    @EnumSource(value = OrderRetryPolicy.Operation.class, names = {"CAPTURE", "REFUND"})
+    void overdueSlowSlotsSkipAheadAndEndpointsRequireTheirOwnBudget(OrderRetryPolicy.Operation operation) {
+        var initial = policy.after(operation, state(1, 0, 0, 0, null), UNKNOWN, null, START, Duration.ZERO);
+        var state = state(1, 0, 11, 0, START);
+        var fastEndpoint = policy.resume(operation, state, initial, START.plusSeconds(59));
+        assertSlot(fastEndpoint, PAYMENT_FAST_QUERY, START.plusSeconds(60));
+        assertThat(policy.resume(operation, state, fastEndpoint, START.plusSeconds(60))).isEqualTo(fastEndpoint);
+        var fastExhausted = state(1, 0, 12, 0, START);
+        var slow = policy.resume(operation, fastExhausted, fastEndpoint, START.plusSeconds(60));
+        assertSlot(slow, PAYMENT_SLOW_QUERY, START.plusSeconds(90));
+
+        Instant restart = START.plusSeconds(137);
+        var resumed = policy.resume(operation, fastExhausted, slow, restart);
+        assertSlot(resumed, PAYMENT_SLOW_QUERY, START.plusSeconds(150));
+        assertThat(resumed.dueAt(restart)).isFalse();
+        assertThat(policy.resume(operation, fastExhausted, resumed, restart)).isEqualTo(resumed);
+        assertSlot(policy.resume(operation, fastExhausted, slow, START.plusSeconds(600)),
+                BACKGROUND_QUERY, START.plusSeconds(900));
+
+        var slowEndpoint = policy.resume(operation, fastExhausted, slow, START.plusSeconds(599));
+        assertSlot(slowEndpoint, PAYMENT_SLOW_QUERY, START.plusSeconds(600));
+        assertSlot(policy.resume(operation, state(1, 0, 12, 18, START), slowEndpoint, START.plusSeconds(600)),
+                BACKGROUND_QUERY, START.plusSeconds(900));
     }
 
     @Test
