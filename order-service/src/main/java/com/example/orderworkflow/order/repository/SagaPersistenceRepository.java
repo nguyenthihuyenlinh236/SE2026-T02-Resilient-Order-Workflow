@@ -372,7 +372,7 @@ public class SagaPersistenceRepository {
         if (List.of("NO_EFFECT", "EFFECT_FOUND", "EFFECT_UNRESOLVED").contains(e.status())) {
             throw new IllegalArgumentException("Closure status requires a verified destination journal");
         }
-        return insertEvidenceLocked(orderId, e, null, saga);
+        return insertEvidenceLocked(orderId, e, null, saga, false);
     }
 
     public record ClosureJournal(String id, String key, long generation, Instant closedAt, String effectId) { }
@@ -387,6 +387,16 @@ public class SagaPersistenceRepository {
     }
 
     boolean recordClosureEvidenceLocked(String orderId, Evidence e, ClosureJournal journal, LockedSaga saga) {
+        return recordClosureEvidenceLocked(orderId, e, journal, saga, false);
+    }
+
+    boolean recordIntakeEvidenceLocked(String orderId, Evidence e, ClosureJournal journal, LockedSaga saga) {
+        return journal == null ? insertEvidenceLocked(orderId, e, null, saga, true)
+                : recordClosureEvidenceLocked(orderId, e, journal, saga, true);
+    }
+
+    private boolean recordClosureEvidenceLocked(String orderId, Evidence e, ClosureJournal journal, LockedSaga saga,
+            boolean wireIdentity) {
         boolean capture = "CAPTURE".equals(e.operation());
         boolean inventory = List.of("RESERVE", "COMMIT", "CANCEL").contains(e.operation());
         String scope = capture && e.attemptId() != null ? e.attemptId().toString() : e.resourceId();
@@ -418,10 +428,15 @@ public class SagaPersistenceRepository {
                 """, Boolean.class, e.intentId(), orderId, "NO_EFFECT".equals(e.status()), journal.generation(),
                 scope, scope));
         if (!matches) throw new IllegalArgumentException("Closure does not cover the original dispatch identity");
-        return insertEvidenceLocked(orderId, e, journal, saga);
+        return insertEvidenceLocked(orderId, e, journal, saga, wireIdentity);
     }
 
-    private boolean insertEvidenceLocked(String orderId, Evidence e, ClosureJournal journal, LockedSaga s) {
+    private boolean insertEvidenceLocked(String orderId, Evidence e, ClosureJournal journal, LockedSaga s,
+            boolean wireIdentity) {
+        String conflictTarget = wireIdentity ? """
+                ON CONFLICT (source_service COLLATE "C", (payload -> '_envelope' ->> 'evidenceId') COLLATE "C")
+                WHERE jsonb_typeof(payload -> '_envelope' -> 'evidenceId') = 'string' DO NOTHING
+                """ : "ON CONFLICT (source_service,operation,entity_id,evidence_version) DO NOTHING";
         int inserted = jdbc.update("""
                 INSERT INTO verified_evidence(evidence_id,order_id,source_service,operation,entity_id,evidence_version,
                     intent_id,payment_attempt_id,status,payload,payload_hash,hash_schema_version,observed_at,verified_at,
@@ -431,8 +446,7 @@ public class SagaPersistenceRepository {
                     ?,?,?,?,?
                 FROM saga_intents i WHERE i.intent_id=? AND i.saga_id=? AND i.command_id=? AND i.operation=?
                   AND i.payment_attempt_id IS NOT DISTINCT FROM ? AND i.payload_hash=?
-                ON CONFLICT (source_service,operation,entity_id,evidence_version) DO NOTHING
-                """, e.id(), orderId, e.sourceService(), e.operation(), e.entityId(), e.version(), e.status(),
+                """ + conflictTarget, e.id(), orderId, e.sourceService(), e.operation(), e.entityId(), e.version(), e.status(),
                 e.payload(), e.evidenceHash(), e.hashVersion(), Timestamp.from(e.observedAt()), s.now(), e.commandId(),
                 e.resourceId(), e.commandHash(), e.evidenceHash(), e.reasonCode(), e.amount(), e.currency(), s.now(),
                 journal == null ? null : journal.id(), journal == null ? null : journal.key(),
@@ -441,6 +455,7 @@ public class SagaPersistenceRepository {
                 journal == null ? null : journal.effectId(),
                 e.intentId(), s.id(), e.commandId(), e.operation(), e.attemptId(), e.commandHash());
         if (inserted == 1) return true;
+        if (wireIdentity) throw new WireEvidenceRace();
         boolean replay = Boolean.TRUE.equals(jdbc.queryForObject("""
                 SELECT EXISTS(SELECT 1 FROM verified_evidence WHERE order_id=? AND source_service=? AND operation=?
                     AND entity_id=? AND evidence_version=? AND intent_id=? AND command_id=?
@@ -456,6 +471,8 @@ public class SagaPersistenceRepository {
         if (!replay) throw new EvidenceConflictException();
         return false;
     }
+
+    static final class WireEvidenceRace extends RuntimeException { }
 
     static final class EvidenceConflictException extends IllegalArgumentException {
         EvidenceConflictException() {

@@ -2,11 +2,11 @@ package com.example.orderworkflow.order.orchestration;
 
 import com.example.orderworkflow.order.repository.SagaPersistenceRepository;
 import com.example.orderworkflow.order.repository.SagaPersistenceRepository.Claim;
-import java.util.UUID;
 import com.example.orderworkflow.order.repository.SagaRepository;
 import java.io.IOException;
 import java.time.Duration;
 import java.util.Optional;
+import java.util.UUID;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
 
 /** An explicitly constructed component. There is no production scheduler. */
@@ -53,8 +53,10 @@ public final class ForwardSagaOrchestrator {
             var observation = client.send(step, claim.token(), claim.generation());
             if (observation.httpStatus() != 200) {
                 saga.markForwardSendUncertain(stepId, attempt, claim.token(), claim.generation());
+                saga.finishAttempt(attempt, "UNKNOWN", "HTTP_" + observation.httpStatus(), null);
+            } else {
+                saga.finishAttempt(attempt, "OBSERVED", null, null);
             }
-            saga.finishAttempt(attempt, "OBSERVED", null, null);
             return observation;
         } catch (IOException | InterruptedException unavailable) {
             saga.markForwardSendUncertain(stepId, attempt, claim.token(), claim.generation());

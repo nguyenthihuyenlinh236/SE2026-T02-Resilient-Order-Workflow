@@ -9,7 +9,6 @@ import com.fasterxml.jackson.databind.node.ObjectNode;
 import java.io.IOException;
 import java.math.BigDecimal;
 import java.math.BigInteger;
-import java.nio.ByteBuffer;
 import java.time.Instant;
 import java.time.format.DateTimeParseException;
 import java.util.List;
@@ -30,7 +29,7 @@ import org.springframework.transaction.annotation.Transactional;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
 import org.springframework.transaction.support.TransactionTemplate;
 
-/** Independent Order boundary. A future authenticated adapter supplies an owner journal reader. */
+/** Validates owner evidence before recording it under the Order/Saga lock. */
 @Service
 public class OrderEvidenceIntake {
     private static final Logger log = LoggerFactory.getLogger(OrderEvidenceIntake.class);
@@ -85,7 +84,7 @@ public class OrderEvidenceIntake {
     public record Receipt(String evidenceId, Disposition disposition, Instant receivedAt) {}
     public record Stored(ObjectNode envelope, Instant receivedAt) {}
 
-    private record Request(String evidenceId, UUID storageId, Facts facts, Instant observedAt,
+    private record Request(String evidenceId, Facts facts, Instant observedAt,
             String evidenceHash, ObjectNode envelope) {}
 
     private record Prior(String source, UUID intentId, String entity, String version, String status,
@@ -98,21 +97,36 @@ public class OrderEvidenceIntake {
 
     @Transactional(propagation = Propagation.NEVER)
     public Receipt intake(String caller, String key, byte[] wire, OwnerJournal owner) {
+        return intake(parse(caller, key, wire, null), request -> owner.read(request.facts()).orElseThrow(
+                () -> unavailable("Authoritative journal is unavailable")), false);
+    }
+
+    @Transactional(propagation = Propagation.NEVER)
+    public Receipt intakeHttp(String caller, String key, String commandHeader, byte[] wire,
+            java.util.function.Function<Facts, byte[]> owner) {
+        var request = parse(caller, key, wire, commandHeader);
+        return intake(request, pending -> {
+            if (CLOSURE_STATUSES.contains(pending.facts().status())) {
+                throw unavailable("Trusted closure request proof is unavailable");
+            }
+            return EvidenceProofVerifier.verify(json, pending.facts(), pending.envelope(), owner.apply(pending.facts()));
+        }, true);
+    }
+
+    private Receipt intake(Request request, java.util.function.Function<Request, JournalSnapshot> owner, boolean http) {
         if (TransactionSynchronizationManager.isActualTransactionActive()) {
             throw new IllegalStateException("Evidence journal lookup must run outside an Order transaction");
         }
-        var request = parse(caller, key, wire);
-        // A committed replay remains available even if the owner is currently unavailable.
-        var prior = readId(request.storageId());
+        var prior = readIdentity(request.facts().sourceService(), request.evidenceId());
         if (prior.isPresent()) return replay(request, prior.get());
-
-        var journal = owner.read(request.facts()).orElseThrow(() ->
-                new OrderException(503, "SERVICE_UNAVAILABLE", "Authoritative journal is unavailable"));
+        var journal = owner.apply(request);
         try {
-            return write.execute(status -> persist(request, journal));
-        } catch (DuplicateKeyException concurrentIdentity) {
-            // A cross-Order collision may race with the canonical order-local lock.
-            return readId(request.storageId()).map(row -> replay(request, row)).orElseThrow(OrderEvidenceIntake::conflict);
+            return write.execute(status -> persist(request, journal, http));
+        } catch (SagaPersistenceRepository.WireEvidenceRace collision) {
+            return readIdentity(request.facts().sourceService(), request.evidenceId())
+                    .map(row -> replay(request, row)).orElseThrow(OrderEvidenceIntake::conflict);
+        } catch (DuplicateKeyException independentConstraint) {
+            throw conflict();
         }
     }
 
@@ -120,18 +134,22 @@ public class OrderEvidenceIntake {
     public Optional<Stored> query(String caller, String evidenceId) {
         checkCaller(caller);
         if (!identifier(evidenceId)) throw invalid("Invalid evidence identity");
-        return readId(storageId(evidenceId)).filter(row -> caller.equals(row.source()))
+        return readIdentity(caller, evidenceId)
                 .map(row -> new Stored(readEnvelope(row, evidenceId), row.receivedAt()))
                 .filter(row -> row.envelope() != null);
     }
 
-    private Receipt persist(Request request, JournalSnapshot journal) {
+    private Receipt persist(Request request, JournalSnapshot journal, boolean http) {
         Facts f = request.facts();
         var saga = persistence.lock(f.orderId()).orElseThrow(OrderEvidenceIntake::notFound);
         var binding = loadBinding(f, saga.id());
         validateJournal(f, journal);
         validateBinding(f, journal, binding);
-        var existing = readId(request.storageId());
+        if (http && "UNDO_COMMIT".equals(f.operation())
+                && !journal.result().path("undoId").equals(readStored(binding.intentPayload()).path("undoId"))) {
+            throw invalid("Inventory journal Undo ID does not match the intent");
+        }
+        var existing = readIdentity(f.sourceService(), request.evidenceId());
         if (existing.isPresent()) return replay(request, existing.get());
 
         String entity = entity(f, journal);
@@ -171,14 +189,14 @@ public class OrderEvidenceIntake {
             return new Receipt(request.evidenceId(), Disposition.STALE, saga.now().toInstant());
         }
         var payload = resultPayload(request, journal);
-        var evidence = new Evidence(request.storageId(), f.intentId(), f.commandId(), f.attemptId(), f.resourceId(),
+        var evidence = new Evidence(UUID.randomUUID(), f.intentId(), f.commandId(), f.attemptId(), f.resourceId(),
                 f.sourceService(), f.operation(), entity, f.resourceVersion().toString(), f.status(), payload.toString(),
                 f.commandPayloadHash(), request.evidenceHash(), binding.hashVersion(), f.reasonCode(), f.amount(),
                 f.currency(), request.observedAt());
         try {
             boolean inserted = journal.closure() == null
-                    ? persistence.recordVerifiedEvidenceLocked(f.orderId(), evidence, saga)
-                    : persistence.recordClosureEvidenceLocked(f.orderId(), evidence, journal.closure(), saga);
+                    ? persistence.recordIntakeEvidenceLocked(f.orderId(), evidence, null, saga)
+                    : persistence.recordIntakeEvidenceLocked(f.orderId(), evidence, journal.closure(), saga);
             if (!inserted) throw conflict();
         } catch (SagaPersistenceRepository.EvidenceConflictException racedVersion) {
             throw conflict();
@@ -310,13 +328,18 @@ public class OrderEvidenceIntake {
         return payload.set("_envelope", r.envelope());
     }
 
-    private Request parse(String caller, String key, byte[] wire) {
+    private Request parse(String caller, String key, byte[] wire, String commandHeader) {
         checkCaller(caller);
         try {
             var body = CanonicalJson.object(json, wire);
             if (body.size() != FIELDS.size() || FIELDS.stream().anyMatch(field -> !body.has(field))) {
                 throw invalid("Evidence fields do not match API §13.4");
             }
+            if (commandHeader != null && (!body.get("commandId").isTextual()
+                    || !commandHeader.equals(body.get("commandId").textValue()))) {
+                throw new OrderException(400, "HEADER_BODY_MISMATCH", "Tracing headers do not match the body");
+            }
+            UUID command = uuid(body, "commandId", false);
             String source = id(body, "sourceService", false);
             String operation = id(body, "operation", false);
             String status = id(body, "status", false);
@@ -357,10 +380,10 @@ public class OrderEvidenceIntake {
             preimage.remove("evidenceHash");
             if (!hash.equals(CanonicalJson.sha256(preimage))) throw badHash();
             var facts = new Facts(source, id(body, "orderId", false), uuid(body, "intentId", false), operation,
-                    uuid(body, "commandId", false), attempt, resource, status, id(body, "reasonCode", true),
+                    command, attempt, resource, status, id(body, "reasonCode", true),
                     amount == null ? null : new BigDecimal(amount), currency, version.bigIntegerValue(),
                     shaField(body, "commandPayloadHash"));
-            return new Request(evidenceId, storageId(evidenceId), facts, Instant.parse(observedAt), hash, body);
+            return new Request(evidenceId, facts, Instant.parse(observedAt), hash, body);
         } catch (IOException | IllegalArgumentException | DateTimeParseException malformed) {
             throw invalid("Malformed evidence JSON or field value");
         }
@@ -407,13 +430,16 @@ public class OrderEvidenceIntake {
                 """, this::mapPrior, f.sourceService(), f.operation(), entity, f.intentId());
     }
 
-    private Optional<Prior> readId(UUID evidenceId) {
+    private Optional<Prior> readIdentity(String source, String evidenceId) {
         return jdbc.query("""
                 SELECT source_service,intent_id,entity_id,evidence_version,status,evidence_hash,
                     COALESCE(received_at,verified_at) AS received_at,payload->'_envelope' AS envelope,
                     payload->>'paymentId' AS payment_id
-                FROM verified_evidence WHERE evidence_id=?
-                """, this::mapPrior, evidenceId).stream().findFirst();
+                FROM verified_evidence
+                WHERE source_service COLLATE "C" = ?
+                  AND (payload -> '_envelope' ->> 'evidenceId') COLLATE "C" = ?
+                  AND jsonb_typeof(payload -> '_envelope' -> 'evidenceId') = 'string'
+                """, this::mapPrior, source, evidenceId).stream().findFirst();
     }
 
     private Prior mapPrior(java.sql.ResultSet rs, int row) throws java.sql.SQLException {
@@ -425,7 +451,8 @@ public class OrderEvidenceIntake {
 
     private Receipt replay(Request r, Prior prior) {
         if (!r.facts().sourceService().equals(prior.source()) || !r.evidenceHash().equals(prior.evidenceHash())
-                || readEnvelope(prior, r.evidenceId()) == null) throw conflict();
+                || !CanonicalJson.encode(r.envelope()).equals(
+                        CanonicalJson.encode(readEnvelope(prior, r.evidenceId())))) throw conflict();
         return new Receipt(r.evidenceId(), Disposition.DUPLICATE, prior.receivedAt());
     }
 
@@ -451,20 +478,6 @@ public class OrderEvidenceIntake {
             case "REFUND" -> journal.result().path("refundId").asText();
             default -> f.resourceId();
         };
-    }
-
-    // Storage UUID is internal. Preserve wire IDs that are not UUIDs (e.g. §13.4 examples).
-    private static UUID storageId(String evidenceId) {
-        try {
-            var uuid = UUID.fromString(evidenceId);
-            if (uuid.toString().equals(evidenceId)) return uuid;
-        } catch (IllegalArgumentException notUuid) {
-            // Use the namespace below for an arbitrary valid wire identifier.
-        }
-        var bytes = ByteBuffer.wrap(CanonicalJson.digest("app08:wire-evidence:" + evidenceId));
-        long msb = (bytes.getLong() & 0xffffffffffff0fffL) | 0x8000L;
-        long lsb = (bytes.getLong() & 0x3fffffffffffffffL) | 0x8000000000000000L;
-        return new UUID(msb, lsb);
     }
 
     private static UUID uuid(ObjectNode body, String field, boolean nullable) {
@@ -508,6 +521,7 @@ public class OrderEvidenceIntake {
         }
     }
 
+    private static OrderException unavailable(String message) { return new OrderException(503, "SERVICE_UNAVAILABLE", message); }
     private static OrderException invalid(String message) { return new OrderException(400, "VALIDATION_ERROR", message); }
     private static OrderException badHash() { return new OrderException(400, "INVALID_PAYLOAD_HASH", "Evidence hash does not match"); }
     private static OrderException conflict() { return new OrderException(409, "IDEMPOTENCY_KEY_CONFLICT", "Evidence identity, version or final result conflicts"); }
