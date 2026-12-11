@@ -4,6 +4,7 @@ import java.time.Instant;
 import java.util.List;
 import java.util.UUID;
 
+import com.fasterxml.jackson.annotation.JsonInclude;
 import com.fasterxml.jackson.databind.annotation.JsonDeserialize;
 
 import jakarta.validation.Valid;
@@ -30,6 +31,7 @@ public final class OrderDtos {
     public record CatalogResponse(String storeId, String currency, String priceVersion, List<CatalogItem> items) { }
 
     public record PricedItem(String sku, int quantity, String unitPrice, String lineTotal) { }
+    @JsonInclude(JsonInclude.Include.ALWAYS)
     public record AttemptView(UUID attemptId, String paymentId, String status, String reasonCode,
             boolean retryable) { }
 
@@ -38,6 +40,21 @@ public final class OrderDtos {
             List<PricedItem> items, String totalAmount, String currency, String consentReference,
             String reservationStatus, UUID obligationId, UUID currentAttemptId,
             List<AttemptView> attempts, String correlationId) { }
+
+    @JsonInclude(JsonInclude.Include.ALWAYS)
+    public record GetOrderResponse(String orderId, String status, Instant createdAt, Instant expireAt,
+            String storeId, List<PricedItem> items, String totalAmount, String currency, String consentReference,
+            String reservationStatus, UUID obligationId, UUID currentAttemptId, List<AttemptView> attempts,
+            boolean canRetryPayment, String retryReason, String correlationId) {
+
+        // The caller supplies the authoritative retry decision from the same read snapshot.
+        public static GetOrderResponse from(OrderView order, boolean canRetryPayment, String retryReason) {
+            return new GetOrderResponse(order.orderId(), order.status(), order.createdAt(), order.expireAt(),
+                    order.storeId(), order.items(), order.totalAmount(), order.currency(), order.consentReference(),
+                    order.reservationStatus(), order.obligationId(), order.currentAttemptId(), order.attempts(),
+                    canRetryPayment, retryReason, order.correlationId());
+        }
+    }
 
     public record OrderResponse(String orderId, String status, Instant createdAt,
             Instant expireAt, String correlationId) { }
