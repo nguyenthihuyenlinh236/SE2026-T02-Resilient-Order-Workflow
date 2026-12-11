@@ -40,6 +40,19 @@ management:
       show-details: never
 
 order:
+  evidence:
+    proof:
+      inventory:
+        base-url: ${ORDER_EVIDENCE_INVENTORY_PROOF_URL:}
+        bearer-token: ${ORDER_EVIDENCE_INVENTORY_PROOF_TOKEN:}
+      payment:
+        base-url: ${ORDER_EVIDENCE_PAYMENT_PROOF_URL:}
+        bearer-token: ${ORDER_EVIDENCE_PAYMENT_PROOF_TOKEN:}
+      ssl-bundle: ${ORDER_EVIDENCE_PROOF_SSL_BUNDLE:}
+      connect-timeout: ${ORDER_EVIDENCE_PROOF_CONNECT_TIMEOUT:500ms}
+      request-timeout: ${ORDER_EVIDENCE_PROOF_REQUEST_TIMEOUT:2s}
+      max-in-flight-per-owner: ${ORDER_EVIDENCE_PROOF_MAX_IN_FLIGHT:8}
+      max-response-bytes: ${ORDER_EVIDENCE_PROOF_MAX_RESPONSE_BYTES:65536}
   outbox:
     publisher:
       enabled: ${ORDER_OUTBOX_PUBLISHER_ENABLED:false}
