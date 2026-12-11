@@ -1,0 +1,44 @@
+# Additive overlay; root docker-compose.yml remains owned by #62.
+x-backend-env: &backend-env
+  POSTGRES_HOST: postgres
+  POSTGRES_PORT: "5432"
+  POSTGRES_USER: ${POSTGRES_USER:-workflow}
+  POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-workflow_local}
+  RABBITMQ_HOST: rabbitmq
+  RABBITMQ_PORT: "5672"
+  RABBITMQ_USER: ${RABBITMQ_USER:-workflow}
+  RABBITMQ_PASSWORD: ${RABBITMQ_PASSWORD:-workflow_local}
+
+x-backend: &backend
+  depends_on:
+    postgres:
+      condition: service_healthy
+    rabbitmq:
+      condition: service_healthy
+  restart: "no"
+
+services:
+  order-service:
+    <<: *backend
+    image: "${CD_IMAGE_PREFIX:-app08}-order-service:${CD_IMAGE_TAG:-local}"
+    environment:
+      <<: *backend-env
+      ORDER_SERVICE_PORT: "8081"
+    ports:
+      - "127.0.0.1:${ORDER_SERVICE_PORT:-8081}:8081"
+  inventory-service:
+    <<: *backend
+    image: "${CD_IMAGE_PREFIX:-app08}-inventory-service:${CD_IMAGE_TAG:-local}"
+    environment:
+      <<: *backend-env
+      INVENTORY_SERVICE_PORT: "8082"
+    ports:
+      - "127.0.0.1:${INVENTORY_SERVICE_PORT:-8082}:8082"
+  payment-service:
+    <<: *backend
+    image: "${CD_IMAGE_PREFIX:-app08}-payment-service:${CD_IMAGE_TAG:-local}"
+    environment:
+      <<: *backend-env
+      PAYMENT_SERVICE_PORT: "8083"
+    ports:
+      - "127.0.0.1:${PAYMENT_SERVICE_PORT:-8083}:8083"
