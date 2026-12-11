@@ -77,24 +77,32 @@ class NotificationBrokerIntakeTests {
             .withDatabaseName("notification_db").withPassword(UUID.randomUUID().toString());
 
     @Container
-    static final GenericContainer<?> RABBIT = new GenericContainer<>(
-            "rabbitmq:4.4.1-management@sha256:096d7dbf919aa460f19c26ae553e2fd970cc3f468710402a4a980a8944de6173")
-            .withNetwork(NETWORK).withNetworkAliases("rabbitmq").withExposedPorts(5672, 15672)
-            .withEnv("RABBITMQ_SERVER_ADDITIONAL_ERL_ARGS", "-rabbit collect_statistics_interval 1000")
-            .withEnv("RABBITMQ_DEFAULT_USER", "test-admin").withEnv("RABBITMQ_DEFAULT_PASS", ADMIN_PASSWORD)
-            .waitingFor(Wait.forHttp("/api/overview").forPort(15672).withBasicCredentials("test-admin", ADMIN_PASSWORD));
+    static final GenericContainer<?> RABBIT = rabbit(NETWORK);
 
     @Container
-    static final GenericContainer<?> TOPOLOGY = new GenericContainer<>(
-            "python:3.13-alpine@sha256:2d9aefe2fef018a7eb2c13064c89c71929800fd2e5dccdbf52ea5da5bb8d929a")
-            .dependsOn(RABBIT).withNetwork(NETWORK)
-            .withCopyFileToContainer(MountableFile.forHostPath("../infra/rabbitmq/topology.py"), "/app/topology.py")
-            .withEnv("RABBITMQ_ADMIN_USERNAME", "test-admin").withEnv("RABBITMQ_ADMIN_PASSWORD", ADMIN_PASSWORD)
-            .withEnv("RABBITMQ_PUBLISHER_PASSWORD", PUBLISHER_PASSWORD)
-            .withEnv("RABBITMQ_CONSUMER_PASSWORD", CONSUMER_PASSWORD)
-            .withEnv("RABBITMQ_QUEUE_MAX_LENGTH_BYTES", "16384")
-            .withCommand("sh", "-ec", "python /app/topology.py provision && python /app/topology.py check && sleep infinity")
-            .waitingFor(Wait.forLogMessage(".*RabbitMQ topology and service permissions are ready.*\\n", 1));
+    static final GenericContainer<?> TOPOLOGY = topology(NETWORK, RABBIT);
+
+    private static GenericContainer<?> rabbit(Network network) {
+        return new GenericContainer<>(
+                "rabbitmq:4.4.1-management@sha256:096d7dbf919aa460f19c26ae553e2fd970cc3f468710402a4a980a8944de6173")
+                .withNetwork(network).withNetworkAliases("rabbitmq").withExposedPorts(5672, 15672)
+                .withEnv("RABBITMQ_SERVER_ADDITIONAL_ERL_ARGS", "-rabbit collect_statistics_interval 1000")
+                .withEnv("RABBITMQ_DEFAULT_USER", "test-admin").withEnv("RABBITMQ_DEFAULT_PASS", ADMIN_PASSWORD)
+                .waitingFor(Wait.forHttp("/api/overview").forPort(15672).withBasicCredentials("test-admin", ADMIN_PASSWORD));
+    }
+
+    private static GenericContainer<?> topology(Network network, GenericContainer<?> broker) {
+        return new GenericContainer<>(
+                "python:3.13-alpine@sha256:2d9aefe2fef018a7eb2c13064c89c71929800fd2e5dccdbf52ea5da5bb8d929a")
+                .dependsOn(broker).withNetwork(network)
+                .withCopyFileToContainer(MountableFile.forHostPath("../infra/rabbitmq/topology.py"), "/app/topology.py")
+                .withEnv("RABBITMQ_ADMIN_USERNAME", "test-admin").withEnv("RABBITMQ_ADMIN_PASSWORD", ADMIN_PASSWORD)
+                .withEnv("RABBITMQ_PUBLISHER_PASSWORD", PUBLISHER_PASSWORD)
+                .withEnv("RABBITMQ_CONSUMER_PASSWORD", CONSUMER_PASSWORD)
+                .withEnv("RABBITMQ_QUEUE_MAX_LENGTH_BYTES", "16384")
+                .withCommand("sh", "-ec", "python /app/topology.py provision && python /app/topology.py check && sleep infinity")
+                .waitingFor(Wait.forLogMessage(".*RabbitMQ topology and service permissions are ready.*\\n", 1));
+    }
 
     @DynamicPropertySource
     static void database(DynamicPropertyRegistry registry) throws SQLException {
@@ -506,12 +514,16 @@ class NotificationBrokerIntakeTests {
     }
 
     private static Map<String, String> runtimeProperties(Path directory) throws IOException {
+        return runtimeProperties(directory, RABBIT);
+    }
+
+    private static Map<String, String> runtimeProperties(Path directory, GenericContainer<?> broker) throws IOException {
         Path keyFile = directory.resolve("key");
         Files.writeString(keyFile, Base64.getEncoder().encodeToString(KEY));
         return Map.ofEntries(
                 Map.entry("notification.consumer.enabled", "true"),
-                Map.entry("notification.consumer.host", RABBIT.getHost()),
-                Map.entry("notification.consumer.port", RABBIT.getMappedPort(5672).toString()),
+                Map.entry("notification.consumer.host", broker.getHost()),
+                Map.entry("notification.consumer.port", broker.getMappedPort(5672).toString()),
                 Map.entry("notification.consumer.password", CONSUMER_PASSWORD),
                 Map.entry("notification.consumer.prefetch", "1"),
                 Map.entry("notification.consumer.retention", "10m"),
@@ -552,7 +564,11 @@ class NotificationBrokerIntakeTests {
     }
 
     private static int consumerPrefetch() throws Exception {
-        for (JsonNode consumer : management("/api/consumers/%2F")) {
+        return consumerPrefetch(RABBIT);
+    }
+
+    private static int consumerPrefetch(GenericContainer<?> broker) throws Exception {
+        for (JsonNode consumer : management(broker, "/api/consumers/%2F")) {
             if (QUEUE.equals(consumer.path("queue").path("name").asText())) {
                 return consumer.path("prefetch_count").asInt(-1);
             }
@@ -563,7 +579,11 @@ class NotificationBrokerIntakeTests {
     private static final HttpClient HTTP = HttpClient.newHttpClient();
 
     private static JsonNode management(String path) throws Exception {
-        var uri = URI.create("http://" + RABBIT.getHost() + ":" + RABBIT.getMappedPort(15672) + path);
+        return management(RABBIT, path);
+    }
+
+    private static JsonNode management(GenericContainer<?> broker, String path) throws Exception {
+        var uri = URI.create("http://" + broker.getHost() + ":" + broker.getMappedPort(15672) + path);
         var credentials = Base64.getEncoder().encodeToString(
                 ("test-admin:" + ADMIN_PASSWORD).getBytes(java.nio.charset.StandardCharsets.UTF_8));
         var response = HTTP.send(HttpRequest.newBuilder(uri).header("Authorization", "Basic " + credentials).build(),
@@ -720,6 +740,16 @@ class NotificationBrokerIntakeTests {
         }
         org.junit.jupiter.api.Assumptions.assumeTrue(Files.isRegularFile(jar),
                 "Run Maven verify from the reactor to build the Order executable first");
+        // Fresh broker per case gives this one Outbox event exclusive use of the production queue name.
+        try (var network = Network.newNetwork(); var broker = rabbit(network);
+             var provisioning = topology(network, broker)) {
+            provisioning.start();
+            recoverAcknowledgedTask(afterReceipt, directory, jar, broker);
+        }
+    }
+
+    private void recoverAcknowledgedTask(boolean afterReceipt, Path directory, Path jar,
+                                         GenericContainer<?> broker) throws Exception {
         String databaseName = afterReceipt ? "order_worker_after" : "order_worker_before";
         String url = POSTGRES.getJdbcUrl().replace("/notification_db", "/" + databaseName);
         try (var database = adminDatabase(); var sql = database.createStatement()) {
@@ -732,12 +762,15 @@ class NotificationBrokerIntakeTests {
         String id = eventId.toString();
         event.put("eventId", id).put("commandId", command.toString());
         String notificationId = "notification:" + id + ":OrderConfirmed:internal";
-        try (var notificationDb = adminDatabase(); var sql = notificationDb.createStatement();
+        try (var admin = factory(broker, "test-admin", ADMIN_PASSWORD).newConnection();
+             var monitor = admin.createChannel();
+             var notificationDb = adminDatabase(); var sql = notificationDb.createStatement();
              var orderDb = DriverManager.getConnection(url, POSTGRES.getUsername(), POSTGRES.getPassword());
              var orderSql = orderDb.createStatement()) {
-            long ackBefore = stableAckBaseline();
-            long redeliveryBefore = brokerRedeliveries();
-            var first = notificationProcess(directory, "first", 4);
+            var initialQueue = monitor.queueDeclarePassive(QUEUE);
+            assertThat(initialQueue.getMessageCount()).isZero();
+            assertThat(initialQueue.getConsumerCount()).isZero();
+            var first = notificationProcess(directory, "first", 4, broker);
             Process publisher = null;
             long oldPid = first.pid();
             String orderSnapshot;
@@ -745,22 +778,23 @@ class NotificationBrokerIntakeTests {
             String originalReceipt;
             WorkerState abandoned;
             try {
-                await(() -> consumerPrefetch() == 1);
+                await(() -> consumerPrefetch(broker) == 1);
                 sql.execute("SELECT pg_advisory_lock(65002)");
                 installWorkerCut(sql, afterReceipt);
-                publisher = orderProcess(jar, url, directory.resolve("order.log"));
+                publisher = orderProcess(jar, url, directory.resolve("order.log"), broker);
                 await(() -> scalar(orderSql, "SELECT to_regclass('public.flyway_schema_history')::text") != null);
                 await(() -> scalar(orderSql, """
                         SELECT installed_rank::text FROM flyway_schema_history WHERE ltrim(version, '0') = '10' AND success
                         """) != null);
                 seedOrderOutbox(orderDb, event, eventId, command);
                 await(() -> "PUBLISHED".equals(scalar(orderSql, "SELECT publish_status FROM outbox_events"))
-                        && ackCount() == ackBefore + 1 && inboxFor(id) == 1);
+                        && recoveryAcknowledged(recoveryQueueStats(broker)) && inboxFor(id) == 1);
                 await(() -> "true".equals(scalar(sql, """
                         SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE usename = 'notification_app'
                             AND wait_event = 'advisory')::text
                         """)));
-                assertThat(queueStats().path("messages").asInt(-1)).isZero();
+                assertThat(recoveryAcknowledged(recoveryQueueStats(broker)))
+                        .as("one delivery and one ACK on the drained recovery queue").isTrue();
                 abandoned = workerState(notificationDb, id);
                 assertThat(abandoned.status()).isEqualTo("SENDING");
                 assertThat(abandoned.attempt()).isEqualTo(1);
@@ -781,14 +815,18 @@ class NotificationBrokerIntakeTests {
                 sql.execute("SELECT pg_advisory_unlock(65002)");
                 removeWorkerCut(sql, afterReceipt);
             }
+            // With both original processes gone, an unacked delivery would be back
+            // on the queue. No publisher is started during worker recovery.
+            await(() -> monitor.queueDeclarePassive(QUEUE).getConsumerCount() == 0);
+            assertThat(monitor.queueDeclarePassive(QUEUE).getMessageCount()).isZero();
             System.out.printf("D2 cut=%s stopped pid=%d brokerAckDelta=1 receiptCommitted=%s attempt=%d lease=%s retry=%s%n",
                     afterReceipt ? "after-receipt" : "before-effect", oldPid, originalReceipt != null,
                     abandoned.attempt(), abandoned.lease(), abandoned.retry());
             if (!afterReceipt) installOnceOnlyProviderFault(sql);
-            var restarted = notificationProcess(directory, "restarted", 4);
+            var restarted = notificationProcess(directory, "restarted", 4, broker);
             try {
                 assertThat(restarted.pid()).isNotEqualTo(oldPid);
-                await(() -> consumerPrefetch() == 1);
+                await(() -> consumerPrefetch(broker) == 1);
                 await(() -> "SENT".equals(workerState(notificationDb, id).status()));
                 assertThat(restarted.isAlive()).isTrue();
                 var complete = workerState(notificationDb, id);
@@ -801,11 +839,11 @@ class NotificationBrokerIntakeTests {
                 String finishedReceipt = receipt(notificationDb, notificationId);
                 assertThat(finishedReceipt).isNotNull();
                 if (afterReceipt) assertThat(finishedReceipt).isEqualTo(originalReceipt);
+                assertThat(monitor.queueDeclarePassive(QUEUE).getMessageCount()).isZero();
                 assertThat(snapshot(notificationDb, "notification_tasks", id)).hasSize(1);
                 assertThat(inboxFor(id)).isEqualTo(1);
-                assertThat(ackCount()).isEqualTo(ackBefore + 1);
-                assertThat(brokerRedeliveries()).isEqualTo(redeliveryBefore);
-                assertThat(queueStats().path("messages").asInt(-1)).isZero();
+                assertThat(recoveryAcknowledged(recoveryQueueStats(broker)))
+                        .as("one delivery and one ACK on the drained recovery queue").isTrue();
                 assertThat(scalar(orderSql, "SELECT to_jsonb(o)::text FROM orders o")).isEqualTo(orderSnapshot);
                 assertThat(scalar(orderSql, "SELECT to_jsonb(o)::text FROM outbox_events o")).isEqualTo(outboxSnapshot);
                 Path log = directory.resolve("restarted.log");
@@ -832,6 +870,41 @@ class NotificationBrokerIntakeTests {
                 }
             }
         }
+    }
+
+    private static JsonNode recoveryQueueStats(GenericContainer<?> broker) throws Exception {
+        return management(broker, "/api/queues/%2F/" + QUEUE);
+    }
+
+    private static boolean recoveryAcknowledged(JsonNode queue) {
+        var stats = queue.path("message_stats");
+        // ACK and delivery must both be present. An omitted redeliver counter is
+        // normal when RabbitMQ has recorded no redelivery for this fresh queue.
+        return stats.path("ack").asLong(-1) == 1
+                && stats.path("deliver_get").asLong(-1) == 1
+                && (!stats.has("redeliver") || stats.path("redeliver").asLong(-1) == 0)
+                && queue.path("messages").asLong(-1) == 0
+                && queue.path("messages_ready").asLong(-1) == 0
+                && queue.path("messages_unacknowledged").asLong(-1) == 0;
+    }
+
+    @Test
+    void recoveryRequiresAnObservedAckAndDeliveryFromTheFreshQueue() throws Exception {
+        var queue = (ObjectNode) CanonicalNotificationJson.MAPPER.readTree("""
+                {"messages":0,"messages_ready":0,"messages_unacknowledged":0,
+                 "message_stats":{"deliver_get":1}}
+                """);
+        assertThat(recoveryAcknowledged(queue)).isFalse();
+        var stats = (ObjectNode) queue.get("message_stats");
+        stats.put("ack", 1);
+        assertThat(recoveryAcknowledged(queue)).isTrue();
+        stats.put("ack", 2);
+        assertThat(recoveryAcknowledged(queue)).isFalse();
+        stats.put("ack", 1).put("redeliver", 1);
+        assertThat(recoveryAcknowledged(queue)).isFalse();
+        stats.remove("redeliver");
+        stats.put("deliver_get", 2);
+        assertThat(recoveryAcknowledged(queue)).isFalse();
     }
 
     @Test
@@ -880,10 +953,6 @@ class NotificationBrokerIntakeTests {
         return ackCount();
     }
 
-    private static long brokerRedeliveries() throws Exception {
-        return queueStats().path("message_stats").path("redeliver").asLong();
-    }
-
     private static void installWorkerCut(java.sql.Statement sql, boolean afterReceipt) throws SQLException {
         sql.execute("""
                 CREATE FUNCTION notification.d2_cut() RETURNS trigger LANGUAGE plpgsql AS $$
@@ -923,7 +992,12 @@ class NotificationBrokerIntakeTests {
     }
 
     private static Process notificationProcess(Path directory, String name, int leaseSeconds) throws IOException {
-        var properties = new LinkedHashMap<>(runtimeProperties(directory));
+        return notificationProcess(directory, name, leaseSeconds, RABBIT);
+    }
+
+    private static Process notificationProcess(Path directory, String name, int leaseSeconds,
+                                               GenericContainer<?> broker) throws IOException {
+        var properties = new LinkedHashMap<>(runtimeProperties(directory, broker));
         properties.put("spring.profiles.active", "test");
         properties.put("spring.datasource.url", POSTGRES.getJdbcUrl());
         properties.put("spring.datasource.username", "notification_app");
@@ -972,19 +1046,27 @@ class NotificationBrokerIntakeTests {
                 """)) {
             statement.setString(1, notificationId);
             try (var result = statement.executeQuery()) {
-                return result.next() ? result.getString(1) : null;
+                if (!result.next()) return null;
+                String id = result.getString(1);
+                assertThat(result.next()).as("one receipt for the notification ID").isFalse();
+                return id;
             }
         }
     }
 
     private static Process orderProcess(Path jar, String databaseUrl, Path log) throws IOException {
+        return orderProcess(jar, databaseUrl, log, RABBIT);
+    }
+
+    private static Process orderProcess(Path jar, String databaseUrl, Path log,
+                                        GenericContainer<?> broker) throws IOException {
         var command = List.of(Path.of(System.getProperty("java.home"), "bin", "java").toString(),
                 "-jar", jar.toString(), "--server.port=0",
                 "--spring.datasource.url=" + databaseUrl,
                 "--spring.datasource.username=" + POSTGRES.getUsername(),
                 "--spring.datasource.password=" + POSTGRES.getPassword(),
-                "--spring.rabbitmq.host=" + RABBIT.getHost(),
-                "--spring.rabbitmq.port=" + RABBIT.getMappedPort(5672),
+                "--spring.rabbitmq.host=" + broker.getHost(),
+                "--spring.rabbitmq.port=" + broker.getMappedPort(5672),
                 "--spring.rabbitmq.username=order-outbox-publisher",
                 "--spring.rabbitmq.password=" + PUBLISHER_PASSWORD,
                 "--order.outbox.publisher.enabled=true",
@@ -1115,9 +1197,13 @@ class NotificationBrokerIntakeTests {
     }
 
     private static ConnectionFactory factory(String user, String password) {
+        return factory(RABBIT, user, password);
+    }
+
+    private static ConnectionFactory factory(GenericContainer<?> broker, String user, String password) {
         var factory = new ConnectionFactory();
-        factory.setHost(RABBIT.getHost());
-        factory.setPort(RABBIT.getMappedPort(5672));
+        factory.setHost(broker.getHost());
+        factory.setPort(broker.getMappedPort(5672));
         factory.setUsername(user);
         factory.setPassword(password);
         factory.setAutomaticRecoveryEnabled(false);
