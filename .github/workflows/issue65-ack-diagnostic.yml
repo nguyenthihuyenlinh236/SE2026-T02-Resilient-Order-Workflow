@@ -1,0 +1,151 @@
+name: Issue 65 ACK diagnostic
+on:
+  push:
+    branches: [test/65-ack-artifact-runner]
+    paths: ['.github/workflows/issue65-ack-diagnostic.yml']
+
+jobs:
+  trace:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: e2f2ba3f588b2d14bd23a11eeea8d65475b9a43d
+          persist-credentials: false
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+          cache: maven
+          cache-dependency-path: '**/pom.xml'
+      - name: Assert exact checkout
+        run: |
+          actual=$(git rev-parse HEAD)
+          echo "Test SHA: $actual"
+          test "$actual" = e2f2ba3f588b2d14bd23a11eeea8d65475b9a43d
+          java -version
+          mvn -version
+      - name: Run full Maven suite with real Testcontainers
+        id: suite
+        run: |
+          status=0
+          mvn -B clean verify || status=$?
+          echo "maven_exit=$status" >> "$GITHUB_OUTPUT"
+          exit "$status"
+      - name: Export allowlisted test results
+        id: redact
+        if: always()
+        run: python3 notification-service/src/test/diagnostics/redact_reports.py
+      - name: Record evidence coverage
+        id: coverage
+        if: always()
+        env:
+          MAVEN_EXIT: ${{ steps.suite.outputs.maven_exit }}
+          REDACT_OUTCOME: ${{ steps.redact.outcome }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+          import re
+
+          target = Path("notification-service/target/issue65-ack")
+          target.mkdir(parents=True, exist_ok=True)
+          gaps = []
+
+          def lines(name):
+              path = target / name
+              rows = path.read_text().splitlines() if path.is_file() else []
+              if not any(row.strip() for row in rows):
+                  gaps.append(f"missing or empty: {name}")
+              return rows
+
+          def json_rows(name, rows):
+              result = []
+              for row in rows:
+                  try:
+                      item = json.loads(row)
+                      if not isinstance(item, dict):
+                          raise ValueError()
+                      result.append(item)
+                  except ValueError:
+                      gaps.append(f"malformed record: {name}")
+              return result
+
+          samples = lines("samples.log")
+          wire_lines = lines("amqp.jsonl")
+          wire = json_rows("amqp.jsonl", wire_lines[1:])
+          tests = json_rows("test-results.jsonl", lines("test-results.jsonl"))
+          if not wire or any(r.get("kind") == "proxy_error" for r in wire):
+              gaps.append("wire trace absent or reports proxy error")
+          if os.environ["REDACT_OUTCOME"] != "success":
+              gaps.append("report redaction failed or was skipped")
+          crash = [r for r in tests
+                   if "workerRecoversAnAckedTaskAcrossProcessDeath" in (r.get("name") or "")
+                   and r.get("status") in {"passed", "failure", "error"}]
+          phases = {"before-kill", "after-restart"}
+          events = {m[1] for line in samples
+                    if (m := re.match(r"diagnostic baseline-used eventId=([0-9a-f-]{36}) ", line))}
+          if len(crash) != 2 or len(events) != 2:
+              gaps.append("both crash cases and event IDs are required")
+          if not all(any(f"afterReceipt={flag}" in line for line in samples)
+                     for flag in ("false", "true")):
+              gaps.append("missing before-effect or after-receipt case marker")
+          if not any(line.startswith("diagnostic counter-read ") for line in samples):
+              gaps.append("management counter samples missing")
+          queue = "row.notification.order-events.v1"
+          deliveries = [r for r in wire if r.get("kind") == "delivery" and r.get("queue") == queue]
+          def linked(row, kind, tag):
+              return any(r.get("kind") == kind
+                         and (r.get("connection"), r.get("channel")) == (row.get("connection"), row.get("channel"))
+                         and any(m.get("message_id") == row.get("message_id") and m.get("tag") == tag
+                                 for m in r.get("matched", []))
+                         for r in wire)
+
+          if not any(r.get("message_id") and r["message_id"] not in events
+                     and linked(r, "ack_to_broker", r.get("tag")) for r in deliveries):
+              gaps.append("missing linked ACK for another event on the shared queue")
+          for event in events:
+              flags = {phase for phase in phases
+                       if any(line.startswith(f"diagnostic {phase} ") and f"eventId={event} " in line
+                              for line in samples)
+                       and any(line.startswith(f"diagnostic snapshots phase={phase} eventId={event} ")
+                               for line in samples)}
+              if flags != phases:
+                  gaps.append("persisted and terminal snapshot coverage incomplete")
+              if not any(r.get("message_id") == event and linked(r, "ack_to_broker", r.get("tag"))
+                         and isinstance(r.get("redelivered"), bool) for r in deliveries):
+                  gaps.append("missing linked delivery and ACK")
+              if not any(r.get("kind") == "publish" and r.get("message_id") == event
+                         and linked(r, "publisher_confirm", r.get("sequence")) for r in wire):
+                  gaps.append("missing linked publish and confirm")
+
+          exit_code = os.environ["MAVEN_EXIT"]
+          if not exit_code.isdecimal():
+              gaps.append("Maven exit status unavailable")
+          lines_out = [
+              "Evidence: " + ("INCONCLUSIVE" if gaps else "collected; attribution pending"),
+              "Maven exit status: " + (exit_code if exit_code.isdecimal() else "NOT RECORDED"),
+              *("- " + gap for gap in dict.fromkeys(gaps)),
+          ]
+          summary = "\n".join(lines_out) + "\n"
+          (target / "evidence-status.txt").write_text(summary)
+          with Path(os.environ["GITHUB_STEP_SUMMARY"]).open("a") as stream:
+              stream.write(summary)
+          PY
+      - uses: actions/upload-artifact@v4
+        id: artifact
+        if: always()
+        with:
+          name: issue65-ack-redacted
+          if-no-files-found: error
+          path: |
+            notification-service/target/issue65-ack/amqp.jsonl
+            notification-service/target/issue65-ack/samples.log
+            notification-service/target/issue65-ack/test-results.jsonl
+            notification-service/target/issue65-ack/evidence-status.txt
+      - name: Report missing artifact
+        if: always() && (steps.coverage.outcome != 'success' || steps.artifact.outcome != 'success' || steps.artifact.outputs.artifact-id == '')
+        run: |
+          echo 'Evidence: INCONCLUSIVE — coverage validation or artifact unavailable' >> "$GITHUB_STEP_SUMMARY"
