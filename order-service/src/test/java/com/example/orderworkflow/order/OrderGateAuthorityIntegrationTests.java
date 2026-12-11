@@ -411,17 +411,18 @@ class OrderGateAuthorityIntegrationTests {
                 .isTrue();
 
         jdbc.update("UPDATE orders SET expire_at=clock_timestamp() WHERE order_id=?", f.orderId());
-        assertThat(machine.claimExpired(f.orderId(), f.claim().token(), f.claim().generation())).isEqualTo(f.claim().token());
+        var expiry = machine.claimExpired(f.orderId(), f.claim().token(), f.claim().generation());
+        assertThat(expiry).isNotNull();
         var draft = canonicalIntent(f, "REFUND", Map.of("paymentId", paymentId, "reason", "ORDER_EXPIRED"));
         var refund = new Intent(draft.id(), draft.operation(), draft.commandId(),
                 "payment:refund:" + f.orderId() + ":" + paymentId + ":v1",
                 draft.payload(), draft.hash(), draft.hashVersion());
-        assertThat(persistence.insertIntent(f.orderId(), f.claim().token(), f.claim().generation(), refund)).isTrue();
+        assertThat(persistence.insertIntent(f.orderId(), expiry.token(), expiry.generation(), refund)).isTrue();
         assertThat(jdbc.queryForObject("SELECT payment_attempt_id FROM saga_intents WHERE intent_id=?",
                 UUID.class, refund.id())).isEqualTo(capture.attempt());
 
-        send(step(refund), f.claim());
-        var gateRequest = invocation(f, refund, f.claim(), "refund-tx-1", PAYMENT, capture.attempt());
+        send(step(refund), expiry);
+        var gateRequest = invocation(f, refund, expiry, "refund-tx-1", PAYMENT, capture.attempt());
         var accepted = post(gateRequest, PAYMENT_TOKEN, key(gateRequest), wire(gateRequest));
         expect(accepted, 200, "ACCEPTED");
         var decision = json.readTree(accepted.body());
@@ -432,7 +433,7 @@ class OrderGateAuthorityIntegrationTests {
         assertThat(decision.path("decision").asText()).isEqualTo("ACCEPTED");
         assertThat(decision.path("reasonCode").isNull()).isTrue();
         assertThat(decision.path("decidedAt").asText()).isNotBlank();
-        assertThat(decision.path("generation").asLong()).isEqualTo(f.claim().generation());
+        assertThat(decision.path("generation").asLong()).isEqualTo(expiry.generation());
         assertThat(json.readTree(post(gateRequest, PAYMENT_TOKEN, key(gateRequest), wire(gateRequest)).body()))
                 .isEqualTo(decision);
         assertThat(json.readTree(get(gateRequest.invocationId(), PAYMENT_TOKEN).body())).isEqualTo(decision);
@@ -442,14 +443,14 @@ class OrderGateAuthorityIntegrationTests {
                 Integer.class, refund.id());
         Long dispatchGeneration = jdbc.queryForObject("SELECT dispatch_generation FROM saga_intents WHERE intent_id=?",
                 Long.class, refund.id());
-        var missingAttempt = invocation(f, refund, f.claim(), "refund-missing-attempt", PAYMENT, null);
+        var missingAttempt = invocation(f, refund, expiry, "refund-missing-attempt", PAYMENT, null);
         assertError(post(missingAttempt, PAYMENT_TOKEN, key(missingAttempt), wire(missingAttempt)), 400,
                 "VALIDATION_ERROR");
-        var wrongAttempt = invocation(f, refund, f.claim(), "refund-wrong-attempt", PAYMENT, UUID.randomUUID());
+        var wrongAttempt = invocation(f, refund, expiry, "refund-wrong-attempt", PAYMENT, UUID.randomUUID());
         assertError(post(wrongAttempt, PAYMENT_TOKEN, key(wrongAttempt), wire(wrongAttempt)), 404,
                 "INTENT_OR_RESOURCE_NOT_FOUND");
         var other = capture(order(), true);
-        var crossOrder = invocation(f, refund, f.claim(), "refund-cross-order-attempt", PAYMENT, other.attempt());
+        var crossOrder = invocation(f, refund, expiry, "refund-cross-order-attempt", PAYMENT, other.attempt());
         assertError(post(crossOrder, PAYMENT_TOKEN, key(crossOrder), wire(crossOrder)), 404,
                 "INTENT_OR_RESOURCE_NOT_FOUND");
         assertThat(jdbc.queryForObject("SELECT count(*) FROM gate_invocations WHERE intent_id=?",
@@ -463,7 +464,7 @@ class OrderGateAuthorityIntegrationTests {
         var refundResult = json.createObjectNode().put("paymentId", paymentId).put("refundId", "REF-" + refundEvidenceId);
         var ownerFacts = refundFacts(f, refund, capture.attempt(), paymentId, "SUCCEEDED", 1);
         var ownerJournal = ownerJournal(ownerFacts, refund, refundResult);
-        var current = takeover(f);
+        var current = takeover(new Fixture(f.orderId(), f.reservation(), f.owner(), expiry));
         var authority = refundAuthoritySnapshot(f, refund);
         assertThat(evidence.intake(PAYMENT, evidenceKey(refundBody), wire(refundBody), ownerJournal).disposition())
                 .isEqualTo(Disposition.ACCEPTED);
@@ -520,7 +521,7 @@ class OrderGateAuthorityIntegrationTests {
         assertThat(jdbc.queryForObject("SELECT count(*) FROM verified_evidence WHERE intent_id=?",
                 Integer.class, refund.id())).isOne();
         assertThat(refundAuthoritySnapshot(f, refund)).isEqualTo(authority)
-                .containsEntry("claim_token", current.token()).containsEntry("generation", 8L);
+                .containsEntry("claim_token", current.token()).containsEntry("generation", 9L);
     }
 
     @Test
@@ -874,8 +875,9 @@ class OrderGateAuthorityIntegrationTests {
                 "CANCELLATION_RECORDED", "{\"reservationStatus\":\"RELEASED\"}", cancel.hash(), "d".repeat(64),
                 "canonical-v1", null, null, null, Instant.now()))).isTrue();
         jdbc.update("UPDATE orders SET expire_at=clock_timestamp() WHERE order_id=?", f.orderId());
-        assertThat(machine.claimExpired(f.orderId(), f.claim().token(), f.claim().generation())).isEqualTo(f.claim().token());
-        assertThat(machine.expire(f.orderId(), f.claim().token(), f.claim().generation()))
+        var expiry = machine.claimExpired(f.orderId(), f.claim().token(), f.claim().generation());
+        assertThat(expiry).isNotNull();
+        assertThat(machine.expire(f.orderId(), expiry.token(), expiry.generation()))
                 .isEqualTo(OrderStateMachine.Transition.APPLIED);
         var terminalOrder = jdbc.queryForMap("SELECT * FROM orders WHERE order_id=?", f.orderId());
         assertThat(terminalOrder).containsEntry("status", "EXPIRED");
@@ -1436,7 +1438,9 @@ class OrderGateAuthorityIntegrationTests {
         assertThat(evidence.intake(PAYMENT, evidenceKey(closed), wire(closed), facts ->
                 Optional.of(new JournalSnapshot(facts, capture.intent().key(), null, journal,
                         tombstone(capture, 8)))).disposition()).isEqualTo(Disposition.ACCEPTED);
-        assertThat(machine.claimExpired(f.orderId(), current.token(), current.generation())).isEqualTo(current.token());
+        var expiry = machine.claimExpired(f.orderId(), current.token(), current.generation());
+        assertThat(expiry).isNotNull();
+        assertThat(expiry.generation()).isEqualTo(current.generation() + 1);
     }
 
     private Tombstone tombstone(Capture c, long generation) {

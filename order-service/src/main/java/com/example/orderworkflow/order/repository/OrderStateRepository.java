@@ -144,7 +144,7 @@ public class OrderStateRepository {
         return 1;
     }
 
-    public UUID claimExpired(String orderId, UUID token, Long generation, Duration lease) {
+    public SagaPersistenceRepository.Claim claimExpired(String orderId, UUID token, Long generation, Duration lease) {
         var locked = persistence.lock(orderId);
         if (locked.isEmpty()) return null;
         var saga = locked.get();
@@ -152,13 +152,13 @@ public class OrderStateRepository {
         var capture = persistence.captureResolution(saga.id());
         if (!saga.claimable() || !"SUCCESS".equals(saga.branch()) || !"PENDING".equals(facts.status())
                 || facts.expiry().after(saga.now()) || capture == SagaPersistenceRepository.CaptureResolution.UNKNOWN) return null;
-        boolean continuing = generation != null && saga.owns(token, generation);
         boolean occupied = saga.claim().token() != null && saga.claim().leaseUntil().isAfter(saga.now().toInstant());
-        if (!continuing && (generation != null || occupied)) return null;
+        boolean allowed = generation == null ? token == null && !occupied : saga.owns(token, generation);
+        if (!allowed) return null;
         requireOne(jdbc.update("""
                 UPDATE orders SET status='EXPIRING',updated_at=?,version=version+1 WHERE order_id=? AND status='PENDING'
                 """, saga.now(), orderId));
-        UUID winner = continuing ? token : persistence.replaceClaim(saga, UUID.randomUUID(), lease).token();
+        var winner = persistence.replaceClaim(saga, UUID.randomUUID(), lease);
         updateSagaBranch(saga, capture.unresolved() ? "RECONCILING" : "COMPENSATING", "EXPIRY");
         return winner;
     }

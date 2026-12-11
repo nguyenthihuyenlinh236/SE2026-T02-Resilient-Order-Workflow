@@ -19,7 +19,6 @@ import java.util.concurrent.Future;
 
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
-import org.junit.jupiter.api.condition.EnabledIfSystemProperty;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -250,11 +249,14 @@ class OrderStateMachineIntegrationTests {
         }
     }
 
-    @Test
-    void independentClaimCommitFailureRollsBackAuthority() {
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void expiryClaimCommitFailureRollsBackAuthority(boolean liveHolder) {
         String id = order(databaseNow().minusSeconds(30));
         var candidate = scanner.scan(2, null).candidates().get(0);
-        var before = currentClaim(id);
+        var holder = liveHolder ? claim(id) : null;
+        var orderBefore = jdbc.queryForMap("SELECT * FROM orders WHERE order_id=?", id);
+        var sagaBefore = jdbc.queryForMap("SELECT * FROM sagas WHERE order_id=?", id);
         jdbc.execute("""
                 CREATE FUNCTION reject_committed_expiry() RETURNS trigger LANGUAGE plpgsql AS $$
                 BEGIN RAISE EXCEPTION 'deferred TTL claim failure'; END $$
@@ -265,10 +267,15 @@ class OrderStateMachineIntegrationTests {
                 WHEN (NEW.branch = 'EXPIRY') EXECUTE FUNCTION reject_committed_expiry()
                 """);
         try {
-            assertThatThrownBy(() -> coordinator.claim(candidate)).hasStackTraceContaining("deferred TTL claim failure");
-            assertThat(status(id)).isEqualTo("PENDING");
-            assertThat(sagaBranch(id)).isEqualTo("SUCCESS");
-            assertThat(currentClaim(id)).isEqualTo(before);
+            assertThatThrownBy(() -> {
+                if (holder == null) {
+                    coordinator.claim(candidate);
+                } else {
+                    machine.claimExpired(id, holder.token(), holder.generation());
+                }
+            }).hasStackTraceContaining("deferred TTL claim failure");
+            assertThat(jdbc.queryForMap("SELECT * FROM orders WHERE order_id=?", id)).isEqualTo(orderBefore);
+            assertThat(jdbc.queryForMap("SELECT * FROM sagas WHERE order_id=?", id)).isEqualTo(sagaBefore);
             assertThat(count("outbox_events")).isZero();
         } finally {
             jdbc.execute("DROP TRIGGER reject_committed_expiry ON sagas");
@@ -277,17 +284,48 @@ class OrderStateMachineIntegrationTests {
     }
 
     @Test
-    @EnabledIfSystemProperty(named = "order.test.liveHolderExpiryFencing", matches = "true",
-            disabledReason = "Known baseline mismatch with State Machine T-04 and Database Design §8.2")
     void liveHolderExpiryMustFenceThePreviousForwardGeneration() {
         String id = order(databaseNow().minusSeconds(30));
         var forward = claim(id);
-        var expiryToken = machine.claimExpired(id, forward.token(), forward.generation());
-        assertThat(expiryToken).isNotNull();
+        jdbc.update("UPDATE sagas SET forward_dispatch_open=true WHERE order_id=?", id);
+        var continued = persistence.continueWithCurrentClaim(id, forward.token(), forward.generation());
+        assertThat(continued).contains(forward);
+        var renewed = persistence.renewLease(id, forward.token(), forward.generation(), Duration.ofSeconds(60))
+                .orElseThrow();
+        assertThat(renewed.token()).isEqualTo(forward.token());
+        assertThat(renewed.generation()).isEqualTo(forward.generation());
+
+        assertThat(machine.claimExpired(id)).isNull();
+        assertThat(machine.claimExpired(id, UUID.randomUUID(), forward.generation())).isNull();
+        assertThat(machine.claimExpired(id, forward.token(), forward.generation() - 1)).isNull();
+        assertThat(currentClaim(id)).contains(renewed);
+
+        var expiry = machine.claimExpired(id, forward.token(), forward.generation());
+        assertThat(expiry).isNotNull();
+        assertThat(expiry.token()).isNotEqualTo(forward.token());
+        assertThat(expiry.generation()).isEqualTo(forward.generation() + 1);
+        assertThat(currentClaim(id)).contains(expiry);
+        assertThat(status(id)).isEqualTo("EXPIRING");
         assertThat(sagaBranch(id)).isEqualTo("EXPIRY");
-        assertThat(currentClaim(id).orElseThrow().generation())
-                .as("EXPIRY must revoke the previous forward generation")
-                .isEqualTo(forward.generation() + 1);
+        assertThat(jdbc.queryForObject("""
+                SELECT NOT forward_dispatch_open AND lease_until=claimed_at+interval '30 seconds'
+                FROM sagas WHERE order_id=?
+                """, Boolean.class, id)).isTrue();
+        assertThat(machine.claimExpired(id, expiry.token(), expiry.generation())).isNull();
+        assertThat(currentClaim(id)).contains(expiry);
+        assertThat(persistence.renewLease(id, forward.token(), forward.generation(), Duration.ofSeconds(30))).isEmpty();
+        assertThat(persistence.continueWithCurrentClaim(id, expiry.token(), expiry.generation())).contains(expiry);
+        assertThat(count("saga_attempts")).isZero();
+        assertThat(count("saga_intents")).isZero();
+        assertThat(count("outbox_events")).isZero();
+
+        assertThat(persistence.insertIntent(id, forward.token(), forward.generation(), intent("CANCEL", "old-pair"))).isFalse();
+        assertThat(persistence.insertIntent(id, expiry.token(), forward.generation(), intent("CANCEL", "old-generation")))
+                .isFalse();
+        assertThat(persistence.insertIntent(id, forward.token(), expiry.generation(), intent("CANCEL", "old-token")))
+                .isFalse();
+        assertThat(persistence.insertIntent(id, expiry.token(), expiry.generation(), intent("CANCEL", "expiry-pair")))
+                .isTrue();
     }
 
     private Instant databaseNow() {
@@ -1068,6 +1106,7 @@ class OrderStateMachineIntegrationTests {
                     .isInstanceOf(org.springframework.dao.DataAccessException.class);
             assertThat(status(id)).isEqualTo("PENDING");
             assertThat(currentClaim(id)).isEqualTo(originalClaim);
+            assertThat(sagaBranch(id)).isEqualTo("SUCCESS");
         } finally {
             jdbc.execute("DROP TRIGGER reject_expiry_branch ON sagas");
             jdbc.execute("DROP FUNCTION reject_expiry_branch()");
@@ -1102,13 +1141,22 @@ class OrderStateMachineIntegrationTests {
     }
 
     @Test
-    void expiryByCurrentHolderKeepsGenerationAndOtherWorkersCannotSteal() {
-        String id = order(Instant.now().minusSeconds(1));
+    void expiredHolderCredentialsCannotClaimButIndependentWorkerCan() {
+        String id = order(databaseNow().minusSeconds(30));
         var holder = claim(id);
-        assertThat(machine.claimExpired(id)).isNull();
-        assertThat(machine.claimExpired(id, UUID.randomUUID(), holder.generation())).isNull();
-        assertThat(machine.claimExpired(id, holder.token(), holder.generation())).isEqualTo(holder.token());
-        assertThat(currentClaim(id)).contains(holder);
+        jdbc.update("""
+                UPDATE sagas SET claimed_at=clock_timestamp()-interval '2 seconds',
+                    lease_until=clock_timestamp()-interval '1 second' WHERE order_id=?
+                """, id);
+        var expired = currentClaim(id).orElseThrow();
+        assertThat(machine.claimExpired(id, holder.token(), holder.generation())).isNull();
+        assertThat(currentClaim(id)).contains(expired);
+        assertThat(status(id)).isEqualTo("PENDING");
+
+        var token = machine.claimExpired(id);
+        assertThat(token).isNotNull().isNotEqualTo(holder.token());
+        assertThat(currentClaim(id)).hasValueSatisfying(claim ->
+                assertThat(claim.generation()).isEqualTo(holder.generation() + 1));
         assertThat(sagaBranch(id)).isEqualTo("EXPIRY");
     }
 
@@ -1175,18 +1223,19 @@ class OrderStateMachineIntegrationTests {
         var journal = new ClosureJournal("CLOSURE-1", key, holder.generation(), closedAt, null);
         assertThat(persistence.recordClosureEvidence(id, proof, journal)).isTrue();
         assertThat(persistence.recordClosureEvidence(id, proof, journal)).isFalse();
-        var token = claimExpired(id);
-        assertThat(token).isEqualTo(holder.token());
+        var expiry = machine.claimExpired(id, holder.token(), holder.generation());
+        assertThat(expiry).isNotNull();
+        var token = expiry.token();
         assertThat(sagaBranch(id)).isEqualTo("EXPIRY");
         assertThat(sagaStatus(id)).isEqualTo("COMPENSATING");
 
         var cancel = fixtureIntent(id, "CANCEL", "fixture:" + id + ":CANCEL:" + id,
                 "{\"orderId\":\"" + id + "\"}");
         UUID step = jdbc.queryForObject("SELECT step_id FROM saga_steps WHERE intent_id=?", UUID.class, cancel.id());
-        assertThat(sagas.insertAttempt(step, "SEND", token, holder.generation())).isNotNull();
+        assertThat(sagas.insertAttempt(step, "SEND", token, expiry.generation())).isNotNull();
         recordReservation(id, "NOT_CREATED", true, null);
         assertThat(expire(id, token)).isEqualTo(Transition.REJECTED);
-        assertThat(persistence.closeObligation(id, token, holder.generation(), captureClosure.id(), proof.id())).isTrue();
+        assertThat(persistence.closeObligation(id, token, expiry.generation(), captureClosure.id(), proof.id())).isTrue();
         assertThat(expire(id, token)).isEqualTo(Transition.APPLIED);
         assertThat(persistence.findCurrentAttempt(id).orElseThrow().status()).isEqualTo("UNKNOWN");
         assertThat(jdbc.queryForObject("SELECT debit_evidence FROM payment_attempts WHERE attempt_id=?", String.class, attempt))
@@ -1202,24 +1251,25 @@ class OrderStateMachineIntegrationTests {
         var commit = commitInventory(id);
         assertThat(machine.applyReservationEvidence(id, holder.token(), holder.generation(), commit.id())).isTrue();
         jdbc.update("UPDATE orders SET expire_at=clock_timestamp() WHERE order_id=?", id);
-        assertThat(claimExpired(id)).isEqualTo(holder.token());
+        var expiry = machine.claimExpired(id, holder.token(), holder.generation());
+        assertThat(expiry).isNotNull();
 
         org.assertj.core.api.Assertions.assertThatThrownBy(() -> recordReservation(id, "RELEASED", true, null));
         var release = inventoryEvidence(id, "RELEASE", "RELEASED", reservationId(id), "{}");
-        assertThat(machine.applyReservationEvidence(id, holder.token(), holder.generation(), release.id())).isFalse();
+        assertThat(machine.applyReservationEvidence(id, expiry.token(), expiry.generation(), release.id())).isFalse();
         inventoryEvidence(id, "CANCEL", "CANCELLATION_RECORDED", id, "{\"reservationStatus\":\"RELEASED\"}");
 
         var wrong = undoEvidence(id, "COMMIT-OTHER");
-        assertThat(machine.applyReservationEvidence(id, holder.token(), holder.generation(), wrong.id())).isFalse();
-        assertThat(expire(id, holder.token())).isEqualTo(Transition.REJECTED);
+        assertThat(machine.applyReservationEvidence(id, expiry.token(), expiry.generation(), wrong.id())).isFalse();
+        assertThat(machine.expire(id, expiry.token(), expiry.generation())).isEqualTo(Transition.REJECTED);
         assertThat(jdbc.queryForObject("SELECT reservation_status FROM orders WHERE order_id=?", String.class, id))
                 .isEqualTo("COMMITTED");
 
         var correct = undoEvidence(id, "COMMIT-1");
-        assertThat(machine.applyReservationEvidence(id, holder.token(), holder.generation(), correct.id())).isTrue();
+        assertThat(machine.applyReservationEvidence(id, expiry.token(), expiry.generation(), correct.id())).isTrue();
         assertThat(jdbc.queryForObject("SELECT reservation_status FROM orders WHERE order_id=?", String.class, id))
                 .isEqualTo("RELEASED");
-        assertThat(expire(id, holder.token())).isEqualTo(Transition.APPLIED);
+        assertThat(machine.expire(id, expiry.token(), expiry.generation())).isEqualTo(Transition.APPLIED);
         assertEvent(id, "OrderExpired", "EXPIRED", "expiredAt", null);
     }
 
@@ -1244,14 +1294,15 @@ class OrderStateMachineIntegrationTests {
         UUID step = jdbc.queryForObject("SELECT step_id FROM saga_steps WHERE intent_id=?", UUID.class, intent.id());
         assertThat(sagas.insertAttempt(step, "SEND", holder.token(), holder.generation())).isNotNull();
         jdbc.update("UPDATE orders SET expire_at=clock_timestamp() WHERE order_id=?", id);
-        assertThat(claimExpired(id)).isEqualTo(holder.token());
+        var expiry = machine.claimExpired(id, holder.token(), holder.generation());
+        assertThat(expiry).isNotNull();
         assertThat(status(id)).isEqualTo("EXPIRING");
-        assertThat(expire(id, holder.token())).isEqualTo(Transition.REJECTED);
+        assertThat(machine.expire(id, expiry.token(), expiry.generation())).isEqualTo(Transition.REJECTED);
 
         var commit = commitInventory(id);
         assertThat(commit.intentId()).isEqualTo(intent.id());
-        assertThat(machine.applyReservationEvidence(id, holder.token(), holder.generation() - 1, commit.id())).isFalse();
-        assertThat(machine.applyReservationEvidence(id, holder.token(), holder.generation(), commit.id())).isTrue();
+        assertThat(machine.applyReservationEvidence(id, holder.token(), holder.generation(), commit.id())).isFalse();
+        assertThat(machine.applyReservationEvidence(id, expiry.token(), expiry.generation(), commit.id())).isTrue();
         assertThat(jdbc.queryForMap("SELECT reservation_status,reservation_verified FROM orders WHERE order_id=?", id))
                 .containsEntry("reservation_status", "COMMITTED").containsEntry("reservation_verified", true);
         assertThat(sagaBranch(id)).isEqualTo("EXPIRY");
@@ -1259,18 +1310,20 @@ class OrderStateMachineIntegrationTests {
                 .isFalse();
         org.assertj.core.api.Assertions.assertThatThrownBy(() ->
                 sagas.insertAttempt(step, "SEND", holder.token(), holder.generation()))
+                .hasMessageContaining("Stale Saga claim");
+        assertThatThrownBy(() -> sagas.insertAttempt(step, "SEND", expiry.token(), expiry.generation()))
                 .hasMessageContaining("no current dispatch right");
         assertThat(confirm(id)).isEqualTo(Transition.REJECTED);
 
         boolean matchingUndo = "COMMIT-1".equals(undoCommitId);
         if (!undoCommitId.isEmpty()) {
             var undo = undoEvidence(id, undoCommitId);
-            assertThat(machine.applyReservationEvidence(id, holder.token(), holder.generation(), undo.id()))
+            assertThat(machine.applyReservationEvidence(id, expiry.token(), expiry.generation(), undo.id()))
                     .isEqualTo(matchingUndo);
         }
-        assertThat(expire(id, holder.token())).isEqualTo(Transition.REJECTED);
+        assertThat(machine.expire(id, expiry.token(), expiry.generation())).isEqualTo(Transition.REJECTED);
         recordRefund(id, "REF-1", "SUCCEEDED", true);
-        assertThat(expire(id, holder.token())).isEqualTo(matchingUndo ? Transition.APPLIED : Transition.REJECTED);
+        assertThat(machine.expire(id, expiry.token(), expiry.generation())).isEqualTo(matchingUndo ? Transition.APPLIED : Transition.REJECTED);
         if (matchingUndo) {
             assertEvent(id, "OrderExpired", "EXPIRED", "expiredAt", null);
         } else {
@@ -1309,7 +1362,9 @@ class OrderStateMachineIntegrationTests {
     private UUID claimExpired(String id) {
         var owner = currentClaim(id).filter(c -> c.token() != null);
         if (owner.isEmpty()) return machine.claimExpired(id);
-        return machine.claimExpired(id, owner.get().token(), owner.get().generation());
+        var holder = owner.orElseThrow();
+        var expiry = machine.claimExpired(id, holder.token(), holder.generation());
+        return expiry == null ? null : expiry.token();
     }
 
     private Transition expire(String id, UUID token) {
