@@ -1023,13 +1023,7 @@ class PaymentCaptureIntegrationTests {
     void canonicalCaptureHttpQueriesAndReplayUseStoredSnapshotsWithoutNewWrites() throws Exception {
         var f = effectFixture("canonical_capture_http_replay", 200);
         var json = new ObjectMapper();
-        var repository = new CanonicalCaptureReplayRepository(f.jdbc(), json);
-        var legacy = new PaymentCaptureService(new CaptureRepository(f.jdbc()), "IN_PROGRESS");
-        var mvc = MockMvcBuilders.standaloneSetup(
-                        new PaymentController(legacy, repository, json, application.getBean(Validator.class)))
-                .setControllerAdvice(new PaymentErrorHandler())
-                .addInterceptors(application.getBean("paymentOrderAuthentication", HandlerInterceptor.class))
-                .build();
+        var mvc = captureHttp(f.jdbc(), json, "IN_PROGRESS");
         UUID attempt = UUID.randomUUID();
         UUID commandId = UUID.randomUUID();
         UUID intentId = UUID.randomUUID();
@@ -1091,6 +1085,54 @@ class PaymentCaptureIntegrationTests {
         assertThat(f.jdbc().queryForObject("SELECT count(*) FROM payment_ledger", Integer.class)).isOne();
         assertThat(f.jdbc().queryForList("SELECT response_snapshot::text FROM operation_journal", String.class))
                 .containsExactly(stored);
+    }
+
+    @Test
+    void legacyHttpReplaySurvivesCanonicalCutoverButNewCaptureCannotWrite() throws Exception {
+        var db = migratedDatabase("legacy_http_cutover", "7");
+        var isolated = new JdbcTemplate(db);
+        var json = new ObjectMapper();
+        var mvc = captureHttp(isolated, json, "SUCCEEDED");
+        String oldOrder = "ORDER-LEGACY-HTTP";
+        String newOrder = "ORDER-NEW-HTTP";
+        String path = "/internal/v1/payments/captures";
+        var oldHeaders = headers(key(oldOrder), "cmd-old", "trace-old");
+        byte[] oldBody = json.writeValueAsBytes(request(oldOrder, "100.00", "VND", "cmd-old", "trace-old"));
+        var created = mvc.perform(post(path).headers(oldHeaders).content(oldBody))
+                .andExpect(status().isOk()).andReturn().getResponse().getContentAsByteArray();
+        assertThat(json.readTree(created).path("status").asText()).isEqualTo("SUCCEEDED");
+        var legacyBefore = isolated.queryForList("SELECT to_jsonb(c)::text FROM captures c", String.class);
+        var guardBefore = isolated.queryForList(
+                "SELECT to_jsonb(g)::text FROM payment_legacy_capture_guards g", String.class);
+
+        var mode = new PaymentWriteModeRepository(isolated);
+        new TransactionTemplate(new DataSourceTransactionManager(db))
+                .executeWithoutResult(tx -> mode.cutOverToCanonical());
+
+        var replay = mvc.perform(post(path).headers(oldHeaders).content(oldBody))
+                .andExpect(status().isOk()).andReturn().getResponse().getContentAsByteArray();
+        assertThat(json.readTree(replay)).isEqualTo(json.readTree(created));
+        byte[] newBody = json.writeValueAsBytes(request(newOrder, "100.00", "VND", "cmd-new", "trace-new"));
+        mvc.perform(post(path).headers(headers(key(newOrder), "cmd-new", "trace-new")).content(newBody))
+                .andExpect(status().isInternalServerError());
+        assertThat(isolated.queryForList("SELECT to_jsonb(c)::text FROM captures c", String.class))
+                .isEqualTo(legacyBefore);
+        assertThat(isolated.queryForList("SELECT to_jsonb(g)::text FROM payment_legacy_capture_guards g", String.class))
+                .isEqualTo(guardBefore);
+        for (String table : List.of("payment_obligations", "payment_attempts", "payment_ledger", "operation_journal")) {
+            assertThat(isolated.queryForObject("SELECT count(*) FROM " + table, Integer.class)).isZero();
+        }
+    }
+
+    private org.springframework.test.web.servlet.MockMvc captureHttp(JdbcTemplate database, ObjectMapper json,
+            String legacyOutcome) {
+        var legacy = new PaymentCaptureService(new CaptureRepository(database), legacyOutcome);
+        var repository = new CanonicalCaptureReplayRepository(database, json);
+        return MockMvcBuilders.standaloneSetup(
+                        new PaymentController(legacy, repository, json, application.getBean(Validator.class)))
+                .setControllerAdvice(new PaymentErrorHandler())
+                .addInterceptors(application.getBean("paymentOrderAuthentication", HandlerInterceptor.class))
+                .build();
     }
 
     @Test
