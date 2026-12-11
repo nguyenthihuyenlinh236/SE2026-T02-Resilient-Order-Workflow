@@ -5,9 +5,13 @@ const attemptStates = new Set(['NOT_STARTED', 'IN_PROGRESS', 'UNKNOWN', 'FAILED'
 export function validSnapshot(order, id) {
   return order?.orderId === id && orderStates.has(order.status) && typeof order.canRetryPayment === 'boolean'
     && Array.isArray(order.attempts)
-    && order.attempts.every(attempt => typeof attempt.attemptId === 'string'
+    && order.attempts.every(attempt => typeof attempt?.attemptId === 'string'
       && attemptStates.has(attempt.status) && (attempt.status !== 'SUCCEEDED' || !!attempt.paymentId))
-    && (!order.canRetryPayment || typeof order.consentReference === 'string' && !!order.consentReference.trim());
+    && (order.currentAttemptId == null || order.attempts.some(attempt => attempt.attemptId === order.currentAttemptId))
+    && (!order.canRetryPayment || (order.status === 'PENDING' && order.reservationStatus === 'RESERVED'
+      && typeof order.consentReference === 'string' && !!order.consentReference.trim()
+      && order.attempts.some(attempt => attempt.attemptId === order.currentAttemptId
+        && attempt.status === 'FAILED' && attempt.retryable === true)));
 }
 
 export function createCoordinator({ request, key = () => crypto.randomUUID(), onExpired = () => {},
@@ -21,11 +25,20 @@ export function createCoordinator({ request, key = () => crypto.randomUUID(), on
   let polling = 0;
   let snapshot;
 
+  function abortRead() {
+    read?.abort();
+    read = undefined;
+  }
+
+  function invalidateSnapshot() {
+    snapshot = undefined;
+    abortRead();
+  }
+
   function stopPolling() {
     polling++;
     clearTimeout(timer);
-    read?.abort();
-    read = undefined;
+    abortRead();
   }
 
   function setSession(verified) {
@@ -62,7 +75,7 @@ export function createCoordinator({ request, key = () => crypto.randomUUID(), on
       return order;
     } catch (error) {
       if (!signal.aborted) {
-        if (error.status === 403 || error.status === 404) snapshot = undefined;
+        snapshot = undefined;
         onReadError(error);
       }
     } finally {
@@ -100,6 +113,7 @@ export function createCoordinator({ request, key = () => crypto.randomUUID(), on
         return { kind: 'expired' };
       }
       if (response.status >= 500 || response.status === 403) return { kind: 'uncertain', status: response.status };
+      if (operation.kind === 'attempt' && response.status === 202) invalidateSnapshot();
       const body = await response.json();
       epoch.signal.throwIfAborted();
       if (response.status === 202) {
@@ -109,13 +123,15 @@ export function createCoordinator({ request, key = () => crypto.randomUUID(), on
             || (operation.kind === 'attempt' && (body.orderId !== operation.orderId || !body.attemptId))) {
           return { kind: 'uncertain' };
         }
+        // Also fence reads started while the acceptance body was being parsed.
+        if (operation.kind === 'attempt') invalidateSnapshot();
         pendingByPrincipal.delete(owner.principalId);
         return { kind: 'accepted', body, operation: operation.kind };
       }
       if (operation.kind === 'attempt' && (response.status === 410
           || response.status === 409 && body?.error?.code === 'ATTEMPT_ALREADY_OPEN')) {
         pendingByPrincipal.delete(owner.principalId);
-        snapshot = undefined;
+        invalidateSnapshot();
         await refresh(operation.orderId);
         return epoch === scope ? { kind: 'refresh' } : undefined;
       }

@@ -155,3 +155,129 @@ test('payment retry requires a current permitted snapshot, handles 409/410 by GE
   assert.equal(validSnapshot({ ...checkoutFixture.confirmed, attempts: [{ attemptId: 'a', status: 'SUCCEEDED' }] },
     accepted.orderId), false);
 });
+
+test('Attempt 202 aborts an older GET and a late response cannot grant a new key', async () => {
+  const stale = deferred();
+  const accepting = deferred();
+  const readingAcceptance = deferred();
+  const fixture = createCheckoutMock();
+  fixture.scenario('retry');
+  const seen = [];
+  let keys = 0;
+  let reads = 0;
+  let staleSignal;
+  const checkout = createCoordinator({ onOrder: value => seen.push(value), key: () => 'attempt-' + ++keys,
+    request: async (route, options) => {
+      if (options.method === 'GET' && ++reads === 2) {
+        staleSignal = options.signal;
+        return stale.promise;
+      }
+      const response = await fixture.request(route, options);
+      if (options.method === 'POST') {
+        return { status: response.status, async json() {
+          readingAcceptance.resolve();
+          await accepting.promise;
+          return response.json();
+        } };
+      }
+      return response;
+    } });
+  checkout.setSession(a);
+  const id = accepted.orderId;
+  await checkout.refresh(id);
+  const pendingRead = checkout.refresh(id);
+  const pendingAttempt = checkout.retryPayment(id);
+  // The 202 status arrives before its body. An old GET completing now must stay fenced.
+  await readingAcceptance.promise;
+  assert.equal(staleSignal.aborted, true);
+  stale.resolve(Response.json(checkoutFixture.retry));
+  assert.equal(await pendingRead, undefined);
+  assert.equal(seen.length, 1);
+  assert.equal(checkout.retryPayment(id), undefined);
+  accepting.resolve();
+  const reply = await pendingAttempt;
+  assert.equal(reply.kind, 'accepted');
+  assert.equal(checkout.retryPayment(id), undefined);
+  assert.equal(keys, 1);
+
+  const latest = await checkout.refresh(id);
+  assert.equal(latest.currentAttemptId, reply.body.attemptId);
+  assert.equal(latest.canRetryPayment, false);
+  assert.equal(checkout.retryPayment(id), undefined);
+  assert.equal(keys, 1);
+});
+
+test('lost Attempt response commits mock history and replays immutable bytes and key', async () => {
+  const fixture = createCheckoutMock();
+  fixture.scenario('retry');
+  const calls = [];
+  let keys = 0;
+  const checkout = createCoordinator({ key: () => 'attempt-' + ++keys, request: (route, options) => {
+    if (options.method === 'POST') calls.push({ route, options });
+    return fixture.request(route, options);
+  } });
+  checkout.setSession(a);
+  const id = accepted.orderId;
+  const prior = await checkout.refresh(id);
+  fixture.loseNextResponse();
+  assert.equal((await checkout.retryPayment(id)).kind, 'uncertain');
+  assert.equal(checkout.retryPayment(id), undefined);
+  const committed = await checkout.refresh(id);
+  assert.notEqual(committed.currentAttemptId, prior.currentAttemptId);
+  assert.deepEqual(committed.attempts[0], prior.attempts[0]);
+  assert.equal(committed.attempts[1].status, 'NOT_STARTED');
+  assert.equal(committed.canRetryPayment, false);
+
+  fixture.scenario('retry');
+  fixture.scenario('confirmed');
+  assert.deepEqual(await checkout.refresh(id), committed);
+  const replay = await checkout.retryPending();
+  assert.equal(replay.kind, 'accepted');
+  assert.equal(replay.body.attemptId, committed.currentAttemptId);
+  assert.equal(calls[0].options.body, calls[1].options.body);
+  assert.equal(calls[0].options.headers['Idempotency-Key'], calls[1].options.headers['Idempotency-Key']);
+  assert.equal(keys, 1);
+  const { route, options } = calls[0];
+  const other = await fixture.request(route, { ...options,
+    headers: { ...options.headers, 'Idempotency-Key': 'new-key' } });
+  assert.equal(other.status, 409);
+  assert.equal((await other.json()).error.code, 'ATTEMPT_ALREADY_OPEN');
+  const exact = await fixture.request(route, options);
+  assert.deepEqual(await exact.json(), replay.body);
+  assert.deepEqual(await checkout.refresh(id), committed);
+});
+
+test('failed or invalid refresh revokes eligibility until a valid current-order GET', async () => {
+  let state = Response.json(checkoutFixture.retry);
+  let keys = 0;
+  const checkout = createCoordinator({ key: () => 'attempt-' + ++keys, request: async (route, options) => {
+    if (options.method === 'GET') return state;
+    return Response.json({ orderId: accepted.orderId, attemptId: 'new-attempt' }, { status: 202 });
+  } });
+  checkout.setSession(a);
+  const id = accepted.orderId;
+  for (const bad of [new Response(null, { status: 500 }),
+    Response.json({ ...checkoutFixture.retry, orderId: 'ORD-OTHER' }),
+    Response.json({ ...checkoutFixture.retry, currentAttemptId: 'missing' })]) {
+    state = Response.json(checkoutFixture.retry);
+    assert.equal((await checkout.refresh(id)).canRetryPayment, true);
+    state = bad;
+    assert.equal(await checkout.refresh(id), undefined);
+    assert.equal(checkout.retryPayment(id), undefined);
+    assert.equal(keys, 0);
+  }
+  state = Response.json(checkoutFixture.retry);
+  await checkout.refresh(id);
+  assert.equal((await checkout.retryPayment(id)).kind, 'accepted');
+  assert.equal(checkout.retryPayment(id), undefined);
+  assert.equal(keys, 1);
+});
+
+test('confirmed mock order has a committed reservation', async () => {
+  const fixture = createCheckoutMock();
+  fixture.scenario('confirmed');
+  const response = await fixture.request('/api/v1/orders/' + accepted.orderId, { method: 'GET' });
+  const order = await response.json();
+  assert.equal(order.status, 'CONFIRMED');
+  assert.equal(order.reservationStatus, 'COMMITTED');
+});

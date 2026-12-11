@@ -23,7 +23,7 @@ export const checkoutFixture = Object.freeze({
     attempts: [{ ...attempt, status: 'UNKNOWN' }] },
   retry: { ...order, canRetryPayment: true, retryReason: null,
     attempts: [{ ...attempt, status: 'FAILED', reasonCode: 'PROVIDER_DECLINED', retryable: true }] },
-  confirmed: { ...order, status: 'CONFIRMED', canRetryPayment: false, retryReason: null,
+  confirmed: { ...order, status: 'CONFIRMED', reservationStatus: 'COMMITTED', canRetryPayment: false, retryReason: null,
     attempts: [{ ...attempt, status: 'SUCCEEDED', paymentId: 'PAY-FIXTURE-001' }] },
   compensating: { ...order, status: 'COMPENSATING', canRetryPayment: false, retryReason: null,
     attempts: [{ ...attempt, status: 'IN_PROGRESS' }] },
@@ -37,35 +37,61 @@ export const checkoutFixture = Object.freeze({
 
 export function createCheckoutMock() {
   const operations = new Map();
-  let current = 'unknown';
+  let current = checkoutFixture.unknown;
+  let attemptAccepted = false;
   let loseResponse = false;
+
+  function respond(payload) {
+    if (loseResponse) {
+      loseResponse = false;
+      throw new TypeError('Mất kết nối trong mô phỏng.');
+    }
+    return Response.json(payload, { status: 202 });
+  }
+
   return {
-    scenario(value) { current = value; },
+    scenario(value) {
+      // Scenario selection previews the initial fixture without resetting an accepted Attempt.
+      if (!attemptAccepted && Object.hasOwn(checkoutFixture, value)) current = checkoutFixture[value];
+    },
     loseNextResponse() { loseResponse = true; },
     async request(route, options) {
       options.signal?.throwIfAborted();
       if (options.method === 'GET') {
         return route === '/api/v1/orders/' + orderId
-          ? Response.json(checkoutFixture[current])
+          ? Response.json(current)
           : Response.json({ error: { code: 'ORDER_NOT_FOUND' } }, { status: 404 });
       }
       const idempotencyKey = options.headers['Idempotency-Key'];
       const prior = operations.get(idempotencyKey);
-      if (prior && (prior.body !== options.body || prior.route !== route)) {
-        return Response.json({ error: { code: 'IDEMPOTENCY_KEY_CONFLICT' } }, { status: 409 });
+      if (prior) {
+        return prior.body === options.body && prior.route === route
+          ? respond(prior.payload)
+          : Response.json({ error: { code: 'IDEMPOTENCY_KEY_CONFLICT' } }, { status: 409 });
       }
-      const payload = route === '/api/v1/orders' ? accepted : {
+      if (route === '/api/v1/orders') {
+        operations.set(idempotencyKey, { route, body: options.body, payload: accepted });
+        return respond(accepted);
+      }
+      if (route !== '/api/v1/orders/' + orderId + '/payment-attempts') {
+        return Response.json({ error: { code: 'ORDER_NOT_FOUND' } }, { status: 404 });
+      }
+      if (!current.canRetryPayment) {
+        return Response.json({ error: { code: 'ATTEMPT_ALREADY_OPEN' } }, { status: 409 });
+      }
+      const payload = {
         orderId, obligationId: order.obligationId,
         attemptId: '00000003-0000-4000-8000-000000000003',
         commandId: '00000002-0000-4000-8000-000000000008', status: 'NOT_STARTED',
         reasonCode: null, amount: order.totalAmount, currency: 'VND', acceptedAt: createdAt,
       };
       operations.set(idempotencyKey, { route, body: options.body, payload });
-      if (loseResponse) {
-        loseResponse = false;
-        throw new TypeError('Mất kết nối trong mô phỏng.');
-      }
-      return Response.json(prior?.payload ?? payload, { status: 202 });
+      current = { ...current, currentAttemptId: payload.attemptId, canRetryPayment: false,
+        retryReason: 'ATTEMPT_ALREADY_OPEN', attempts: [...current.attempts,
+          { attemptId: payload.attemptId, paymentId: null, status: payload.status,
+            reasonCode: payload.reasonCode, retryable: false }] };
+      attemptAccepted = true;
+      return respond(payload);
     },
   };
 }
