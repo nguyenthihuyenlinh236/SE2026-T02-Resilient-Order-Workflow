@@ -1,6 +1,6 @@
 # Checkpoint kiểm thử resilience #33
 
-Chạy từ thư mục gốc repository với Python 3.10 trở lên.
+Chạy từ thư mục gốc repository với Python 3.11 trở lên.
 
 ```sh
 python3 tests/resilience/matrix.py
@@ -27,7 +27,7 @@ python3 tests/resilience/harness.py --output work/issue33-evidence --seed 33 --s
 
 Dùng `--queue-capacity BYTES` khi cần kiểm tra topology và có giới hạn dành riêng cho môi trường test. Harness gọi `infra/rabbitmq/topology.py` với broker thuộc lượt chạy. Không nạp `.env` hoặc nhận URL/credential từ người gọi. Docker gán cổng loopback động. Mỗi lượt dùng network, container, credential và dữ liệu riêng. PostgreSQL bootstrap dành cho DB mới. Khi dừng, harness kiểm tra ID bất biến và nhãn lượt chạy trước khi xóa container, volume anonymous gắn vào container và network mà nó đã tạo. Nếu bị SIGKILL, đối chiếu ID và nhãn trong daemon local trước khi dọn thủ công. Tránh prune hoặc xóa theo tên gần đúng.
 
-`--services` khởi động bốn JAR từ `target` với cấu hình mặc định trên classpath, đọc health loopback hoặc xác nhận Notification đã khởi động và migrate Inbox. Tự build JAR từ đúng SHA trước khi chạy. Các fixture DB là dữ liệu tổng hợp dành cho snapshot test. Application log chỉ lưu các mốc khởi động/ready/lỗi cố định, không lưu raw message, header, credential hay payload. Manifest ghi SHA/tree, seed, cấu hình, môi trường, command, assertion và timeline. Kết quả smoke thuộc scope `harness-smoke`. Không đưa file này vào ma trận chấp nhận với scope `cross-service-runtime`.
+`--services` khởi động bốn JAR từ `target` với cấu hình mặc định trên classpath, đọc health loopback hoặc xác nhận Notification đã khởi động và migrate Inbox. Tự build JAR từ đúng SHA trước khi chạy. Các fixture DB là dữ liệu tổng hợp dành cho snapshot test. Application log chỉ lưu các mốc khởi động/ready/lỗi cố định, không lưu raw message, header, credential hay payload. Manifest ghi SHA/tree, checksum JAR khi chạy service, seed, cấu hình, môi trường, command, assertion và timeline. Kết quả smoke thuộc scope `harness-smoke`. Không đưa file này vào ma trận chấp nhận với scope `cross-service-runtime`.
 
 ## Đối chiếu regression hiện có
 

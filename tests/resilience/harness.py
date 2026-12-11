@@ -1,11 +1,13 @@
 """Issue #33: isolated, opt-in infrastructure and Spring Boot readiness smoke."""
 
 import argparse
+import hashlib
 from contextlib import ExitStack
 from datetime import datetime, timezone
 import json
 from pathlib import Path
 import re
+import signal
 import secrets
 import subprocess
 import sys
@@ -106,7 +108,8 @@ class LocalRun:
         # Never persist Docker/SQL stderr, which can include secrets or payloads.
         proc = run(*DOCKER, *args, env=env, timeout=timeout, input_text=input_text)
         if required and proc.returncode:
-            raise RuntimeError(f"Docker {args[0]} failed (exit {proc.returncode})")
+            detail = ": daemon storage exhausted" if "no space left on device" in proc.stderr else ""
+            raise RuntimeError(f"Docker {args[0]} failed (exit {proc.returncode}){detail}")
         return proc
 
     def create(self, kind, *arguments, env=BASE_ENV):
@@ -201,10 +204,17 @@ class LocalRun:
             "RABBITMQ_CONSUMER_PASSWORD": secrets.token_hex(24),
             "RABBITMQ_QUEUE_MAX_LENGTH_BYTES": str(capacity),
         }
+        wait_for("RabbitMQ management", self.management_ready, 30)
         for action in ("provision", "check"):
             result = run(sys.executable, "infra/rabbitmq/topology.py", action, env=env, timeout=45)
             if result.returncode:
                 raise RuntimeError(f"owned broker topology {action} failed (exit {result.returncode})")
+
+    def management_ready(self, left):
+        with LOOPBACK_HTTP.open(
+            f"http://127.0.0.1:{self.management_port}/", timeout=min(left, 2),
+        ) as response:
+            return response.status == 200
 
     def sql(self, owner_db, sql):
         if owner_db not in {"postgres", *(f"{service}_db" for service in SERVICES)}:
@@ -267,6 +277,7 @@ class LocalRun:
         ports = []
 
         def read_markers():
+            error_seen = False
             # Project only fixed lifecycle events. Never store raw application logs.
             for line in process.stdout:
                 port = re.search(r"Tomcat started on port (\d+)", line)
@@ -274,8 +285,9 @@ class LocalRun:
                     ports.append(loopback_port(f"127.0.0.1:{port[1]}"))
                 if re.search(r"\bStarted \w+Application in \d", line):
                     ready.set()
-                if any(marker in line for marker in ("ERROR", "APPLICATION FAILED TO START")):
+                if not error_seen and any(marker in line for marker in ("ERROR", "APPLICATION FAILED TO START")):
                     event(timeline, name, "startup_error_marker")
+                    error_seen = True
 
         reader = threading.Thread(target=read_markers, daemon=True)
         reader.start()
@@ -313,22 +325,35 @@ def artifact(path, data):
 
 
 def service_jars():
-    if run("java", "-version").returncode:
-        raise Blocked("Java is unavailable")
+    try:
+        java = run("java", "-version")
+    except FileNotFoundError as exc:
+        raise Blocked("Java is unavailable") from exc
+    match = re.search(r'version "([^"]+)"', java.stderr)
+    if java.returncode or not match:
+        raise Blocked("Java version could not be verified")
     jars = {}
     for name in SERVICES:
         candidates = sorted((ROOT / f"{name}-service/target").glob(f"{name}-service-*.jar"))
         if len(candidates) != 1:
             raise Blocked(f"{name}: build exactly one executable service JAR with Maven on the checked-out SHA")
         jars[name] = candidates[0]
-    return jars
+    return jars, match[1]
 
 
 def smoke(args, manifest):
     run_id = manifest["run_id"]
     timeline = manifest["timeline"]
     with ExitStack() as stack:
-        jars = service_jars() if args.services else {}
+        jars = {}
+        if args.services:
+            jars, manifest["environment"]["java"] = service_jars()
+            manifest["config"]["service_jars_sha256"] = {}
+            for service, jar in jars.items():
+                with jar.open("rb") as stream:
+                    manifest["config"]["service_jars_sha256"][service] = hashlib.file_digest(
+                        stream, "sha256",
+                    ).hexdigest()
         owned = LocalRun(run_id, stack)
         manifest["environment"].update(owned.start(args.timeout))
         event(timeline, "infrastructure", "ready")
@@ -357,6 +382,10 @@ def git_value(*args):
     return proc.stdout.strip()
 
 
+def cancel(_signum, _frame):
+    raise KeyboardInterrupt
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, required=True, help="existing artifact parent directory")
@@ -381,11 +410,14 @@ def main():
         "environment": {"python": sys.version.split()[0], "platform": sys.platform},
         "assertions": [], "timeline": [],
     }
+    signal.signal(signal.SIGTERM, cancel)
     try:
         smoke(args, manifest)
         status, outcome, code = "PASS", "owned infrastructure and configured readiness assertions passed", 0
     except Blocked as exc:
         status, outcome, code = "BLOCKED", str(exc), 2
+    except KeyboardInterrupt:
+        status, outcome, code = "NOT_RUN", "smoke interrupted before completing readiness", 130
     except (RuntimeError, OSError, subprocess.TimeoutExpired) as exc:
         status, outcome, code = "FAIL", (
             str(exc) if isinstance(exc, (RuntimeError, TimeoutError)) else type(exc).__name__
