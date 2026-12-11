@@ -35,7 +35,15 @@ public record CanonicalCaptureCommand(UUID commandId, String correlationId, UUID
 
     public static CanonicalCaptureCommand parse(byte[] wire, String commandHeader, String correlationHeader,
             String idempotencyKey) {
-        var body = parseBody(wire);
+        return parse(readObject(wire), commandHeader, correlationHeader, idempotencyKey);
+    }
+
+    public static CanonicalCaptureCommand parse(JsonNode body, String commandHeader, String correlationHeader,
+            String idempotencyKey) {
+        if (!body.isObject() || body.size() != FIELDS.size()
+                || FIELDS.stream().anyMatch(field -> !body.has(field))) {
+            throw invalid("Missing or unexpected Capture fields");
+        }
         String command = text(body, "commandId");
         String correlation = text(body, "correlationId");
         if (commandHeader == null || correlationHeader == null || idempotencyKey == null) {
@@ -95,13 +103,12 @@ public record CanonicalCaptureCommand(UUID commandId, String correlationId, UUID
         }
     }
 
-    private static JsonNode parseBody(byte[] wire) {
+    public static JsonNode readObject(byte[] wire) {
         if (wire == null) throw invalid("Capture body is required");
         try {
             var body = JSON.readTree(StandardCharsets.UTF_8.newDecoder().decode(ByteBuffer.wrap(wire)).toString());
-            if (body == null || !body.isObject() || body.size() != FIELDS.size()
-                    || FIELDS.stream().anyMatch(field -> !body.has(field))) {
-                throw invalid("Missing or unexpected Capture fields");
+            if (body == null || !body.isObject()) {
+                throw invalid("Capture body must be a JSON object");
             }
             return body;
         } catch (IOException e) {
