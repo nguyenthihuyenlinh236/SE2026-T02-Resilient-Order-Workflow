@@ -14,7 +14,6 @@ import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RestController;
 
 import com.example.orderworkflow.payment.api.PaymentDtos.CaptureRequest;
-import com.example.orderworkflow.payment.api.PaymentDtos.CaptureResponse;
 import com.example.orderworkflow.payment.repository.CanonicalCaptureReplayRepository;
 import com.example.orderworkflow.payment.service.CanonicalCaptureCommand;
 import com.example.orderworkflow.payment.service.PaymentCaptureService;
@@ -63,12 +62,14 @@ public class PaymentController {
     }
 
     @GetMapping("/{paymentId}")
-    public CaptureResponse byPaymentId(@PathVariable String paymentId) {
-        return service.getByPaymentId(paymentId);
+    public Object byPaymentId(@PathVariable String paymentId) {
+        var canonical = replay.queryByPaymentIdForAuthenticatedOrder(paymentId);
+        return canonical.isPresent() ? canonical.get() : service.getByPaymentId(paymentId);
     }
 
     @GetMapping("/by-idempotency-key/{key}")
-    public CaptureResponse byIdempotencyKey(@PathVariable String key) {
-        return service.getByIdempotencyKey(key);
+    public Object byIdempotencyKey(@PathVariable String key) {
+        var canonical = replay.queryByKeyForAuthenticatedOrder(key);
+        return canonical.isPresent() ? canonical.get() : service.getByIdempotencyKey(key);
     }
 }

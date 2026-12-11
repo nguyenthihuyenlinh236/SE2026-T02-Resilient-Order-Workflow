@@ -85,11 +85,36 @@ public class CanonicalCaptureReplayRepository {
         return query(" AND a.idempotency_key = ?", key, verifiedPrincipalId);
     }
 
+    /** For the authenticated Order query route, the account/Obligation join supplies the stored binding. */
+    @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
+    public Optional<JsonNode> queryByPaymentIdForAuthenticatedOrder(String paymentId) {
+        if (paymentId == null || !IDENTIFIER.matcher(paymentId).matches()) {
+            throw new PaymentException(400, "INVALID_IDENTIFIER", "paymentId is invalid");
+        }
+        return querySnapshot(" AND a.payment_id = ?", paymentId);
+    }
+
+    @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
+    public Optional<JsonNode> queryByKeyForAuthenticatedOrder(String key) {
+        if (key == null || !KEY.matcher(key).matches()) {
+            throw new PaymentException(400, "INVALID_IDEMPOTENCY_KEY", "Capture query key is invalid");
+        }
+        return querySnapshot(" AND a.idempotency_key = ?", key);
+    }
+
     private JsonNode query(String predicate, String value, String verifiedPrincipalId) {
         if (verifiedPrincipalId == null || !IDENTIFIER.matcher(verifiedPrincipalId).matches()) throw notFound();
-        var binding = findBinding(OWNER + predicate, verifiedPrincipalId, value)
-                .filter(attempt -> "canonical-v1".equals(attempt.hashVersion()))
+        return querySnapshot(OWNER + predicate, verifiedPrincipalId, value)
                 .orElseThrow(CanonicalCaptureReplayRepository::notFound);
+    }
+
+    private Optional<JsonNode> querySnapshot(String predicate, Object... parameters) {
+        return findBinding(predicate, parameters)
+                .filter(attempt -> "canonical-v1".equals(attempt.hashVersion()))
+                .map(this::snapshot);
+    }
+
+    private JsonNode snapshot(Binding binding) {
         if (isFinal(binding)) return finalSnapshot(binding);
         return json.createObjectNode()
                 .put("paymentId", binding.paymentId()).put("orderId", binding.orderId())
