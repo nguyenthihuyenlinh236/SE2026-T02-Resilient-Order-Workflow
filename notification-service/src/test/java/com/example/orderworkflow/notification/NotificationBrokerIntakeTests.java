@@ -128,8 +128,33 @@ class NotificationBrokerIntakeTests {
         }
     }
 
+    private static Process classProxy;
+    private static int classTracePort;
+
+    @org.junit.jupiter.api.BeforeAll
+    static void openClassTrace() throws Exception {
+        Path artifacts = Files.createDirectories(Path.of("target", "issue65-ack"));
+        Path trace = artifacts.resolve("amqp.jsonl");
+        classProxy = new ProcessBuilder("python3", "src/test/diagnostics/amqp_trace.py",
+                RABBIT.getHost(), RABBIT.getMappedPort(5672).toString())
+                .redirectOutput(trace.toFile()).redirectError(ProcessBuilder.Redirect.DISCARD).start();
+        await(() -> Files.size(trace) > 0);
+        try (var reader = Files.newBufferedReader(trace)) {
+            classTracePort = Integer.parseInt(reader.readLine());
+        }
+    }
+
+    @org.junit.jupiter.api.AfterAll
+    static void closeClassTrace() throws Exception {
+        if (classProxy != null) {
+            classProxy.destroyForcibly();
+            classProxy.waitFor();
+        }
+    }
+
     @BeforeEach
-    void resetIsolatedQueue() throws Exception {
+    void resetIsolatedQueue(org.junit.jupiter.api.TestInfo testInfo) throws Exception {
+        System.out.printf("diagnostic case-start utc=%s test=%s%n", java.time.Instant.now(), testInfo.getDisplayName());
         try (var admin = connect("test-admin", ADMIN_PASSWORD); var monitor = admin.createChannel()) {
             await(() -> monitor.queueDeclarePassive(QUEUE).getConsumerCount() == 0);
             monitor.queuePurge(QUEUE);
@@ -510,8 +535,8 @@ class NotificationBrokerIntakeTests {
         Files.writeString(keyFile, Base64.getEncoder().encodeToString(KEY));
         return Map.ofEntries(
                 Map.entry("notification.consumer.enabled", "true"),
-                Map.entry("notification.consumer.host", RABBIT.getHost()),
-                Map.entry("notification.consumer.port", RABBIT.getMappedPort(5672).toString()),
+                Map.entry("notification.consumer.host", "127.0.0.1"),
+                Map.entry("notification.consumer.port", Integer.toString(classTracePort)),
                 Map.entry("notification.consumer.password", CONSUMER_PASSWORD),
                 Map.entry("notification.consumer.prefetch", "1"),
                 Map.entry("notification.consumer.retention", "10m"),
@@ -548,7 +573,14 @@ class NotificationBrokerIntakeTests {
     }
 
     private static long ackCount() throws Exception {
-        return queueStats().path("message_stats").path("ack").asLong();
+        var stats = queueStats();
+        var counters = stats.path("message_stats");
+        var ack = counters.path("ack");
+        System.out.printf("diagnostic counter-read utc=%s queue=%s ack=%d fieldPresent=%s redeliver=%d ready=%d unacked=%d%n",
+                java.time.Instant.now(), QUEUE, ack.asLong(), !ack.isMissingNode(),
+                counters.path("redeliver").asLong(), stats.path("messages_ready").asInt(-1),
+                stats.path("messages_unacknowledged").asInt(-1));
+        return ack.asLong();
     }
 
     private static int consumerPrefetch() throws Exception {
@@ -737,6 +769,8 @@ class NotificationBrokerIntakeTests {
              var orderSql = orderDb.createStatement()) {
             long ackBefore = stableAckBaseline();
             long redeliveryBefore = brokerRedeliveries();
+            System.out.printf("diagnostic baseline-used eventId=%s ack=%d redeliver=%d%n", id, ackBefore, redeliveryBefore);
+            diagnosticSample("baseline", id, notificationDb, notificationId);
             var first = notificationProcess(directory, "first", 4);
             Process publisher = null;
             long oldPid = first.pid();
@@ -774,6 +808,8 @@ class NotificationBrokerIntakeTests {
                 orderSnapshot = scalar(orderSql, "SELECT to_jsonb(o)::text FROM orders o");
                 assertThat(scalar(orderSql, "SELECT status FROM orders")).isEqualTo("CONFIRMED");
                 outboxSnapshot = scalar(orderSql, "SELECT to_jsonb(o)::text FROM outbox_events o");
+                diagnosticSample("before-kill", id, notificationDb, notificationId);
+                diagnosticSnapshots("before-kill", id, orderSnapshot, outboxSnapshot);
             } finally {
                 stopOrder(first);
                 if (publisher != null) stopOrder(publisher);
@@ -803,11 +839,15 @@ class NotificationBrokerIntakeTests {
                 if (afterReceipt) assertThat(finishedReceipt).isEqualTo(originalReceipt);
                 assertThat(snapshot(notificationDb, "notification_tasks", id)).hasSize(1);
                 assertThat(inboxFor(id)).isEqualTo(1);
+                diagnosticSample("after-restart", id, notificationDb, notificationId);
+                String recoveredOrder = scalar(orderSql, "SELECT to_jsonb(o)::text FROM orders o");
+                String recoveredOutbox = scalar(orderSql, "SELECT to_jsonb(o)::text FROM outbox_events o");
+                diagnosticSnapshots("after-restart", id, recoveredOrder, recoveredOutbox);
                 assertThat(ackCount()).isEqualTo(ackBefore + 1);
                 assertThat(brokerRedeliveries()).isEqualTo(redeliveryBefore);
                 assertThat(queueStats().path("messages").asInt(-1)).isZero();
-                assertThat(scalar(orderSql, "SELECT to_jsonb(o)::text FROM orders o")).isEqualTo(orderSnapshot);
-                assertThat(scalar(orderSql, "SELECT to_jsonb(o)::text FROM outbox_events o")).isEqualTo(outboxSnapshot);
+                assertThat(recoveredOrder).isEqualTo(orderSnapshot);
+                assertThat(recoveredOutbox).isEqualTo(outboxSnapshot);
                 Path log = directory.resolve("restarted.log");
                 await(() -> Files.readString(log).contains("Notification worker reconciling taskId=" + complete.taskId()
                         + " eventId=" + id));
@@ -832,6 +872,21 @@ class NotificationBrokerIntakeTests {
                 }
             }
         }
+    }
+
+    private static void diagnosticSnapshots(String phase, String id, String order, String outbox) throws Exception {
+        var digest = java.security.MessageDigest.getInstance("SHA-256");
+        var hex = java.util.HexFormat.of();
+        System.out.printf("diagnostic snapshots phase=%s eventId=%s orderSha256=%s outboxSha256=%s%n", phase, id,
+                hex.formatHex(digest.digest(order.getBytes(java.nio.charset.StandardCharsets.UTF_8))),
+                hex.formatHex(digest.digest(outbox.getBytes(java.nio.charset.StandardCharsets.UTF_8))));
+    }
+
+    private void diagnosticSample(String phase, String id, java.sql.Connection db, String notificationId)
+            throws Exception {
+        System.out.printf("diagnostic %s utc=%s eventId=%s queue=%s ack=%d redeliver=%d inbox=%d tasks=%d receipt=%s%n",
+                phase, java.time.Instant.now(), id, QUEUE, ackCount(), brokerRedeliveries(), inboxFor(id),
+                snapshot(db, "notification_tasks", id).size(), receipt(db, notificationId));
     }
 
     @Test
@@ -983,8 +1038,8 @@ class NotificationBrokerIntakeTests {
                 "--spring.datasource.url=" + databaseUrl,
                 "--spring.datasource.username=" + POSTGRES.getUsername(),
                 "--spring.datasource.password=" + POSTGRES.getPassword(),
-                "--spring.rabbitmq.host=" + RABBIT.getHost(),
-                "--spring.rabbitmq.port=" + RABBIT.getMappedPort(5672),
+                "--spring.rabbitmq.host=127.0.0.1",
+                "--spring.rabbitmq.port=" + classTracePort,
                 "--spring.rabbitmq.username=order-outbox-publisher",
                 "--spring.rabbitmq.password=" + PUBLISHER_PASSWORD,
                 "--order.outbox.publisher.enabled=true",
@@ -1116,8 +1171,8 @@ class NotificationBrokerIntakeTests {
 
     private static ConnectionFactory factory(String user, String password) {
         var factory = new ConnectionFactory();
-        factory.setHost(RABBIT.getHost());
-        factory.setPort(RABBIT.getMappedPort(5672));
+        factory.setHost("127.0.0.1");
+        factory.setPort(classTracePort);
         factory.setUsername(user);
         factory.setPassword(password);
         factory.setAutomaticRecoveryEnabled(false);
