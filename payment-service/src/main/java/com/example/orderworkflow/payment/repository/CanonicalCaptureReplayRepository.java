@@ -24,17 +24,19 @@ public class CanonicalCaptureReplayRepository {
     private static final String BINDINGS = """
             SELECT a.payment_id, o.order_id, o.obligation_id, a.attempt_id, a.command_id, a.intent_id,
                    a.idempotency_key, a.payload_hash, a.hash_schema_version, o.amount, o.currency, a.status,
-                   a.reason_code, a.created_at
+                   a.reason_code, a.created_at, o.owner_principal_id
             FROM payment_obligations o
             JOIN mock_accounts m ON m.account_id = o.account_id AND m.principal_id = o.owner_principal_id
                 AND m.currency = o.currency
             JOIN payment_attempts a ON a.obligation_id = o.obligation_id
-            WHERE o.status = 'ACTIVE' AND o.owner_principal_id = ?
+            WHERE o.status = 'ACTIVE'
             """;
+    private static final String OWNER = " AND o.owner_principal_id = ?";
 
     private record Binding(String paymentId, String orderId, UUID obligationId, UUID attemptId,
             UUID commandId, UUID intentId, String key, String hash, String hashVersion,
-            BigDecimal amount, String currency, String status, String reasonCode, Instant createdAt) {}
+            BigDecimal amount, String currency, String status, String reasonCode, Instant createdAt,
+            String principalId) {}
 
     private final JdbcTemplate jdbc;
     private final ObjectMapper json;
@@ -56,6 +58,17 @@ public class CanonicalCaptureReplayRepository {
         return lookup(command, verifiedPrincipalId, false);
     }
 
+    /** An authenticated Order caller may replay only an existing, locally bound Capture. */
+    @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
+    public Optional<JsonNode> replayForAuthenticatedOrder(CanonicalCaptureCommand command) {
+        var matched = findBinding(" AND o.obligation_id = ? AND a.attempt_id = ?",
+                command.obligationId(), command.attemptId());
+        if (matched.isEmpty()) return Optional.empty();
+        var binding = matched.get();
+        if (!binding.principalId().equals(command.ownerPrincipalId())) throw notFound();
+        return replayBound(command, binding);
+    }
+
     @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
     public JsonNode queryByPaymentId(String paymentId, String verifiedPrincipalId) {
         if (paymentId == null || !IDENTIFIER.matcher(paymentId).matches()) {
@@ -72,11 +85,36 @@ public class CanonicalCaptureReplayRepository {
         return query(" AND a.idempotency_key = ?", key, verifiedPrincipalId);
     }
 
+    /** For the authenticated Order query route, the account/Obligation join supplies the stored binding. */
+    @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
+    public Optional<JsonNode> queryByPaymentIdForAuthenticatedOrder(String paymentId) {
+        if (paymentId == null || !IDENTIFIER.matcher(paymentId).matches()) {
+            throw new PaymentException(400, "INVALID_IDENTIFIER", "paymentId is invalid");
+        }
+        return querySnapshot(" AND a.payment_id = ?", paymentId);
+    }
+
+    @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
+    public Optional<JsonNode> queryByKeyForAuthenticatedOrder(String key) {
+        if (key == null || !KEY.matcher(key).matches()) {
+            throw new PaymentException(400, "INVALID_IDEMPOTENCY_KEY", "Capture query key is invalid");
+        }
+        return querySnapshot(" AND a.idempotency_key = ?", key);
+    }
+
     private JsonNode query(String predicate, String value, String verifiedPrincipalId) {
         if (verifiedPrincipalId == null || !IDENTIFIER.matcher(verifiedPrincipalId).matches()) throw notFound();
-        var binding = findBinding(predicate, verifiedPrincipalId, value)
-                .filter(attempt -> "canonical-v1".equals(attempt.hashVersion()))
+        return querySnapshot(OWNER + predicate, verifiedPrincipalId, value)
                 .orElseThrow(CanonicalCaptureReplayRepository::notFound);
+    }
+
+    private Optional<JsonNode> querySnapshot(String predicate, Object... parameters) {
+        return findBinding(predicate, parameters)
+                .filter(attempt -> "canonical-v1".equals(attempt.hashVersion()))
+                .map(this::snapshot);
+    }
+
+    private JsonNode snapshot(Binding binding) {
         if (isFinal(binding)) return finalSnapshot(binding);
         return json.createObjectNode()
                 .put("paymentId", binding.paymentId()).put("orderId", binding.orderId())
@@ -91,15 +129,18 @@ public class CanonicalCaptureReplayRepository {
         if (verifiedPrincipalId == null || !verifiedPrincipalId.equals(command.ownerPrincipalId())) {
             throw notFound();
         }
-        var matched = findBinding(" AND o.order_id = ? AND o.obligation_id = ? AND a.attempt_id = ?",
+        var matched = findBinding(OWNER + " AND o.order_id = ? AND o.obligation_id = ? AND a.attempt_id = ?",
                 verifiedPrincipalId, command.orderId(), command.obligationId(), command.attemptId());
         if (matched.isEmpty()) {
             if (requireBinding) throw notFound();
             return Optional.empty();
         }
-        var binding = matched.get();
+        return replayBound(command, matched.get());
+    }
 
-        if (!binding.commandId().equals(command.commandId()) || !binding.intentId().equals(command.intentId())
+    private Optional<JsonNode> replayBound(CanonicalCaptureCommand command, Binding binding) {
+        if (!binding.orderId().equals(command.orderId()) || !binding.commandId().equals(command.commandId())
+                || !binding.intentId().equals(command.intentId())
                 || !binding.key().equals(command.idempotencyKey()) || !binding.hash().equals(command.payloadHash())
                 || !"canonical-v1".equals(binding.hashVersion())
                 || binding.amount().compareTo(new BigDecimal(command.amount())) != 0
@@ -116,7 +157,8 @@ public class CanonicalCaptureReplayRepository {
                 rs.getObject("attempt_id", UUID.class), rs.getObject("command_id", UUID.class),
                 rs.getObject("intent_id", UUID.class), rs.getString("idempotency_key"), rs.getString("payload_hash"),
                 rs.getString("hash_schema_version"), rs.getBigDecimal("amount"), rs.getString("currency"),
-                rs.getString("status"), rs.getString("reason_code"), rs.getTimestamp("created_at").toInstant()),
+                rs.getString("status"), rs.getString("reason_code"), rs.getTimestamp("created_at").toInstant(),
+                rs.getString("owner_principal_id")),
                 parameters).stream().findFirst();
     }
 
