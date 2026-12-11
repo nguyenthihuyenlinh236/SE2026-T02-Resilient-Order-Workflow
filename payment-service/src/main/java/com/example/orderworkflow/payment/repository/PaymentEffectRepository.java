@@ -35,6 +35,7 @@ public class PaymentEffectRepository {
             UUID successfulAttempt) {}
     private record Attempt(UUID id, String paymentId, int ordinal, UUID commandId, UUID intentId,
             String key, String hash, String hashVersion, String status, String debitEvidence, boolean retryable) {}
+    private record LockedCapture(Account account, BigDecimal amount, boolean hydrate, String existingPaymentId) {}
 
     /** Serialize a Capture replay check and any subsequent write with other Capture transactions. */
     @Transactional(propagation = Propagation.MANDATORY)
@@ -43,15 +44,46 @@ public class PaymentEffectRepository {
         lockAccount(verifiedPrincipalId);
     }
 
-    /** Internal primitive for an already verified Order grant and the accepted invocation of this transaction. */
+    /** Hold the Capture scope through Gate, creating at most a rollbackable identity-only obligation. */
+    @Transactional(propagation = Propagation.MANDATORY)
+    public void lockCaptureForGate(CanonicalCaptureCommand command, String verifiedPrincipalId,
+            String verifiedPayloadHash, int verifiedOrdinal) {
+        lockEligibleCapture(command, verifiedPrincipalId, verifiedPayloadHash, verifiedOrdinal);
+    }
+
+    /** Recheck the locked predicates and prepare a write after Gate authorizes this transaction. */
     @Transactional(propagation = Propagation.MANDATORY)
     public String prepareCapture(CanonicalCaptureCommand command, String verifiedPrincipalId,
             String verifiedPayloadHash, int verifiedOrdinal, Invocation acceptedInvocation) {
-        if (!command.ownerPrincipalId().equals(verifiedPrincipalId)
-                || !command.payloadHash().equals(verifiedPayloadHash) || verifiedOrdinal < 1
+        if (acceptedInvocation == null
                 || !command.commandId().equals(acceptedInvocation.commandId())
                 || !command.intentId().equals(acceptedInvocation.intentId())
                 || command.generation() != acceptedInvocation.generation()) {
+            throw rejected("Capture does not match the verified Order grant");
+        }
+        var locked = lockEligibleCapture(command, verifiedPrincipalId, verifiedPayloadHash, verifiedOrdinal);
+        if (locked.existingPaymentId() != null) return locked.existingPaymentId();
+        if (locked.hydrate()) {
+            requireOne(jdbc.update("""
+                    UPDATE payment_obligations SET status = 'ACTIVE', account_id = ?, amount = ?, currency = ?,
+                        version = version + 1 WHERE obligation_id = ? AND status = 'GUARD_ONLY'
+                    """, locked.account().id(), locked.amount(), locked.account().currency(), command.obligationId()));
+        }
+        String paymentId = UUID.randomUUID().toString();
+        requireOne(jdbc.update("""
+                INSERT INTO payment_attempts (attempt_id, payment_id, obligation_id, ordinal, command_id,
+                    intent_id, idempotency_key, payload_hash, hash_schema_version, amount, currency)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'canonical-v1', ?, ?) ON CONFLICT DO NOTHING
+                """, command.attemptId(), paymentId, command.obligationId(), verifiedOrdinal, command.commandId(),
+                command.intentId(), command.idempotencyKey(), command.payloadHash(), locked.amount(),
+                locked.account().currency()));
+        return paymentId;
+    }
+
+    private LockedCapture lockEligibleCapture(CanonicalCaptureCommand command, String verifiedPrincipalId,
+            String verifiedPayloadHash, int verifiedOrdinal) {
+        if (!command.ownerPrincipalId().equals(verifiedPrincipalId)
+                || !command.payloadHash().equals(verifiedPayloadHash) || verifiedOrdinal < 1) {
             throw rejected("Capture does not match the verified Order grant");
         }
         mode.requireCanonicalWriter(command.orderId());
@@ -87,7 +119,7 @@ public class PaymentEffectRepository {
                 rs.getObject(4, UUID.class), rs.getObject(5, UUID.class), rs.getString(6), rs.getString(7),
                 rs.getString(8), rs.getString(9), rs.getString(10), rs.getBoolean(11)), command.obligationId())
                 .stream().findFirst();
-        requireCaptureNotClosed(command.obligationId(), command.attemptId(), acceptedInvocation);
+        requireCaptureNotClosed(command.obligationId(), command.attemptId(), command.commandId(), command.generation());
         if (latest.isPresent() && latest.get().id().equals(command.attemptId())) {
             var attempt = latest.get();
             if (attempt.ordinal() != verifiedOrdinal || !attempt.commandId().equals(command.commandId())
@@ -96,27 +128,14 @@ public class PaymentEffectRepository {
                     || !"IN_PROGRESS".equals(attempt.status())) {
                 throw rejected("Existing Attempt does not match an eligible Capture");
             }
-            return attempt.paymentId();
+            return new LockedCapture(account, amount, hydrate, attempt.paymentId());
         }
         if (latest.isEmpty() ? verifiedOrdinal != 1
                 : (long) latest.get().ordinal() + 1 != verifiedOrdinal || !"FAILED".equals(latest.get().status())
                     || !"NO_DEBIT".equals(latest.get().debitEvidence()) || !latest.get().retryable()) {
             throw rejected("Previous Attempt does not permit a new Capture Attempt");
         }
-        if (hydrate) {
-            requireOne(jdbc.update("""
-                    UPDATE payment_obligations SET status = 'ACTIVE', account_id = ?, amount = ?, currency = ?,
-                        version = version + 1 WHERE obligation_id = ? AND status = 'GUARD_ONLY'
-                    """, account.id(), amount, account.currency(), command.obligationId()));
-        }
-        String paymentId = UUID.randomUUID().toString();
-        requireOne(jdbc.update("""
-                INSERT INTO payment_attempts (attempt_id, payment_id, obligation_id, ordinal, command_id,
-                    intent_id, idempotency_key, payload_hash, hash_schema_version, amount, currency)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'canonical-v1', ?, ?) ON CONFLICT DO NOTHING
-                """, command.attemptId(), paymentId, command.obligationId(), verifiedOrdinal, command.commandId(),
-                command.intentId(), command.idempotencyKey(), command.payloadHash(), amount, account.currency()));
-        return paymentId;
+        return new LockedCapture(account, amount, hydrate, null);
     }
 
     /** Hold the local transaction open across the caller's Gate check before invoking a write primitive. */
@@ -147,7 +166,7 @@ public class PaymentEffectRepository {
         if (obligation.successfulAttempt() != null) {
             throw rejected("Obligation already has a successful Attempt");
         }
-        requireCaptureNotClosed(obligationId, attemptId, invocation);
+        requireCaptureNotClosed(obligationId, attemptId, invocation.commandId(), invocation.generation());
         boolean posted = jdbc.update("""
                 UPDATE mock_accounts SET balance = balance - ?, version = version + 1
                 WHERE account_id = ? AND balance >= ?
@@ -259,11 +278,11 @@ public class PaymentEffectRepository {
                 """, obligationId, orderId, principalId);
     }
 
-    private void requireCaptureNotClosed(UUID obligationId, UUID attemptId, Invocation invocation) {
+    private void requireCaptureNotClosed(UUID obligationId, UUID attemptId, UUID commandId, long generation) {
         if (Boolean.TRUE.equals(jdbc.queryForObject("""
                 SELECT EXISTS (SELECT 1 FROM closure_tombstones WHERE obligation_id = ? AND operation = 'CAPTURE'
                     AND attempt_id = ? AND command_id = ? AND closed_generation >= ?)
-                """, Boolean.class, obligationId, attemptId, invocation.commandId(), invocation.generation()))) {
+                """, Boolean.class, obligationId, attemptId, commandId, generation))) {
             throw rejected("Capture Attempt is closed for this generation");
         }
     }
