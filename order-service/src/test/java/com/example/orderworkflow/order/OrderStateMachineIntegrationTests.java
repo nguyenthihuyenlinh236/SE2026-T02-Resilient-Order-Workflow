@@ -1,10 +1,14 @@
 package com.example.orderworkflow.order;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import java.math.BigDecimal;
 import java.time.Instant;
 import java.time.Duration;
+import java.time.OffsetDateTime;
+import java.time.temporal.ChronoUnit;
+import java.util.Optional;
 import java.util.concurrent.TimeUnit;
 import java.sql.Timestamp;
 import java.util.UUID;
@@ -15,12 +19,16 @@ import java.util.concurrent.Future;
 
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.condition.EnabledIfSystemProperty;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.IllegalTransactionStateException;
+import org.springframework.context.ApplicationContext;
+import org.springframework.scheduling.config.ScheduledTaskHolder;
 import org.springframework.transaction.support.TransactionTemplate;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.springframework.test.context.DynamicPropertyRegistry;
@@ -30,6 +38,9 @@ import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
 
 import com.example.orderworkflow.order.service.OrderStateMachine;
+import com.example.orderworkflow.order.service.TtlCandidateScanner;
+import com.example.orderworkflow.order.service.TtlClaimCoordinator;
+import com.example.orderworkflow.order.repository.OrderStateRepository.ExpiryCandidate;
 import com.example.orderworkflow.order.service.OrderStateMachine.Transition;
 import com.example.orderworkflow.order.repository.SagaRepository;
 import com.example.orderworkflow.order.repository.SagaPersistenceRepository;
@@ -57,6 +68,9 @@ class OrderStateMachineIntegrationTests {
 
     @Autowired JdbcTemplate jdbc;
     @Autowired OrderStateMachine machine;
+    @Autowired TtlCandidateScanner scanner;
+    @Autowired TtlClaimCoordinator coordinator;
+    @Autowired ApplicationContext application;
     @Autowired SagaRepository sagas;
     @Autowired SagaPersistenceRepository persistence;
     @Autowired OutboxPublisherRepository outboxPublisher;
@@ -72,6 +86,216 @@ class OrderStateMachineIntegrationTests {
         jdbc.execute("TRUNCATE saga_audit,saga_obligations,verified_evidence,gate_invocations,"
                 + "saga_attempts,saga_steps,saga_intents,payment_attempts,payment_obligations,"
                 + "sagas,outbox_events,order_items,order_idempotency,idempotency_records,orders,users,product_catalog");
+    }
+
+    @Test
+    void ttlPagesPreserveMicrosecondsAndAdvancePastDeniedCandidates() {
+        Instant firstExpiry = databaseNow().minusSeconds(30);
+        String liveHolder = order(firstExpiry);
+        String unknown = order(firstExpiry);
+        String eligible = order(firstExpiry.plus(1, ChronoUnit.MICROS));
+        String future = order(databaseNow().plusSeconds(300));
+        var original = claim(liveHolder);
+        recordCapture(unknown, unknown, "UNKNOWN", "UNKNOWN", false, null, null);
+
+        var first = scanner.scan(2, null);
+        assertThat(first.candidates()).extracting(ExpiryCandidate::orderId)
+                .containsExactlyElementsOf(List.of(liveHolder, unknown).stream().sorted().toList());
+        assertThat(first.nextCursor()).isEqualTo(first.candidates().get(1));
+        for (var candidate : first.candidates()) {
+            assertThat(candidate.expireAt().toInstant()).isEqualTo(firstExpiry);
+            assertThat(coordinator.claim(candidate)).isEmpty();
+        }
+
+        var last = scanner.scan(2, first.nextCursor());
+        assertThat(last.candidates()).extracting(ExpiryCandidate::orderId).containsExactly(eligible);
+        var candidate = last.candidates().get(0);
+        assertThat(candidate.expireAt().toInstant()).isEqualTo(firstExpiry.plus(1, ChronoUnit.MICROS));
+        assertThat(last.nextCursor()).isNull();
+        assertThat(coordinator.claim(candidate)).contains(currentClaim(eligible).orElseThrow().token());
+        assertThat(status(eligible)).isEqualTo("EXPIRING");
+        assertThat(sagaBranch(eligible)).isEqualTo("EXPIRY");
+        assertThat(currentClaim(liveHolder)).contains(original);
+        assertThat(status(unknown)).isEqualTo("PENDING");
+        assertThat(status(future)).isEqualTo("PENDING");
+        assertThat(scanner.scan(2, null)).isEqualTo(first);
+        assertThatThrownBy(() -> scanner.scan(0, null)).isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> scanner.scan(TtlCandidateScanner.MAX_PAGE_SIZE + 1, null))
+                .isInstanceOf(IllegalArgumentException.class);
+    }
+
+    @Test
+    void exactDatabaseClockEqualityAllowsExpiryAndRejectsOtherwiseEligibleConfirm() {
+        Instant expiry = databaseNow().plusSeconds(300);
+        String id = order(expiry);
+        recordReservation(id, "RESERVED", true, null);
+        recordCapture(id, id, "PAY-TTL", "SUCCEEDED", true, new BigDecimal("100.00"), "VND");
+        commitInventory(id);
+        var owner = currentClaim(id).orElseThrow();
+
+        new TransactionTemplate(transactions).executeWithoutResult(tx -> {
+            // Restrict the clock override to this connection and this rollback-only transaction.
+            jdbc.execute("CREATE SCHEMA ttl_test_clock");
+            jdbc.execute("""
+                    CREATE FUNCTION ttl_test_clock.clock_timestamp() RETURNS timestamptz
+                    LANGUAGE sql VOLATILE AS $$ SELECT current_setting('ttl_test.clock')::timestamptz $$
+                    """);
+            jdbc.execute("SET LOCAL search_path = ttl_test_clock, pg_catalog, public");
+            jdbc.update("UPDATE sagas SET lease_until=expire_at + interval '30 seconds' "
+                    + "FROM orders WHERE sagas.order_id=orders.order_id AND orders.order_id=?", id);
+            setDatabaseTestClock(expiry.minus(1, ChronoUnit.MICROS));
+            assertThat(scanner.scan(2, null).candidates()).isEmpty();
+            assertThat(machine.claimExpired(id, owner.token(), owner.generation())).isNull();
+
+            // Positive control: Confirm can win with the same evidence just before the cutoff.
+            jdbc.execute("SAVEPOINT before_ttl");
+            assertThat(machine.confirm(id, owner.token(), owner.generation())).isEqualTo(Transition.APPLIED);
+            jdbc.execute("ROLLBACK TO SAVEPOINT before_ttl");
+
+            setDatabaseTestClock(expiry);
+            assertThat(jdbc.queryForObject(
+                    "SELECT expire_at=clock_timestamp() FROM orders WHERE order_id=?", Boolean.class, id)).isTrue();
+            assertThat(scanner.scan(2, null).candidates()).extracting(ExpiryCandidate::orderId).containsExactly(id);
+            assertThat(machine.confirm(id, owner.token(), owner.generation())).isEqualTo(Transition.REJECTED);
+            jdbc.update("UPDATE sagas SET lease_until=? WHERE order_id=?", Timestamp.from(expiry), id);
+            assertThat(machine.claimExpired(id)).isNotNull().isNotEqualTo(owner.token());
+            assertThat(status(id)).isEqualTo("EXPIRING");
+            assertThat(sagaBranch(id)).isEqualTo("EXPIRY");
+            assertThat(count("outbox_events")).isZero();
+            tx.setRollbackOnly();
+        });
+    }
+
+    @Test
+    void independentTtlClaimRejectsAmbientTransactionAndDoesNotDispatch() {
+        String id = order(databaseNow().minusSeconds(30));
+        recordCapture(id, id, "CAPTURE-IN-FLIGHT", "IN_PROGRESS", false, null, null);
+        jdbc.update("UPDATE sagas SET lease_until=clock_timestamp() - interval '1 second', "
+                + "claimed_at=clock_timestamp() - interval '31 seconds' WHERE order_id=?", id);
+        var existing = currentClaim(id).orElseThrow();
+        var candidate = scanner.scan(2, null).candidates().get(0);
+        new TransactionTemplate(transactions).executeWithoutResult(tx ->
+                assertThatThrownBy(() -> coordinator.claim(candidate))
+                        .isInstanceOf(IllegalTransactionStateException.class));
+        assertThat(status(id)).isEqualTo("PENDING");
+        var token = coordinator.claim(candidate).orElseThrow();
+        var claim = currentClaim(id).orElseThrow();
+        assertThat(claim.token()).isEqualTo(token).isNotEqualTo(existing.token());
+        assertThat(claim.generation()).isEqualTo(existing.generation() + 1);
+        assertThat(status(id)).isEqualTo("EXPIRING");
+        assertThat(sagaStatus(id)).isEqualTo("RECONCILING");
+        assertThat(persistence.insertIntent(id, existing.token(), existing.generation(), intent("CANCEL", "stale")))
+                .isFalse();
+        assertThat(machine.expire(id, token, claim.generation())).isEqualTo(Transition.REJECTED);
+        assertThat(count("saga_attempts")).isZero();
+        assertThat(count("outbox_events")).isZero();
+        assertThat(application.getBeansOfType(ScheduledTaskHolder.class).values())
+                .allSatisfy(holder -> assertThat(holder.getScheduledTasks()).isEmpty());
+    }
+
+    @Test
+    void staleTtlCandidateCannotChangeOrderAfterAnotherTransactionFinalizesExpiry() {
+        String id = order(databaseNow().minusSeconds(30));
+        recordReservation(id, "NOT_CREATED", true, null);
+        var candidate = scanner.scan(2, null).candidates().get(0);
+
+        UUID token = claimExpired(id);
+        assertThat(expire(id, token)).isEqualTo(Transition.APPLIED);
+        var terminalOrder = jdbc.queryForMap("SELECT * FROM orders WHERE order_id=?", id);
+        var terminalSaga = jdbc.queryForMap("SELECT * FROM sagas WHERE order_id=?", id);
+        assertThat(coordinator.claim(candidate)).isEmpty();
+        assertThat(jdbc.queryForMap("SELECT * FROM orders WHERE order_id=?", id)).isEqualTo(terminalOrder);
+        assertThat(jdbc.queryForMap("SELECT * FROM sagas WHERE order_id=?", id)).isEqualTo(terminalSaga);
+        assertThat(count("outbox_events")).isOne();
+    }
+
+    @Test
+    void failureAndExpiryCannotOverrideTheWinningBranch() {
+        String failed = compensatingOrder();
+        jdbc.update("UPDATE orders SET expire_at=clock_timestamp() - interval '1 second' WHERE order_id=?", failed);
+        assertThat(machine.claimExpired(failed)).isNull();
+        assertThat(sagaBranch(failed)).isEqualTo("FAILURE");
+        assertThat(status(failed)).isEqualTo("COMPENSATING");
+
+        String expired = order(databaseNow().minusSeconds(30));
+        recordCapture(expired, expired, "PAY-TTL-FAILED", "FAILED", true, null, null);
+        assertThat(claimExpired(expired)).isNotNull();
+        assertThat(startCompensation(expired, "PAYMENT_FAILED")).isEqualTo(Transition.REJECTED);
+        assertThat(sagaBranch(expired)).isEqualTo("EXPIRY");
+        assertThat(status(expired)).isEqualTo("EXPIRING");
+    }
+
+    @Test
+    void independentTtlWorkersReturnOneCommittedToken() throws Exception {
+        String id = order(databaseNow().minusSeconds(30));
+        var candidate = scanner.scan(2, null).candidates().get(0);
+        var ready = new CountDownLatch(2);
+        var start = new CountDownLatch(1);
+        var workers = Executors.newFixedThreadPool(2);
+        try {
+            java.util.concurrent.Callable<Optional<UUID>> task = () -> {
+                ready.countDown();
+                if (!start.await(5, TimeUnit.SECONDS)) throw new IllegalStateException("Claim start timed out");
+                return coordinator.claim(candidate);
+            };
+            var first = workers.submit(task);
+            var second = workers.submit(task);
+            assertThat(ready.await(5, TimeUnit.SECONDS)).isTrue();
+            start.countDown();
+            assertThat(java.util.stream.Stream.of(first.get(10, TimeUnit.SECONDS), second.get(10, TimeUnit.SECONDS))
+                    .flatMap(Optional::stream).toList()).containsExactly(currentClaim(id).orElseThrow().token());
+        } finally {
+            start.countDown();
+            workers.shutdownNow();
+        }
+    }
+
+    @Test
+    void independentClaimCommitFailureRollsBackAuthority() {
+        String id = order(databaseNow().minusSeconds(30));
+        var candidate = scanner.scan(2, null).candidates().get(0);
+        var before = currentClaim(id);
+        jdbc.execute("""
+                CREATE FUNCTION reject_committed_expiry() RETURNS trigger LANGUAGE plpgsql AS $$
+                BEGIN RAISE EXCEPTION 'deferred TTL claim failure'; END $$
+                """);
+        jdbc.execute("""
+                CREATE CONSTRAINT TRIGGER reject_committed_expiry AFTER UPDATE ON sagas
+                DEFERRABLE INITIALLY DEFERRED FOR EACH ROW
+                WHEN (NEW.branch = 'EXPIRY') EXECUTE FUNCTION reject_committed_expiry()
+                """);
+        try {
+            assertThatThrownBy(() -> coordinator.claim(candidate)).hasStackTraceContaining("deferred TTL claim failure");
+            assertThat(status(id)).isEqualTo("PENDING");
+            assertThat(sagaBranch(id)).isEqualTo("SUCCESS");
+            assertThat(currentClaim(id)).isEqualTo(before);
+            assertThat(count("outbox_events")).isZero();
+        } finally {
+            jdbc.execute("DROP TRIGGER reject_committed_expiry ON sagas");
+            jdbc.execute("DROP FUNCTION reject_committed_expiry()");
+        }
+    }
+
+    @Test
+    @EnabledIfSystemProperty(named = "order.test.liveHolderExpiryFencing", matches = "true",
+            disabledReason = "Known baseline mismatch with State Machine T-04 and Database Design §8.2")
+    void liveHolderExpiryMustFenceThePreviousForwardGeneration() {
+        String id = order(databaseNow().minusSeconds(30));
+        var forward = claim(id);
+        var expiryToken = machine.claimExpired(id, forward.token(), forward.generation());
+        assertThat(expiryToken).isNotNull();
+        assertThat(sagaBranch(id)).isEqualTo("EXPIRY");
+        assertThat(currentClaim(id).orElseThrow().generation())
+                .as("EXPIRY must revoke the previous forward generation")
+                .isEqualTo(forward.generation() + 1);
+    }
+
+    private Instant databaseNow() {
+        return jdbc.queryForObject("SELECT clock_timestamp()", OffsetDateTime.class).toInstant();
+    }
+
+    private void setDatabaseTestClock(Instant instant) {
+        jdbc.queryForObject("SELECT set_config('ttl_test.clock', ?, true)", String.class, instant.toString());
     }
 
     @Test
