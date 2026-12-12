@@ -1069,9 +1069,14 @@ class PaymentCaptureIntegrationTests {
         mvc.perform(get(byId)).andExpect(status().isUnauthorized());
         mvc.perform(get("/internal/v1/payments/NO-SUCH-PAYMENT").headers(queryHeaders)).andExpect(status().isNotFound());
         var postHeaders = headers(key, commandId.toString(), "trace");
-        var replay = mvc.perform(post("/internal/v1/payments/captures").headers(postHeaders).content(envelope.toString()))
-                .andExpect(status().isOk()).andReturn().getResponse();
-        assertThat(json.readTree(replay.getContentAsByteArray())).isEqualTo(snapshot);
+        String captureBody = envelope.toString();
+        for (int replayNumber = 1; replayNumber <= 10; replayNumber++) {
+            var replay = mvc.perform(post("/internal/v1/payments/captures").headers(postHeaders).content(captureBody))
+                    .andExpect(status().isOk()).andReturn().getResponse();
+            assertThat(json.readTree(replay.getContentAsByteArray()))
+                    .as("Capture replay %d", replayNumber)
+                    .isEqualTo(snapshot);
+        }
         var invalidHash = envelope.deepCopy().put("payloadHash", "b".repeat(64));
         mvc.perform(post("/internal/v1/payments/captures").headers(postHeaders).content(invalidHash.toString()))
                 .andExpect(status().isBadRequest());
