@@ -10,6 +10,7 @@ import java.util.UUID;
 
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Repository;
+import org.springframework.transaction.annotation.Isolation;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
 
@@ -262,8 +263,41 @@ public class SagaPersistenceRepository {
         if (locked.isEmpty()) return false;
         var s = locked.get();
         if (!s.claimable() || !s.owns(token, generation) || !"SUCCESS".equals(s.branch())) return false;
-        var ordinals = jdbc.query("""
-                SELECT COALESCE(a.ordinal,0)+1 FROM payment_obligations p
+        var ordinal = eligibleOrdinal(orderId, obligationId, expectedAttemptId, s.now());
+        if (ordinal.isEmpty()) return false;
+        persistCaptureAttempt(orderId, s, obligationId, newAttemptId, intent, ordinal.get());
+        return true;
+    }
+
+    public record RetryEligibility(boolean canRetryPayment, String retryReason) { }
+
+    /** Advisory owner projection. A later mutation must re-read under canonical locks. */
+    @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
+    public RetryEligibility retryEligibility(String orderId, String owner) {
+        var attempt = jdbc.query("""
+                SELECT p.obligation_id,p.current_attempt_id,a.status
+                FROM payment_obligations p JOIN orders o USING(order_id)
+                JOIN payment_attempts a ON a.obligation_id=p.obligation_id AND a.attempt_id=p.current_attempt_id
+                WHERE p.order_id=? AND o.owner_principal_id=?
+                  AND EXISTS (SELECT 1 FROM users u WHERE u.principal_id=o.owner_principal_id
+                    AND u.status='ACTIVE' AND 'CUSTOMER'=ANY(u.roles))
+                """, (rs, n) -> new CurrentAttempt(rs.getObject(1, UUID.class),
+                rs.getObject(2, UUID.class), rs.getString(3)), orderId, owner).stream().findFirst();
+        if (attempt.isEmpty()) return new RetryEligibility(false, null);
+        var current = attempt.get();
+        if (List.of("NOT_STARTED", "UNKNOWN", "IN_PROGRESS").contains(current.status())) {
+            return new RetryEligibility(false, "ATTEMPT_ALREADY_OPEN");
+        }
+        var now = jdbc.queryForObject("SELECT clock_timestamp()", Timestamp.class);
+        return new RetryEligibility(eligibleOrdinal(orderId, current.obligationId(), current.attemptId(), now).isPresent(),
+                null);
+    }
+
+    private record EligibleAttempt(UUID sagaId, int ordinal) { }
+
+    Optional<Integer> eligibleOrdinal(String orderId, UUID obligationId, UUID expectedAttemptId, Timestamp now) {
+        return jdbc.query("""
+                SELECT s.saga_id,COALESCE(a.ordinal,0)+1 FROM payment_obligations p
                 JOIN orders o ON o.order_id=p.order_id JOIN sagas s ON s.order_id=o.order_id
                 LEFT JOIN payment_attempts a ON a.obligation_id=p.obligation_id AND a.attempt_id=p.current_attempt_id
                 WHERE o.order_id=? AND p.obligation_id=? AND p.current_attempt_id IS NOT DISTINCT FROM ?
@@ -274,6 +308,7 @@ public class SagaPersistenceRepository {
                      AND e.status='SUCCEEDED' AND e.evidence_hash IS NOT NULL)
                   AND o.owner_principal_id IS NOT NULL AND p.owner_principal_id=o.owner_principal_id
                   AND o.consent_status='VERIFIED' AND s.forward_dispatch_open
+                  AND s.branch='SUCCESS' AND s.status<>'COMPLETED'
                   AND EXISTS (SELECT 1 FROM verified_evidence e JOIN saga_intents i ON i.intent_id=e.intent_id
                     WHERE e.order_id=o.order_id AND i.saga_id=s.saga_id AND i.operation='RESERVE'
                       AND e.operation=i.operation AND e.command_id=i.command_id AND e.command_payload_hash=i.payload_hash
@@ -293,14 +328,21 @@ public class SagaPersistenceRepository {
                             AND e.operation='CAPTURE' AND e.source_service='payment-service'
                             AND e.status='FAILED' AND e.evidence_hash IS NOT NULL
                             AND e.payload->>'debitEvidence'='NO_DEBIT' AND e.payload->>'retryable'='true'))
-                """, (rs, n) -> rs.getInt(1), orderId, obligationId, expectedAttemptId, s.now());
-        if (ordinals.isEmpty()) return false;
+                """, (rs, n) -> new EligibleAttempt(rs.getObject(1, UUID.class), rs.getInt(2)),
+                orderId, obligationId, expectedAttemptId, now).stream().findFirst()
+                .filter(candidate -> !captureResolution(candidate.sagaId()).unresolved())
+                .map(EligibleAttempt::ordinal);
+
+    }
+
+    void persistCaptureAttempt(String orderId, LockedSaga s, UUID obligationId,
+            UUID newAttemptId, Intent intent, int ordinal) {
         insertIntent(s, intent);
         requireOne(jdbc.update("""
                 INSERT INTO payment_attempts(attempt_id,obligation_id,ordinal,command_id,intent_id,idempotency_key,
                     payload_hash,hash_schema_version,amount,currency,created_at,updated_at)
                 SELECT ?,?,?,?,?,?,?,?,total_amount,currency,?,? FROM orders WHERE order_id=?
-                """, newAttemptId, obligationId, ordinals.get(0), intent.commandId(), intent.id(), intent.key(),
+                """, newAttemptId, obligationId, ordinal, intent.commandId(), intent.id(), intent.key(),
                 intent.hash(), intent.hashVersion(), s.now(), s.now(), orderId));
         requireOne(jdbc.update("UPDATE saga_intents SET payment_attempt_id=? WHERE intent_id=?", newAttemptId, intent.id()));
         requireOne(jdbc.update("""
@@ -311,7 +353,6 @@ public class SagaPersistenceRepository {
                     payment_id=NULL,captured_amount=NULL,captured_currency=NULL,updated_at=?,version=version+1
                 WHERE order_id=?
                 """, s.now(), orderId));
-        return true;
     }
 
     public record Evidence(UUID id, UUID intentId, UUID commandId, UUID attemptId, String resourceId,
