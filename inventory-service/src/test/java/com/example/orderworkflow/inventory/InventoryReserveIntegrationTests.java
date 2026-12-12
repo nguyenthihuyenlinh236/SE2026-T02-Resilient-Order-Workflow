@@ -209,7 +209,11 @@ class InventoryReserveIntegrationTests {
         assertThat(jdbc.queryForObject("SELECT count(*) FROM reservations", Integer.class)).isZero();
         assertThat(service.stock("STORE-A", "ITEM").availableQuantity()).isEqualTo(8);
         var reserved = forward.reserve(reserve);
-        assertThat(forward.reserve(reserve)).isEqualTo(reserved);
+        var stateAfterReserve = compensationState();
+        for (int replayNumber = 1; replayNumber <= 10; replayNumber++) {
+            assertThat(forward.reserve(reserve)).as("Reserve replay %d", replayNumber).isEqualTo(reserved);
+        }
+        assertThat(compensationState()).isEqualTo(stateAfterReserve);
         String query = "/internal/v1/inventory/operations";
         String resource = "/internal/v1/reservations/by-order/" + request.orderId();
         String byKey = query + "/by-idempotency-key/" + reserveIdentity.key().replace(":", "%3A");
