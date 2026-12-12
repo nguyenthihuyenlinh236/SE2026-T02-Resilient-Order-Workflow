@@ -66,7 +66,9 @@ class OrderStateMachineIntegrationTests {
 
     @DynamicPropertySource
     static void database(DynamicPropertyRegistry p) {
-        p.add("spring.datasource.url", POSTGRES::getJdbcUrl);
+        // Resolve the optional test clock on every connection, even after the pool warms up.
+        p.add("spring.datasource.url", () -> POSTGRES.getJdbcUrl()
+                + "&currentSchema=public,durable_test_clock,pg_catalog&prepareThreshold=0");
         p.add("spring.datasource.username", POSTGRES::getUsername);
         p.add("spring.datasource.password", POSTGRES::getPassword);
     }
@@ -79,7 +81,6 @@ class OrderStateMachineIntegrationTests {
     @Autowired SagaRepository sagas;
     @Autowired DurableRetryRepository retry;
     @Autowired OrderGateAuthority gate;
-    @Autowired com.zaxxer.hikari.HikariDataSource pool;
     @Autowired SagaPersistenceRepository persistence;
     @Autowired OutboxPublisherRepository outboxPublisher;
     @Autowired PlatformTransactionManager transactions;
@@ -460,13 +461,9 @@ class OrderStateMachineIntegrationTests {
                 CREATE FUNCTION durable_test_clock.clock_timestamp() RETURNS timestamptz
                 LANGUAGE sql VOLATILE AS $$ SELECT value FROM durable_test_clock.time_value $$
                 """);
-        jdbc.execute("ALTER ROLE CURRENT_USER SET search_path=durable_test_clock,pg_catalog,public");
-        pool.getHikariPoolMXBean().softEvictConnections();
         try {
             test.run();
         } finally {
-            jdbc.execute("ALTER ROLE CURRENT_USER RESET search_path");
-            pool.getHikariPoolMXBean().softEvictConnections();
             jdbc.execute("DROP SCHEMA durable_test_clock CASCADE");
         }
     }
