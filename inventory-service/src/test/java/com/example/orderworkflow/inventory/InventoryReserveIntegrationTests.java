@@ -173,6 +173,57 @@ class InventoryReserveIntegrationTests {
     }
 
     @Test
+    void rejectedForwardReserveKeepsHistoricalProofAndDoesNotAllocateStock() throws Exception {
+        var request = request("STORE-A", "ITEM", 9);
+        var identity = new CommandIdentity("RESERVE", request.orderId(), request.reservationId(),
+                UUID.randomUUID().toString(), UUID.randomUUID().toString(), key(request),
+                "a".repeat(64), "canonical-v1");
+        var fence = new ForwardInventoryEnvelope.Fence("trace-1", UUID.randomUUID(), 1);
+        var reserve = new ForwardInventoryEnvelope.Reserve(identity, "b".repeat(64), request, fence);
+        doAnswer(call -> null).when(gate).requireAccepted(any(), eq("trace-1"));
+        var stockBefore = jdbc.queryForList("SELECT to_jsonb(i)::text FROM inventory i ORDER BY store_id, sku", String.class);
+
+        var rejected = forward.reserve(reserve);
+        assertThat(rejected.path("status").asText()).isEqualTo("REJECTED");
+        String token = "order_service_test_token_012345678901234567890";
+        String path = "/internal/v1/journal-proofs/" + identity.intentId()
+                + "/versions/1?operation=RESERVE&commandId=" + identity.commandId();
+        var response = query(path, token);
+        assertThat(response.getStatusCode()).isEqualTo(HttpStatus.OK);
+        var proof = response.getBody();
+        var fields = new ArrayList<String>();
+        proof.fieldNames().forEachRemaining(fields::add);
+        assertThat(fields).containsExactlyInAnyOrder("evidenceId", "sourceService", "orderId", "intentId",
+                "operation", "commandId", "attemptId", "resourceId", "status", "reasonCode", "amount",
+                "currency", "resourceVersion", "observedAt", "commandPayloadHash", "evidenceHash",
+                "commandKey", "result", "closure", "tombstone");
+        assertThat(proof.path("resourceId").asText()).isEqualTo(identity.reservationId());
+        assertThat(proof.path("status").asText()).isEqualTo("REJECTED");
+        assertThat(proof.path("reasonCode").asText()).isEqualTo("INVENTORY_NOT_AVAILABLE");
+        var result = proof.path("result");
+        assertThat(result).isEqualTo(rejected);
+        assertThat(result.path("reservationId").isNull()).isTrue();
+        assertThat(result.path("reservedAt").isNull()).isTrue();
+        assertThat(result.path("reasonCode")).isEqualTo(proof.path("reasonCode"));
+
+        var preimage = new java.util.TreeMap<String, com.fasterxml.jackson.databind.JsonNode>();
+        proof.fields().forEachRemaining(field -> preimage.put(field.getKey(), field.getValue()));
+        for (String name : List.of("result", "commandKey", "closure", "tombstone", "evidenceHash")) {
+            preimage.remove(name);
+        }
+        var bytes = new com.fasterxml.jackson.databind.ObjectMapper().writeValueAsBytes(preimage);
+        assertThat(proof.path("evidenceHash").asText()).isEqualTo(java.util.HexFormat.of().formatHex(
+                java.security.MessageDigest.getInstance("SHA-256").digest(bytes)));
+        assertThat(jdbc.queryForList("SELECT to_jsonb(i)::text FROM inventory i ORDER BY store_id, sku", String.class))
+                .isEqualTo(stockBefore);
+        var after = compensationState();
+        assertThat(forward.reserve(reserve)).isEqualTo(rejected);
+        assertThat(query(path, token).getBody()).isEqualTo(proof);
+        assertThat(compensationState()).isEqualTo(after);
+        org.mockito.Mockito.verify(gate).requireAccepted(any(), eq("trace-1"));
+    }
+
+    @Test
     void forwardReserveRollsBackWhenProofInsertFails() {
         var request = request("STORE-A", "ITEM", 2);
         var identity = new CommandIdentity("RESERVE", request.orderId(), request.reservationId(),
