@@ -96,6 +96,11 @@ public class SagaRepository {
                 .stream().findFirst();
     }
 
+    public Optional<SagaStep> findStep(UUID stepId) {
+        return jdbc.query("SELECT * FROM saga_steps WHERE step_id=?", (rs, n) -> step(rs), stepId)
+                .stream().findFirst();
+    }
+
     public List<SagaStep> findSteps(UUID sagaId) {
         return jdbc.query("SELECT * FROM saga_steps WHERE saga_id=? ORDER BY created_at,step_id",
                 (rs, n) -> step(rs), sagaId);
@@ -228,6 +233,21 @@ public class SagaRepository {
 
     private void applyLockTimeout() {
         jdbc.queryForObject("SELECT set_config('lock_timeout', ?, true)", String.class, lockTimeoutMillis + "ms");
+    }
+
+    @Transactional
+    public void markForwardSendUncertain(UUID stepId, UUID sendId, UUID token, long generation) {
+        var guard = lockStepOwner(stepId, token, generation);
+        if (guard.isEmpty()) return;
+        var lock = guard.get();
+        jdbc.update("""
+                UPDATE saga_steps st SET status='UNKNOWN',failure_class='UNKNOWN',
+                    unknown_since=COALESCE(st.unknown_since,?),next_query_at=?,updated_at=?
+                FROM saga_attempts a
+                WHERE st.step_id=? AND st.status IN ('NOT_STARTED','IN_PROGRESS')
+                    AND a.attempt_id=? AND a.step_id=st.step_id AND a.sequence_no=st.attempt_count
+                    AND a.kind='SEND'
+                """, lock.now(), lock.now(), lock.now(), stepId, sendId);
     }
 
     public void finishAttempt(UUID attemptId, String outcome, String errorCode, String errorMessage) {
