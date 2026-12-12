@@ -312,6 +312,7 @@ class LocalRun:
         event(timeline, name, "process_started")
         wait_for(f"{name} readiness", healthy, timeout)
         event(timeline, name, "ready")
+        return process
 
 
 def event(timeline, service, status):
@@ -360,12 +361,17 @@ def smoke(args, manifest):
         if args.queue_capacity is not None:
             owned.topology(args.queue_capacity)
             event(timeline, "broker_topology", "ready")
+        processes = {}
         if jars:
             owned.notification_bootstrap()
             for name, jar in jars.items():
-                owned.service(name, jar, args.timeout, timeline)
+                processes[name] = owned.service(name, jar, args.timeout, timeline)
         checks = owned.snapshot(seed=args.seed) if jars else owned.database_readiness()
         manifest["assertions"].extend(checks)
+        for name, process in processes.items():
+            exit_code = process.poll()
+            if exit_code is not None:
+                raise RuntimeError(f"{name} exited after readiness (exit {exit_code})")
         if not all(check["passed"] for check in checks):
             raise RuntimeError("owned database snapshot did not match expectations")
     event(timeline, "infrastructure", "cleanup_complete")

@@ -18,6 +18,9 @@ AC_IDS = {
 MQ_IDS = {f"MQ-{number:02}" for number in range(1, 17)}
 STATUSES = {"NOT_RUN", "BLOCKED", "PASS", "FAIL"}
 SCOPE = "cross-service-runtime"
+# Register exact argv per requirement only when its runtime executor is implemented
+# and reviewed. The current checkpoint exposes planning and blocked runners only.
+RUNTIME_COMMANDS: dict[str, frozenset[tuple[str, ...]]] = {}
 
 
 def source_requirements(root=ROOT):
@@ -62,6 +65,8 @@ def verify_execution(row, evidence_root):
         or (manifest["exit_code"] == 0) != (row["status"] == "PASS")
     ):
         raise ValueError("incomplete execution metadata")
+    if tuple(row["command"]) not in RUNTIME_COMMANDS.get(row["id"], ()):
+        raise ValueError("unsupported runtime execution command")
     assertions = manifest.get("assertions", [])
     matching = [item for item in assertions if item.get("requirement") == row["id"]]
     if not matching or any(
