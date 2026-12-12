@@ -12,6 +12,7 @@ import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
 import com.example.orderworkflow.order.repository.OrderStateRepository;
+import com.example.orderworkflow.order.repository.SagaPersistenceRepository.Claim;
 import com.fasterxml.jackson.databind.ObjectMapper;
 
 @Service
@@ -100,11 +101,13 @@ public class OrderStateMachine {
 
     @Transactional
     public UUID claimExpired(String orderId) {
-        return repository.claimExpired(orderId, null, null, Duration.ofSeconds(30));
+        var claim = repository.claimExpired(orderId, null, null, Duration.ofSeconds(30));
+        return claim == null ? null : claim.token();
     }
 
+    /** Switches a live holder to expiry and returns its replacement authority, or null on denial. */
     @Transactional
-    public UUID claimExpired(String orderId, UUID token, long generation) {
+    public Claim claimExpired(String orderId, UUID token, long generation) {
         return repository.claimExpired(orderId, token, generation, Duration.ofSeconds(30));
     }
 
