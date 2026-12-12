@@ -1,8 +1,11 @@
 package com.example.orderworkflow.order.repository;
 
 import java.math.BigDecimal;
-import java.time.Duration;
+import java.sql.ResultSet;
+import java.sql.SQLException;
 import java.sql.Timestamp;
+import java.time.Duration;
+import java.time.OffsetDateTime;
 import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
@@ -141,7 +144,7 @@ public class OrderStateRepository {
         return 1;
     }
 
-    public UUID claimExpired(String orderId, UUID token, Long generation, Duration lease) {
+    public SagaPersistenceRepository.Claim claimExpired(String orderId, UUID token, Long generation, Duration lease) {
         var locked = persistence.lock(orderId);
         if (locked.isEmpty()) return null;
         var saga = locked.get();
@@ -149,13 +152,13 @@ public class OrderStateRepository {
         var capture = persistence.captureResolution(saga.id());
         if (!saga.claimable() || !"SUCCESS".equals(saga.branch()) || !"PENDING".equals(facts.status())
                 || facts.expiry().after(saga.now()) || capture == SagaPersistenceRepository.CaptureResolution.UNKNOWN) return null;
-        boolean continuing = generation != null && saga.owns(token, generation);
         boolean occupied = saga.claim().token() != null && saga.claim().leaseUntil().isAfter(saga.now().toInstant());
-        if (!continuing && (generation != null || occupied)) return null;
+        boolean allowed = generation == null ? token == null && !occupied : saga.owns(token, generation);
+        if (!allowed) return null;
         requireOne(jdbc.update("""
                 UPDATE orders SET status='EXPIRING',updated_at=?,version=version+1 WHERE order_id=? AND status='PENDING'
                 """, saga.now(), orderId));
-        UUID winner = continuing ? token : persistence.replaceClaim(saga, UUID.randomUUID(), lease).token();
+        var winner = persistence.replaceClaim(saga, UUID.randomUUID(), lease);
         updateSagaBranch(saga, capture.unresolved() ? "RECONCILING" : "COMPENSATING", "EXPIRY");
         return winner;
     }
@@ -177,9 +180,27 @@ public class OrderStateRepository {
                 .stream().findFirst();
     }
 
+    public record ExpiryCandidate(OffsetDateTime expireAt, String orderId) { }
+
     public List<String> findPendingExpired(int limit) {
-        return jdbc.query("SELECT order_id FROM orders WHERE status='PENDING' AND expire_at<=clock_timestamp() "
-                + "ORDER BY expire_at,order_id LIMIT ?", (rs, n) -> rs.getString(1), limit);
+        return findPendingExpired(limit, null).stream().map(ExpiryCandidate::orderId).toList();
+    }
+
+    public List<ExpiryCandidate> findPendingExpired(int limit, ExpiryCandidate after) {
+        String sql = """
+                SELECT expire_at,order_id FROM orders
+                WHERE status='PENDING' AND expire_at<=(SELECT clock_timestamp())
+                """;
+        String orderAndLimit = " ORDER BY expire_at,order_id LIMIT ?";
+        if (after == null) {
+            return jdbc.query(sql + orderAndLimit, this::expiryCandidate, limit);
+        }
+        return jdbc.query(sql + " AND (expire_at,order_id) > (?,?)" + orderAndLimit,
+                this::expiryCandidate, after.expireAt(), after.orderId(), limit);
+    }
+
+    private ExpiryCandidate expiryCandidate(ResultSet row, int rowNumber) throws SQLException {
+        return new ExpiryCandidate(row.getObject("expire_at", OffsetDateTime.class), row.getString("order_id"));
     }
 
     public List<String> findExpiredClaims(int limit) {
