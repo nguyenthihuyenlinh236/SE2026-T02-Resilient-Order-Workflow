@@ -1,5 +1,6 @@
 package com.example.orderworkflow.inventory;
 
+import java.sql.SQLException;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.UUID;
@@ -40,6 +41,7 @@ import static org.assertj.core.api.Assertions.*;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.verifyNoInteractions;
 
 @Import(LegacyReserveFixture.class)
 @Testcontainers
@@ -209,7 +211,11 @@ class InventoryReserveIntegrationTests {
         assertThat(jdbc.queryForObject("SELECT count(*) FROM reservations", Integer.class)).isZero();
         assertThat(service.stock("STORE-A", "ITEM").availableQuantity()).isEqualTo(8);
         var reserved = forward.reserve(reserve);
-        assertThat(forward.reserve(reserve)).isEqualTo(reserved);
+        var stateAfterReserve = compensationState();
+        for (int replayNumber = 1; replayNumber <= 10; replayNumber++) {
+            assertThat(forward.reserve(reserve)).as("Reserve replay %d", replayNumber).isEqualTo(reserved);
+        }
+        assertThat(compensationState()).isEqualTo(stateAfterReserve);
         String query = "/internal/v1/inventory/operations";
         String resource = "/internal/v1/reservations/by-order/" + request.orderId();
         String byKey = query + "/by-idempotency-key/" + reserveIdentity.key().replace(":", "%3A");
@@ -257,6 +263,39 @@ class InventoryReserveIntegrationTests {
         assertThat(calls).extracting(OrderGateClient.Invocation::targetTransactionId).doesNotHaveDuplicates();
         assertThat(calls).extracting(OrderGateClient.Invocation::payloadHash)
                 .containsExactly(reserveIdentity.hash(), reserveIdentity.hash(), commitIdentity.hash(), commitIdentity.hash());
+    }
+
+    @Test
+    void forwardReserveStockLockTimeoutLeavesInventoryStateUnchanged() throws SQLException {
+        var request = request("STORE-A", "ITEM", 2);
+        var identity = new CommandIdentity("RESERVE", request.orderId(), request.reservationId(),
+                UUID.randomUUID().toString(), UUID.randomUUID().toString(), key(request),
+                "a".repeat(64), "canonical-v1");
+        var fence = new ForwardInventoryEnvelope.Fence("trace-1", UUID.randomUUID(), 1);
+        var reserve = new ForwardInventoryEnvelope.Reserve(identity, "b".repeat(64), request, fence);
+        var before = compensationState();
+
+        try (var holder = jdbc.getDataSource().getConnection()) {
+            holder.setAutoCommit(false);
+            try (var lock = holder.prepareStatement("""
+                    SELECT product_id FROM inventory WHERE store_id = ? AND sku = ? FOR UPDATE
+                    """)) {
+                lock.setString(1, "STORE-A");
+                lock.setString(2, "ITEM");
+                try (var stock = lock.executeQuery()) {
+                    assertThat(stock.next()).isTrue();
+                }
+                assertThatThrownBy(() -> forward.reserve(reserve))
+                        .hasRootCauseInstanceOf(SQLException.class)
+                        .rootCause().satisfies(error ->
+                                assertThat(((SQLException) error).getSQLState()).isEqualTo("55P03"));
+            } finally {
+                holder.rollback();
+            }
+        }
+
+        verifyNoInteractions(gate);
+        assertThat(compensationState()).isEqualTo(before);
     }
 
     private ResponseEntity<com.fasterxml.jackson.databind.JsonNode> query(String path, String token) {
