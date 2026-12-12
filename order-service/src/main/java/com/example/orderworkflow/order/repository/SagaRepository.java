@@ -5,6 +5,7 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.transaction.interceptor.TransactionAspectSupport;
+import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
 import java.util.Map;
@@ -33,7 +34,7 @@ public class SagaRepository {
 
     public SagaRepository(JdbcTemplate jdbc, SagaPersistenceRepository persistence, OrderStateRepository orders,
             ObjectMapper json, @Value("${order.dispatch.send-budget:5}") int sendBudget,
-            @Value("${order.dispatch.lock-timeout:1s}") java.time.Duration lockTimeout) {
+            @Value("${order.dispatch.lock-timeout:1s}") Duration lockTimeout) {
         this.jdbc = jdbc;
         this.persistence = persistence;
         this.orders = orders;
@@ -116,6 +117,68 @@ public class SagaRepository {
                 (rs, n) -> saga(rs), status);
     }
 
+    public record ForwardClaim(String orderId, SagaPersistenceRepository.Claim claim) { }
+
+    public record ForwardWork(UUID stepId, UUID evidenceId) { }
+
+    @Transactional(timeoutString = "${order.dispatch.transaction-timeout-seconds:5}")
+    public Optional<ForwardClaim> claimNextInitialReserve(Duration lease) {
+        applyLockTimeout();
+        var candidates = jdbc.queryForList("""
+                SELECT o.order_id FROM orders o JOIN sagas s USING(order_id)
+                JOIN saga_intents i USING(saga_id) JOIN saga_steps st USING(intent_id)
+                WHERE o.status='PENDING' AND o.expire_at>clock_timestamp()
+                  AND s.status='RUNNING' AND s.branch='SUCCESS' AND s.forward_dispatch_open AND s.claim_token IS NULL
+                  AND i.operation='RESERVE' AND i.status='AUTHORIZED' AND i.hash_schema_version='canonical-v1'
+                  AND st.saga_id=s.saga_id AND st.status='NOT_STARTED' AND st.attempt_count=0
+                ORDER BY o.expire_at,o.order_id LIMIT 1 FOR UPDATE OF o SKIP LOCKED
+                """, String.class);
+        return candidates.stream().findFirst().flatMap(orderId -> persistence.lock(orderId)
+                .filter(saga -> "RUNNING".equals(saga.status()) && "SUCCESS".equals(saga.branch())
+                        && saga.claim().token() == null)
+                .filter(saga -> Boolean.TRUE.equals(jdbc.queryForObject(
+                        "SELECT expire_at>? FROM orders WHERE order_id=?", Boolean.class, saga.now(), orderId)))
+                .map(saga -> new ForwardClaim(orderId, persistence.replaceClaim(saga, UUID.randomUUID(), lease))));
+    }
+
+    // Pick the latest forward stage before looking for proof. Earlier stages stay in the journal.
+    // Both applying Evidence and authorizing SEND recheck authority under the Order lock.
+    public Optional<ForwardWork> findForwardWork(String orderId, SagaPersistenceRepository.Claim claim) {
+        return jdbc.query("""
+                SELECT st.step_id,proof.evidence_id
+                FROM orders o JOIN sagas s USING(order_id)
+                JOIN LATERAL (
+                    SELECT i.* FROM saga_intents i WHERE i.saga_id=s.saga_id
+                      AND (i.operation IN ('RESERVE','COMMIT') OR (i.operation='CAPTURE' AND EXISTS (
+                        SELECT 1 FROM payment_obligations p WHERE p.order_id=o.order_id
+                          AND p.current_attempt_id=i.payment_attempt_id)))
+                    ORDER BY CASE i.operation WHEN 'COMMIT' THEN 2 WHEN 'CAPTURE' THEN 1 ELSE 0 END DESC,
+                        i.created_at DESC,i.intent_id LIMIT 1
+                ) i ON TRUE
+                JOIN saga_steps st ON st.intent_id=i.intent_id AND st.saga_id=s.saga_id
+                LEFT JOIN LATERAL (
+                    SELECT e.evidence_id FROM verified_evidence e
+                    WHERE i.dispatch_generation IS NOT NULL
+                      AND e.order_id=o.order_id AND e.intent_id=i.intent_id AND e.operation=i.operation
+                      AND e.command_id=i.command_id AND e.command_payload_hash=i.payload_hash
+                      AND e.evidence_hash IS NOT NULL
+                      AND ((e.operation='RESERVE' AND e.source_service='inventory-service'
+                              AND e.status IN ('RESERVED','REJECTED'))
+                        OR (e.operation='COMMIT' AND e.source_service='inventory-service' AND e.status='COMMITTED')
+                        OR (e.operation='CAPTURE' AND e.source_service='payment-service'
+                              AND e.payment_attempt_id=i.payment_attempt_id AND e.status IN ('SUCCEEDED','FAILED')))
+                    ORDER BY e.verified_at DESC,e.evidence_id LIMIT 1
+                ) proof ON TRUE
+                WHERE o.order_id=? AND o.status='PENDING' AND o.expire_at>clock_timestamp()
+                  AND s.status='RUNNING' AND s.branch='SUCCESS' AND s.forward_dispatch_open
+                  AND s.claim_token=? AND s.generation=? AND s.lease_until>clock_timestamp()
+                  AND i.hash_schema_version='canonical-v1'
+                  AND (proof.evidence_id IS NOT NULL OR (i.status='AUTHORIZED' AND st.status='NOT_STARTED'
+                       AND st.attempt_count=0 AND st.next_attempt_at IS NULL))
+                """, (rs, row) -> new ForwardWork(rs.getObject(1, UUID.class),
+                rs.getObject(2, UUID.class)), orderId, claim.token(), claim.generation()).stream().findFirst();
+    }
+
     public List<SagaStep> findRetryable(int limit) {
         return jdbc.query("""
                 SELECT st.* FROM saga_steps st JOIN saga_intents i ON i.intent_id=st.intent_id
@@ -147,6 +210,15 @@ public class SagaRepository {
 
     @Transactional(timeoutString = "${order.dispatch.transaction-timeout-seconds:5}")
     public UUID insertAttempt(UUID stepId, String kind, UUID token, long generation) {
+        return insertAttempt(stepId, kind, token, generation, false);
+    }
+
+    @Transactional(timeoutString = "${order.dispatch.transaction-timeout-seconds:5}")
+    public UUID insertFirstForwardSend(UUID stepId, UUID token, long generation) {
+        return insertAttempt(stepId, "SEND", token, generation, true);
+    }
+
+    private UUID insertAttempt(UUID stepId, String kind, UUID token, long generation, boolean firstForwardSend) {
         boolean send = "SEND".equals(kind);
         if (send) {
             if (!TransactionAspectSupport.currentTransactionStatus().isNewTransaction()) {
@@ -162,7 +234,7 @@ public class SagaRepository {
         Integer sequenceNo;
         Dispatch dispatch = null;
         if (send) {
-            dispatch = findDispatch(stepId, saga).orElseThrow(() ->
+            dispatch = findDispatch(stepId, saga, firstForwardSend).orElseThrow(() ->
                     new IllegalStateException("Intent has no current dispatch right"));
             if (!orders.permitsDispatch(dispatch.orderId(), saga, dispatch.operation(), dispatch.intentId(),
                     dispatch.attemptId(), dispatch.payload())) {
@@ -205,13 +277,16 @@ public class SagaRepository {
 
     private record Dispatch(String orderId, UUID intentId, String operation, UUID attemptId, JsonNode payload) {}
 
-    private Optional<Dispatch> findDispatch(UUID stepId, SagaPersistenceRepository.LockedSaga saga) {
+    private Optional<Dispatch> findDispatch(UUID stepId, SagaPersistenceRepository.LockedSaga saga,
+            boolean firstForwardSend) {
         return jdbc.query("""
                 SELECT s.order_id,i.intent_id,i.operation,i.payment_attempt_id,i.request_payload
                 FROM saga_steps st JOIN saga_intents i ON i.intent_id=st.intent_id JOIN sagas s ON st.saga_id=s.saga_id
                 WHERE st.step_id=? AND st.saga_id=? AND i.saga_id=st.saga_id AND i.hash_schema_version='canonical-v1'
                   AND (i.status='AUTHORIZED' OR (i.status='DISPATCH_AUTHORIZED' AND i.dispatch_generation<=s.generation))
                   AND st.status IN ('NOT_STARTED','IN_PROGRESS') AND st.attempt_count<?
+                  AND (NOT ? OR (i.operation IN ('RESERVE','CAPTURE','COMMIT') AND i.status='AUTHORIZED'
+                       AND st.status='NOT_STARTED' AND st.attempt_count=0 AND st.next_attempt_at IS NULL))
                   AND (st.next_attempt_at IS NULL OR st.next_attempt_at<=?)
                   AND (st.attempt_count=0 OR (st.failure_class='TRANSIENT' AND st.next_attempt_at IS NOT NULL))
                   AND NOT EXISTS (SELECT 1 FROM verified_evidence e WHERE e.intent_id=i.intent_id
@@ -219,7 +294,7 @@ public class SagaRepository {
                     AND e.evidence_hash IS NOT NULL AND e.status NOT IN ('UNKNOWN','IN_PROGRESS','EFFECT_UNRESOLVED'))
                 """, (rs, row) -> new Dispatch(rs.getString("order_id"), rs.getObject("intent_id", UUID.class),
                 rs.getString("operation"), rs.getObject("payment_attempt_id", UUID.class),
-                readPayload(rs.getString("request_payload"))), stepId, saga.id(), sendBudget, saga.now())
+                readPayload(rs.getString("request_payload"))), stepId, saga.id(), sendBudget, firstForwardSend, saga.now())
                 .stream().findFirst();
     }
 
