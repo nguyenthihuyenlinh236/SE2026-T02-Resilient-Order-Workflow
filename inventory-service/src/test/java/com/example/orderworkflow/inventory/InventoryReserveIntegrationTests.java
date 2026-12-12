@@ -164,9 +164,35 @@ class InventoryReserveIntegrationTests {
     }
 
     private List<List<String>> compensationState() {
-        return List.of("inventory", "inventory_order_guards", "reservations", "reservation_items", "inventory_operations")
+        return List.of("inventory", "inventory_order_guards", "reservations", "reservation_items",
+                        "inventory_operations", "inventory_journal_proof_history")
                 .stream().map(table -> jdbc.queryForList("SELECT to_jsonb(t)::text FROM " + table
                         + " t ORDER BY to_jsonb(t)::text", String.class)).toList();
+    }
+
+    @Test
+    void forwardReserveRollsBackWhenProofInsertFails() {
+        var request = request("STORE-A", "ITEM", 2);
+        var identity = new CommandIdentity("RESERVE", request.orderId(), request.reservationId(),
+                UUID.randomUUID().toString(), UUID.randomUUID().toString(), key(request),
+                "a".repeat(64), "canonical-v1");
+        var fence = new ForwardInventoryEnvelope.Fence("trace-1", UUID.randomUUID(), 1);
+        var reserve = new ForwardInventoryEnvelope.Reserve(identity, "b".repeat(64), request, fence);
+        doAnswer(call -> null).when(gate).requireAccepted(any(), eq("trace-1"));
+        var before = compensationState();
+
+        jdbc.execute("ALTER TABLE inventory_journal_proof_history ADD CONSTRAINT reject_test_proof CHECK (false)");
+        try {
+            assertThatThrownBy(() -> forward.reserve(reserve))
+                    .hasRootCauseInstanceOf(java.sql.SQLException.class)
+                    .rootCause().satisfies(error ->
+                            assertThat(((java.sql.SQLException) error).getSQLState()).isEqualTo("23514"));
+            assertThat(compensationState()).isEqualTo(before);
+        } finally {
+            jdbc.execute("ALTER TABLE inventory_journal_proof_history DROP CONSTRAINT reject_test_proof");
+        }
+        assertThat(forward.reserve(reserve).path("status").asText()).isEqualTo("RESERVED");
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM inventory_journal_proof_history", Integer.class)).isOne();
     }
 
     @Test
@@ -208,8 +234,13 @@ class InventoryReserveIntegrationTests {
         assertThatThrownBy(() -> forward.reserve(reserve)).isInstanceOf(InventoryException.class);
         assertThat(jdbc.queryForObject("SELECT count(*) FROM inventory_order_guards", Integer.class)).isZero();
         assertThat(jdbc.queryForObject("SELECT count(*) FROM reservations", Integer.class)).isZero();
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM inventory_journal_proof_history", Integer.class)).isZero();
         assertThat(service.stock("STORE-A", "ITEM").availableQuantity()).isEqualTo(8);
         var reserved = forward.reserve(reserve);
+        var reserveProof = jdbc.queryForMap("""
+                SELECT evidence_id, evidence_hash, resource_version, observed_at, result::text
+                FROM inventory_journal_proof_history WHERE operation = 'RESERVE'
+                """);
         assertThat(forward.reserve(reserve)).isEqualTo(reserved);
         String query = "/internal/v1/inventory/operations";
         String resource = "/internal/v1/reservations/by-order/" + request.orderId();
@@ -234,6 +265,13 @@ class InventoryReserveIntegrationTests {
         assertThat(jdbc.queryForObject("SELECT count(*) FROM inventory_operations", Integer.class)).isOne();
         var committed = forward.commit(commit);
         assertThat(forward.commit(commit)).isEqualTo(committed);
+        assertThat(jdbc.queryForMap("""
+                SELECT evidence_id, evidence_hash, resource_version, observed_at, result::text
+                FROM inventory_journal_proof_history WHERE operation = 'RESERVE'
+                """)).isEqualTo(reserveProof);
+        assertThat(jdbc.queryForObject("""
+                SELECT result ->> 'commitId' FROM inventory_journal_proof_history WHERE operation = 'COMMIT'
+                """, String.class)).isEqualTo(committed.commitId());
         assertThat(committed.status()).isEqualTo("COMMITTED");
         var currentCommitted = query(resource, token).getBody();
         assertThat(currentCommitted.path("status").asText()).isEqualTo("COMMITTED");
