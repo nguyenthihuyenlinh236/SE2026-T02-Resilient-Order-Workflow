@@ -3,6 +3,9 @@ package com.example.orderworkflow.order;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+import com.example.orderworkflow.order.orchestration.ForwardRunner;
+import com.example.orderworkflow.order.orchestration.ForwardRunner.Outcome;
+import com.example.orderworkflow.order.repository.SagaRepository.ForwardClaim;
 import com.example.orderworkflow.order.repository.OrderEvidenceIntake;
 import com.example.orderworkflow.order.repository.OrderEvidenceIntake.Disposition;
 import com.example.orderworkflow.order.repository.OrderEvidenceIntake.Facts;
@@ -1535,6 +1538,69 @@ class OrderGateAuthorityIntegrationTests {
 
     @Autowired com.example.orderworkflow.order.repository.PaymentAttemptAuthorization attemptAuthorization;
     @Autowired com.example.orderworkflow.order.repository.ForwardProgress forwardProgress;
+    @Autowired org.springframework.context.ApplicationContext applicationContext;
+
+    @Test
+    void forwardRunnerIsAbsentByDefault() {
+        assertThat(applicationContext.getBeansOfType(ForwardRunner.class)).isEmpty();
+    }
+
+    @Test
+    void forwardRunnerClaimsOnlyOnceAndLeavesUnavailableSendUnresolved() throws Exception {
+        var f = order();
+        var reserve = canonicalIntent(f, "RESERVE", Map.of("reservationId", f.reservation(), "storeId", "store",
+                "items", java.util.List.of(Map.of("sku", "SKU-1", "quantity", 1))));
+        assertThat(persistence.insertIntent(f.orderId(), f.claim().token(), f.claim().generation(), reserve)).isTrue();
+        jdbc.update("UPDATE sagas SET claim_token=NULL,claimed_at=NULL,lease_until=NULL WHERE order_id=?", f.orderId());
+        var client = new com.example.orderworkflow.order.orchestration.ForwardHttpClient(
+                URI.create("https://localhost:" + OWNER.getAddress().getPort()), INVENTORY_TOKEN,
+                Duration.ofSeconds(5), HTTP.sslContext(), json);
+        var orchestrator = new com.example.orderworkflow.order.orchestration.ForwardSagaOrchestrator(
+                sagas, persistence, client, client);
+        var first = new ForwardRunner(sagas, orchestrator, forwardProgress);
+        var second = new ForwardRunner(sagas, orchestrator, forwardProgress);
+        var start = new CountDownLatch(1);
+        var executor = Executors.newFixedThreadPool(2);
+        ForwardClaim winner;
+        try {
+            var left = executor.submit(() -> {
+                if (!start.await(5, TimeUnit.SECONDS)) throw new IllegalStateException("Claim start timed out");
+                return first.claimNext(Duration.ofSeconds(30));
+            });
+            var right = executor.submit(() -> {
+                if (!start.await(5, TimeUnit.SECONDS)) throw new IllegalStateException("Claim start timed out");
+                return second.claimNext(Duration.ofSeconds(30));
+            });
+            start.countDown();
+            var claims = java.util.stream.Stream.concat(left.get(10, TimeUnit.SECONDS).stream(),
+                    right.get(10, TimeUnit.SECONDS).stream()).toList();
+            assertThat(claims).hasSize(1);
+            winner = claims.get(0);
+        } finally {
+            executor.shutdownNow();
+        }
+        assertThat(winner.orderId()).isEqualTo(f.orderId());
+        var tx = new TransactionTemplate(transactions);
+        assertThatThrownBy(() -> tx.execute(status -> first.runOnce(winner)))
+                .isInstanceOf(IllegalStateException.class).hasMessageContaining("committed");
+        assertThat(first.runOnce(new ForwardClaim(f.orderId(), f.claim()))).isEqualTo(Outcome.WAITING);
+        assertThat(first.runOnce(winner)).isEqualTo(Outcome.UNRESOLVED);
+        var stepId = step(reserve);
+        assertThat(sagas.findStep(stepId).orElseThrow().status()).isEqualTo("UNKNOWN");
+        assertThat(first.runOnce(winner)).isEqualTo(Outcome.WAITING);
+        jdbc.update("UPDATE sagas SET claimed_at=clock_timestamp()-interval '2 seconds', "
+                + "lease_until=clock_timestamp()-interval '1 second' WHERE order_id=?", f.orderId());
+        var takeover = persistence.takeoverExpiredLease(f.orderId(), winner.claim().generation(),
+                Duration.ofSeconds(30)).orElseThrow();
+        assertThat(second.runOnce(new ForwardClaim(f.orderId(), takeover))).isEqualTo(Outcome.WAITING);
+        assertThat(sagas.findAttempts(stepId)).singleElement().satisfies(send ->
+                assertThat(send.outcome()).isEqualTo("UNKNOWN"));
+        var stored = sagas.findStep(stepId).orElseThrow();
+        assertThat(stored.commandId()).isEqualTo(reserve.commandId());
+        assertThat(stored.idempotencyKey()).isEqualTo(reserve.key());
+        assertThat(stored.payloadHash()).isEqualTo(reserve.hash());
+        assertThat(persistence.findCurrentAttempt(f.orderId()).orElseThrow().attemptId()).isNull();
+    }
 
     @ParameterizedTest
     @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
@@ -1554,6 +1620,8 @@ class OrderGateAuthorityIntegrationTests {
         keys.init(store, TLS_PASSWORD.toCharArray());
         tls.init(keys.getKeyManagers(), null, null);
         server.setHttpsConfigurator(new com.sun.net.httpserver.HttpsConfigurator(tls));
+        var reserveEntered = new CountDownLatch(1);
+        var releaseReserve = new CountDownLatch(1);
         server.createContext("/internal/v1/reservations", exchange -> {
             try (exchange) {
                 var request = json.readTree(exchange.getRequestBody());
@@ -1564,6 +1632,13 @@ class OrderGateAuthorityIntegrationTests {
                         && reserve.commandId().toString().equals(exchange.getRequestHeaders().getFirst("X-Command-Id"))
                         && reserve.key().equals(exchange.getRequestHeaders().getFirst("Idempotency-Key"))
                         && f.claim().token().toString().equals(request.path("claimToken").asText());
+                reserveEntered.countDown();
+                try {
+                    if (!releaseReserve.await(5, TimeUnit.SECONDS)) throw new java.io.IOException("Fixture timed out");
+                } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                    throw new java.io.IOException(interrupted);
+                }
                 var response = json.writeValueAsBytes(json.createObjectNode().put("orderId", f.orderId())
                         .put("reservationId", f.reservation()).put("status", "RESERVED")
                         .put("reservedAt", Instant.now().toString()).putNull("reasonCode"));
@@ -1605,7 +1680,21 @@ class OrderGateAuthorityIntegrationTests {
                     INVENTORY_TOKEN, Duration.ofSeconds(5), HTTP.sslContext(), json);
             var orchestrator = new com.example.orderworkflow.order.orchestration.ForwardSagaOrchestrator(
                     sagas, persistence, client, client);
-            assertThat(orchestrator.dispatch(stepId, f.claim()).httpStatus()).isEqualTo(200);
+            var runner = new ForwardRunner(sagas, orchestrator, forwardProgress);
+            var claimed = new ForwardClaim(f.orderId(), f.claim());
+            var worker = Executors.newSingleThreadExecutor();
+            try {
+                var sending = worker.submit(() -> runner.runOnce(claimed));
+                assertThat(reserveEntered.await(5, TimeUnit.SECONDS)).isTrue();
+                assertThat(runner.runOnce(claimed)).isEqualTo(Outcome.BUSY);
+                assertThat(runner.claimNext(Duration.ofSeconds(30))).isEmpty();
+                releaseReserve.countDown();
+                assertThat(sending.get(10, TimeUnit.SECONDS)).isEqualTo(Outcome.OBSERVED);
+            } finally {
+                releaseReserve.countDown();
+                worker.shutdownNow();
+            }
+            assertThat(runner.runOnce(claimed)).isEqualTo(Outcome.WAITING);
             assertThat(forwardProgress.advance(f.orderId(), f.claim().token(), f.claim().generation(),
                     UUID.randomUUID())).isFalse();
             assertThat(persistence.findCurrentAttempt(f.orderId()).orElseThrow().attemptId()).isNull();
@@ -1617,7 +1706,7 @@ class OrderGateAuthorityIntegrationTests {
                             .put("status", "RESERVED").put("reservedAt", Instant.now().toString()).putNull("reasonCode"));
             assertThat(forwardProgress.advance(f.orderId(), UUID.randomUUID(), f.claim().generation(), verified))
                     .isFalse();
-            assertThat(forwardProgress.advance(f.orderId(), f.claim().token(), f.claim().generation(), verified)).isTrue();
+            assertThat(runner.runOnce(claimed)).isEqualTo(Outcome.ADVANCED);
             var current = persistence.findCurrentAttempt(f.orderId()).orElseThrow();
             assertThat(current.attemptId()).isNotNull();
             var capture = forwardIntent(f, "CAPTURE");
@@ -1625,24 +1714,22 @@ class OrderGateAuthorityIntegrationTests {
             var stale = new Claim(UUID.randomUUID(), f.claim().generation(), f.claim().leaseUntil());
             assertThatThrownBy(() -> orchestrator.dispatch(captureStep, stale)).isInstanceOf(IllegalStateException.class);
             assertThat(sagas.findAttempts(captureStep)).isEmpty();
-            assertThat(orchestrator.dispatch(captureStep, f.claim()).httpStatus()).isEqualTo(200);
-            UUID captureProof = acceptForwardEvidence(f, capture, PAYMENT, current.attemptId(), null, "SUCCEEDED",
+            assertThat(runner.runOnce(claimed)).isEqualTo(Outcome.OBSERVED);
+            acceptForwardEvidence(f, capture, PAYMENT, current.attemptId(), null, "SUCCEEDED",
                     captureResult("POSTED", false).put("paymentId", "PAY-" + f.orderId()));
-            assertThat(forwardProgress.advance(f.orderId(), f.claim().token(), f.claim().generation(), captureProof))
-                    .isTrue();
+            assertThat(runner.runOnce(claimed)).isEqualTo(Outcome.ADVANCED);
             assertThat(machine.confirm(f.orderId(), f.claim().token(), f.claim().generation()))
                     .isEqualTo(OrderStateMachine.Transition.REJECTED);
             var commit = forwardIntent(f, "COMMIT");
-            assertThat(orchestrator.dispatch(step(commit), f.claim()).httpStatus()).isEqualTo(200);
+            assertThat(runner.runOnce(claimed)).isEqualTo(Outcome.OBSERVED);
             var commitResult = json.createObjectNode().put("commitId", json.readTree(commit.payload()).get("commitId").asText());
-            UUID commitProof = acceptForwardEvidence(f, commit, INVENTORY, null, f.reservation(), "COMMITTED",
+            acceptForwardEvidence(f, commit, INVENTORY, null, f.reservation(), "COMMITTED",
                     commitResult);
             if (expireBeforeConfirm) {
                 jdbc.update("UPDATE orders SET expire_at=clock_timestamp() WHERE order_id=?", f.orderId());
             }
-            assertThat(forwardProgress.advance(f.orderId(), f.claim().token(), f.claim().generation(), commitProof))
-                    .isEqualTo(!expireBeforeConfirm);
-            assertThat(forwardProgress.advance(f.orderId(), f.claim().token(), f.claim().generation(), commitProof)).isFalse();
+            assertThat(runner.runOnce(claimed)).isEqualTo(expireBeforeConfirm ? Outcome.WAITING : Outcome.ADVANCED);
+            assertThat(runner.runOnce(claimed)).isEqualTo(Outcome.WAITING);
             assertThat(jdbc.queryForObject("SELECT status FROM orders WHERE order_id=?", String.class, f.orderId()))
                     .isEqualTo(expireBeforeConfirm ? "PENDING" : "CONFIRMED");
             assertThat(jdbc.queryForObject("SELECT count(*) FROM outbox_events WHERE aggregate_id=?",
