@@ -1,11 +1,13 @@
 package com.example.orderworkflow.inventory.repository;
 
 import java.math.BigDecimal;
+import java.math.BigInteger;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.sql.Timestamp;
 import java.util.HexFormat;
+import java.util.Optional;
 import java.util.TreeMap;
 import java.util.UUID;
 
@@ -63,6 +65,53 @@ public class InventoryJournalProofs {
         }
         var evidenceId = UUID.randomUUID().toString();
         var observedAt = (Timestamp) journal.get("completed_at");
+        var evidence = evidenceFields(identity, (String) journal.get("status"), (String) journal.get("reason_code"),
+                evidenceId, version, observedAt);
+        jdbc.update("""
+                INSERT INTO inventory_journal_proof_history
+                    (operation_id, intent_id, command_id, operation, reservation_id, resource_version,
+                     evidence_id, observed_at, evidence_hash, result)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, CAST(? AS jsonb))
+                """, journal.get("operation_id"), intentId, commandId, identity.operation(), identity.reservationId(),
+                version, evidenceId, observedAt, evidenceHash(evidence), result.toString());
+    }
+
+    @Transactional(readOnly = true, timeout = 2)
+    public Optional<JsonNode> findNormal(UUID intentId, BigInteger resourceVersion, String operation, UUID commandId) {
+        return jdbc.query("""
+                SELECT p.evidence_id, p.resource_version, p.observed_at, p.evidence_hash, p.result::text,
+                       j.order_id, j.reservation_id, j.status, j.reason_code, j.payload_hash,
+                       j.idempotency_key, j.hash_schema_version
+                FROM inventory_journal_proof_history p
+                JOIN inventory_operations j ON j.operation_id = p.operation_id
+                 AND j.intent_id = p.intent_id::text AND j.command_id = p.command_id::text
+                 AND j.operation = p.operation AND j.reservation_id = p.reservation_id
+                WHERE p.intent_id = ? AND p.resource_version = ? AND p.operation = ? AND p.command_id = ?
+                  AND j.hash_schema_version = 'canonical-v1'
+                """, (row, number) -> {
+            var identity = new CommandIdentity(operation, row.getString("order_id"),
+                    row.getString("reservation_id"), commandId.toString(), intentId.toString(),
+                    row.getString("idempotency_key"), row.getString("payload_hash"),
+                    row.getString("hash_schema_version"));
+            var fields = evidenceFields(identity, row.getString("status"), row.getString("reason_code"),
+                    row.getString("evidence_id"), row.getBigDecimal("resource_version"), row.getTimestamp("observed_at"));
+            var proof = CANONICAL_JSON.createObjectNode();
+            fields.forEach((name, value) -> proof.set(name, CANONICAL_JSON.valueToTree(value)));
+            proof.put("evidenceHash", row.getString("evidence_hash"));
+            proof.put("commandKey", identity.key());
+            try {
+                proof.set("result", CANONICAL_JSON.readTree(row.getString("result")));
+            } catch (JsonProcessingException e) {
+                throw new IllegalStateException("Invalid persisted Inventory proof result", e);
+            }
+            proof.putNull("closure");
+            proof.putNull("tombstone");
+            return (JsonNode) proof;
+        }, intentId, new BigDecimal(resourceVersion), operation, commandId).stream().findFirst();
+    }
+
+    private static TreeMap<String, Object> evidenceFields(CommandIdentity identity, String status, String reasonCode,
+            String evidenceId, BigDecimal version, Timestamp observedAt) {
         var evidence = new TreeMap<String, Object>();
         evidence.put("evidenceId", evidenceId);
         evidence.put("sourceService", "inventory-service");
@@ -72,20 +121,14 @@ public class InventoryJournalProofs {
         evidence.put("commandId", identity.commandId());
         evidence.put("attemptId", null);
         evidence.put("resourceId", identity.reservationId());
-        evidence.put("status", journal.get("status"));
-        evidence.put("reasonCode", journal.get("reason_code"));
+        evidence.put("status", status);
+        evidence.put("reasonCode", reasonCode);
         evidence.put("amount", null);
         evidence.put("currency", null);
         evidence.put("resourceVersion", version.toBigIntegerExact());
         evidence.put("observedAt", observedAt.toInstant().toString());
         evidence.put("commandPayloadHash", identity.hash());
-        jdbc.update("""
-                INSERT INTO inventory_journal_proof_history
-                    (operation_id, intent_id, command_id, operation, reservation_id, resource_version,
-                     evidence_id, observed_at, evidence_hash, result)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, CAST(? AS jsonb))
-                """, journal.get("operation_id"), intentId, commandId, identity.operation(), identity.reservationId(),
-                version, evidenceId, observedAt, evidenceHash(evidence), result.toString());
+        return evidence;
     }
 
     private static String evidenceHash(TreeMap<String, Object> evidence) {

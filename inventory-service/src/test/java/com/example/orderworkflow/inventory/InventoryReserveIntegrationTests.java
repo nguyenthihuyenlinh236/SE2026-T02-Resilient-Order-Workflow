@@ -248,6 +248,31 @@ class InventoryReserveIntegrationTests {
         assertThat(query(resource, null).getStatusCode()).isEqualTo(HttpStatus.UNAUTHORIZED);
         assertThat(query(byKey, "x".repeat(45)).getStatusCode()).isEqualTo(HttpStatus.UNAUTHORIZED);
         String token = "order_service_test_token_012345678901234567890";
+        String proofPath = "/internal/v1/journal-proofs/" + reserveIdentity.intentId() + "/versions/";
+        String proofCommand = "&commandId=" + reserveIdentity.commandId();
+        String proofQuery = proofPath + "1?operation=RESERVE" + proofCommand;
+        assertThat(query(proofQuery, null).getStatusCode()).isEqualTo(HttpStatus.UNAUTHORIZED);
+        assertThat(query(proofQuery, "x".repeat(45)).getStatusCode()).isEqualTo(HttpStatus.UNAUTHORIZED);
+        assertThat(query(proofQuery + "&operation=RESERVE", token).getStatusCode()).isEqualTo(HttpStatus.BAD_REQUEST);
+        assertThat(query(proofPath + "1?operation=RESERVE", token).getStatusCode()).isEqualTo(HttpStatus.BAD_REQUEST);
+        assertThat(query(proofPath + "-1?operation=RESERVE" + proofCommand, token).getStatusCode())
+                .isEqualTo(HttpStatus.BAD_REQUEST);
+        assertThat(query(proofPath + "2?operation=RESERVE" + proofCommand, token).getStatusCode())
+                .isEqualTo(HttpStatus.NOT_FOUND);
+        assertThat(query(proofPath + "1?operation=COMMIT" + proofCommand, token).getStatusCode())
+                .isEqualTo(HttpStatus.NOT_FOUND);
+        assertThat(query(proofPath + "1?operation=RESERVE&commandId=" + UUID.randomUUID(), token).getStatusCode())
+                .isEqualTo(HttpStatus.NOT_FOUND);
+        var reserveProofResponse = query(proofQuery, token);
+        assertThat(reserveProofResponse.getStatusCode()).isEqualTo(HttpStatus.OK);
+        var historicalReserve = reserveProofResponse.getBody();
+        assertThat(historicalReserve.size()).isEqualTo(20);
+        assertThat(historicalReserve.path("result")).isEqualTo(reserved);
+        assertThat(historicalReserve.path("commandKey").asText()).isEqualTo(reserveIdentity.key());
+        assertThat(historicalReserve.path("resourceVersion").isIntegralNumber()).isTrue();
+        for (String name : List.of("attemptId", "reasonCode", "amount", "currency", "closure", "tombstone")) {
+            assertThat(historicalReserve.path(name).isNull()).as(name).isTrue();
+        }
         var saved = query(byKey, token).getBody();
         assertThat(saved.size()).isEqualTo(10);
         assertThat(saved.path("responsePayload")).isEqualTo(reserved);
@@ -272,6 +297,12 @@ class InventoryReserveIntegrationTests {
         assertThat(jdbc.queryForObject("""
                 SELECT result ->> 'commitId' FROM inventory_journal_proof_history WHERE operation = 'COMMIT'
                 """, String.class)).isEqualTo(committed.commitId());
+        assertThat(query(proofQuery, token).getBody()).isEqualTo(historicalReserve);
+        var historicalCommit = query("/internal/v1/journal-proofs/" + commitIdentity.intentId()
+                + "/versions/1?operation=COMMIT&commandId=" + commitIdentity.commandId(), token).getBody();
+        assertThat(historicalCommit.size()).isEqualTo(20);
+        assertThat(historicalCommit.path("result").size()).isOne();
+        assertThat(historicalCommit.path("result").path("commitId").asText()).isEqualTo(committed.commitId());
         assertThat(committed.status()).isEqualTo("COMMITTED");
         var currentCommitted = query(resource, token).getBody();
         assertThat(currentCommitted.path("status").asText()).isEqualTo("COMMITTED");
