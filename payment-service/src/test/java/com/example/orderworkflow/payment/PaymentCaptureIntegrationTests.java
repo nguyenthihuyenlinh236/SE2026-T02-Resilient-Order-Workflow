@@ -920,6 +920,46 @@ class PaymentCaptureIntegrationTests {
     }
 
     @Test
+    void forwardCaptureAccountLockTimeoutLeavesPaymentStateUnchanged() throws Exception {
+        var f = effectFixture("capture_account_lock_timeout", 200);
+        var command = retryCommand(f.obligation(), "a");
+        var grant = new CanonicalCaptureService.VerifiedAttempt("OWNER-1", command.payloadHash(), 1);
+        var gate = mock(PaymentOrderGateClient.class);
+        var service = new CanonicalCaptureService(f.effects(),
+                new CanonicalCaptureReplayRepository(f.jdbc(), new ObjectMapper()), gate);
+        var tables = List.of("mock_accounts", "payment_obligations", "payment_attempts",
+                "payment_ledger", "operation_journal");
+        var before = tables.stream().map(table -> f.jdbc().queryForList(
+                "SELECT row_to_json(t)::text FROM " + table + " t ORDER BY 1", String.class)).toList();
+
+        try (var holder = f.jdbc().getDataSource().getConnection()) {
+            holder.setAutoCommit(false);
+            try (var lock = holder.createStatement();
+                    var account = lock.executeQuery("SELECT account_id FROM mock_accounts FOR UPDATE")) {
+                assertThat(account.next()).isTrue();
+                assertThat(account.getString(1)).isEqualTo("ACCT-1");
+
+                assertThatThrownBy(() -> f.tx().executeWithoutResult(status -> {
+                    f.jdbc().execute("SET LOCAL lock_timeout = '250ms'");
+                    service.captureWithGate(command, grant);
+                })).hasRootCauseInstanceOf(java.sql.SQLException.class)
+                        .rootCause().satisfies(error ->
+                                assertThat(((java.sql.SQLException) error).getSQLState()).isEqualTo("55P03"));
+            } finally {
+                holder.rollback();
+            }
+        }
+
+        org.mockito.Mockito.verifyNoInteractions(gate);
+        for (int i = 0; i < tables.size(); i++) {
+            String table = tables.get(i);
+            assertThat(f.jdbc().queryForList("SELECT row_to_json(t)::text FROM " + table + " t ORDER BY 1", String.class))
+                    .as("State of %s after Capture lock timeout", table)
+                    .isEqualTo(before.get(i));
+        }
+    }
+
+    @Test
     void capturePreparationHydratesVerifiedGuardAndReusesOnlyTheSameOpenAttempt() {
         var database = migratedDatabase("capture_prepare", "7");
         var jdbc = new JdbcTemplate(database);
@@ -1069,9 +1109,14 @@ class PaymentCaptureIntegrationTests {
         mvc.perform(get(byId)).andExpect(status().isUnauthorized());
         mvc.perform(get("/internal/v1/payments/NO-SUCH-PAYMENT").headers(queryHeaders)).andExpect(status().isNotFound());
         var postHeaders = headers(key, commandId.toString(), "trace");
-        var replay = mvc.perform(post("/internal/v1/payments/captures").headers(postHeaders).content(envelope.toString()))
-                .andExpect(status().isOk()).andReturn().getResponse();
-        assertThat(json.readTree(replay.getContentAsByteArray())).isEqualTo(snapshot);
+        String captureBody = envelope.toString();
+        for (int replayNumber = 1; replayNumber <= 10; replayNumber++) {
+            var replay = mvc.perform(post("/internal/v1/payments/captures").headers(postHeaders).content(captureBody))
+                    .andExpect(status().isOk()).andReturn().getResponse();
+            assertThat(json.readTree(replay.getContentAsByteArray()))
+                    .as("Capture replay %d", replayNumber)
+                    .isEqualTo(snapshot);
+        }
         var invalidHash = envelope.deepCopy().put("payloadHash", "b".repeat(64));
         mvc.perform(post("/internal/v1/payments/captures").headers(postHeaders).content(invalidHash.toString()))
                 .andExpect(status().isBadRequest());
