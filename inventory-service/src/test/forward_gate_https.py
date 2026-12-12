@@ -1,4 +1,4 @@
-"""Run D1 against the built services and two fresh databases on a disposable local PostgreSQL server.
+"""Run Forward Gate and normal historical proof against two built services and fresh PostgreSQL databases.
 
 Build the boot jars with mvn -pl order-service,inventory-service -am -DskipTests package.
 Run python inventory-service/src/test/forward_gate_https.py --pg-port PORT --pg-user USER
@@ -92,7 +92,7 @@ class Fixture:
         deadline = time.monotonic() + 45
         while time.monotonic() < deadline and process.poll() is None:
             try:
-                url = f"{'https' if service == 'order-service' else 'http'}://localhost:{port}/actuator/health"
+                url = f"https://localhost:{port}/actuator/health"
                 with urlopen(url, context=self.tls, timeout=1):
                     return
             except (OSError, HTTPError):
@@ -113,12 +113,18 @@ class Fixture:
             capture_output=True)
         self.tls = ssl.create_default_context(cafile=str(cert))
         self.proxy = self.proxy_server(cert, key)
-        self.boot("order-service", self.order_db, self.order_port, {
-            "ORDER_INTERNAL_INVENTORY_TOKEN": self.outbound, "SERVER_SSL_ENABLED": "true",
+        ssl_options = {
+            "SERVER_SSL_ENABLED": "true",
             "SERVER_SSL_KEY_STORE": (self.folder / "server.p12").as_uri(),
             "SERVER_SSL_KEY_STORE_PASSWORD": "fixture-pass", "SERVER_SSL_KEY_STORE_TYPE": "PKCS12",
+        }
+        self.boot("order-service", self.order_db, self.order_port, {
+            **ssl_options, "ORDER_INTERNAL_INVENTORY_TOKEN": self.outbound,
+            "ORDER_EVIDENCE_PROOF_INVENTORY_BASE_URL": f"https://localhost:{self.inventory_port}",
+            "ORDER_EVIDENCE_PROOF_INVENTORY_BEARER_TOKEN": self.inbound,
         })
         self.boot("inventory-service", self.inventory_db, self.inventory_port, {
+            **ssl_options,
             "INVENTORY_INTERNAL_ORDER_TOKEN": self.inbound, "ORDER_INTERNAL_INVENTORY_TOKEN": self.outbound,
             "INVENTORY_ORDER_GATE_ORIGIN": f"https://localhost:{self.proxy.server_port}",
             "INVENTORY_ORDER_GATE_CONNECT_TIMEOUT_MS": "2000", "INVENTORY_ORDER_GATE_TIMEOUT_MS": "4000",
@@ -174,12 +180,12 @@ class Fixture:
                 process.wait()
 
     def post(self, path, key, body):
-        request = Request(f"http://127.0.0.1:{self.inventory_port}{path}", canonical(body).encode(),
+        request = Request(f"https://localhost:{self.inventory_port}{path}", canonical(body).encode(),
                           {"Content-Type": "application/json", "Authorization": f"Bearer {self.inbound}",
                            "Idempotency-Key": key, "X-Command-Id": body["commandId"],
                            "X-Correlation-Id": body["correlationId"]})
         try:
-            with urlopen(request, timeout=10) as response:
+            with urlopen(request, context=self.tls, timeout=10) as response:
                 return response.status, json.load(response)
         except HTTPError as error:
             return error.code, json.load(error)
@@ -228,21 +234,16 @@ class Fixture:
                 (SELECT jsonb_agg(to_jsonb(g) ORDER BY order_id) FROM inventory_order_guards g),
                 (SELECT jsonb_agg(to_jsonb(r) ORDER BY reservation_id) FROM reservations r),
                 (SELECT jsonb_agg(to_jsonb(l) ORDER BY reservation_id,sku) FROM reservation_items l),
-                (SELECT jsonb_agg(to_jsonb(o) ORDER BY idempotency_key) FROM inventory_operations o))
+                (SELECT jsonb_agg(to_jsonb(o) ORDER BY idempotency_key) FROM inventory_operations o),
+                (SELECT jsonb_agg(to_jsonb(p) ORDER BY evidence_id) FROM inventory_journal_proof_history p))
             """)
 
-    def seed_commit_prerequisites(self, reserve):
-        """Represent completed upstream Reserve/Capture evidence for the Order Gate fixture."""
+    def seed_commit_prerequisites(self):
+        """Seed the successful Capture prerequisite after real Reserve evidence has been accepted."""
         capture_intent, attempt, capture_command = uid(), uid(), uid()
         digest = "a" * 64
         self.sql(self.order_db, f"""
             BEGIN;
-            INSERT INTO verified_evidence(evidence_id,order_id,source_service,operation,entity_id,evidence_version,
-                intent_id,status,payload,payload_hash,hash_schema_version,observed_at,command_id,resource_id,
-                command_payload_hash,evidence_hash,received_at)
-            VALUES (gen_random_uuid(),'ORD-1','inventory-service','RESERVE','RES-1','1',
-                '{reserve["intentId"]}','RESERVED','{{}}','{reserve["payloadHash"]}','canonical-v1',now(),
-                '{reserve["commandId"]}','RES-1','{reserve["payloadHash"]}',repeat('b',64),now());
             INSERT INTO saga_intents(intent_id,saga_id,operation,command_id,idempotency_key,request_payload,
                 saga_payload,payload_hash,hash_schema_version,issued_generation)
             VALUES ('{capture_intent}','{self.saga}','CAPTURE','{capture_command}','capture-fixture',
@@ -302,6 +303,40 @@ class Fixture:
         require(self.post(path, key, body) == (200, response) and self.snapshot() == after
                 and len(self.decisions) == count, f"{status} replay wrote or called Gate")
         print(f"PASS {status}: real deny; timeout; lost ACCEPTED; rollback; fresh retry; replay")
+        return response
+
+    def read_proof(self, command, operation):
+        path = (f'/internal/v1/journal-proofs/{command["intentId"]}/versions/1'
+                f'?operation={operation}&commandId={command["commandId"]}')
+        request = Request(f"https://localhost:{self.inventory_port}{path}",
+                          headers={"Authorization": f"Bearer {self.inbound}", "X-Correlation-Id": "trace"})
+        with urlopen(request, context=self.tls, timeout=5) as response:
+            return json.load(response)
+
+    def verify_proof_intake(self, command, operation, key, result):
+        proof = self.read_proof(command, operation)
+        require(len(proof) == 20 and proof["result"] == result and proof["commandKey"] == key
+                and proof["resourceVersion"] == 1 and proof["commandPayloadHash"] == command["payloadHash"],
+                f"Unexpected {operation} owner proof: {proof}")
+        envelope = {name: value for name, value in proof.items()
+                    if name not in {"result", "commandKey", "closure", "tombstone"}}
+        preimage = {name: value for name, value in envelope.items() if name != "evidenceHash"}
+        require(len(envelope) == 16 and hashlib.sha256(canonical(preimage).encode()).hexdigest()
+                == envelope["evidenceHash"], f"Invalid {operation} evidence hash")
+        request = Request(f"https://localhost:{self.order_port}/internal/v1/saga/evidence",
+                          canonical(envelope).encode(),
+                          {"Content-Type": "application/json", "Authorization": f"Bearer {self.outbound}",
+                           "X-Command-Id": command["commandId"], "X-Correlation-Id": "trace",
+                           "Idempotency-Key": f'evidence:inventory-service:{operation}:{proof["evidenceId"]}:v1'})
+        try:
+            with urlopen(request, context=self.tls, timeout=10) as response:
+                receipt = json.load(response)
+                require(response.status == 202 and receipt["disposition"] == "ACCEPTED"
+                        and receipt["evidenceId"] == proof["evidenceId"], f"Unexpected Order receipt: {receipt}")
+        except HTTPError as error:
+            raise AssertionError(f"Order B1 rejected {operation} proof: {error.code} {error.read().decode()}") from None
+        print(f"PASS {operation}: Inventory HTTPS owner proof verified by Order B1")
+        return proof
 
 
 def main():
@@ -319,11 +354,14 @@ def main():
             reserve_key = "reserve:ORD-1:v1"
             reserve = fixture.intent("RESERVE", {"reservationId": "RES-1", "storeId": "STORE",
                                                   "items": [{"sku": "SKU", "quantity": 3}]}, reserve_key)
-            fixture.verify_effect("/internal/v1/reservations", reserve_key, reserve, "RESERVED")
-            fixture.seed_commit_prerequisites(reserve)
+            result = fixture.verify_effect("/internal/v1/reservations", reserve_key, reserve, "RESERVED")
+            reserve_proof = fixture.verify_proof_intake(reserve, "RESERVE", reserve_key, result)
+            fixture.seed_commit_prerequisites()
             commit_key = "inventory:commit:ORD-1:RES-1:v1"
             commit = fixture.intent("COMMIT", {"reservationId": "RES-1", "commitId": "COMMIT-1"}, commit_key)
-            fixture.verify_effect("/internal/v1/reservations/RES-1/commit", commit_key, commit, "COMMITTED")
+            result = fixture.verify_effect("/internal/v1/reservations/RES-1/commit", commit_key, commit, "COMMITTED")
+            fixture.verify_proof_intake(commit, "COMMIT", commit_key, {"commitId": result["commitId"]})
+            require(fixture.read_proof(reserve, "RESERVE") == reserve_proof, "Commit changed historical Reserve proof")
             stock = fixture.sql(fixture.inventory_db, """
                 SELECT on_hand_quantity-reserved_quantity-sold_quantity-other_commitments,
                        reserved_quantity,sold_quantity FROM inventory
