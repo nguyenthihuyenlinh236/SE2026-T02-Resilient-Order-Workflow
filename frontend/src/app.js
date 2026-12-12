@@ -15,6 +15,7 @@ const mode = await fetch('/__fixture/mode', { cache: 'no-store' })
   .then(response => response.ok ? response.text() : '').catch(() => '');
 
 if (mode === 'catalog-scaffold') {
+  const { showMockCheckout } = await import('./checkout/mock-view.js');
   mountShop({
     screen, navigation, notify, displayName: 'Dữ liệu kiểm thử', store: 'DEMO-STORE',
     request: async (path, options) => {
@@ -23,6 +24,7 @@ if (mode === 'catalog-scaffold') {
       return response;
     },
     onExpired() {},
+    openCheckout: options => showMockCheckout({ screen, ...options }),
   });
 } else {
   startSession();
