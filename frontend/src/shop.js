@@ -2,7 +2,7 @@ import { createCart } from './cart.js';
 import { createCatalog, validStore } from './catalog.js';
 import { button, cartView, catalogView, element } from './views.js';
 
-export function mountShop({ screen, navigation, notify, request, displayName, store, logout, onExpired }) {
+export function mountShop({ screen, navigation, notify, request, displayName, store, logout, onExpired, openCheckout }) {
   const cart = createCart();
   const client = createCatalog(request);
   const currencies = new Map();
@@ -48,6 +48,14 @@ export function mountShop({ screen, navigation, notify, request, displayName, st
           notify('Đã xóa sản phẩm.');
         },
       });
+    if (view === 'cart' && openCheckout && cart.list(storeId).length) {
+      const lines = cart.list(storeId);
+      const checkout = button('Xem checkout mẫu', () => openCheckout({
+        lines, storeId, currency: currencies.get(storeId) ?? 'VND', back: () => render(true),
+      }));
+      checkout.disabled = lines.some(line => !line.availableForOrder);
+      content.append(checkout);
+    }
     screen.replaceChildren(content);
     if (focus) content.querySelector('h1').focus();
   }
