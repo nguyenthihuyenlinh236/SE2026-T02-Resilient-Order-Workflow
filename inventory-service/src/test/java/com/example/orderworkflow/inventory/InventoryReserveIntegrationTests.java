@@ -68,7 +68,8 @@ class InventoryReserveIntegrationTests {
     @BeforeEach
     void seedIsolatedDatabase() {
         // Only this throwaway container is connected; never truncate the demo DB.
-        jdbc.execute("TRUNCATE inventory_operations, reservation_items, reservations, inventory_order_guards, inventory");
+        jdbc.execute("TRUNCATE inventory_journal_proof_history, inventory_operations, reservation_items,"
+                + " reservations, inventory_order_guards, inventory");
         stock("STORE-A", "ITEM", 8);
         stock("STORE-A", "EMPTY", 0);
         stock("STORE-B", "ITEM", 20);
@@ -541,6 +542,14 @@ class InventoryReserveIntegrationTests {
         assertThat(legacy.queryForObject("SELECT store_id FROM reservations", String.class)).isEqualTo("DEMO-STORE");
         assertThat(legacy.queryForObject("SELECT sku FROM reservation_items", String.class)).isEqualTo("DEMO-ITEM");
         assertThat(legacy.queryForObject("SELECT reservation_id FROM reservations", String.class)).isEqualTo(reservationId.toString());
+
+        var journalAtV008 = legacy.queryForMap("SELECT * FROM inventory_operations WHERE idempotency_key = ?", reserveKey);
+        flyway.target("9").load().migrate();
+
+        assertThat(legacy.queryForMap("SELECT * FROM inventory_operations WHERE idempotency_key = ?", reserveKey))
+                .isEqualTo(journalAtV008);
+        assertThat(legacy.queryForObject("SELECT count(*) FROM inventory_journal_proof_history", Integer.class))
+                .isZero();
     }
 
     @Test
