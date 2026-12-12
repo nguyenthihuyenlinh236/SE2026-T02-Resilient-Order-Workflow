@@ -38,7 +38,8 @@ class InventoryOrderAuthentication implements WebMvcConfigurer {
         registry.addInterceptor(authenticate(Set.of("GET", "HEAD")))
                 .addPathPatterns("/internal/v1/reservations/by-order/{orderId}", "/internal/v1/operations",
                         "/internal/v1/inventory/operations/{operationId}",
-                        "/internal/v1/inventory/operations/by-idempotency-key/{key}").order(-1);
+                        "/internal/v1/inventory/operations/by-idempotency-key/{key}",
+                        InventoryJournalProofController.PATH).order(-1);
     }
 
     private HandlerInterceptor authenticate(Set<String> methods) {

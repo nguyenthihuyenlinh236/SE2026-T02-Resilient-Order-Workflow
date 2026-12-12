@@ -8,6 +8,7 @@ import java.util.HexFormat;
 import java.util.Map;
 import java.util.Optional;
 import java.util.TreeMap;
+import java.util.function.Consumer;
 
 import com.example.orderworkflow.inventory.repository.InventoryOperations;
 import com.example.orderworkflow.inventory.repository.InventoryOperations.CommandIdentity;
@@ -57,10 +58,11 @@ public class InventoryCommitService {
     @Transactional
     public CommitResult commit(Command command, String commitId) {
         var identity = identity(command, commitId, COMMIT, Map.of());
-        return commitLocked(command, commitId, identity, () -> requireAuthority(COMMIT, command));
+        return commitLocked(command, commitId, identity, () -> requireAuthority(COMMIT, command), result -> {});
     }
 
-    CommitResult commitLocked(Command command, String commitId, CommandIdentity identity, Runnable requireGate) {
+    CommitResult commitLocked(Command command, String commitId, CommandIdentity identity, Runnable requireGate,
+            Consumer<CommitResult> afterJournalInsert) {
         repository.lockOrder(command.orderId());
         var replay = operations.replay(identity, CommitResult.class);
         if (replay.isPresent()) {
@@ -77,6 +79,7 @@ public class InventoryCommitService {
         var result = new CommitResult(COMMIT, command.orderId(), command.reservationId(), commitId,
                 "COMMITTED", committedAt, command.idempotencyKey());
         operations.save(identity, command.generation(), commitId, null, result.status(), result);
+        afterJournalInsert.accept(result);
         return result;
     }
 
