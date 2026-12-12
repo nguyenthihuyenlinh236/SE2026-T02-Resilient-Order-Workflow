@@ -671,11 +671,6 @@ class NotificationBrokerIntakeTests {
             GetResponse initial;
             String orderBefore;
             try {
-                await(() -> scalar(sql, "SELECT to_regclass('public.flyway_schema_history')::text") != null);
-                await(() -> scalar(sql, """
-                        SELECT installed_rank::text FROM flyway_schema_history
-                        WHERE ltrim(version, '0') = '10' AND success
-                        """) != null);
                 sql.execute("""
                         CREATE FUNCTION test_suppress_publish_mark() RETURNS trigger LANGUAGE plpgsql AS $$
                         BEGIN
@@ -782,10 +777,6 @@ class NotificationBrokerIntakeTests {
                 sql.execute("SELECT pg_advisory_lock(65002)");
                 installWorkerCut(sql, afterReceipt);
                 publisher = orderProcess(jar, url, directory.resolve("order.log"), broker);
-                await(() -> scalar(orderSql, "SELECT to_regclass('public.flyway_schema_history')::text") != null);
-                await(() -> scalar(orderSql, """
-                        SELECT installed_rank::text FROM flyway_schema_history WHERE ltrim(version, '0') = '10' AND success
-                        """) != null);
                 seedOrderOutbox(orderDb, event, eventId, command);
                 await(() -> "PUBLISHED".equals(scalar(orderSql, "SELECT publish_status FROM outbox_events"))
                         && recoveryAcknowledged(recoveryQueueStats(broker)) && inboxFor(id) == 1);
@@ -1054,12 +1045,12 @@ class NotificationBrokerIntakeTests {
         }
     }
 
-    private static Process orderProcess(Path jar, String databaseUrl, Path log) throws IOException {
+    private static Process orderProcess(Path jar, String databaseUrl, Path log) throws IOException, InterruptedException {
         return orderProcess(jar, databaseUrl, log, RABBIT);
     }
 
     private static Process orderProcess(Path jar, String databaseUrl, Path log,
-                                        GenericContainer<?> broker) throws IOException {
+                                        GenericContainer<?> broker) throws IOException, InterruptedException {
         var command = List.of(Path.of(System.getProperty("java.home"), "bin", "java").toString(),
                 "-jar", jar.toString(), "--server.port=0",
                 "--spring.datasource.url=" + databaseUrl,
@@ -1069,9 +1060,10 @@ class NotificationBrokerIntakeTests {
                 "--spring.rabbitmq.port=" + broker.getMappedPort(5672),
                 "--spring.rabbitmq.username=order-outbox-publisher",
                 "--spring.rabbitmq.password=" + PUBLISHER_PASSWORD,
+                "--logging.level.org.springframework.boot.availability.ApplicationAvailabilityBean=DEBUG",
                 "--order.outbox.publisher.enabled=true",
                 "--order.outbox.publisher.lease=30s");
-        return new ProcessBuilder(command).redirectErrorStream(true).redirectOutput(log.toFile()).start();
+        return OrderReadiness.start(new ProcessBuilder(command), log, java.time.Duration.ofSeconds(45));
     }
 
     private static void stopOrder(Process order) throws InterruptedException {
