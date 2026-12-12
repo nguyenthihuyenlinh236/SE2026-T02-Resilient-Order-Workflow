@@ -42,6 +42,11 @@ import com.example.orderworkflow.order.service.TtlClaimCoordinator;
 import com.example.orderworkflow.order.repository.OrderStateRepository.ExpiryCandidate;
 import com.example.orderworkflow.order.service.OrderStateMachine.Transition;
 import com.example.orderworkflow.order.repository.SagaRepository;
+import com.example.orderworkflow.order.repository.DurableRetryRepository;
+import com.example.orderworkflow.order.repository.OrderGateAuthority;
+import com.example.orderworkflow.order.recovery.OrderRetryPolicy.Action;
+import com.example.orderworkflow.order.recovery.OrderRetryPolicy.Observation;
+import com.example.orderworkflow.order.recovery.OrderRetryPolicyConfig;
 import com.example.orderworkflow.order.repository.SagaPersistenceRepository;
 import com.example.orderworkflow.order.repository.OutboxPublisherRepository;
 import com.example.orderworkflow.order.repository.OutboxPublisherRepository.OutboxClaim;
@@ -54,7 +59,7 @@ import com.example.orderworkflow.order.repository.SagaPersistenceRepository.Obli
 
 @Testcontainers
 @SpringBootTest(properties = {"spring.flyway.enabled=true", "spring.sql.init.mode=never",
-        "management.health.rabbit.enabled=false"})
+        "management.health.rabbit.enabled=false", "order.gate.lock-timeout=8s"})
 class OrderStateMachineIntegrationTests {
     @Container static final PostgreSQLContainer<?> POSTGRES = new PostgreSQLContainer<>("postgres:16-alpine");
 
@@ -71,6 +76,9 @@ class OrderStateMachineIntegrationTests {
     @Autowired TtlClaimCoordinator coordinator;
     @Autowired ApplicationContext application;
     @Autowired SagaRepository sagas;
+    @Autowired DurableRetryRepository retry;
+    @Autowired OrderGateAuthority gate;
+    @Autowired com.zaxxer.hikari.HikariDataSource pool;
     @Autowired SagaPersistenceRepository persistence;
     @Autowired OutboxPublisherRepository outboxPublisher;
     @Autowired PlatformTransactionManager transactions;
@@ -85,6 +93,278 @@ class OrderStateMachineIntegrationTests {
         jdbc.execute("TRUNCATE order_payment_attempt_requests, saga_audit,saga_obligations,verified_evidence,gate_invocations,"
                 + "saga_attempts,saga_steps,saga_intents,payment_attempts,payment_obligations,"
                 + "sagas,outbox_events,order_items,order_idempotency,idempotency_records,orders,users,product_catalog");
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"claim", "ttl", "evidence", "gate", "retry"})
+    void obligationIsLockedBeforeIntentAcrossTwoPostgresSessions(String path) throws Exception {
+        String id = order(databaseNow().plusSeconds(300));
+        var owner = claim(id);
+        var intent = fixtureIntent(id, "RESERVE", "lock-order:" + id);
+        var obligation = new Obligation(UUID.randomUUID(), "INVENTORY_RELEASE", "inventory-service", id);
+        assertThat(persistence.openObligation(id, owner.token(), owner.generation(), obligation)).isTrue();
+        var transaction = new TransactionTemplate(transactions);
+        var executor = Executors.newSingleThreadExecutor();
+        UUID step = jdbc.queryForObject("SELECT step_id FROM saga_steps WHERE intent_id=?", UUID.class, intent.id());
+        try {
+            Future<?>[] worker = new Future<?>[1];
+            transaction.executeWithoutResult(tx -> {
+                jdbc.queryForList("SELECT obligation_id FROM saga_obligations WHERE obligation_id=? FOR UPDATE",
+                        obligation.id());
+                int blocker = jdbc.queryForObject("SELECT pg_backend_pid()", Integer.class);
+                worker[0] = executor.submit(() -> {
+                    if ("gate".equals(path)) {
+                        var request = new OrderGateAuthority.Invocation(UUID.randomUUID(), id, intent.id(),
+                                "RESERVE", intent.commandId(), "lock-test", null, intent.hash(), owner.token(),
+                                owner.generation(), "inventory-service");
+                        assertThat(gate.decide("inventory-service", "gate:" + intent.id() + ":lock-test:v1",
+                                "corr", request).decision()).isEqualTo("DENIED");
+                        return;
+                    }
+                    transaction.executeWithoutResult(other -> {
+                        jdbc.execute("SET LOCAL lock_timeout='10s'");
+                        switch (path) {
+                            case "claim" -> assertThat(persistence.continueWithCurrentClaim(id,
+                                    owner.token(), owner.generation())).contains(owner);
+                            case "ttl" -> assertThat(machine.claimExpired(id, owner.token(), owner.generation())).isNull();
+                            case "evidence" -> {
+                                other.setRollbackOnly();
+                                assertThatThrownBy(() -> persistence.recordVerifiedEvidence(id,
+                                    new Evidence(UUID.randomUUID(), intent.id(), intent.commandId(), null, id,
+                                            "inventory-service", "RESERVE", id, "1", "NO_EFFECT", "{}",
+                                            intent.hash(), intent.hash(), "canonical-v1", null, null, null, databaseNow())))
+                                    .isInstanceOf(IllegalArgumentException.class);
+                            }
+                            case "retry" -> assertThat(retry.enroll(step,
+                                    new DurableRetryRepository.Owner(owner.token(), owner.generation()),
+                                    OrderRetryPolicyConfig.demo())).isTrue();
+                            default -> throw new AssertionError(path);
+                        }
+                    });
+                });
+                org.awaitility.Awaitility.await().atMost(Duration.ofSeconds(4)).until(() ->
+                        Boolean.TRUE.equals(jdbc.queryForObject("""
+                                SELECT EXISTS(SELECT 1 FROM pg_stat_activity
+                                    WHERE datname=current_database() AND ?=ANY(pg_blocking_pids(pid)))
+                                """, Boolean.class, blocker)));
+                assertThat(jdbc.queryForList("SELECT intent_id FROM saga_intents WHERE intent_id=? FOR UPDATE NOWAIT",
+                        intent.id())).hasSize(1);
+            });
+            worker[0].get(10, TimeUnit.SECONDS);
+        } finally {
+            executor.shutdownNow();
+        }
+    }
+
+    @Test
+    void durableSlotRollsBackThenCommitsOnceAndRecoversUncertainSend() throws Exception {
+        String id = order(databaseNow().plusSeconds(300));
+        var claim = claim(id);
+        var owner = new DurableRetryRepository.Owner(claim.token(), claim.generation());
+        var command = fixtureIntent(id, "RELEASE", "r2:" + id,
+                json.createObjectNode().put("orderId", id).put("reservationId", reservationId(id)).toString());
+        jdbc.update("UPDATE orders SET status='COMPENSATING' WHERE order_id=?", id);
+        jdbc.update("UPDATE sagas SET branch='FAILURE',status='COMPENSATING' WHERE order_id=?", id);
+        UUID step = jdbc.queryForObject("SELECT step_id FROM saga_steps WHERE intent_id=?", UUID.class, command.id());
+        assertThat(retry.enroll(step, owner, OrderRetryPolicyConfig.demo())).isTrue();
+        var slot = retry.await(step, owner).orElseThrow();
+        assertThat(retry.consume(slot, new DurableRetryRepository.Owner(UUID.randomUUID(), owner.generation()))).isEmpty();
+        assertThat(retry.consume(slot, new DurableRetryRepository.Owner(owner.token(), owner.generation() + 1))).isEmpty();
+        jdbc.execute("CREATE FUNCTION fail_attempt_insert() RETURNS trigger LANGUAGE plpgsql AS $$ "
+                + "BEGIN RAISE EXCEPTION 'r2 journal fault'; END $$");
+        jdbc.execute("CREATE TRIGGER fail_attempt_trigger BEFORE INSERT ON saga_attempts "
+                + "FOR EACH ROW EXECUTE FUNCTION fail_attempt_insert()");
+        assertThatThrownBy(() -> retry.consume(slot, owner)).hasMessageContaining("r2 journal fault");
+        assertThat(sagas.findAttempts(step)).isEmpty();
+        assertThat(jdbc.queryForObject("SELECT attempt_count FROM saga_steps WHERE step_id=?", Integer.class, step)).isZero();
+        assertThat(jdbc.queryForObject("SELECT status FROM saga_intents WHERE intent_id=?", String.class, command.id()))
+                .isEqualTo("AUTHORIZED");
+        jdbc.execute("DROP TRIGGER fail_attempt_trigger ON saga_attempts");
+        var start = new CountDownLatch(1);
+        var workers = Executors.newFixedThreadPool(2);
+        DurableRetryRepository.Started sent;
+        try {
+            var first = workers.submit(() -> { start.await(); return retry.consume(slot, owner); });
+            var second = workers.submit(() -> { start.await(); return retry.consume(slot, owner); });
+            start.countDown();
+            var results = List.of(first.get(10, TimeUnit.SECONDS), second.get(10, TimeUnit.SECONDS));
+            assertThat(results).filteredOn(Optional::isPresent).hasSize(1);
+            sent = results.stream().flatMap(Optional::stream).findFirst().orElseThrow();
+        } finally {
+            workers.shutdownNow();
+        }
+        assertThat(sent).isEqualTo(new DurableRetryRepository.Started(sent.attemptId(), command.id(),
+                command.commandId(), command.key(), command.hash(), Action.SEND));
+        assertThat(sagas.findAttempts(step)).hasSize(1);
+        assertThatThrownBy(() -> jdbc.update("""
+                INSERT INTO saga_attempts(attempt_id,step_id,kind,sequence_no,started_at,
+                    slot_revision,slot_due_at,slot_generation,slot_phase,slot_reason)
+                SELECT gen_random_uuid(),step_id,kind,sequence_no+1,started_at,
+                    slot_revision,slot_due_at,slot_generation,slot_phase,slot_reason
+                FROM saga_attempts WHERE attempt_id=?
+                """, sent.attemptId())).hasMessageContaining("saga_attempts_unique_retry_slot");
+        assertThat(retry.recover(step, owner)).isFalse();
+        jdbc.update("""
+                UPDATE sagas SET claimed_at=clock_timestamp()-interval '2 seconds',
+                    lease_until=clock_timestamp()-interval '1 second' WHERE order_id=?
+                """, id);
+        assertThat(retry.complete(step, owner, sent.attemptId(), Observation.UNKNOWN, null, "TIMEOUT")).isFalse();
+        var successor = persistence.takeoverExpiredLease(id, owner.generation(), Duration.ofSeconds(30)).orElseThrow();
+        var nextOwner = new DurableRetryRepository.Owner(successor.token(), successor.generation());
+        assertThat(retry.recover(step, nextOwner)).isTrue();
+        assertThat(retry.consume(slot, nextOwner)).isEmpty();
+        var query = retry.consume(retry.await(step, nextOwner).orElseThrow(), nextOwner).orElseThrow();
+        assertThat(query.action()).isEqualTo(Action.QUERY_EFFECT);
+        assertThat(retry.complete(step, nextOwner, query.attemptId(), Observation.QUERY_TIMEOUT, null, "TIMEOUT")).isTrue();
+        assertThat(jdbc.queryForMap("SELECT attempt_count,query_count FROM saga_steps WHERE step_id=?", step))
+                .containsEntry("attempt_count", 1).containsEntry("query_count", 1);
+    }
+
+    @Test
+    void durableFinalResultRequiresMatchingVerifiedEvidenceAndCannotAuthorizeAnotherSend() {
+        String id = order(databaseNow().plusSeconds(300));
+        var claim = claim(id);
+        var owner = new DurableRetryRepository.Owner(claim.token(), claim.generation());
+        var command = fixtureIntent(id, "RELEASE", "r2-final:" + id,
+                json.createObjectNode().put("orderId", id).put("reservationId", reservationId(id)).toString());
+        jdbc.update("UPDATE orders SET status='COMPENSATING' WHERE order_id=?", id);
+        jdbc.update("UPDATE sagas SET branch='FAILURE',status='COMPENSATING' WHERE order_id=?", id);
+        UUID step = jdbc.queryForObject("SELECT step_id FROM saga_steps WHERE intent_id=?", UUID.class, command.id());
+        assertThat(retry.enroll(step, owner, OrderRetryPolicyConfig.demo())).isTrue();
+        var send = retry.consume(retry.await(step, owner).orElseThrow(), owner).orElseThrow();
+        assertThat(retry.complete(step, owner, send.attemptId(), Observation.SUCCEEDED, UUID.randomUUID(), null))
+                .isFalse();
+        String reservation = reservationId(id);
+        var proof = storeEvidence(id, new Evidence(UUID.randomUUID(), command.id(), command.commandId(),
+                null, reservation, "inventory-service", "RELEASE", reservation, "1", "RELEASED", "{}",
+                command.hash(), "b".repeat(64), "canonical-v1", null, null, null, databaseNow()));
+        assertThat(retry.complete(step, owner, send.attemptId(), Observation.SUCCEEDED, proof.id(), null)).isTrue();
+        assertThat(retry.await(step, owner)).isEmpty();
+        assertThat(retry.recover(step, owner)).isFalse();
+        assertThat(jdbc.queryForObject("SELECT retry_evidence_id FROM saga_attempts WHERE attempt_id=?",
+                UUID.class, send.attemptId())).isEqualTo(proof.id());
+        assertThat(status(id)).isEqualTo("COMPENSATING");
+    }
+
+    @Test
+    void durableRetryRejectsUnprovenLegacyHistory() {
+        String id = order(databaseNow().plusSeconds(300));
+        var claim = claim(id);
+        var owner = new DurableRetryRepository.Owner(claim.token(), claim.generation());
+        UUID step = compensationStep(id, "RELEASE", "IN_PROGRESS", 1, databaseNow());
+        assertThat(retry.enroll(step, owner, OrderRetryPolicyConfig.demo())).isFalse();
+        assertThat(retry.await(step, owner)).isEmpty();
+        assertThat(retry.recover(step, owner)).isFalse();
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void durablePaymentQueriesPreserveGridBoundariesAndBudgets(boolean restart) {
+        String id = order(databaseNow().plusSeconds(300));
+        var claim = claim(id);
+        var owner = new DurableRetryRepository.Owner(claim.token(), claim.generation());
+        UUID attempt = fixtureAttempt(id);
+        jdbc.update("""
+                INSERT INTO saga_steps(step_id,saga_id,operation,command_id,correlation_id,idempotency_key,
+                    request_payload,saga_payload,payload_hash,status,intent_id,hash_schema_version,policy_version)
+                SELECT gen_random_uuid(),i.saga_id,i.operation,i.command_id,'corr',i.idempotency_key,
+                    i.request_payload,i.saga_payload,i.payload_hash,'NOT_STARTED',i.intent_id,'canonical-v1','canonical-v1'
+                FROM saga_intents i JOIN payment_attempts a ON a.intent_id=i.intent_id WHERE a.attempt_id=?
+                """, attempt);
+        UUID step = jdbc.queryForObject("""
+                SELECT st.step_id FROM saga_steps st JOIN payment_attempts a ON a.intent_id=st.intent_id
+                WHERE a.attempt_id=?
+                """, UUID.class, attempt);
+        Instant anchor = databaseNow();
+        assertThat(retry.enroll(step, owner, OrderRetryPolicyConfig.demo())).isTrue();
+        // Start from an enrolled, unresolved Capture snapshot with an audited prior lookup.
+        jdbc.update("""
+                UPDATE saga_steps SET attempt_count=5,status='UNKNOWN',failure_class='UNKNOWN',unknown_since=?,
+                    retry_phase='PAYMENT_FAST_QUERY',retry_reason='EFFECT_UNRESOLVED',next_attempt_at=NULL,
+                    next_query_at=?,payment_lookup_count=1 WHERE step_id=?
+                """, Timestamp.from(anchor), Timestamp.from(anchor.plusSeconds(5)), step);
+        withDurableTestClock(anchor, () -> {
+            jdbc.update("UPDATE sagas SET lease_until=? WHERE order_id=?", Timestamp.from(anchor.plusSeconds(1000)), id);
+            int first = 5;
+            if (restart) {
+                var missed = retry.await(step, owner).orElseThrow();
+                setDurableTestClock(anchor.plusSeconds(42));
+                assertThat(retry.recover(step, owner)).isTrue();
+                assertThat(retry.consume(missed, owner)).isEmpty();
+                assertThat(retry.recover(step, owner)).isFalse();
+                var awaited = retry.await(step, owner).orElseThrow();
+                assertThat(awaited.dueAt()).isEqualTo(anchor.plusSeconds(45));
+                assertThat(retry.consume(awaited, owner)).isEmpty();
+                setDurableTestClock(anchor.plusSeconds(45).plus(1, ChronoUnit.MICROS));
+                var live = retry.consume(awaited, owner).orElseThrow();
+                assertThat(retry.complete(step, owner, live.attemptId(), Observation.QUERY_TIMEOUT, null, "TIMEOUT")).isTrue();
+                first = 50;
+            }
+            for (int second = first; second <= 600; second += second < 60 ? 5 : 30) {
+                var slot = retry.await(step, owner).orElseThrow();
+                var due = anchor.plusSeconds(second);
+                assertThat(slot.dueAt()).isEqualTo(due);
+                setDurableTestClock(due);
+                var query = retry.consume(slot, owner).orElseThrow();
+                assertThat(query.action()).isEqualTo(second <= 60 ? Action.PAYMENT_FAST_QUERY : Action.PAYMENT_SLOW_QUERY);
+                assertThat(retry.complete(step, owner, query.attemptId(), Observation.QUERY_TIMEOUT, null, "TIMEOUT")).isTrue();
+            }
+            var background = retry.await(step, owner).orElseThrow();
+            assertThat(background.dueAt()).isEqualTo(anchor.plusSeconds(900));
+            setDurableTestClock(background.dueAt());
+            assertThat(retry.consume(background, owner).orElseThrow().action()).isEqualTo(Action.BACKGROUND_QUERY);
+        });
+        assertThat(jdbc.queryForMap("""
+                SELECT attempt_count,query_count,fast_query_count,slow_query_count,payment_lookup_count,
+                    background_query_count,unknown_since FROM saga_steps WHERE step_id=?
+                """, step)).containsEntry("attempt_count", 5).containsEntry("query_count", restart ? 22 : 30)
+                .containsEntry("fast_query_count", restart ? 4 : 12).containsEntry("slow_query_count", 18)
+                .containsEntry("payment_lookup_count", 1).containsEntry("background_query_count", 1)
+                .containsEntry("unknown_since", Timestamp.from(anchor));
+    }
+
+    @Test
+    void durableInventoryQueriesDoNotInheritPaymentCap() {
+        String id = order(databaseNow().plusSeconds(300));
+        var claim = claim(id);
+        var owner = new DurableRetryRepository.Owner(claim.token(), claim.generation());
+        var intent = fixtureIntent(id, "CANCEL", "inventory-query:" + id);
+        UUID step = jdbc.queryForObject("SELECT step_id FROM saga_steps WHERE intent_id=?", UUID.class, intent.id());
+        assertThat(retry.enroll(step, owner, OrderRetryPolicyConfig.demo())).isTrue();
+        jdbc.update("""
+                UPDATE saga_steps SET query_count=30,status='UNKNOWN',failure_class='UNKNOWN',
+                    retry_phase='QUERY_EFFECT',retry_reason='EFFECT_UNRESOLVED',next_attempt_at=NULL,
+                    next_query_at=clock_timestamp(),unknown_since=clock_timestamp() WHERE step_id=?
+                """, step);
+        var started = retry.consume(retry.await(step, owner).orElseThrow(), owner).orElseThrow();
+        assertThat(started.action()).isEqualTo(Action.QUERY_EFFECT);
+        assertThat(jdbc.queryForMap("""
+                SELECT query_count,attempt_count,background_query_count FROM saga_steps WHERE step_id=?
+                """, step)).containsEntry("query_count", 31).containsEntry("attempt_count", 0)
+                .containsEntry("background_query_count", 0);
+    }
+
+    private void withDurableTestClock(Instant initial, Runnable test) {
+        jdbc.execute("CREATE SCHEMA durable_test_clock");
+        jdbc.execute("CREATE TABLE durable_test_clock.time_value (value timestamptz NOT NULL)");
+        jdbc.update("INSERT INTO durable_test_clock.time_value VALUES (?)", Timestamp.from(initial));
+        jdbc.execute("""
+                CREATE FUNCTION durable_test_clock.clock_timestamp() RETURNS timestamptz
+                LANGUAGE sql VOLATILE AS $$ SELECT value FROM durable_test_clock.time_value $$
+                """);
+        jdbc.execute("ALTER ROLE CURRENT_USER SET search_path=durable_test_clock,pg_catalog,public");
+        pool.getHikariPoolMXBean().softEvictConnections();
+        try {
+            test.run();
+        } finally {
+            jdbc.execute("ALTER ROLE CURRENT_USER RESET search_path");
+            pool.getHikariPoolMXBean().softEvictConnections();
+            jdbc.execute("DROP SCHEMA durable_test_clock CASCADE");
+        }
+    }
+
+    private void setDurableTestClock(Instant time) {
+        jdbc.update("UPDATE durable_test_clock.time_value SET value=?", Timestamp.from(time));
     }
 
     @Test

@@ -371,14 +371,20 @@ class OrderMigrationIntegrationTests {
             statement.execute("SET search_path TO " + schema);
             seedExistingAttempt(statement);
             String state = attemptState(statement);
+            var v12 = configuration.target(MigrationVersion.fromVersion("12")).load();
+            v12.migrate();
+            v12.validate();
+            assertThat(attemptState(statement)).isEqualTo(state);
 
             var after = configuration.target(MigrationVersion.LATEST).load();
             after.migrate();
-            assertThat(after.info().current().getVersion()).isEqualTo(MigrationVersion.fromVersion("12"));
+            assertThat(after.info().current().getVersion()).isEqualTo(MigrationVersion.fromVersion("13"));
             after.validate();
 
             assertThat(attemptState(statement)).isEqualTo(state);
             assertThat(count(statement, "SELECT count(*) FROM order_payment_attempt_requests")).isZero();
+            assertThat(count(statement, "SELECT count(*) FROM saga_steps WHERE retry_revision IS NOT NULL")).isZero();
+            assertThat(count(statement, "SELECT count(*) FROM saga_attempts WHERE slot_revision IS NOT NULL")).isZero();
             assertThat(scalar(statement, """
                     SELECT pg_get_constraintdef(oid) FROM pg_constraint
                     WHERE conrelid='order_payment_attempt_requests'::regclass AND contype='p'
