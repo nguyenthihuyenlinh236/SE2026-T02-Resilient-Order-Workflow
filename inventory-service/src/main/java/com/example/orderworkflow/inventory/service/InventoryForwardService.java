@@ -1,6 +1,7 @@
 package com.example.orderworkflow.inventory.service;
 
 import com.example.orderworkflow.inventory.api.InventoryContractResponses;
+import com.example.orderworkflow.inventory.repository.InventoryJournalProofs;
 import com.example.orderworkflow.inventory.repository.InventoryOperations;
 import com.example.orderworkflow.inventory.repository.InventoryOperations.CommandIdentity;
 import com.example.orderworkflow.inventory.repository.InventoryRepository;
@@ -18,6 +19,7 @@ import org.springframework.transaction.annotation.Transactional;
 public class InventoryForwardService {
     private final InventoryRepository repository;
     private final InventoryOperations operations;
+    private final InventoryJournalProofs proofs;
     private final InventoryService inventory;
     private final InventoryCommitService commits;
     private final OrderGateClient gate;
@@ -25,13 +27,15 @@ public class InventoryForwardService {
     private final long lockTimeoutMs;
 
     public InventoryForwardService(InventoryRepository repository, InventoryOperations operations,
-            InventoryService inventory, InventoryCommitService commits, OrderGateClient gate, ObjectMapper json,
+            InventoryJournalProofs proofs, InventoryService inventory, InventoryCommitService commits,
+            OrderGateClient gate, ObjectMapper json,
             @Value("${INVENTORY_FORWARD_LOCK_TIMEOUT_MS:1500}") long lockTimeoutMs) {
         if (lockTimeoutMs < 1 || lockTimeoutMs > Integer.MAX_VALUE) {
             throw new IllegalArgumentException("Inventory forward lock timeout must be a positive PostgreSQL interval");
         }
         this.repository = repository;
         this.operations = operations;
+        this.proofs = proofs;
         this.inventory = inventory;
         this.commits = commits;
         this.gate = gate;
@@ -65,7 +69,9 @@ public class InventoryForwardService {
         var response = InventoryContractResponses.reserve(result);
         operations.save(identity, command.fence().generation(), null, null, response.status(), response.reasonCode(),
                 response);
-        return json.valueToTree(response);
+        JsonNode snapshot = json.valueToTree(response);
+        proofs.saveNormal(identity, snapshot);
+        return snapshot;
     }
 
     @Transactional(propagation = Propagation.REQUIRES_NEW)
@@ -80,7 +86,8 @@ public class InventoryForwardService {
                 identity.commandId(), fence.correlationId(), identity.intentId(), fence.claimToken().toString(),
                 fence.generation(), identity.hash(), identity.key());
         return commits.commitLocked(domain, command.commitId(), identity,
-                () -> authorize(identity, fence, OrderGateClient.Operation.COMMIT));
+                () -> authorize(identity, fence, OrderGateClient.Operation.COMMIT),
+                result -> proofs.saveNormal(identity, json.createObjectNode().put("commitId", result.commitId())));
     }
 
     private void authorize(CommandIdentity identity, Fence fence, OrderGateClient.Operation operation) {

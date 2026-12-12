@@ -70,7 +70,8 @@ class InventoryReserveIntegrationTests {
     @BeforeEach
     void seedIsolatedDatabase() {
         // Only this throwaway container is connected; never truncate the demo DB.
-        jdbc.execute("TRUNCATE inventory_operations, reservation_items, reservations, inventory_order_guards, inventory");
+        jdbc.execute("TRUNCATE inventory_journal_proof_history, inventory_operations, reservation_items,"
+                + " reservations, inventory_order_guards, inventory");
         stock("STORE-A", "ITEM", 8);
         stock("STORE-A", "EMPTY", 0);
         stock("STORE-B", "ITEM", 20);
@@ -165,9 +166,35 @@ class InventoryReserveIntegrationTests {
     }
 
     private List<List<String>> compensationState() {
-        return List.of("inventory", "inventory_order_guards", "reservations", "reservation_items", "inventory_operations")
+        return List.of("inventory", "inventory_order_guards", "reservations", "reservation_items",
+                        "inventory_operations", "inventory_journal_proof_history")
                 .stream().map(table -> jdbc.queryForList("SELECT to_jsonb(t)::text FROM " + table
                         + " t ORDER BY to_jsonb(t)::text", String.class)).toList();
+    }
+
+    @Test
+    void forwardReserveRollsBackWhenProofInsertFails() {
+        var request = request("STORE-A", "ITEM", 2);
+        var identity = new CommandIdentity("RESERVE", request.orderId(), request.reservationId(),
+                UUID.randomUUID().toString(), UUID.randomUUID().toString(), key(request),
+                "a".repeat(64), "canonical-v1");
+        var fence = new ForwardInventoryEnvelope.Fence("trace-1", UUID.randomUUID(), 1);
+        var reserve = new ForwardInventoryEnvelope.Reserve(identity, "b".repeat(64), request, fence);
+        doAnswer(call -> null).when(gate).requireAccepted(any(), eq("trace-1"));
+        var before = compensationState();
+
+        jdbc.execute("ALTER TABLE inventory_journal_proof_history ADD CONSTRAINT reject_test_proof CHECK (false)");
+        try {
+            assertThatThrownBy(() -> forward.reserve(reserve))
+                    .hasRootCauseInstanceOf(java.sql.SQLException.class)
+                    .rootCause().satisfies(error ->
+                            assertThat(((java.sql.SQLException) error).getSQLState()).isEqualTo("23514"));
+            assertThat(compensationState()).isEqualTo(before);
+        } finally {
+            jdbc.execute("ALTER TABLE inventory_journal_proof_history DROP CONSTRAINT reject_test_proof");
+        }
+        assertThat(forward.reserve(reserve).path("status").asText()).isEqualTo("RESERVED");
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM inventory_journal_proof_history", Integer.class)).isOne();
     }
 
     @Test
@@ -209,8 +236,13 @@ class InventoryReserveIntegrationTests {
         assertThatThrownBy(() -> forward.reserve(reserve)).isInstanceOf(InventoryException.class);
         assertThat(jdbc.queryForObject("SELECT count(*) FROM inventory_order_guards", Integer.class)).isZero();
         assertThat(jdbc.queryForObject("SELECT count(*) FROM reservations", Integer.class)).isZero();
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM inventory_journal_proof_history", Integer.class)).isZero();
         assertThat(service.stock("STORE-A", "ITEM").availableQuantity()).isEqualTo(8);
         var reserved = forward.reserve(reserve);
+        var reserveProof = jdbc.queryForMap("""
+                SELECT evidence_id, evidence_hash, resource_version, observed_at, result::text
+                FROM inventory_journal_proof_history WHERE operation = 'RESERVE'
+                """);
         var stateAfterReserve = compensationState();
         for (int replayNumber = 1; replayNumber <= 10; replayNumber++) {
             assertThat(forward.reserve(reserve)).as("Reserve replay %d", replayNumber).isEqualTo(reserved);
@@ -222,6 +254,31 @@ class InventoryReserveIntegrationTests {
         assertThat(query(resource, null).getStatusCode()).isEqualTo(HttpStatus.UNAUTHORIZED);
         assertThat(query(byKey, "x".repeat(45)).getStatusCode()).isEqualTo(HttpStatus.UNAUTHORIZED);
         String token = "order_service_test_token_012345678901234567890";
+        String proofPath = "/internal/v1/journal-proofs/" + reserveIdentity.intentId() + "/versions/";
+        String proofCommand = "&commandId=" + reserveIdentity.commandId();
+        String proofQuery = proofPath + "1?operation=RESERVE" + proofCommand;
+        assertThat(query(proofQuery, null).getStatusCode()).isEqualTo(HttpStatus.UNAUTHORIZED);
+        assertThat(query(proofQuery, "x".repeat(45)).getStatusCode()).isEqualTo(HttpStatus.UNAUTHORIZED);
+        assertThat(query(proofQuery + "&operation=RESERVE", token).getStatusCode()).isEqualTo(HttpStatus.BAD_REQUEST);
+        assertThat(query(proofPath + "1?operation=RESERVE", token).getStatusCode()).isEqualTo(HttpStatus.BAD_REQUEST);
+        assertThat(query(proofPath + "-1?operation=RESERVE" + proofCommand, token).getStatusCode())
+                .isEqualTo(HttpStatus.BAD_REQUEST);
+        assertThat(query(proofPath + "2?operation=RESERVE" + proofCommand, token).getStatusCode())
+                .isEqualTo(HttpStatus.NOT_FOUND);
+        assertThat(query(proofPath + "1?operation=COMMIT" + proofCommand, token).getStatusCode())
+                .isEqualTo(HttpStatus.NOT_FOUND);
+        assertThat(query(proofPath + "1?operation=RESERVE&commandId=" + UUID.randomUUID(), token).getStatusCode())
+                .isEqualTo(HttpStatus.NOT_FOUND);
+        var reserveProofResponse = query(proofQuery, token);
+        assertThat(reserveProofResponse.getStatusCode()).isEqualTo(HttpStatus.OK);
+        var historicalReserve = reserveProofResponse.getBody();
+        assertThat(historicalReserve.size()).isEqualTo(20);
+        assertThat(historicalReserve.path("result")).isEqualTo(reserved);
+        assertThat(historicalReserve.path("commandKey").asText()).isEqualTo(reserveIdentity.key());
+        assertThat(historicalReserve.path("resourceVersion").isIntegralNumber()).isTrue();
+        for (String name : List.of("attemptId", "reasonCode", "amount", "currency", "closure", "tombstone")) {
+            assertThat(historicalReserve.path(name).isNull()).as(name).isTrue();
+        }
         var saved = query(byKey, token).getBody();
         assertThat(saved.size()).isEqualTo(10);
         assertThat(saved.path("responsePayload")).isEqualTo(reserved);
@@ -239,6 +296,19 @@ class InventoryReserveIntegrationTests {
         assertThat(jdbc.queryForObject("SELECT count(*) FROM inventory_operations", Integer.class)).isOne();
         var committed = forward.commit(commit);
         assertThat(forward.commit(commit)).isEqualTo(committed);
+        assertThat(jdbc.queryForMap("""
+                SELECT evidence_id, evidence_hash, resource_version, observed_at, result::text
+                FROM inventory_journal_proof_history WHERE operation = 'RESERVE'
+                """)).isEqualTo(reserveProof);
+        assertThat(jdbc.queryForObject("""
+                SELECT result ->> 'commitId' FROM inventory_journal_proof_history WHERE operation = 'COMMIT'
+                """, String.class)).isEqualTo(committed.commitId());
+        assertThat(query(proofQuery, token).getBody()).isEqualTo(historicalReserve);
+        var historicalCommit = query("/internal/v1/journal-proofs/" + commitIdentity.intentId()
+                + "/versions/1?operation=COMMIT&commandId=" + commitIdentity.commandId(), token).getBody();
+        assertThat(historicalCommit.size()).isEqualTo(20);
+        assertThat(historicalCommit.path("result").size()).isOne();
+        assertThat(historicalCommit.path("result").path("commitId").asText()).isEqualTo(committed.commitId());
         assertThat(committed.status()).isEqualTo("COMMITTED");
         var currentCommitted = query(resource, token).getBody();
         assertThat(currentCommitted.path("status").asText()).isEqualTo("COMMITTED");
@@ -580,6 +650,14 @@ class InventoryReserveIntegrationTests {
         assertThat(legacy.queryForObject("SELECT store_id FROM reservations", String.class)).isEqualTo("DEMO-STORE");
         assertThat(legacy.queryForObject("SELECT sku FROM reservation_items", String.class)).isEqualTo("DEMO-ITEM");
         assertThat(legacy.queryForObject("SELECT reservation_id FROM reservations", String.class)).isEqualTo(reservationId.toString());
+
+        var journalAtV008 = legacy.queryForMap("SELECT * FROM inventory_operations WHERE idempotency_key = ?", reserveKey);
+        flyway.target("9").load().migrate();
+
+        assertThat(legacy.queryForMap("SELECT * FROM inventory_operations WHERE idempotency_key = ?", reserveKey))
+                .isEqualTo(journalAtV008);
+        assertThat(legacy.queryForObject("SELECT count(*) FROM inventory_journal_proof_history", Integer.class))
+                .isZero();
     }
 
     @Test

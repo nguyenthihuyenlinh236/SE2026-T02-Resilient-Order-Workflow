@@ -76,7 +76,8 @@ class InventoryLifecycleIntegrationTests {
         if (client.getInterceptors().stream().noneMatch(interceptor -> interceptor instanceof DefaultTraceHeader)) {
             client.getInterceptors().add(new DefaultTraceHeader());
         }
-        jdbc.execute("TRUNCATE inventory_operations, reservation_items, reservations, inventory_order_guards, inventory");
+        jdbc.execute("TRUNCATE inventory_journal_proof_history, inventory_operations, reservation_items,"
+                + " reservations, inventory_order_guards, inventory");
         for (String sku : List.of("A", "B")) {
             jdbc.update("INSERT INTO inventory(product_id, sku, store_id, product_name, on_hand_quantity) VALUES (?, ?, 'STORE', ?, 10)",
                     UUID.randomUUID(), sku, sku);
