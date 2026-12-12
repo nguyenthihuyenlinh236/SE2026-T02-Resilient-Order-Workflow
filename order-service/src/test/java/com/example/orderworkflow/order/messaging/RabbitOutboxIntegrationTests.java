@@ -115,7 +115,7 @@ class RabbitOutboxIntegrationTests {
 
     @BeforeEach
     void reset() throws Exception {
-        jdbc.execute("TRUNCATE saga_audit,saga_obligations,verified_evidence,gate_invocations,"
+        jdbc.execute("TRUNCATE order_payment_attempt_requests, saga_audit,saga_obligations,verified_evidence,gate_invocations,"
                 + "saga_attempts,saga_steps,saga_intents,payment_attempts,payment_obligations,"
                 + "sagas,outbox_events,order_items,order_idempotency,idempotency_records,orders,users,product_catalog");
         try (Connection connection = admin(); Channel channel = connection.createChannel()) {
