@@ -249,6 +249,59 @@ class InventoryReserveIntegrationTests {
     }
 
     @Test
+    void forwardCommitRollsBackWhenProofInsertFailsAndRetriesWithFreshGate() {
+        var request = request("STORE-A", "ITEM", 2);
+        var reserveIdentity = new CommandIdentity("RESERVE", request.orderId(), request.reservationId(),
+                UUID.randomUUID().toString(), UUID.randomUUID().toString(), key(request),
+                "a".repeat(64), "canonical-v1");
+        var fence = new ForwardInventoryEnvelope.Fence("trace-1", UUID.randomUUID(), 1);
+        var reserve = new ForwardInventoryEnvelope.Reserve(reserveIdentity, "b".repeat(64), request, fence);
+        var commitIdentity = new CommandIdentity("COMMIT", request.orderId(), request.reservationId(),
+                UUID.randomUUID().toString(), UUID.randomUUID().toString(),
+                "inventory:commit:" + request.orderId() + ":" + request.reservationId() + ":v1",
+                "c".repeat(64), "canonical-v1");
+        var commit = new ForwardInventoryEnvelope.Commit(commitIdentity, "COMMIT-001", fence);
+        var calls = new ArrayList<OrderGateClient.Invocation>();
+        doAnswer(call -> {
+            calls.add(call.getArgument(0));
+            return null;
+        }).when(gate).requireAccepted(any(), eq("trace-1"));
+        assertThat(forward.reserve(reserve).path("status").asText()).isEqualTo("RESERVED");
+        var before = compensationState();
+
+        jdbc.execute("""
+                ALTER TABLE inventory_journal_proof_history
+                ADD CONSTRAINT reject_test_commit_proof CHECK (operation <> 'COMMIT')
+                """);
+        try {
+            assertThatThrownBy(() -> forward.commit(commit))
+                    .hasRootCauseInstanceOf(SQLException.class)
+                    .rootCause().satisfies(error -> assertThat(((SQLException) error).getSQLState()).isEqualTo("23514"));
+            assertThat(service.reservation(request.reservationId()).status()).isEqualTo("RESERVED");
+            assertThat(compensationState()).isEqualTo(before);
+        } finally {
+            jdbc.execute("ALTER TABLE inventory_journal_proof_history DROP CONSTRAINT reject_test_commit_proof");
+        }
+
+        var committed = forward.commit(commit);
+        assertThat(committed.status()).isEqualTo("COMMITTED");
+        var after = compensationState();
+        assertThat(forward.commit(commit)).isEqualTo(committed);
+        assertThat(compensationState()).isEqualTo(after);
+        assertThat(jdbc.queryForObject("""
+                SELECT sold_quantity FROM inventory WHERE store_id = 'STORE-A' AND sku = 'ITEM'
+                """, Integer.class)).isEqualTo(2);
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM inventory_operations WHERE operation = 'COMMIT'",
+                Integer.class)).isOne();
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM inventory_journal_proof_history WHERE operation = 'COMMIT'",
+                Integer.class)).isOne();
+        assertThat(calls).extracting(OrderGateClient.Invocation::operation).containsExactly(
+                OrderGateClient.Operation.RESERVE, OrderGateClient.Operation.COMMIT, OrderGateClient.Operation.COMMIT);
+        assertThat(calls).extracting(OrderGateClient.Invocation::invocationId).doesNotHaveDuplicates();
+        assertThat(calls).extracting(OrderGateClient.Invocation::targetTransactionId).doesNotHaveDuplicates();
+    }
+
+    @Test
     void forwardReserveAndCommitRequireFreshGateUnderLockBeforeWritingAndReplayWithoutGate() {
         var request = request("STORE-A", "ITEM", 2);
         var reserveIdentity = new CommandIdentity("RESERVE", request.orderId(), request.reservationId(),
