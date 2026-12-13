@@ -1030,6 +1030,56 @@ class PaymentCaptureIntegrationTests {
     }
 
     @Test
+    void concurrentForwardCapturePublishesOneProofOnlyAfterCommit() throws Exception {
+        var dataSource = migratedDatabase("capture_proof_concurrency", "8");
+        var db = new JdbcTemplate(dataSource);
+        var tx = new TransactionTemplate(new DataSourceTransactionManager(dataSource));
+        var mode = new PaymentWriteModeRepository(db);
+        tx.executeWithoutResult(status -> mode.cutOverToCanonical());
+        db.update("INSERT INTO mock_accounts VALUES ('ACCT-1', 'OWNER-1', 'VND', 175, 0)");
+        var command = retryCommand(UUID.randomUUID(), "a");
+        var grant = new CanonicalCaptureService.VerifiedAttempt("OWNER-1", command.payloadHash(), 1);
+        var gate = mock(PaymentOrderGateClient.class);
+        var forward = new CanonicalCaptureService(new PaymentEffectRepository(db, mode),
+                new CanonicalCaptureReplayRepository(db, new ObjectMapper()), gate);
+        var competitorPid = new CompletableFuture<Integer>();
+        var executor = Executors.newSingleThreadExecutor();
+        String proofSql = "SELECT to_jsonb(p)::text FROM payment_journal_proof_history p";
+        record CaptureRace(com.fasterxml.jackson.databind.JsonNode result, String proof,
+                Future<com.fasterxml.jackson.databind.JsonNode> contender) {}
+        try {
+            var dispatched = tx.execute(status -> {
+                var committed = forward.captureWithGate(command, grant);
+                assertThat(committed.path("status").asText()).isEqualTo("SUCCEEDED");
+                String proof = db.queryForObject(proofSql, String.class);
+                var contender = executor.submit(() -> tx.execute(other -> {
+                    competitorPid.complete(db.queryForObject("SELECT pg_backend_pid()", Integer.class));
+                    return forward.captureWithGate(command, grant);
+                }));
+                awaitBlockedByCurrentTransaction(db, competitorPid.orTimeout(10, TimeUnit.SECONDS).join());
+                assertThat(contender.isDone()).isFalse();
+
+                var observer = new JdbcTemplate(new DriverManagerDataSource(dataSource.getUrl(),
+                        dataSource.getUsername(), dataSource.getPassword()));
+                assertThat(observer.queryForList(proofSql, String.class)).isEmpty();
+                assertThat(observer.queryForObject("SELECT count(*) FROM operation_journal", Integer.class)).isZero();
+                assertThat(observer.queryForObject("SELECT balance FROM mock_accounts", Integer.class)).isEqualTo(175);
+                return new CaptureRace(committed, proof, contender);
+            });
+            assertThat(dispatched.contender().get(15, TimeUnit.SECONDS)).isEqualTo(dispatched.result());
+            assertThat(db.queryForObject(proofSql, String.class)).isEqualTo(dispatched.proof());
+            assertThat(db.queryForObject("SELECT balance FROM mock_accounts", Integer.class)).isEqualTo(75);
+            assertThat(db.queryForObject("SELECT count(*) FROM payment_ledger", Integer.class)).isOne();
+            assertThat(db.queryForObject("SELECT count(*) FROM operation_journal", Integer.class)).isOne();
+            assertThat(db.queryForObject("SELECT resource_version FROM payment_journal_proof_history", Integer.class))
+                    .isOne();
+            org.mockito.Mockito.verify(gate).requireAccepted(eq(command), any(UUID.class), any(UUID.class));
+        } finally {
+            executor.shutdownNow();
+        }
+    }
+
+    @Test
     void forwardCaptureAccountLockTimeoutLeavesPaymentStateUnchanged() throws Exception {
         var f = effectFixture("capture_account_lock_timeout", 200);
         var command = retryCommand(f.obligation(), "a");
