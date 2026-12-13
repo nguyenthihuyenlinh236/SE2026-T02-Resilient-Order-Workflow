@@ -152,9 +152,28 @@ class InventoryReserveIntegrationTests {
                 new ReleaseRequest(request.orderId(), request.reservationId(), "EXPIRED"), releaseKey, token, ApiError.class);
         assertThat(conflict.getStatusCode()).isEqualTo(HttpStatus.CONFLICT);
         assertThat(conflict.getBody().code()).isEqualTo("IDEMPOTENCY_KEY_CONFLICT");
+        var beforeCancelReplay = compensationState();
         for (String prefix : List.of("/internal/v1", "/api/v1/inventory")) {
-            assertThat(compensationPost(prefix + "/orders/ORDER-HISTORY/cancel", cancel, cancelKey, token, CancelResult.class)
-                    .getBody()).isEqualTo(savedCancel);
+            String cancelPath = prefix + "/orders/ORDER-HISTORY/cancel";
+            for (int replayNumber = 1; replayNumber <= 10; replayNumber++) {
+                var replay = compensationPost(cancelPath, cancel, cancelKey, token, CancelResult.class);
+                assertThat(replay.getStatusCode()).as("%s Cancel replay %d status", prefix, replayNumber)
+                        .isEqualTo(HttpStatus.OK);
+                assertThat(replay.getBody()).as("%s Cancel replay %d body", prefix, replayNumber)
+                        .isEqualTo(savedCancel);
+            }
+            assertThat(compensationState()).isEqualTo(beforeCancelReplay);
+
+            var changedCancel = new CancelRequest(cancel.orderId(), "EXPIRED");
+            var cancelConflict = compensationPost(cancelPath, changedCancel, cancelKey, token,
+                    com.fasterxml.jackson.databind.JsonNode.class);
+            assertThat(cancelConflict.getStatusCode()).isEqualTo(HttpStatus.CONFLICT);
+            var error = cancelConflict.getBody();
+            if (prefix.equals("/internal/v1")) {
+                error = error.path("error");
+            }
+            assertThat(error.path("code").asText()).isEqualTo("IDEMPOTENCY_KEY_CONFLICT");
+            assertThat(compensationState()).isEqualTo(beforeCancelReplay);
         }
         var released = query("/internal/v1/reservations/by-order/" + request.orderId(), token).getBody();
         assertThat(released.path("status").asText()).isEqualTo("RELEASED");
