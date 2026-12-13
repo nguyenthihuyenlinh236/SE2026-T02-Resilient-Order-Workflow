@@ -144,7 +144,7 @@ public class DurableRetryRepository {
     private boolean executable(Step step) {
         Action action = step.slot().action();
         if (action == Action.SEND) {
-            return step.state().sends() < 5 && sagas.findDispatch(step.id(), step.saga(), true)
+            return step.state().sends() < 5 && sagas.findDurableDispatch(step.id(), step.saga())
                     .filter(dispatch -> orders.permitsDispatch(step.orderId(), step.saga(), dispatch.operation(),
                             dispatch.intentId(), dispatch.attemptId(), dispatch.payload())).isPresent();
         }

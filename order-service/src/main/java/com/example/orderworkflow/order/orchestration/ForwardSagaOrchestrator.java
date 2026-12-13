@@ -39,6 +39,15 @@ public final class ForwardSagaOrchestrator {
 
     public ForwardHttpClient.Observation dispatch(UUID stepId, Claim claim)
             throws IOException, InterruptedException {
+        return dispatch(stepId, claim, false);
+    }
+
+    ForwardHttpClient.Observation dispatchFirst(UUID stepId, Claim claim) throws IOException, InterruptedException {
+        return dispatch(stepId, claim, true);
+    }
+
+    private ForwardHttpClient.Observation dispatch(UUID stepId, Claim claim, boolean first)
+            throws IOException, InterruptedException {
         if (TransactionSynchronizationManager.isActualTransactionActive()) {
             throw new IllegalStateException("Forward HTTP requires no enclosing Order transaction");
         }
@@ -48,7 +57,8 @@ public final class ForwardSagaOrchestrator {
             case "CAPTURE" -> payment;
             default -> throw new IllegalArgumentException("Unsupported forward operation");
         };
-        var attempt = saga.insertAttempt(step.stepId(), "SEND", claim.token(), claim.generation());
+        var attempt = first ? saga.insertFirstForwardSend(stepId, claim.token(), claim.generation())
+                : saga.insertAttempt(stepId, "SEND", claim.token(), claim.generation());
         try {
             var observation = client.send(step, claim.token(), claim.generation());
             if (observation.httpStatus() != 200) {
