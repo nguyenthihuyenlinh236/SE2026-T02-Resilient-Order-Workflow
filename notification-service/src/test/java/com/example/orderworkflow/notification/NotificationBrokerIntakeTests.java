@@ -729,6 +729,16 @@ class NotificationBrokerIntakeTests {
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
     void workerRecoversAnAckedTaskAcrossProcessDeath(boolean afterReceipt, @TempDir Path directory) throws Exception {
+        runRecovery("CONFIRMED", afterReceipt, directory);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"FAILED", "EXPIRED"})
+    void terminalOrderSurvivesProviderFailureAndRecovery(String status, @TempDir Path directory) throws Exception {
+        runRecovery(status, false, directory);
+    }
+
+    private void runRecovery(String status, boolean afterReceipt, Path directory) throws Exception {
         Path jar = Path.of("../order-service/target/order-service-0.0.1-SNAPSHOT.jar").toAbsolutePath();
         if ("true".equalsIgnoreCase(System.getenv("CI"))) {
             assertThat(jar).as("Order boot jar from the Maven reactor").isRegularFile();
@@ -739,24 +749,28 @@ class NotificationBrokerIntakeTests {
         try (var network = Network.newNetwork(); var broker = rabbit(network);
              var provisioning = topology(network, broker)) {
             provisioning.start();
-            recoverAcknowledgedTask(afterReceipt, directory, jar, broker);
+            recoverAcknowledgedTask(status, afterReceipt, directory, jar, broker);
         }
     }
 
-    private void recoverAcknowledgedTask(boolean afterReceipt, Path directory, Path jar,
+    private void recoverAcknowledgedTask(String status, boolean afterReceipt, Path directory, Path jar,
                                          GenericContainer<?> broker) throws Exception {
-        String databaseName = afterReceipt ? "order_worker_after" : "order_worker_before";
+        String terminal = status.toLowerCase(java.util.Locale.ROOT);
+        String databaseName = "order_worker_" + terminal + (afterReceipt ? "_after" : "_before");
         String url = POSTGRES.getJdbcUrl().replace("/notification_db", "/" + databaseName);
         try (var database = adminDatabase(); var sql = database.createStatement()) {
             sql.execute("CREATE DATABASE " + databaseName);
         }
 
-        var event = (ObjectNode) NotificationEventValidatorTests.fixture("order-confirmed.json");
+        var event = (ObjectNode) NotificationEventValidatorTests.fixture("order-" + terminal + ".json");
+        assertThat(event.path("payload").path("status").asText()).isEqualTo(status);
+        assertThat(event.path("payload").path("orderId")).isEqualTo(event.path("aggregateId"));
+        assertThat(CanonicalNotificationJson.hash(event.path("payload"))).isEqualTo(event.path("payloadHash").asText());
         UUID eventId = UUID.randomUUID();
         UUID command = UUID.randomUUID();
         String id = eventId.toString();
         event.put("eventId", id).put("commandId", command.toString());
-        String notificationId = "notification:" + id + ":OrderConfirmed:internal";
+        String notificationId = "notification:" + id + ":" + event.path("eventType").asText() + ":internal";
         try (var admin = factory(broker, "test-admin", ADMIN_PASSWORD).newConnection();
              var monitor = admin.createChannel();
              var notificationDb = adminDatabase(); var sql = notificationDb.createStatement();
@@ -796,9 +810,10 @@ class NotificationBrokerIntakeTests {
                 originalReceipt = receipt(notificationDb, notificationId);
                 if (afterReceipt) assertThat(originalReceipt).isNotNull();
                 else assertThat(originalReceipt).isNull();
-                orderSnapshot = scalar(orderSql, "SELECT to_jsonb(o)::text FROM orders o");
-                assertThat(scalar(orderSql, "SELECT status FROM orders")).isEqualTo("CONFIRMED");
-                outboxSnapshot = scalar(orderSql, "SELECT to_jsonb(o)::text FROM outbox_events o");
+                assertThat(scalar(orderSql, "SELECT status FROM orders")).isEqualTo(status);
+                assertTaskIdentity(sql, abandoned.taskId(), notificationId);
+                orderSnapshot = onlyRow(orderSql, "orders");
+                outboxSnapshot = onlyRow(orderSql, "outbox_events");
             } finally {
                 stopOrder(first);
                 if (publisher != null) stopOrder(publisher);
@@ -813,11 +828,34 @@ class NotificationBrokerIntakeTests {
             System.out.printf("D2 cut=%s stopped pid=%d brokerAckDelta=1 receiptCommitted=%s attempt=%d lease=%s retry=%s%n",
                     afterReceipt ? "after-receipt" : "before-effect", oldPid, originalReceipt != null,
                     abandoned.attempt(), abandoned.lease(), abandoned.retry());
-            if (!afterReceipt) installOnceOnlyProviderFault(sql);
-            var restarted = notificationProcess(directory, "restarted", 4, broker);
+            Process restarted = null;
             try {
+                if (!afterReceipt) {
+                    sql.execute("SELECT pg_advisory_lock(65003)");
+                    installOnceOnlyProviderFault(sql, notificationId);
+                }
+                restarted = notificationProcess(directory, "restarted", 4, broker);
                 assertThat(restarted.pid()).isNotEqualTo(oldPid);
                 await(() -> consumerPrefetch(broker) == 1);
+                if (!afterReceipt) {
+                    // Attempt 2 failed. Hold the next receipt INSERT until we have observed S1.
+                    await(() -> "true".equals(scalar(sql, """
+                            SELECT EXISTS (SELECT FROM pg_locks WHERE locktype='advisory'
+                                AND classid=0 AND objid=65003 AND NOT granted)::text
+                            """)));
+                    assertThat(scalar(sql, """
+                            SELECT a.outcome FROM notification.notification_attempts a
+                            JOIN notification.notification_attempts retry USING (task_id)
+                            WHERE a.task_id='%s' AND a.sequence_no=2 AND a.finished_at IS NOT NULL
+                              AND retry.sequence_no=3 AND retry.started_at >= a.retry_not_before
+                            """.formatted(abandoned.taskId()))).isEqualTo("UNKNOWN");
+                    assertThat(receipt(notificationDb, notificationId)).isNull();
+                    assertTaskIdentity(sql, abandoned.taskId(), notificationId);
+                    assertThat(snapshot(notificationDb, "notification_tasks", id)).hasSize(1);
+                    assertThat(onlyRow(orderSql, "orders")).isEqualTo(orderSnapshot);
+                    assertThat(onlyRow(orderSql, "outbox_events")).isEqualTo(outboxSnapshot);
+                    sql.execute("SELECT pg_advisory_unlock(65003)");
+                }
                 await(() -> "SENT".equals(workerState(notificationDb, id).status()));
                 assertThat(restarted.isAlive()).isTrue();
                 var complete = workerState(notificationDb, id);
@@ -835,8 +873,11 @@ class NotificationBrokerIntakeTests {
                 assertThat(inboxFor(id)).isEqualTo(1);
                 assertThat(recoveryAcknowledged(recoveryQueueStats(broker)))
                         .as("one delivery and one ACK on the drained recovery queue").isTrue();
-                assertThat(scalar(orderSql, "SELECT to_jsonb(o)::text FROM orders o")).isEqualTo(orderSnapshot);
-                assertThat(scalar(orderSql, "SELECT to_jsonb(o)::text FROM outbox_events o")).isEqualTo(outboxSnapshot);
+                assertTaskIdentity(sql, complete.taskId(), notificationId);
+                assertThat(scalar(sql, "SELECT provider_reference FROM notification.notification_tasks WHERE task_id='"
+                        + complete.taskId() + "'")).isEqualTo(finishedReceipt);
+                assertThat(onlyRow(orderSql, "orders")).isEqualTo(orderSnapshot);
+                assertThat(onlyRow(orderSql, "outbox_events")).isEqualTo(outboxSnapshot);
                 Path log = directory.resolve("restarted.log");
                 await(() -> Files.readString(log).contains("Notification worker reconciling taskId=" + complete.taskId()
                         + " eventId=" + id));
@@ -847,20 +888,43 @@ class NotificationBrokerIntakeTests {
                 if (!afterReceipt) {
                     assertThat(logs).contains("retry taskId=" + complete.taskId() + " eventId=" + id + " outcome=UNKNOWN");
                 }
+                if (!afterReceipt) {
+                    System.out.printf("C08 %s provider=UNKNOWN->SENT Order/Outbox S0=S1=S2 events=1 receipts=1%n",
+                            status);
+                }
                 System.out.printf("D2 restarted pid=%d taskId=%s eventId=%s attempts=%d status=SENT ackDelta=1%n",
                         restarted.pid(), complete.taskId(), id, complete.attempt());
 
             } finally {
-                stopOrder(restarted);
-                if (!afterReceipt) {
-                    sql.execute("""
-                            DROP TRIGGER d2_fault ON notification.notification_provider_receipts;
-                            DROP FUNCTION notification.d2_fault();
-                            DROP SEQUENCE notification.d2_fault_once
-                            """);
+                try {
+                    if (restarted != null) stopOrder(restarted);
+                } finally {
+                    if (!afterReceipt) {
+                        sql.execute("""
+                                SELECT pg_advisory_unlock_all();
+                                DROP TRIGGER IF EXISTS d2_fault ON notification.notification_provider_receipts;
+                                DROP FUNCTION IF EXISTS notification.d2_fault();
+                                DROP SEQUENCE IF EXISTS notification.d2_fault_once
+                                """);
+                    }
                 }
             }
         }
+    }
+
+    private static String onlyRow(java.sql.Statement sql, String table) throws SQLException {
+        try (var rows = sql.executeQuery("SELECT to_jsonb(o)::text FROM " + table + " o")) {
+            assertThat(rows.next()).as("expected a row in %s", table).isTrue();
+            String snapshot = rows.getString(1);
+            assertThat(rows.next()).as("duplicate row in %s", table).isFalse();
+            return snapshot;
+        }
+    }
+
+    private static void assertTaskIdentity(java.sql.Statement sql, UUID taskId, String notificationId)
+            throws SQLException {
+        assertThat(scalar(sql, "SELECT notification_id FROM notification.notification_tasks WHERE task_id='"
+                + taskId + "'")).isEqualTo(notificationId);
     }
 
     private static JsonNode recoveryQueueStats(GenericContainer<?> broker) throws Exception {
@@ -965,7 +1029,7 @@ class NotificationBrokerIntakeTests {
         sql.execute("DROP FUNCTION IF EXISTS notification.d2_cut()");
     }
 
-    private static void installOnceOnlyProviderFault(java.sql.Statement sql) throws SQLException {
+    private static void installOnceOnlyProviderFault(java.sql.Statement sql, String notificationId) throws SQLException {
         sql.execute("""
                 CREATE SEQUENCE notification.d2_fault_once;
                 GRANT USAGE ON SEQUENCE notification.d2_fault_once TO notification_app;
@@ -974,12 +1038,13 @@ class NotificationBrokerIntakeTests {
                   IF nextval('notification.d2_fault_once') = 1 THEN
                     RAISE EXCEPTION 'Injected provider fixture failure';
                   END IF;
+                  PERFORM pg_advisory_xact_lock(65003);
                   RETURN NEW;
                 END;
                 $$;
                 CREATE TRIGGER d2_fault BEFORE INSERT ON notification.notification_provider_receipts
-                FOR EACH ROW EXECUTE FUNCTION notification.d2_fault()
-                """);
+                FOR EACH ROW WHEN (NEW.notification_id = %s) EXECUTE FUNCTION notification.d2_fault()
+                """.formatted(sql.enquoteLiteral(notificationId)));
     }
 
     private static Process notificationProcess(Path directory, String name, int leaseSeconds) throws IOException {
@@ -1094,40 +1159,59 @@ class NotificationBrokerIntakeTests {
         String orderId = event.path("aggregateId").asText();
         String correlation = event.path("correlationId").asText();
         long version = event.path("aggregateVersion").asLong();
+        String status = event.path("payload").path("status").asText();
+        boolean confirmed = "CONFIRMED".equals(status);
+        boolean failed = "FAILED".equals(status);
+        boolean expired = "EXPIRED".equals(status);
+        OffsetDateTime created = expired ? at.minusMinutes(15).minusSeconds(10) : at.minusMinutes(1);
         db.setAutoCommit(false);
         try (var order = db.prepareStatement("""
                 INSERT INTO orders(order_id, customer_id, client_id, store_id, status, total_amount, currency,
-                    reservation_id, correlation_id, created_at, updated_at, expire_at, version, confirmed_at, terminal_at)
-                VALUES (?, 'fixture-buyer', 'fixture-client', 'fixture-store', 'CONFIRMED', 1, 'VND',
-                    ?, ?, ?, ?, ?, ?, ?, ?)
+                    reservation_id, correlation_id, created_at, updated_at, expire_at, version, confirmed_at, terminal_at,
+                    failed_at, expired_at, failure_reason_code, reservation_status, reservation_verified,
+                    capture_status, capture_verified, payment_id, captured_amount, captured_currency)
+                VALUES (?, 'fixture-buyer', 'fixture-client', 'fixture-store', ?, 1, 'VND',
+                    ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, true, ?, ?, ?, ?, ?)
                 """);
              var outbox = db.prepareStatement("""
                 INSERT INTO outbox_events(event_id,event_type,order_id,aggregate_id,aggregate_version,command_id,
                     correlation_id,occurred_at,payload,payload_hash,envelope,exchange_name,routing_key,next_attempt_at,created_at)
-                VALUES (?, 'OrderConfirmed', ?, ?, ?, ?, ?, ?, CAST(? AS jsonb), ?, CAST(? AS jsonb),
-                    'row.events.v1','order.confirmed.v1',clock_timestamp(),?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, CAST(? AS jsonb), ?, CAST(? AS jsonb),
+                    'row.events.v1',?,clock_timestamp(),?)
                 """)) {
             order.setString(1, orderId);
-            order.setString(2, "fixture-reservation-" + orderId);
-            order.setString(3, correlation);
-            order.setObject(4, at.minusMinutes(1));
-            order.setObject(5, at);
-            order.setObject(6, at.plusMinutes(1));
-            order.setLong(7, version);
-            order.setObject(8, at);
-            order.setObject(9, at);
+            order.setString(2, status);
+            order.setString(3, "fixture-reservation-" + orderId);
+            order.setString(4, correlation);
+            order.setObject(5, created);
+            order.setObject(6, at);
+            order.setObject(7, created.plusMinutes(15));
+            order.setLong(8, version);
+            order.setObject(9, confirmed ? at : null);
+            order.setObject(10, at);
+            order.setObject(11, failed ? at : null);
+            order.setObject(12, expired ? at : null);
+            order.setString(13, event.path("payload").path("reasonCode").asText(null));
+            order.setString(14, confirmed ? "COMMITTED" : "RELEASED");
+            order.setString(15, confirmed ? "SUCCEEDED" : failed ? "FAILED" : "NOT_STARTED");
+            order.setBoolean(16, !expired);
+            order.setString(17, expired ? null : "fixture-payment-" + orderId);
+            order.setBigDecimal(18, confirmed ? java.math.BigDecimal.ONE : null);
+            order.setString(19, confirmed ? "VND" : null);
             order.executeUpdate();
             outbox.setObject(1, eventId);
-            outbox.setString(2, orderId);
+            outbox.setString(2, event.path("eventType").asText());
             outbox.setString(3, orderId);
-            outbox.setLong(4, version);
-            outbox.setObject(5, commandId);
-            outbox.setString(6, correlation);
-            outbox.setObject(7, at);
-            outbox.setString(8, event.path("payload").toString());
-            outbox.setString(9, event.path("payloadHash").asText());
-            outbox.setString(10, event.toString());
-            outbox.setObject(11, at);
+            outbox.setString(4, orderId);
+            outbox.setLong(5, version);
+            outbox.setObject(6, commandId);
+            outbox.setString(7, correlation);
+            outbox.setObject(8, at);
+            outbox.setString(9, event.path("payload").toString());
+            outbox.setString(10, event.path("payloadHash").asText());
+            outbox.setString(11, event.toString());
+            outbox.setString(12, "order." + status.toLowerCase(java.util.Locale.ROOT) + ".v1");
+            outbox.setObject(13, at);
             outbox.executeUpdate();
             db.commit();
         } finally {
