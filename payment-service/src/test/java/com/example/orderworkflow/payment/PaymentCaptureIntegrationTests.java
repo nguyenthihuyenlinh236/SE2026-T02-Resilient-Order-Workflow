@@ -649,6 +649,34 @@ class PaymentCaptureIntegrationTests {
     }
 
     @Test
+    void proofHistoryUpgradePreservesV007CaptureJournalWithoutBackfill() {
+        String schema = "capture_proof_upgrade";
+        var old = effectFixture(schema, 200);
+        UUID attempt = insertAttempt(old.jdbc(), old.obligation(), 1, false);
+        var invocation = captureInvocation(old.jdbc(), attempt);
+        String outcome = old.tx().execute(status ->
+                old.effects().postCapture("ORDER-1", old.obligation(), "OWNER-1", attempt, invocation));
+        assertThat(outcome).isEqualTo("SUCCEEDED");
+        String journalSql = "SELECT to_jsonb(j)::text FROM operation_journal j";
+        var before = old.jdbc().queryForObject(journalSql, String.class);
+        var migrations = old.jdbc().queryForList(
+                "SELECT version, checksum FROM flyway_schema_history WHERE version IS NOT NULL ORDER BY installed_rank");
+
+        var upgraded = new JdbcTemplate(migratedDatabase(schema, "8"));
+        assertThat(upgraded.queryForObject(journalSql, String.class)).isEqualTo(before);
+        assertThat(upgraded.queryForList("""
+                SELECT version, checksum FROM flyway_schema_history
+                WHERE version IS NOT NULL AND version <> '008' ORDER BY installed_rank
+                """)).isEqualTo(migrations);
+        assertThat(upgraded.queryForObject("SELECT count(*) FROM payment_journal_proof_history", Integer.class))
+                .isZero();
+        for (String change : List.of("UPDATE payment_journal_proof_history SET resource_version = 2",
+                "DELETE FROM payment_journal_proof_history", "TRUNCATE payment_journal_proof_history")) {
+            assertThatThrownBy(() -> upgraded.execute(change)).isInstanceOf(org.springframework.dao.DataAccessException.class);
+        }
+    }
+
+    @Test
     void upgradedUnboundRefundIsPreservedAndCannotPostCredit() {
         String schema = "refund_binding_upgrade";
         var oldDatabase = migratedDatabase(schema, "6");
