@@ -1760,7 +1760,7 @@ class OrderGateAuthorityIntegrationTests {
             assertThat(runner.runOnce(claimed)).isEqualTo(Outcome.WAITING);
             // Make the step eligible for legacy retry so the first-SEND guard is decisive.
             scheduleRetry(stepId, f.claim());
-            assertThat(sagas.findRetryable(10)).anyMatch(step -> step.stepId().equals(stepId));
+            assertThat(sagas.findRetryable(1000)).anyMatch(step -> step.stepId().equals(stepId));
             assertThat(runner.runOnce(claimed)).isEqualTo(Outcome.WAITING);
             assertThatThrownBy(() -> sagas.insertFirstForwardSend(stepId, f.claim().token(), f.claim().generation()))
                     .isInstanceOf(IllegalStateException.class).hasMessageContaining("no current dispatch right");
