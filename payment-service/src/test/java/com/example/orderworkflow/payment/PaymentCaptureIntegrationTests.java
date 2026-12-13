@@ -11,8 +11,12 @@ import static org.springframework.test.web.servlet.request.MockMvcRequestBuilder
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
 import java.net.URI;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.HexFormat;
 import java.util.List;
@@ -36,6 +40,8 @@ import org.springframework.aop.framework.ProxyFactory;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.test.web.client.TestRestTemplate;
+import org.springframework.boot.builder.SpringApplicationBuilder;
+import org.springframework.boot.web.servlet.context.ServletWebServerApplicationContext;
 import org.springframework.context.ApplicationContext;
 import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.http.HttpEntity;
@@ -1077,6 +1083,68 @@ class PaymentCaptureIntegrationTests {
         } finally {
             executor.shutdownNow();
         }
+    }
+
+    @Test
+    void historicalProofHttpTimesOutOnDatabaseLockAndRecoversWithoutWrites() throws Exception {
+        var dataSource = migratedDatabase("capture_proof_http_timeout", "8");
+        var db = new JdbcTemplate(dataSource);
+        var tx = new TransactionTemplate(new DataSourceTransactionManager(dataSource));
+        var mode = new PaymentWriteModeRepository(db);
+        var json = new ObjectMapper();
+        var gate = mock(PaymentOrderGateClient.class);
+        var forward = new CanonicalCaptureService(new PaymentEffectRepository(db, mode),
+                new CanonicalCaptureReplayRepository(db, json), gate);
+        var command = retryCommand(UUID.randomUUID(), "a");
+        tx.executeWithoutResult(status -> {
+            mode.cutOverToCanonical();
+            db.update("INSERT INTO mock_accounts VALUES ('ACCT-1', 'OWNER-1', 'VND', 175, 0)");
+            var grant = new CanonicalCaptureService.VerifiedAttempt("OWNER-1", command.payloadHash(), 1);
+            assertThat(forward.captureWithGate(command, grant).path("status").asText()).isEqualTo("SUCCEEDED");
+        });
+        var tables = List.of("mock_accounts", "payment_obligations", "payment_attempts", "payment_ledger",
+                "operation_journal", "payment_journal_proof_history");
+        var before = tables.stream().map(table -> db.queryForList(
+                "SELECT to_jsonb(t)::text FROM " + table + " t ORDER BY 1", String.class)).toList();
+
+        try (var context = (ServletWebServerApplicationContext) new SpringApplicationBuilder(PaymentServiceApplication.class)
+                .run("--server.port=0", "--spring.datasource.url=" + dataSource.getUrl(),
+                        "--spring.datasource.username=" + dataSource.getUsername(),
+                        "--spring.datasource.password=" + dataSource.getPassword(), "--spring.flyway.enabled=false",
+                        "--PAYMENT_INTERNAL_ORDER_TOKEN=" + ORDER_TOKEN)) {
+            var client = HttpClient.newHttpClient();
+            var request = HttpRequest.newBuilder(URI.create("http://localhost:" + context.getWebServer().getPort()
+                            + "/internal/v1/journal-proofs/" + command.intentId() + "/versions/1?operation=CAPTURE"
+                            + "&commandId=" + command.commandId()))
+                    .timeout(Duration.ofSeconds(6)).header("Authorization", "Bearer " + ORDER_TOKEN)
+                    .header("X-Correlation-Id", "trace").GET().build();
+            var body = HttpResponse.BodyHandlers.ofString();
+            var initial = client.send(request, body);
+            assertThat(initial.statusCode()).isEqualTo(200);
+
+            try (var holder = dataSource.getConnection(); var statements = holder.createStatement()) {
+                holder.setAutoCommit(false);
+                try {
+                    statements.execute("LOCK TABLE payment_journal_proof_history IN ACCESS EXCLUSIVE MODE");
+                    long start = System.nanoTime();
+                    var blocked = client.send(request, body);
+                    assertThat(blocked.statusCode()).isEqualTo(503);
+                    assertThat(json.readTree(blocked.body()).path("error").path("code").asText())
+                            .isEqualTo("SERVICE_UNAVAILABLE");
+                    assertThat(Duration.ofNanos(System.nanoTime() - start))
+                            .isBetween(Duration.ofSeconds(1), Duration.ofSeconds(6));
+                } finally {
+                    holder.rollback();
+                }
+            }
+            var recovered = client.send(request, body);
+            assertThat(recovered.statusCode()).isEqualTo(200);
+            assertThat(json.readTree(recovered.body())).isEqualTo(json.readTree(initial.body()));
+        }
+
+        assertThat(tables.stream().map(table -> db.queryForList(
+                "SELECT to_jsonb(t)::text FROM " + table + " t ORDER BY 1", String.class)).toList()).isEqualTo(before);
+        org.mockito.Mockito.verify(gate).requireAccepted(eq(command), any(UUID.class), any(UUID.class));
     }
 
     @Test
