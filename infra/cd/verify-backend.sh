@@ -49,7 +49,7 @@ diagnostics() {
   for id in $(compose ps -aq); do
     docker inspect --format '{{.Name}} state={{.State.Status}} exit={{.State.ExitCode}} {{if .State.Health}}health={{.State.Health.Status}}{{end}}' "$id"
     timeout 5 docker logs --tail 80 "$id" 2>&1 |
-      grep -Eo 'APPLICATION FAILED TO START|FlywayValidateException|Connection refused|OutOfMemoryError|ACCESS_REFUSED|UnknownHostException|PSQLException|BindException' |
+      grep -Eo 'APPLICATION FAILED TO START|FlywayValidateException|Connection refused|OutOfMemoryError|ACCESS_REFUSED|UnknownHostException|PSQLException|BindException|Unable to access jarfile|UnsupportedClassVersionError|Permission denied|Invalid or corrupt jarfile' |
       sort -u
   done
 }
@@ -121,7 +121,7 @@ check_runtime() {
   docker exec "$id" sh -ec '
     test "$(id -u)" = 10001
     test -w /tmp
-    echo "$1  /app/app.jar" | sha256sum -c -
+    echo "$1  /app.jar" | sha256sum -c -
     java -version 2>&1 | grep -E "version \"17[.]"
   ' sh "$digest"
   echo "$service verified uid=10001 java=17 jar=$digest"
