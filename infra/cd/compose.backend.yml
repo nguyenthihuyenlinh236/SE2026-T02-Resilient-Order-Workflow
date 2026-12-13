@@ -1,44 +1,59 @@
-# Additive overlay; root docker-compose.yml remains owned by #62.
-x-backend-env: &backend-env
+# Disposable smoke stack. Keep database and broker ports inside this project.
+x-db: &db
   POSTGRES_HOST: postgres
   POSTGRES_PORT: "5432"
-  POSTGRES_USER: ${POSTGRES_USER:-workflow}
-  POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-workflow_local}
-  RABBITMQ_HOST: rabbitmq
-  RABBITMQ_PORT: "5672"
-  RABBITMQ_USER: ${RABBITMQ_USER:-workflow}
-  RABBITMQ_PASSWORD: ${RABBITMQ_PASSWORD:-workflow_local}
+  POSTGRES_USER: ${POSTGRES_USER:?}
+  POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?}
+  MANAGEMENT_ENDPOINT_HEALTH_SHOW_COMPONENTS: always
+
+x-http-only: &http-only
+  <<: *db
+  MANAGEMENT_HEALTH_RABBIT_ENABLED: "false"
 
 x-backend: &backend
+  pull_policy: never
+  restart: "no"
   depends_on:
     postgres:
       condition: service_healthy
-    rabbitmq:
+    notification-db-bootstrap:
       condition: service_healthy
-  restart: "no"
+    rabbitmq-topology:
+      condition: service_healthy
 
 services:
+  postgres:
+    ports: !reset []
+  rabbitmq:
+    ports: !reset []
+
   order-service:
     <<: *backend
-    image: "${CD_IMAGE_PREFIX:-app08}-order-service:${CD_IMAGE_TAG:-local}"
+    image: "${CD_IMAGE_PREFIX:?}-order-service:${CD_IMAGE_TAG:?}"
     environment:
-      <<: *backend-env
+      <<: *db
       ORDER_SERVICE_PORT: "8081"
+      RABBITMQ_HOST: rabbitmq
+      RABBITMQ_PORT: "5672"
+      RABBITMQ_USER: ${RABBITMQ_PUBLISHER_USERNAME:?}
+      RABBITMQ_PASSWORD: ${RABBITMQ_PUBLISHER_PASSWORD:?}
     ports:
-      - "127.0.0.1:${ORDER_SERVICE_PORT:-8081}:8081"
+      - "127.0.0.1::8081"
+
   inventory-service:
     <<: *backend
-    image: "${CD_IMAGE_PREFIX:-app08}-inventory-service:${CD_IMAGE_TAG:-local}"
+    image: "${CD_IMAGE_PREFIX:?}-inventory-service:${CD_IMAGE_TAG:?}"
     environment:
-      <<: *backend-env
+      <<: *http-only
       INVENTORY_SERVICE_PORT: "8082"
     ports:
-      - "127.0.0.1:${INVENTORY_SERVICE_PORT:-8082}:8082"
+      - "127.0.0.1::8082"
+
   payment-service:
     <<: *backend
-    image: "${CD_IMAGE_PREFIX:-app08}-payment-service:${CD_IMAGE_TAG:-local}"
+    image: "${CD_IMAGE_PREFIX:?}-payment-service:${CD_IMAGE_TAG:?}"
     environment:
-      <<: *backend-env
+      <<: *http-only
       PAYMENT_SERVICE_PORT: "8083"
     ports:
-      - "127.0.0.1:${PAYMENT_SERVICE_PORT:-8083}:8083"
+      - "127.0.0.1::8083"
