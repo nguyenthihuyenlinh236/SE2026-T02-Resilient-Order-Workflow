@@ -1,0 +1,17 @@
+{
+  "eventId": "00000000-0000-4000-8000-000000000003",
+  "aggregateId": "ORD-003",
+  "aggregateVersion": 6,
+  "commandId": "cmd-expire-001",
+  "correlationId": "corr-ord-003",
+  "schemaVersion": 1,
+  "eventType": "OrderExpired",
+  "occurredAt": "2026-10-29T10:15:10Z",
+  "producer": "order-service",
+  "payloadHash": "8230ef17f7190ff2faade5f4423b50352d2b5a831373b8c290360850335f2a50",
+  "payload": {
+    "orderId": "ORD-003",
+    "status": "EXPIRED",
+    "expiredAt": "2026-10-29T10:15:10Z"
+  }
+}

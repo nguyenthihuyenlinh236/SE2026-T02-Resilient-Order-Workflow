@@ -10,6 +10,7 @@ import java.util.UUID;
 
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Repository;
+import org.springframework.transaction.annotation.Isolation;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
 
@@ -154,6 +155,35 @@ public class SagaPersistenceRepository {
                 FROM saga_intents i JOIN sagas s USING(saga_id) JOIN orders o USING(order_id)
                 WHERE i.intent_id=?
                 """, intent.id()));
+        if ("REFUND".equals(intent.operation())) bindRefundToSuccessfulCapture(s, intent);
+    }
+
+    private void bindRefundToSuccessfulCapture(LockedSaga s, Intent intent) {
+        var attempts = jdbc.query("""
+                SELECT a.attempt_id FROM sagas s JOIN orders o ON o.order_id=s.order_id
+                JOIN payment_obligations p ON p.order_id=o.order_id
+                JOIN payment_attempts a ON a.obligation_id=p.obligation_id
+                    AND a.attempt_id=p.successful_attempt_id
+                JOIN saga_intents capture ON capture.intent_id=a.intent_id AND capture.saga_id=s.saga_id
+                JOIN verified_evidence e ON e.intent_id=capture.intent_id
+                    AND e.payment_attempt_id=a.attempt_id
+                WHERE s.saga_id=? AND a.status='SUCCEEDED' AND a.debit_evidence='POSTED'
+                  AND a.payment_id=(CAST(? AS jsonb)->>'paymentId')
+                  AND a.amount=o.total_amount AND a.currency=o.currency
+                  AND capture.operation='CAPTURE' AND e.order_id=o.order_id
+                  AND e.operation='CAPTURE' AND e.command_id=a.command_id
+                  AND e.command_payload_hash=a.payload_hash
+                  AND e.source_service='payment-service' AND e.status='SUCCEEDED'
+                  AND e.entity_id=a.attempt_id::text AND e.resource_id=a.payment_id
+                  AND e.amount=a.amount AND e.currency=a.currency
+                  AND e.payload->>'paymentId'=a.payment_id
+                  AND e.payload->>'debitEvidence'='POSTED' AND e.evidence_hash IS NOT NULL
+                """, (rs, row) -> rs.getObject(1, UUID.class), s.id(), intent.payload());
+        if (attempts.size() != 1) {
+            throw new IllegalArgumentException("Refund requires exactly one verified successful Capture Attempt");
+        }
+        requireOne(jdbc.update("UPDATE saga_intents SET payment_attempt_id=? WHERE intent_id=? AND saga_id=?",
+                attempts.get(0), intent.id(), s.id()));
     }
 
     enum CaptureResolution {
@@ -183,7 +213,9 @@ public class SagaPersistenceRepository {
                         AND e.payment_attempt_id=i.payment_attempt_id AND e.entity_id=i.payment_attempt_id::text
                         AND e.source_service='payment-service' AND e.evidence_hash IS NOT NULL
                         AND e.status='NO_EFFECT' AND e.closure_closed_at IS NOT NULL
-                        AND e.closure_generation>=i.issued_generation
+                        AND e.closure_generation>=COALESCE(i.dispatch_generation,
+                                        CASE WHEN i.dispatch_authorized_at IS NULL
+                                          AND i.hash_schema_version<>'legacy-pre-v006' THEN i.issued_generation END)
                         AND NOT EXISTS (SELECT 1 FROM verified_evidence success WHERE success.intent_id=i.intent_id
                             AND success.operation='CAPTURE' AND success.source_service='payment-service'
                             AND success.evidence_hash IS NOT NULL AND success.status='SUCCEEDED')
@@ -231,8 +263,41 @@ public class SagaPersistenceRepository {
         if (locked.isEmpty()) return false;
         var s = locked.get();
         if (!s.claimable() || !s.owns(token, generation) || !"SUCCESS".equals(s.branch())) return false;
-        var ordinals = jdbc.query("""
-                SELECT COALESCE(a.ordinal,0)+1 FROM payment_obligations p
+        var ordinal = eligibleOrdinal(orderId, obligationId, expectedAttemptId, s.now());
+        if (ordinal.isEmpty()) return false;
+        persistCaptureAttempt(orderId, s, obligationId, newAttemptId, intent, ordinal.get());
+        return true;
+    }
+
+    public record RetryEligibility(boolean canRetryPayment, String retryReason) { }
+
+    /** Advisory owner projection. A later mutation must re-read under canonical locks. */
+    @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
+    public RetryEligibility retryEligibility(String orderId, String owner) {
+        var attempt = jdbc.query("""
+                SELECT p.obligation_id,p.current_attempt_id,a.status
+                FROM payment_obligations p JOIN orders o USING(order_id)
+                JOIN payment_attempts a ON a.obligation_id=p.obligation_id AND a.attempt_id=p.current_attempt_id
+                WHERE p.order_id=? AND o.owner_principal_id=?
+                  AND EXISTS (SELECT 1 FROM users u WHERE u.principal_id=o.owner_principal_id
+                    AND u.status='ACTIVE' AND 'CUSTOMER'=ANY(u.roles))
+                """, (rs, n) -> new CurrentAttempt(rs.getObject(1, UUID.class),
+                rs.getObject(2, UUID.class), rs.getString(3)), orderId, owner).stream().findFirst();
+        if (attempt.isEmpty()) return new RetryEligibility(false, null);
+        var current = attempt.get();
+        if (List.of("NOT_STARTED", "UNKNOWN", "IN_PROGRESS").contains(current.status())) {
+            return new RetryEligibility(false, "ATTEMPT_ALREADY_OPEN");
+        }
+        var now = jdbc.queryForObject("SELECT clock_timestamp()", Timestamp.class);
+        return new RetryEligibility(eligibleOrdinal(orderId, current.obligationId(), current.attemptId(), now).isPresent(),
+                null);
+    }
+
+    private record EligibleAttempt(UUID sagaId, int ordinal) { }
+
+    Optional<Integer> eligibleOrdinal(String orderId, UUID obligationId, UUID expectedAttemptId, Timestamp now) {
+        return jdbc.query("""
+                SELECT s.saga_id,COALESCE(a.ordinal,0)+1 FROM payment_obligations p
                 JOIN orders o ON o.order_id=p.order_id JOIN sagas s ON s.order_id=o.order_id
                 LEFT JOIN payment_attempts a ON a.obligation_id=p.obligation_id AND a.attempt_id=p.current_attempt_id
                 WHERE o.order_id=? AND p.obligation_id=? AND p.current_attempt_id IS NOT DISTINCT FROM ?
@@ -243,6 +308,7 @@ public class SagaPersistenceRepository {
                      AND e.status='SUCCEEDED' AND e.evidence_hash IS NOT NULL)
                   AND o.owner_principal_id IS NOT NULL AND p.owner_principal_id=o.owner_principal_id
                   AND o.consent_status='VERIFIED' AND s.forward_dispatch_open
+                  AND s.branch='SUCCESS' AND s.status<>'COMPLETED'
                   AND EXISTS (SELECT 1 FROM verified_evidence e JOIN saga_intents i ON i.intent_id=e.intent_id
                     WHERE e.order_id=o.order_id AND i.saga_id=s.saga_id AND i.operation='RESERVE'
                       AND e.operation=i.operation AND e.command_id=i.command_id AND e.command_payload_hash=i.payload_hash
@@ -262,14 +328,21 @@ public class SagaPersistenceRepository {
                             AND e.operation='CAPTURE' AND e.source_service='payment-service'
                             AND e.status='FAILED' AND e.evidence_hash IS NOT NULL
                             AND e.payload->>'debitEvidence'='NO_DEBIT' AND e.payload->>'retryable'='true'))
-                """, (rs, n) -> rs.getInt(1), orderId, obligationId, expectedAttemptId, s.now());
-        if (ordinals.isEmpty()) return false;
+                """, (rs, n) -> new EligibleAttempt(rs.getObject(1, UUID.class), rs.getInt(2)),
+                orderId, obligationId, expectedAttemptId, now).stream().findFirst()
+                .filter(candidate -> !captureResolution(candidate.sagaId()).unresolved())
+                .map(EligibleAttempt::ordinal);
+
+    }
+
+    void persistCaptureAttempt(String orderId, LockedSaga s, UUID obligationId,
+            UUID newAttemptId, Intent intent, int ordinal) {
         insertIntent(s, intent);
         requireOne(jdbc.update("""
                 INSERT INTO payment_attempts(attempt_id,obligation_id,ordinal,command_id,intent_id,idempotency_key,
                     payload_hash,hash_schema_version,amount,currency,created_at,updated_at)
                 SELECT ?,?,?,?,?,?,?,?,total_amount,currency,?,? FROM orders WHERE order_id=?
-                """, newAttemptId, obligationId, ordinals.get(0), intent.commandId(), intent.id(), intent.key(),
+                """, newAttemptId, obligationId, ordinal, intent.commandId(), intent.id(), intent.key(),
                 intent.hash(), intent.hashVersion(), s.now(), s.now(), orderId));
         requireOne(jdbc.update("UPDATE saga_intents SET payment_attempt_id=? WHERE intent_id=?", newAttemptId, intent.id()));
         requireOne(jdbc.update("""
@@ -280,7 +353,6 @@ public class SagaPersistenceRepository {
                     payment_id=NULL,captured_amount=NULL,captured_currency=NULL,updated_at=?,version=version+1
                 WHERE order_id=?
                 """, s.now(), orderId));
-        return true;
     }
 
     public record Evidence(UUID id, UUID intentId, UUID commandId, UUID attemptId, String resourceId,
@@ -292,11 +364,15 @@ public class SagaPersistenceRepository {
     // Evidence can arrive after takeover; append/dedupe without changing claim or pointer.
     @Transactional
     public boolean recordVerifiedEvidence(String orderId, Evidence e) {
+        return recordVerifiedEvidenceLocked(orderId, e,
+                lock(orderId).orElseThrow(() -> new IllegalArgumentException("Unknown Order Saga")));
+    }
+
+    boolean recordVerifiedEvidenceLocked(String orderId, Evidence e, LockedSaga saga) {
         if (List.of("NO_EFFECT", "EFFECT_FOUND", "EFFECT_UNRESOLVED").contains(e.status())) {
             throw new IllegalArgumentException("Closure status requires a verified destination journal");
         }
-        return insertEvidenceLocked(orderId, e, null,
-                lock(orderId).orElseThrow(() -> new IllegalArgumentException("Unknown Order Saga")));
+        return insertEvidenceLocked(orderId, e, null, saga, false);
     }
 
     public record ClosureJournal(String id, String key, long generation, Instant closedAt, String effectId) { }
@@ -306,7 +382,21 @@ public class SagaPersistenceRepository {
     // under API §13.4; local checks bind those facts to the persisted intent.
     @Transactional
     public boolean recordClosureEvidence(String orderId, Evidence e, ClosureJournal journal) {
-        var saga = lock(orderId).orElseThrow(() -> new IllegalArgumentException("Unknown Order Saga"));
+        return recordClosureEvidenceLocked(orderId, e, journal,
+                lock(orderId).orElseThrow(() -> new IllegalArgumentException("Unknown Order Saga")));
+    }
+
+    boolean recordClosureEvidenceLocked(String orderId, Evidence e, ClosureJournal journal, LockedSaga saga) {
+        return recordClosureEvidenceLocked(orderId, e, journal, saga, false);
+    }
+
+    boolean recordIntakeEvidenceLocked(String orderId, Evidence e, ClosureJournal journal, LockedSaga saga) {
+        return journal == null ? insertEvidenceLocked(orderId, e, null, saga, true)
+                : recordClosureEvidenceLocked(orderId, e, journal, saga, true);
+    }
+
+    private boolean recordClosureEvidenceLocked(String orderId, Evidence e, ClosureJournal journal, LockedSaga saga,
+            boolean wireIdentity) {
         boolean capture = "CAPTURE".equals(e.operation());
         boolean inventory = List.of("RESERVE", "COMMIT", "CANCEL").contains(e.operation());
         String scope = capture && e.attemptId() != null ? e.attemptId().toString() : e.resourceId();
@@ -328,16 +418,25 @@ public class SagaPersistenceRepository {
         boolean matches = Boolean.TRUE.equals(jdbc.queryForObject("""
                 SELECT EXISTS(SELECT 1 FROM saga_intents i JOIN sagas s ON s.saga_id=i.saga_id
                     JOIN orders o ON o.order_id=s.order_id WHERE i.intent_id=? AND s.order_id=?
-                      AND i.issued_generation<=?
+                      AND i.hash_schema_version<>'legacy-pre-v006'
+                      AND (CASE WHEN ? THEN COALESCE(i.dispatch_generation,
+                            CASE WHEN i.dispatch_authorized_at IS NULL THEN i.issued_generation END)
+                          ELSE i.issued_generation END)<=?
                       AND (i.operation='CAPTURE' OR (i.operation='CANCEL' AND o.order_id=?)
                            OR (i.operation IN ('RESERVE','COMMIT') AND o.reservation_id=?
                              AND i.request_payload->>'reservationId'=o.reservation_id)))
-                """, Boolean.class, e.intentId(), orderId, journal.generation(), scope, scope));
+                """, Boolean.class, e.intentId(), orderId, "NO_EFFECT".equals(e.status()), journal.generation(),
+                scope, scope));
         if (!matches) throw new IllegalArgumentException("Closure does not cover the original dispatch identity");
-        return insertEvidenceLocked(orderId, e, journal, saga);
+        return insertEvidenceLocked(orderId, e, journal, saga, wireIdentity);
     }
 
-    private boolean insertEvidenceLocked(String orderId, Evidence e, ClosureJournal journal, LockedSaga s) {
+    private boolean insertEvidenceLocked(String orderId, Evidence e, ClosureJournal journal, LockedSaga s,
+            boolean wireIdentity) {
+        String conflictTarget = wireIdentity ? """
+                ON CONFLICT (source_service COLLATE "C", (payload -> '_envelope' ->> 'evidenceId') COLLATE "C")
+                WHERE jsonb_typeof(payload -> '_envelope' -> 'evidenceId') = 'string' DO NOTHING
+                """ : "ON CONFLICT (source_service,operation,entity_id,evidence_version) DO NOTHING";
         int inserted = jdbc.update("""
                 INSERT INTO verified_evidence(evidence_id,order_id,source_service,operation,entity_id,evidence_version,
                     intent_id,payment_attempt_id,status,payload,payload_hash,hash_schema_version,observed_at,verified_at,
@@ -347,8 +446,7 @@ public class SagaPersistenceRepository {
                     ?,?,?,?,?
                 FROM saga_intents i WHERE i.intent_id=? AND i.saga_id=? AND i.command_id=? AND i.operation=?
                   AND i.payment_attempt_id IS NOT DISTINCT FROM ? AND i.payload_hash=?
-                ON CONFLICT (source_service,operation,entity_id,evidence_version) DO NOTHING
-                """, e.id(), orderId, e.sourceService(), e.operation(), e.entityId(), e.version(), e.status(),
+                """ + conflictTarget, e.id(), orderId, e.sourceService(), e.operation(), e.entityId(), e.version(), e.status(),
                 e.payload(), e.evidenceHash(), e.hashVersion(), Timestamp.from(e.observedAt()), s.now(), e.commandId(),
                 e.resourceId(), e.commandHash(), e.evidenceHash(), e.reasonCode(), e.amount(), e.currency(), s.now(),
                 journal == null ? null : journal.id(), journal == null ? null : journal.key(),
@@ -357,6 +455,7 @@ public class SagaPersistenceRepository {
                 journal == null ? null : journal.effectId(),
                 e.intentId(), s.id(), e.commandId(), e.operation(), e.attemptId(), e.commandHash());
         if (inserted == 1) return true;
+        if (wireIdentity) throw new WireEvidenceRace();
         boolean replay = Boolean.TRUE.equals(jdbc.queryForObject("""
                 SELECT EXISTS(SELECT 1 FROM verified_evidence WHERE order_id=? AND source_service=? AND operation=?
                     AND entity_id=? AND evidence_version=? AND intent_id=? AND command_id=?
@@ -369,8 +468,16 @@ public class SagaPersistenceRepository {
                 journal == null ? null : journal.generation(),
                 journal == null || journal.closedAt() == null ? null : Timestamp.from(journal.closedAt()),
                 journal == null ? null : journal.effectId()));
-        if (!replay) throw new IllegalArgumentException("Evidence identity or hash conflicts with persisted data");
+        if (!replay) throw new EvidenceConflictException();
         return false;
+    }
+
+    static final class WireEvidenceRace extends RuntimeException { }
+
+    static final class EvidenceConflictException extends IllegalArgumentException {
+        EvidenceConflictException() {
+            super("Evidence identity or hash conflicts with persisted data");
+        }
     }
 
     record CaptureResult(UUID attemptId, String status, String paymentId, BigDecimal amount, String currency) { }
@@ -494,21 +601,30 @@ public class SagaPersistenceRepository {
                                     AND e.operation='CANCEL' AND e.status='CANCELLATION_RECORDED' AND e.resource_id=o.order_id)
                                 OR (o.type='PAYMENT_REFUND' AND e.source_service='payment-service'
                                     AND e.operation='REFUND' AND e.status='SUCCEEDED'
+                                    AND e.payment_attempt_id=i.payment_attempt_id
                                     AND e.payload->>'paymentId'=o.related_entity_id AND e.resource_id=o.related_entity_id
                                     AND e.payload->>'refundId'=e.entity_id
                                     AND EXISTS (SELECT 1 FROM payment_attempts a JOIN payment_obligations p USING(obligation_id)
                                         WHERE p.order_id=o.order_id AND a.payment_id=o.related_entity_id
-                                          AND a.status='SUCCEEDED' AND a.amount=e.amount AND a.currency=e.currency))
+                                          AND p.successful_attempt_id=a.attempt_id AND a.attempt_id=i.payment_attempt_id
+                                          AND a.status='SUCCEEDED' AND a.debit_evidence='POSTED'
+                                          AND a.amount=e.amount AND a.currency=e.currency))
                                 OR (o.type='CAPTURE_CLOSURE' AND e.source_service='payment-service'
                                     AND e.operation='CAPTURE' AND e.status='NO_EFFECT' AND e.closure_closed_at IS NOT NULL
-                                    AND e.closure_generation>=i.issued_generation
+                                    AND e.closure_generation>=COALESCE(i.dispatch_generation,
+                                        CASE WHEN i.dispatch_authorized_at IS NULL
+                                          AND i.hash_schema_version<>'legacy-pre-v006' THEN i.issued_generation END)
                                     AND e.payment_attempt_id::text=o.related_entity_id)
                                 OR (o.type='RESERVE_CLOSURE' AND e.source_service='inventory-service'
                                     AND e.operation='RESERVE' AND e.status='NO_EFFECT' AND e.closure_closed_at IS NOT NULL
-                                    AND e.closure_generation>=i.issued_generation AND e.resource_id=o.related_entity_id)
+                                    AND e.closure_generation>=COALESCE(i.dispatch_generation,
+                                        CASE WHEN i.dispatch_authorized_at IS NULL
+                                          AND i.hash_schema_version<>'legacy-pre-v006' THEN i.issued_generation END) AND e.resource_id=o.related_entity_id)
                                 OR (o.type='COMMIT_CLOSURE' AND e.source_service='inventory-service'
                                     AND e.operation='COMMIT' AND e.status='NO_EFFECT' AND e.closure_closed_at IS NOT NULL
-                                    AND e.closure_generation>=i.issued_generation AND e.resource_id=o.related_entity_id)
+                                    AND e.closure_generation>=COALESCE(i.dispatch_generation,
+                                        CASE WHEN i.dispatch_authorized_at IS NULL
+                                          AND i.hash_schema_version<>'legacy-pre-v006' THEN i.issued_generation END) AND e.resource_id=o.related_entity_id)
                               ))
                         """, s.now(), obligationId, s.id(), orderId, captureResolution(s.id()).unresolved(), evidenceId) == 1).orElse(false);
     }

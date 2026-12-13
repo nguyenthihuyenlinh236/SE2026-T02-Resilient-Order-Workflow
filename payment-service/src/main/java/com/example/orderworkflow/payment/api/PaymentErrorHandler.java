@@ -1,5 +1,7 @@
 package com.example.orderworkflow.payment.api;
 
+import com.fasterxml.jackson.core.JsonProcessingException;
+import jakarta.validation.ConstraintViolationException;
 import java.util.List;
 import java.util.UUID;
 
@@ -40,7 +42,17 @@ public class PaymentErrorHandler {
                 details, request, false));
     }
 
-    @ExceptionHandler({HttpMessageNotReadableException.class, MissingRequestHeaderException.class})
+    @ExceptionHandler(ConstraintViolationException.class)
+    ResponseEntity<ErrorResponse> validation(ConstraintViolationException exception, HttpServletRequest request) {
+        var details = exception.getConstraintViolations().stream()
+                .map(error -> new ErrorDetail(error.getPropertyPath().toString(), error.getMessage()))
+                .toList();
+        return ResponseEntity.badRequest().body(error("VALIDATION_ERROR", "Request validation failed",
+                details, request, false));
+    }
+
+    @ExceptionHandler({HttpMessageNotReadableException.class, MissingRequestHeaderException.class,
+            JsonProcessingException.class})
     ResponseEntity<ErrorResponse> malformed(Exception exception, HttpServletRequest request) {
         return ResponseEntity.badRequest().body(error("VALIDATION_ERROR", exception.getMessage(),
                 List.of(), request, false));
@@ -55,10 +67,8 @@ public class PaymentErrorHandler {
 
     private static ErrorResponse error(String code, String message, List<ErrorDetail> details,
             HttpServletRequest request, boolean retryable) {
-        String correlationId = request.getHeader("X-Correlation-Id");
-        if (correlationId == null || correlationId.isBlank()) {
-            correlationId = UUID.randomUUID().toString();
-        }
+        var verifiedCorrelation = request.getAttribute(PaymentOrderAuthentication.VERIFIED_CORRELATION);
+        String correlationId = verifiedCorrelation instanceof String correlation ? correlation : UUID.randomUUID().toString();
         return new ErrorResponse(new ErrorBody(code, message, details, correlationId, retryable));
     }
 }

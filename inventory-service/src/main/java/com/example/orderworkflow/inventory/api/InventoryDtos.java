@@ -52,4 +52,8 @@ public final class InventoryDtos {
 
     public record OperationResult(String operation, String idempotencyKey, int responseCode,
             JsonNode responsePayload, Instant completedAt) { }
+
+    public record ForwardOperationResult(String operationId, String operation, String commandId, String intentId,
+            String orderId, String reservationId, String status, String reasonCode,
+            JsonNode responsePayload, Instant completedAt) { }
 }

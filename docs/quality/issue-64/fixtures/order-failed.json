@@ -1,0 +1,18 @@
+{
+  "eventId": "00000000-0000-4000-8000-000000000002",
+  "aggregateId": "ORD-002",
+  "aggregateVersion": 5,
+  "commandId": "cmd-release-001",
+  "correlationId": "corr-ord-002",
+  "schemaVersion": 1,
+  "eventType": "OrderFailed",
+  "occurredAt": "2026-10-29T10:03:00Z",
+  "producer": "order-service",
+  "payloadHash": "be51da18c21bd230189d39679044bea183ff62960698e67eb2d2f3ce035b32d9",
+  "payload": {
+    "orderId": "ORD-002",
+    "status": "FAILED",
+    "reasonCode": "PAYMENT_FAILED",
+    "failedAt": "2026-10-29T10:03:00Z"
+  }
+}

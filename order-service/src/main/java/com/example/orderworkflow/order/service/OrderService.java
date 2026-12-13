@@ -1,10 +1,9 @@
 package com.example.orderworkflow.order.service;
 
 import java.math.BigDecimal;
-import java.security.MessageDigest;
-import java.security.NoSuchAlgorithmException;
+import java.nio.charset.StandardCharsets;
 import java.time.Duration;
-import java.util.HexFormat;
+import java.util.Comparator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -13,21 +12,30 @@ import java.util.UUID;
 import java.util.regex.Pattern;
 
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Isolation;
 import org.springframework.transaction.annotation.Transactional;
 
+import com.example.orderworkflow.order.api.OrderDtos.CatalogItem;
+import com.example.orderworkflow.order.api.OrderDtos.CatalogResponse;
 import com.example.orderworkflow.order.api.OrderDtos.CreateOrderRequest;
+import com.example.orderworkflow.order.api.OrderDtos.ErrorBody;
+import com.example.orderworkflow.order.api.OrderDtos.ErrorResponse;
+import com.example.orderworkflow.order.api.OrderDtos.OrderView;
 import com.example.orderworkflow.order.api.OrderDtos.OrderResponse;
 import com.example.orderworkflow.order.repository.OrderRecords.CatalogProduct;
-import com.example.orderworkflow.order.repository.OrderRecords.OrderRecord;
+import com.example.orderworkflow.order.repository.CanonicalJson;
 import com.example.orderworkflow.order.repository.OrderRepository;
 import com.example.orderworkflow.order.repository.SagaRepository;
+import com.example.orderworkflow.order.security.OrderPrincipal;
 import com.fasterxml.jackson.core.JsonProcessingException;
+import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 
 @Service
 public class OrderService {
     private static final Pattern IDENTIFIER = Pattern.compile("^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$");
     private static final Pattern KEY = Pattern.compile("^[!-~]{1,512}$");
+    private static final String CREATE_HASH_VERSION = "create-order-v1";
     private static final BigDecimal MAX_AMOUNT = new BigDecimal("999999999999.99");
 
     private final OrderRepository repository;
@@ -46,29 +54,40 @@ public class OrderService {
         }
     }
 
-    @Transactional
-    public OrderResponse create(CreateOrderRequest request, String clientId, String key,
-            String requestedCorrelationId) {
-        validateIdentifier(clientId, "X-Client-Id");
-        validateKey(key);
-        var quantities = normalize(request);
-        String requestPayload = canonicalRequest(request.customerId(), request.storeId(), quantities);
-        String payloadHash = hash(requestPayload);
+    public record CreateResult(int status, String correlationId, JsonNode body) { }
 
-        if (!repository.claimIdempotencyKey(clientId, key, payloadHash, requestPayload)) {
-            var existing = repository.findIdempotency(clientId, key)
+    @Transactional
+    public CreateResult create(CreateOrderRequest request, OrderPrincipal principal, String key,
+            String requestedCorrelationId) {
+        String owner = requireCustomer(principal);
+        validateKey(key);
+        if (!"MOCK_BALANCE".equals(request.paymentMethod()) || !Boolean.TRUE.equals(request.paymentConsent())) {
+            throw validation("paymentMethod must be MOCK_BALANCE and paymentConsent must be true");
+        }
+        if (!validText(request.storeId(), 100)) {
+            throw new OrderException(400, "INVALID_STORE", "storeId is invalid");
+        }
+        var quantities = normalize(request);
+        var items = quantities.entrySet().stream()
+                .map(entry -> Map.<String, Object>of("sku", entry.getKey(), "quantity", entry.getValue())).toList();
+        String correlation = correlationId(requestedCorrelationId);
+        String payloadHash = CanonicalJson.sha256(objectMapper.valueToTree(Map.of("storeId", request.storeId(),
+                "items", items, "paymentMethod", request.paymentMethod(), "paymentConsent", request.paymentConsent())));
+
+        if (!repository.claimIdempotencyKey(owner, key, payloadHash, CREATE_HASH_VERSION)) {
+            var existing = repository.findIdempotency(owner, key)
                     .orElseThrow(() -> new IllegalStateException("Conflicting idempotency record is unavailable"));
+            if (!CREATE_HASH_VERSION.equals(existing.hashVersion())) {
+                throw new IllegalStateException("Stored idempotency hash version is unsupported");
+            }
             if (!existing.payloadHash().equals(payloadHash)) {
                 throw new OrderException(409, "IDEMPOTENCY_KEY_CONFLICT",
                         "Idempotency-Key was already used with a different payload");
             }
-            if (existing.orderId() == null) {
+            if (existing.responseCode() == null || existing.responsePayload() == null) {
                 throw new IllegalStateException("Idempotency result is incomplete");
             }
-            if (existing.responsePayload() == null) {
-                throw new IllegalStateException("Idempotent Order response is unavailable");
-            }
-            return readResponse(existing.responsePayload());
+            return readResponse(existing.responseCode(), existing.responsePayload());
         }
 
         List<String> skus = List.copyOf(quantities.keySet());
@@ -76,9 +95,85 @@ public class OrderService {
         for (var product : repository.lockCatalog(request.storeId(), skus)) {
             products.put(product.sku(), product);
         }
-        validateCatalog(skus, products);
 
+        BigDecimal total;
+        try {
+            validateCatalog(skus, products);
+            total = calculateTotal(quantities, products);
+        } catch (OrderException rejection) {
+            // Pricing validation is the only authoritative rejection boundary after arbitration.
+            // The Order aggregate has not been written at this point.
+            var error = new ErrorResponse(new ErrorBody(rejection.code(), rejection.getMessage(),
+                    List.of(), correlation, false));
+            return complete(owner, key, null, rejection.status(), correlation, error);
+        }
+
+        var createdAt = repository.databaseTime();
+        var expireAt = createdAt.plus(ttl);
+        String orderId = "ORD-" + UUID.randomUUID();
+        String reservationId = "RES-" + UUID.randomUUID();
         String currency = products.values().iterator().next().currency();
+        repository.insertOrder(orderId, owner, request.storeId(), total, currency, reservationId,
+                correlation, createdAt, expireAt, "MOCK_ACCOUNT", "CONSENT-" + UUID.randomUUID());
+        repository.insertItems(orderId, quantities, products);
+        sagaRepository.insertSaga(orderId);
+        sagaRepository.bootstrapReserve(orderId, owner, reservationId, request.storeId(), items);
+        var response = new OrderResponse(orderId, "PENDING", createdAt, expireAt, correlation);
+        return complete(owner, key, orderId, 202, correlation, response);
+    }
+
+    private CreateResult complete(String owner, String key, String orderId, int status, String correlation,
+            Object response) {
+        JsonNode body = objectMapper.valueToTree(response);
+        repository.completeIdempotency(owner, key, orderId, status, body.toString());
+        return new CreateResult(status, correlation, body);
+    }
+
+    @Transactional(readOnly = true)
+    public CatalogResponse catalog(String storeId) {
+        if (!validText(storeId, 100)) {
+            throw new OrderException(400, "INVALID_STORE", "storeId is invalid");
+        }
+        var products = repository.findCatalog(storeId);
+        if (products.isEmpty()) {
+            throw new OrderException(404, "CATALOG_NOT_FOUND", "Catalog was not found");
+        }
+        String currency = products.get(0).currency();
+        if (!"VND".equals(currency) || products.stream().anyMatch(product -> !currency.equals(product.currency()))) {
+            throw new IllegalStateException("Catalog cannot be represented with one supported currency");
+        }
+        var items = products.stream().sorted(Comparator.comparing(CatalogProduct::sku))
+                .map(product -> new CatalogItem(product.sku(), product.name(), product.unitPrice().toPlainString(),
+                        product.active())).toList();
+        String version = CanonicalJson.sha256(objectMapper.valueToTree(
+                Map.of("storeId", storeId, "currency", currency, "items", items)));
+        return new CatalogResponse(storeId, currency, version, items);
+    }
+
+    @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
+    public OrderView get(String orderId, OrderPrincipal principal) {
+        String owner = requireCustomer(principal);
+        validateIdentifier(orderId, "orderId");
+        return repository.findOwnedOrder(orderId, owner)
+                .orElseThrow(() -> new OrderException(404, "ORDER_NOT_FOUND", "Order was not found"));
+    }
+
+    private static String requireCustomer(OrderPrincipal principal) {
+        if (principal == null) {
+            throw new OrderException(401, "UNAUTHENTICATED", "Authentication required");
+        }
+        if (!principal.roles().contains("CUSTOMER")) {
+            throw new OrderException(403, "FORBIDDEN", "Access denied");
+        }
+        return principal.principalId();
+    }
+
+    private static boolean validText(String text, int maxLength) {
+        return text != null && !text.isBlank() && text.length() <= maxLength && text.indexOf(0) < 0
+                && StandardCharsets.UTF_8.newEncoder().canEncode(text);
+    }
+
+    private static BigDecimal calculateTotal(Map<String, Integer> quantities, Map<String, CatalogProduct> products) {
         BigDecimal total = BigDecimal.ZERO.setScale(2);
         for (var item : quantities.entrySet()) {
             BigDecimal line = products.get(item.getKey()).unitPrice()
@@ -88,59 +183,15 @@ public class OrderService {
                 throw validation("Order amount exceeds the supported decimal range");
             }
         }
-
-        var createdAt = repository.databaseTime();
-        var expireAt = createdAt.plus(ttl);
-        String orderId = "ORD-" + UUID.randomUUID().toString().replace("-", "");
-        String reservationId = "RES-" + UUID.randomUUID().toString().replace("-", "");
-        String correlationId = correlationId(requestedCorrelationId);
-        repository.insertOrder(orderId, request.customerId(), clientId, request.storeId(), total, currency,
-                reservationId, correlationId, createdAt, expireAt);
-        repository.insertItems(orderId, quantities, products);
-        var sagaId = sagaRepository.insertSaga(orderId);
-        String inventoryRequest = reserveRequest(orderId, reservationId, request.storeId(), quantities);
-        sagaRepository.insertInitialReserveStep(sagaId, correlationId, "reserve:" + orderId + ":v1",
-                reserveSnapshot(inventoryRequest), inventoryRequest);
-        var response = new OrderResponse(orderId, "PENDING", createdAt, expireAt, correlationId);
-        repository.completeIdempotency(clientId, key, orderId, writeJson(response));
-        return response;
-    }
-
-    private String reserveRequest(String orderId, String reservationId, String storeId,
-            Map<String, Integer> quantities) {
-        var items = quantities.entrySet().stream().map(entry -> {
-            var item = new LinkedHashMap<String, Object>();
-            item.put("sku", entry.getKey());
-            item.put("quantity", entry.getValue());
-            return item;
-        }).toList();
-        var payload = new LinkedHashMap<String, Object>();
-        payload.put("orderId", orderId);
-        payload.put("reservationId", reservationId);
-        payload.put("storeId", storeId);
-        payload.put("items", items);
-        return writeJson(payload);
-    }
-
-    private String reserveSnapshot(String inventoryRequest) {
-        var payload = new LinkedHashMap<String, Object>();
-        payload.put("schemaVersion", 1);
-        try { payload.put("inventoryRequest", objectMapper.readTree(inventoryRequest)); }
-        catch (Exception exception) { throw new IllegalStateException("Reserve payload could not be parsed", exception); }
-        return writeJson(payload);
-    }
-
-    @Transactional(readOnly = true)
-    public OrderResponse get(String orderId) {
-        validateIdentifier(orderId, "orderId");
-        return repository.findOrder(orderId).map(OrderService::response)
-                .orElseThrow(() -> new OrderException(404, "ORDER_NOT_FOUND", "Order was not found"));
+        return total;
     }
 
     private static TreeMap<String, Integer> normalize(CreateOrderRequest request) {
-        validateIdentifier(request.customerId(), "customerId");
         var quantities = new TreeMap<String, Integer>();
         for (var item : request.items()) {
+            if (!validText(item.sku(), 128)) {
+                throw validation("sku is invalid");
+            }
             try {
                 quantities.merge(item.sku(), item.quantity(), Math::addExact);
             } catch (ArithmeticException exception) {
@@ -174,42 +225,14 @@ public class OrderService {
         }
     }
 
-    private String canonicalRequest(String customerId, String storeId, Map<String, Integer> quantities) {
-        var items = quantities.entrySet().stream()
-                .map(entry -> {
-                    var item = new LinkedHashMap<String, Object>();
-                    item.put("sku", entry.getKey());
-                    item.put("quantity", entry.getValue());
-                    return item;
-                })
-                .toList();
-        var payload = new LinkedHashMap<String, Object>();
-        payload.put("customerId", customerId);
-        payload.put("storeId", storeId);
-        payload.put("items", items);
-        return writeJson(payload);
-    }
-
-    private static String hash(String canonical) {
+    private CreateResult readResponse(int status, String value) {
         try {
-            return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256")
-                    .digest(canonical.getBytes(java.nio.charset.StandardCharsets.UTF_8)));
-        } catch (NoSuchAlgorithmException exception) {
-            throw new IllegalStateException(exception);
-        }
-    }
-
-    private String writeJson(Object value) {
-        try {
-            return objectMapper.writeValueAsString(value);
-        } catch (JsonProcessingException exception) {
-            throw new IllegalStateException("Canonical JSON could not be written", exception);
-        }
-    }
-
-    private OrderResponse readResponse(String value) {
-        try {
-            return objectMapper.readValue(value, OrderResponse.class);
+            var body = objectMapper.readTree(value);
+            String correlation = (status == 202 ? body : body.path("error")).path("correlationId").asText();
+            if (correlation.isEmpty()) {
+                throw new IllegalStateException("Stored idempotency response is missing its correlation ID");
+            }
+            return new CreateResult(status, correlation, body);
         } catch (JsonProcessingException exception) {
             throw new IllegalStateException("Stored idempotency response is invalid", exception);
         }
@@ -240,8 +263,4 @@ public class OrderService {
         return new OrderException(400, "VALIDATION_ERROR", message);
     }
 
-    private static OrderResponse response(OrderRecord order) {
-        return new OrderResponse(order.orderId(), order.status(), order.createdAt(), order.expireAt(),
-                order.correlationId());
-    }
 }

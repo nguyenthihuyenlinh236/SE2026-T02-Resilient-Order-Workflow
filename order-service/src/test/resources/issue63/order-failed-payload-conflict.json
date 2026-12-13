@@ -1,0 +1,18 @@
+{
+  "eventId": "00000000-0000-4000-8000-000000000002",
+  "aggregateId": "ORD-002",
+  "aggregateVersion": 5,
+  "commandId": "cmd-release-001",
+  "correlationId": "corr-ord-002",
+  "schemaVersion": 1,
+  "eventType": "OrderFailed",
+  "occurredAt": "2026-10-29T10:03:00Z",
+  "producer": "order-service",
+  "payloadHash": "bdd67504fd0d6c8d6aaad0ede4a16773814fb7d800636d4c0f4e5484829e77f6",
+  "payload": {
+    "orderId": "ORD-002",
+    "status": "FAILED",
+    "reasonCode": "INVENTORY_REJECTED",
+    "failedAt": "2026-10-29T10:03:00Z"
+  }
+}

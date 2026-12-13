@@ -1,0 +1,115 @@
+{
+  "fixtureVersion": 1,
+  "baseline": "c30c02a148d1b8f5fcb8bc00c783d1b72a8462f1",
+  "consumerName": "notification.order-events.v1",
+  "cases": [
+    {
+      "name": "confirmed",
+      "body": "order-confirmed.json",
+      "exchange": "row.events.v1",
+      "routingKey": "order.confirmed.v1",
+      "properties": {
+        "message_id": "00000000-0000-4000-8000-000000000001",
+        "correlation_id": "corr-ord-001",
+        "content_type": "application/json",
+        "delivery_mode": 2,
+        "content_encoding": "UTF-8",
+        "type": "OrderConfirmed"
+      },
+      "redelivered": false,
+      "envelopeDedupeHash": "caacf7c7e4519bc175cd581f98eff5d6a77d6e6dd5a5c586246e5093ba25f2da",
+      "expected": "NEW",
+      "mandatory": true
+    },
+    {
+      "name": "failed",
+      "body": "order-failed.json",
+      "exchange": "row.events.v1",
+      "routingKey": "order.failed.v1",
+      "properties": {
+        "message_id": "00000000-0000-4000-8000-000000000002",
+        "correlation_id": "corr-ord-002",
+        "content_type": "application/json",
+        "delivery_mode": 2,
+        "content_encoding": "UTF-8",
+        "type": "OrderFailed"
+      },
+      "redelivered": false,
+      "envelopeDedupeHash": "15f9a634c6c989d30b54410ba7aa572e11992ea3f65019d237ae802484c5a999",
+      "expected": "NEW",
+      "mandatory": true
+    },
+    {
+      "name": "expired",
+      "body": "order-expired.json",
+      "exchange": "row.events.v1",
+      "routingKey": "order.expired.v1",
+      "properties": {
+        "message_id": "00000000-0000-4000-8000-000000000003",
+        "correlation_id": "corr-ord-003",
+        "content_type": "application/json",
+        "delivery_mode": 2,
+        "content_encoding": "UTF-8",
+        "type": "OrderExpired"
+      },
+      "redelivered": false,
+      "envelopeDedupeHash": "7f977869e43d5117f586a07a9444d8d4622531865454cf7daf266093a13299aa",
+      "expected": "NEW",
+      "mandatory": true
+    },
+    {
+      "name": "confirmed-redelivery",
+      "body": "order-confirmed.json",
+      "exchange": "row.events.v1",
+      "routingKey": "order.confirmed.v1",
+      "properties": {
+        "message_id": "00000000-0000-4000-8000-000000000001",
+        "correlation_id": "corr-ord-001",
+        "content_type": "application/json",
+        "delivery_mode": 2,
+        "content_encoding": "UTF-8",
+        "type": "OrderConfirmed"
+      },
+      "redelivered": true,
+      "envelopeDedupeHash": "caacf7c7e4519bc175cd581f98eff5d6a77d6e6dd5a5c586246e5093ba25f2da",
+      "expected": "DUPLICATE",
+      "mandatory": true
+    },
+    {
+      "name": "failed-payload-conflict",
+      "body": "order-failed-payload-conflict.json",
+      "exchange": "row.events.v1",
+      "routingKey": "order.failed.v1",
+      "properties": {
+        "message_id": "00000000-0000-4000-8000-000000000002",
+        "correlation_id": "corr-ord-002",
+        "content_type": "application/json",
+        "delivery_mode": 2,
+        "content_encoding": "UTF-8",
+        "type": "OrderFailed"
+      },
+      "redelivered": false,
+      "envelopeDedupeHash": "3f1fac58c6f9c2af2d072f65970f8252804132fca2cce763df51b1f808a01fed",
+      "expected": "CONFLICT_AFTER_FAILED",
+      "mandatory": true
+    },
+    {
+      "name": "confirmed-envelope-conflict",
+      "body": "order-confirmed-envelope-conflict.json",
+      "exchange": "row.events.v1",
+      "routingKey": "order.confirmed.v1",
+      "properties": {
+        "message_id": "00000000-0000-4000-8000-000000000001",
+        "correlation_id": "corr-ord-001-conflict",
+        "content_type": "application/json",
+        "delivery_mode": 2,
+        "content_encoding": "UTF-8",
+        "type": "OrderConfirmed"
+      },
+      "redelivered": false,
+      "envelopeDedupeHash": "d846a56a38f7650b6e78b72ea8816c256498567a390eb3c675229f76b93f3f09",
+      "expected": "CONFLICT_AFTER_CONFIRMED",
+      "mandatory": true
+    }
+  ]
+}

@@ -1,0 +1,77 @@
+package com.example.orderworkflow.payment.service;
+
+import com.example.orderworkflow.payment.repository.CanonicalCaptureReplayRepository;
+import com.example.orderworkflow.payment.repository.PaymentEffectRepository;
+import com.example.orderworkflow.payment.repository.PaymentEffectRepository.Invocation;
+import com.fasterxml.jackson.databind.JsonNode;
+import java.util.UUID;
+import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
+
+/** Internal Capture transaction. No HTTP endpoint supplies a grant in this checkpoint. */
+@Service
+public class CanonicalCaptureService {
+    /** Domain/query fixture grant with an already supplied invocation. */
+    public record VerifiedCapture(String principalId, String payloadHash, int ordinal, Invocation invocation) {}
+
+    /** Trusted Attempt binding supplied by the D1 fixture until Order Attempt authority is integrated. */
+    public record VerifiedAttempt(String principalId, String payloadHash, int ordinal) {}
+
+    private final PaymentEffectRepository effects;
+    private final CanonicalCaptureReplayRepository journal;
+    private final PaymentOrderGateClient gate;
+
+    public CanonicalCaptureService(PaymentEffectRepository effects, CanonicalCaptureReplayRepository journal,
+            PaymentOrderGateClient gate) {
+        this.effects = effects;
+        this.journal = journal;
+        this.gate = gate;
+    }
+
+    /** Forward Capture entry point for an independently verified Attempt binding. */
+    @Transactional
+    public JsonNode captureWithGate(CanonicalCaptureCommand command, VerifiedAttempt grant) {
+        if (grant == null || grant.ordinal() < 1
+                || !command.ownerPrincipalId().equals(grant.principalId())
+                || !command.payloadHash().equals(grant.payloadHash())) {
+            throw new PaymentException(409, "GATE_DENIED", "Capture does not match the verified Order Attempt");
+        }
+        effects.lockCaptureWriter(command.orderId(), grant.principalId());
+        var saved = journal.findReplay(command, grant.principalId());
+        if (saved.isPresent()) return saved.get();
+
+        effects.lockCaptureForGate(command, grant.principalId(), grant.payloadHash(), grant.ordinal());
+        UUID invocationId = UUID.randomUUID();
+        UUID targetTransactionId = UUID.randomUUID();
+        gate.requireAccepted(command, invocationId, targetTransactionId);
+        var accepted = new Invocation(command.commandId(), command.intentId(), targetTransactionId.toString(),
+                command.generation());
+        return applyCapture(command, grant.principalId(), grant.payloadHash(), grant.ordinal(), accepted);
+    }
+
+    /** The grant and accepted invocation are supplied by trusted authority, never by the Capture body. */
+    @Transactional
+    public JsonNode capture(CanonicalCaptureCommand command, VerifiedCapture grant) {
+        if (grant == null || grant.invocation() == null || grant.ordinal() < 1
+                || !command.ownerPrincipalId().equals(grant.principalId())
+                || !command.payloadHash().equals(grant.payloadHash())
+                || !command.commandId().equals(grant.invocation().commandId())
+                || !command.intentId().equals(grant.invocation().intentId())
+                || command.generation() != grant.invocation().generation()) {
+            throw new PaymentException(409, "GATE_DENIED", "Capture does not match the verified Order grant");
+        }
+        effects.lockCaptureWriter(command.orderId(), grant.principalId());
+        // Check the immutable result under the same account lock as preparation and debit.
+        var saved = journal.findReplay(command, grant.principalId());
+        if (saved.isPresent()) return saved.get();
+        return applyCapture(command, grant.principalId(), grant.payloadHash(), grant.ordinal(), grant.invocation());
+    }
+
+    private JsonNode applyCapture(CanonicalCaptureCommand command, String principal, String hash, int ordinal,
+            Invocation accepted) {
+        effects.prepareCapture(command, principal, hash, ordinal, accepted);
+        effects.postCapture(command.orderId(), command.obligationId(), principal, command.attemptId(), accepted);
+        return journal.replay(command, principal)
+                .orElseThrow(() -> new IllegalStateException("Capture did not produce a final journal snapshot"));
+    }
+}

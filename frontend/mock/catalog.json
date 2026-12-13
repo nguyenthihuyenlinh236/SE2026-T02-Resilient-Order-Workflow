@@ -1,0 +1,15 @@
+{
+  "DEMO-STORE": {
+    "storeId": "DEMO-STORE",
+    "currency": "VND",
+    "priceVersion": "fixture-demo-v1",
+    "items": [
+      {"sku":"COFFEE-01","name":"Cà phê rang xay","unitPrice":"120000","availableForOrder":true},
+      {"sku":"TEA-01","name":"Trà sen","unitPrice":"85000","availableForOrder":true},
+      {"sku":"COCOA-01","name":"Bột ca cao","unitPrice":"95000","availableForOrder":false}
+    ]
+  },
+  "EMPTY-STORE": {
+    "storeId":"EMPTY-STORE","currency":"VND","priceVersion":"fixture-empty-v1","items":[]
+  }
+}

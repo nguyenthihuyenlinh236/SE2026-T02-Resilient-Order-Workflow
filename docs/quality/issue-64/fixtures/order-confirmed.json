@@ -1,0 +1,17 @@
+{
+  "eventId": "00000000-0000-4000-8000-000000000001",
+  "aggregateId": "ORD-001",
+  "aggregateVersion": 7,
+  "commandId": "cmd-capture-001",
+  "correlationId": "corr-ord-001",
+  "schemaVersion": 1,
+  "eventType": "OrderConfirmed",
+  "occurredAt": "2026-10-29T10:00:06Z",
+  "producer": "order-service",
+  "payloadHash": "daf605286700dabcc56f3ba8a254f60b3d6f6d4dded460134df966f7b565f913",
+  "payload": {
+    "orderId": "ORD-001",
+    "status": "CONFIRMED",
+    "confirmedAt": "2026-10-29T10:00:06Z"
+  }
+}
