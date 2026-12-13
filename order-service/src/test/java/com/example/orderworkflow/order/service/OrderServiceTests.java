@@ -29,6 +29,7 @@ import com.example.orderworkflow.order.repository.OrderRecords.CatalogProduct;
 import com.example.orderworkflow.order.repository.OrderRecords.IdempotencyRecord;
 import com.example.orderworkflow.order.repository.OrderRepository;
 import com.example.orderworkflow.order.repository.SagaRepository;
+import com.example.orderworkflow.order.repository.SagaPersistenceRepository;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.datatype.jsr310.JavaTimeModule;
 
@@ -36,6 +37,7 @@ import com.fasterxml.jackson.datatype.jsr310.JavaTimeModule;
 class OrderServiceTests {
     @Mock OrderRepository repository;
     @Mock SagaRepository sagaRepository;
+    @Mock SagaPersistenceRepository persistence;
     @Mock OrderPrincipal principal;
     OrderService service;
 
@@ -43,7 +45,7 @@ class OrderServiceTests {
     void setUp() {
         org.mockito.Mockito.lenient().when(principal.principalId()).thenReturn("CLIENT-001");
         when(principal.roles()).thenReturn(List.of("CUSTOMER"));
-        service = new OrderService(repository, sagaRepository,
+        service = new OrderService(repository, sagaRepository, persistence,
                 new ObjectMapper().registerModule(new JavaTimeModule())
                         .disable(com.fasterxml.jackson.databind.SerializationFeature.WRITE_DATES_AS_TIMESTAMPS),
                 Duration.ofMinutes(15));
