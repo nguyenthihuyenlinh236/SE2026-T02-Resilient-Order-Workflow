@@ -399,7 +399,22 @@ class InventoryReserveIntegrationTests {
         assertThat(service.reservation(request.reservationId()).status()).isEqualTo("RESERVED");
         assertThat(jdbc.queryForObject("SELECT count(*) FROM inventory_operations", Integer.class)).isOne();
         var committed = forward.commit(commit);
-        assertThat(forward.commit(commit)).isEqualTo(committed);
+        var stateAfterCommit = compensationState();
+        for (int replayNumber = 1; replayNumber <= 10; replayNumber++) {
+            assertThat(forward.commit(commit)).as("Commit replay %d", replayNumber).isEqualTo(committed);
+        }
+        assertThat(compensationState()).isEqualTo(stateAfterCommit);
+
+        var changedIdentity = new CommandIdentity("COMMIT", commitIdentity.orderId(), commitIdentity.reservationId(),
+                commitIdentity.commandId(), commitIdentity.intentId(), commitIdentity.key(),
+                "d".repeat(64), commitIdentity.hashVersion());
+        var changedCommit = new ForwardInventoryEnvelope.Commit(changedIdentity, "COMMIT-002", fence);
+        assertThatThrownBy(() -> forward.commit(changedCommit))
+                .isInstanceOfSatisfying(InventoryException.class, error -> {
+                    assertThat(error.status()).isEqualTo(409);
+                    assertThat(error.code()).isEqualTo("IDEMPOTENCY_KEY_CONFLICT");
+                });
+        assertThat(compensationState()).isEqualTo(stateAfterCommit);
         assertThat(jdbc.queryForMap("""
                 SELECT evidence_id, evidence_hash, resource_version, observed_at, result::text
                 FROM inventory_journal_proof_history WHERE operation = 'RESERVE'
