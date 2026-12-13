@@ -884,7 +884,7 @@ class PaymentCaptureIntegrationTests {
 
     @ParameterizedTest
     @ValueSource(ints = {175, 50})
-    void forwardCaptureUsesFreshGatePerTransactionAndRollsBackBeforeReplay(int balance) {
+    void forwardCaptureUsesFreshGatePerTransactionAndRollsBackBeforeReplay(int balance) throws Exception {
         var db = migratedDatabase("capture_forward_transaction_" + balance, "8");
         var jdbc = new JdbcTemplate(db);
         var manager = new DataSourceTransactionManager(db);
@@ -977,6 +977,56 @@ class PaymentCaptureIntegrationTests {
                 .isEqualTo(funded ? List.of(command.attemptId()) : List.of());
         assertThat(jdbc.queryForList("SELECT target_transaction_id FROM operation_journal", String.class))
                 .containsExactly(targets.get(3).toString());
+
+        var json = new ObjectMapper();
+        var mvc = MockMvcBuilders.standaloneSetup(new com.example.orderworkflow.payment.api.PaymentJournalProofController(
+                        new PaymentEffectRepository(jdbc, mode)))
+                .setControllerAdvice(new PaymentErrorHandler())
+                .addInterceptors(application.getBean("paymentOrderAuthentication", HandlerInterceptor.class))
+                .build();
+        String lookup = "/internal/v1/journal-proofs/" + command.intentId() + "/versions/";
+        String query = "?operation=CAPTURE&commandId=" + command.commandId();
+        String path = lookup + "1" + query;
+        var credentials = orderHeaders("trace");
+        assertThat(http.exchange(path, HttpMethod.HEAD, HttpEntity.EMPTY, Void.class).getStatusCode())
+                .isEqualTo(HttpStatus.UNAUTHORIZED);
+        mvc.perform(get(path)).andExpect(status().isUnauthorized());
+        mvc.perform(get(path).header("Authorization", "Bearer " + "x".repeat(43)).header("X-Correlation-Id", "trace"))
+                .andExpect(status().isUnauthorized());
+        mvc.perform(get(path).header("Authorization", credentials.getFirst("Authorization")))
+                .andExpect(status().isBadRequest());
+        mvc.perform(get(path + "&commandId=" + command.commandId()).headers(credentials))
+                .andExpect(status().isBadRequest());
+        mvc.perform(get(lookup + "-1" + query).headers(credentials)).andExpect(status().isBadRequest());
+        mvc.perform(get(lookup + "2" + query).headers(credentials)).andExpect(status().isNotFound());
+        mvc.perform(get(lookup + "1?operation=REFUND&commandId=" + command.commandId()).headers(credentials))
+                .andExpect(status().isNotFound());
+        mvc.perform(get(lookup + "1?operation=CAPTURE&commandId=" + UUID.randomUUID()).headers(credentials))
+                .andExpect(status().isNotFound());
+        var historical = json.readTree(mvc.perform(get(path).headers(credentials)).andExpect(status().isOk())
+                .andReturn().getResponse().getContentAsByteArray());
+        assertThat(historical.size()).isEqualTo(20);
+        assertThat(historical.path("amount").asText()).isEqualTo(committed.path("amount").asText());
+        assertThat(historical.path("resourceVersion").isIntegralNumber()).isTrue();
+        assertThat(historical.path("closure").isNull()).isTrue();
+        assertThat(historical.path("tombstone").isNull()).isTrue();
+        assertThat(historical.path("commandKey").asText()).isEqualTo(command.idempotencyKey());
+        assertThat(historical.path("result").path("debitEvidence")).isEqualTo(committed.path("debitEvidence"));
+        var preimage = new TreeMap<String, com.fasterxml.jackson.databind.JsonNode>();
+        historical.fields().forEachRemaining(field -> preimage.put(field.getKey(), field.getValue()));
+        List.of("result", "commandKey", "closure", "tombstone", "evidenceHash").forEach(preimage::remove);
+        assertThat(preimage).hasSize(15);
+        assertThat(historical.path("evidenceHash").asText()).isEqualTo(HexFormat.of().formatHex(
+                MessageDigest.getInstance("SHA-256").digest(json.writeValueAsBytes(preimage))));
+
+        if (!funded) {
+            jdbc.update("UPDATE mock_accounts SET balance = 150 WHERE account_id = 'ACCT-1'");
+            var next = retryCommand(command.obligationId(), "b");
+            var nextGrant = new CanonicalCaptureService.VerifiedAttempt("OWNER-1", next.payloadHash(), 2);
+            assertThat(forward.captureWithGate(next, nextGrant).path("status").asText()).isEqualTo("SUCCEEDED");
+            assertThat(json.readTree(mvc.perform(get(path).headers(credentials)).andExpect(status().isOk())
+                    .andReturn().getResponse().getContentAsByteArray())).isEqualTo(historical);
+        }
     }
 
     @Test

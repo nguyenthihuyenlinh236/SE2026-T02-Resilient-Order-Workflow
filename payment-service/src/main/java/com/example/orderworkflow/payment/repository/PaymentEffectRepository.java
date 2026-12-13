@@ -4,11 +4,15 @@ import com.example.orderworkflow.payment.service.CanonicalCaptureCommand;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.core.json.JsonWriteFeature;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.JsonNode;
 import java.math.BigDecimal;
+import java.math.BigInteger;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.util.HexFormat;
+import java.util.Map;
+import java.util.Optional;
 import java.util.TreeMap;
 import java.util.UUID;
 
@@ -236,22 +240,8 @@ public class PaymentEffectRepository {
         // This slice only records Capture's immutable final outcome. The unique stream key
         // rejects a second binding for the same Attempt instead of assigning another version.
         int version = 1;
-        var fields = new TreeMap<String, Object>();
-        fields.put("evidenceId", evidenceId);
-        fields.put("sourceService", "payment-service");
-        fields.put("orderId", journal.get("order_id"));
-        fields.put("intentId", command.intentId().toString());
-        fields.put("operation", "CAPTURE");
-        fields.put("commandId", command.commandId().toString());
-        fields.put("attemptId", command.attemptId().toString());
-        fields.put("resourceId", journal.get("payment_id"));
-        fields.put("status", journal.get("final_status"));
-        fields.put("reasonCode", journal.get("reason_code"));
-        fields.put("amount", journal.get("amount"));
-        fields.put("currency", journal.get("currency"));
-        fields.put("resourceVersion", version);
-        fields.put("observedAt", observedAt.toInstant().toString());
-        fields.put("commandPayloadHash", command.payloadHash());
+        var fields = captureEvidenceFields(journal, command.intentId(), command.commandId(), command.attemptId(),
+                evidenceId, BigInteger.ONE, observedAt, command.payloadHash());
         var result = PROOF_JSON.createObjectNode()
                 .put("paymentId", (String) journal.get("payment_id"))
                 .put("debitEvidence", (String) journal.get("debit_evidence"))
@@ -270,6 +260,62 @@ public class PaymentEffectRepository {
         } catch (JsonProcessingException | NoSuchAlgorithmException e) {
             throw new IllegalStateException("Cannot hash Capture proof", e);
         }
+    }
+
+    @Transactional(readOnly = true, timeout = 2)
+    public Optional<JsonNode> findCaptureProof(UUID intentId, BigInteger version, String operation, UUID commandId) {
+        var rows = jdbc.queryForList("""
+                SELECT p.attempt_id, p.evidence_id, p.resource_version, p.observed_at, p.evidence_hash, p.result::text,
+                       j.idempotency_key, j.request_hash, j.final_status,
+                       j.response_snapshot->>'orderId' AS order_id, j.response_snapshot->>'paymentId' AS payment_id,
+                       j.response_snapshot->>'reasonCode' AS reason_code, j.response_snapshot->>'amount' AS amount,
+                       j.response_snapshot->>'currency' AS currency
+                FROM payment_journal_proof_history p
+                JOIN operation_journal j ON j.journal_id = p.journal_id AND j.operation = p.operation
+                    AND j.intent_id = p.intent_id AND j.command_id = p.command_id
+                    AND j.response_snapshot->>'attemptId' = p.attempt_id::text
+                WHERE p.intent_id = ? AND p.resource_version = ? AND p.operation = ? AND p.command_id = ?
+                    AND j.hash_schema_version = 'canonical-v1' AND j.final_status IN ('SUCCEEDED', 'FAILED')
+                """, intentId, new BigDecimal(version), operation, commandId);
+        if (rows.isEmpty()) return Optional.empty();
+        var saved = rows.get(0);
+        var fields = captureEvidenceFields(saved, intentId, commandId, (UUID) saved.get("attempt_id"),
+                (String) saved.get("evidence_id"), ((BigDecimal) saved.get("resource_version")).toBigIntegerExact(),
+                (java.sql.Timestamp) saved.get("observed_at"), (String) saved.get("request_hash"));
+        var proof = PROOF_JSON.createObjectNode();
+        fields.forEach((name, value) -> proof.set(name, PROOF_JSON.valueToTree(value)));
+        proof.put("evidenceHash", (String) saved.get("evidence_hash"));
+        proof.put("commandKey", (String) saved.get("idempotency_key"));
+        try {
+            proof.set("result", PROOF_JSON.readTree((String) saved.get("result")));
+        } catch (JsonProcessingException e) {
+            throw new IllegalStateException("Invalid persisted Capture proof", e);
+        }
+        proof.putNull("closure");
+        proof.putNull("tombstone");
+        return Optional.of(proof);
+    }
+
+    private static TreeMap<String, Object> captureEvidenceFields(Map<String, Object> journal, UUID intentId,
+            UUID commandId, UUID attemptId, String evidenceId, BigInteger version, java.sql.Timestamp observedAt,
+            String commandHash) {
+        var fields = new TreeMap<String, Object>();
+        fields.put("evidenceId", evidenceId);
+        fields.put("sourceService", "payment-service");
+        fields.put("orderId", journal.get("order_id"));
+        fields.put("intentId", intentId.toString());
+        fields.put("operation", "CAPTURE");
+        fields.put("commandId", commandId.toString());
+        fields.put("attemptId", attemptId.toString());
+        fields.put("resourceId", journal.get("payment_id"));
+        fields.put("status", journal.get("final_status"));
+        fields.put("reasonCode", journal.get("reason_code"));
+        fields.put("amount", journal.get("amount"));
+        fields.put("currency", journal.get("currency"));
+        fields.put("resourceVersion", version);
+        fields.put("observedAt", observedAt.toInstant().toString());
+        fields.put("commandPayloadHash", commandHash);
+        return fields;
     }
 
     @Transactional(propagation = Propagation.MANDATORY)
