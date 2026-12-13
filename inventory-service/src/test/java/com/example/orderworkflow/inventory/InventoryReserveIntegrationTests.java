@@ -138,6 +138,16 @@ class InventoryReserveIntegrationTests {
                 com.example.orderworkflow.inventory.api.InventoryContractResponses.ReleaseResponse.class);
         assertThat(replayedInternal.getStatusCode()).isEqualTo(HttpStatus.OK);
         assertThat(replayedInternal.getBody().releasedAt()).isEqualTo(savedInternal.releasedAt());
+        for (int replayNumber = 2; replayNumber <= 10; replayNumber++) {
+            var replay = compensationPost("/internal/v1/reservations/" + internalRequest.reservationId() + "/release",
+                    internalRelease, internalKey, token,
+                    com.example.orderworkflow.inventory.api.InventoryContractResponses.ReleaseResponse.class);
+            assertThat(replay.getStatusCode()).as("Internal Release replay %d status", replayNumber)
+                    .isEqualTo(HttpStatus.OK);
+            assertThat(replay.getBody()).as("Internal Release replay %d body", replayNumber)
+                    .isEqualTo(replayedInternal.getBody());
+        }
+        assertThat(compensationState()).isEqualTo(before);
         var conflict = compensationPost(releasePath,
                 new ReleaseRequest(request.orderId(), request.reservationId(), "EXPIRED"), releaseKey, token, ApiError.class);
         assertThat(conflict.getStatusCode()).isEqualTo(HttpStatus.CONFLICT);
