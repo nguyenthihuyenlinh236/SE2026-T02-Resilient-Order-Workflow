@@ -118,14 +118,30 @@ class InventoryLifecycleIntegrationTests {
         var undone = commitService.undo(undo, "COMMIT-53", "UNDO-53", "expiry");
         assertThat(inventory.stock("STORE", "A").availableQuantity()).isEqualTo(10);
         assertThat(inventory.reservation(request.reservationId()).status()).isEqualTo("RELEASED");
+        String stateSql = """
+                SELECT jsonb_build_array(
+                    (SELECT jsonb_agg(to_jsonb(i) ORDER BY store_id, sku) FROM inventory i),
+                    (SELECT jsonb_agg(to_jsonb(r) ORDER BY reservation_id) FROM reservations r),
+                    (SELECT jsonb_agg(to_jsonb(o) ORDER BY idempotency_key) FROM inventory_operations o)
+                )::text
+                """;
+        String stateAfterUndo = jdbc.queryForObject(stateSql, String.class);
         assertThat(commitService.commit(commit, "COMMIT-53")).isEqualTo(committed);
-        assertThat(commitService.undo(undo, "COMMIT-53", "UNDO-53", "expiry")).isEqualTo(undone);
+        for (int replayNumber = 1; replayNumber <= 10; replayNumber++) {
+            assertThat(commitService.undo(undo, "COMMIT-53", "UNDO-53", "expiry"))
+                    .as("Undo Commit replay %d", replayNumber).isEqualTo(undone);
+        }
+        assertThat(jdbc.queryForObject(stateSql, String.class)).isEqualTo(stateAfterUndo);
         assertThatThrownBy(() -> lifecycle.operation(undo.idempotencyKey()))
                 .isInstanceOfSatisfying(InventoryException.class,
                         error -> assertThat(error.code()).isEqualTo("OPERATION_NOT_FOUND"));
         assertThatThrownBy(() -> commitService.undo(undoCommand("COMMIT-53", "another reason"), "COMMIT-53",
                 "UNDO-53", "another reason")).isInstanceOfSatisfying(InventoryException.class,
-                        error -> assertThat(error.code()).isEqualTo("IDEMPOTENCY_KEY_CONFLICT"));
+                        error -> {
+                            assertThat(error.status()).isEqualTo(409);
+                            assertThat(error.code()).isEqualTo("IDEMPOTENCY_KEY_CONFLICT");
+                        });
+        assertThat(jdbc.queryForObject(stateSql, String.class)).isEqualTo(stateAfterUndo);
         assertThat(count("inventory_operations")).isEqualTo(3);
         verify(effectAuthority).require("COMMIT", commit);
         verify(effectAuthority, times(2)).require("UNDO_COMMIT", undo);
