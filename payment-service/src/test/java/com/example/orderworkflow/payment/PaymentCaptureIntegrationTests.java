@@ -882,14 +882,18 @@ class PaymentCaptureIntegrationTests {
                 .isEqualTo("TX-2");
     }
 
-    @Test
-    void forwardCaptureUsesFreshGatePerTransactionAndRollsBackBeforeReplay() {
-        var db = migratedDatabase("capture_forward_transaction", "7");
+    @ParameterizedTest
+    @ValueSource(ints = {175, 50})
+    void forwardCaptureUsesFreshGatePerTransactionAndRollsBackBeforeReplay(int balance) {
+        var db = migratedDatabase("capture_forward_transaction_" + balance, "8");
         var jdbc = new JdbcTemplate(db);
         var manager = new DataSourceTransactionManager(db);
         var mode = new PaymentWriteModeRepository(jdbc);
         new TransactionTemplate(manager).executeWithoutResult(status -> mode.cutOverToCanonical());
-        jdbc.update("INSERT INTO mock_accounts VALUES ('ACCT-1', 'OWNER-1', 'VND', 175, 0)");
+        jdbc.update("INSERT INTO mock_accounts VALUES ('ACCT-1', 'OWNER-1', 'VND', ?, 0)", balance);
+        var accountBefore = jdbc.queryForMap("SELECT * FROM mock_accounts");
+        var effectTables = List.of("payment_obligations", "payment_attempts", "payment_ledger",
+                "operation_journal", "payment_journal_proof_history");
 
         var command = retryCommand(UUID.randomUUID(), "a");
         var grant = new CanonicalCaptureService.VerifiedAttempt("OWNER-1", command.payloadHash(), 1);
@@ -902,7 +906,7 @@ class PaymentCaptureIntegrationTests {
                     SELECT status = 'GUARD_ONLY' AND account_id IS NULL AND amount IS NULL AND currency IS NULL
                     FROM payment_obligations WHERE obligation_id = ?
                     """, Boolean.class, command.obligationId())).isTrue();
-            assertThat(jdbc.queryForObject("SELECT balance FROM mock_accounts", Integer.class)).isEqualTo(175);
+            assertThat(jdbc.queryForMap("SELECT * FROM mock_accounts")).isEqualTo(accountBefore);
             for (String table : List.of("payment_attempts", "payment_ledger", "operation_journal")) {
                 assertThat(jdbc.queryForObject("SELECT count(*) FROM " + table, Integer.class)).isZero();
             }
@@ -929,22 +933,50 @@ class PaymentCaptureIntegrationTests {
         for (String error : List.of("GATE_DENIED", "SERVICE_UNAVAILABLE")) {
             assertThatThrownBy(() -> forward.captureWithGate(command, grant))
                     .isInstanceOfSatisfying(PaymentException.class, e -> assertThat(e.code()).isEqualTo(error));
-            for (String table : List.of("payment_obligations", "payment_attempts", "payment_ledger", "operation_journal")) {
+            for (String table : effectTables) {
                 assertThat(jdbc.queryForObject("SELECT count(*) FROM " + table, Integer.class)).isZero();
             }
-            assertThat(jdbc.queryForObject("SELECT balance FROM mock_accounts", Integer.class)).isEqualTo(175);
+            assertThat(jdbc.queryForMap("SELECT * FROM mock_accounts")).isEqualTo(accountBefore);
         }
 
+        jdbc.execute("ALTER TABLE payment_journal_proof_history ADD CONSTRAINT reject_test_proof CHECK (false)");
+        try {
+            assertThatThrownBy(() -> forward.captureWithGate(command, grant))
+                    .hasRootCauseInstanceOf(java.sql.SQLException.class)
+                    .rootCause().satisfies(error ->
+                            assertThat(((java.sql.SQLException) error).getSQLState()).isEqualTo("23514"));
+            for (String table : effectTables) {
+                assertThat(jdbc.queryForObject("SELECT count(*) FROM " + table, Integer.class)).isZero();
+            }
+            assertThat(jdbc.queryForMap("SELECT * FROM mock_accounts")).isEqualTo(accountBefore);
+        } finally {
+            jdbc.execute("ALTER TABLE payment_journal_proof_history DROP CONSTRAINT reject_test_proof");
+        }
+
+        boolean funded = balance >= 100;
         var committed = forward.captureWithGate(command, grant);
-        assertThat(committed.path("status").asText()).isEqualTo("SUCCEEDED");
+        assertThat(committed.path("status").asText()).isEqualTo(funded ? "SUCCEEDED" : "FAILED");
+        String proofSql = "SELECT to_jsonb(p)::text FROM payment_journal_proof_history p";
+        var proof = jdbc.queryForObject(proofSql, String.class);
         assertThat(forward.captureWithGate(command, grant)).isEqualTo(committed);
-        assertThat(invocations).hasSize(3).doesNotHaveDuplicates();
-        assertThat(targets).hasSize(3).doesNotHaveDuplicates();
-        assertThat(jdbc.queryForObject("SELECT balance FROM mock_accounts", Integer.class)).isEqualTo(75);
+        assertThat(jdbc.queryForObject(proofSql, String.class)).isEqualTo(proof);
+        assertThat(jdbc.queryForMap("""
+                SELECT attempt_id, command_id, intent_id, result->>'paymentId' AS payment_id,
+                       result->>'debitEvidence' AS debit_evidence, (result->>'retryable')::boolean AS retryable
+                FROM payment_journal_proof_history
+                """)).containsEntry("attempt_id", command.attemptId())
+                .containsEntry("command_id", command.commandId()).containsEntry("intent_id", command.intentId())
+                .containsEntry("payment_id", committed.path("paymentId").asText())
+                .containsEntry("debit_evidence", funded ? "POSTED" : "NO_DEBIT")
+                .containsEntry("retryable", !funded);
+        assertThat(invocations).hasSize(4).doesNotHaveDuplicates();
+        assertThat(targets).hasSize(4).doesNotHaveDuplicates();
+        assertThat(jdbc.queryForObject("SELECT balance FROM mock_accounts", Integer.class))
+                .isEqualTo(funded ? balance - 100 : balance);
         assertThat(jdbc.queryForList("SELECT attempt_id FROM payment_ledger", UUID.class))
-                .containsExactly(command.attemptId());
+                .isEqualTo(funded ? List.of(command.attemptId()) : List.of());
         assertThat(jdbc.queryForList("SELECT target_transaction_id FROM operation_journal", String.class))
-                .containsExactly(targets.get(2).toString());
+                .containsExactly(targets.get(3).toString());
     }
 
     @Test

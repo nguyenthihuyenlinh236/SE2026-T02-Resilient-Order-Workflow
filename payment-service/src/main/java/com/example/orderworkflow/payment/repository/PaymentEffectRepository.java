@@ -1,7 +1,15 @@
 package com.example.orderworkflow.payment.repository;
 
 import com.example.orderworkflow.payment.service.CanonicalCaptureCommand;
+import com.fasterxml.jackson.core.JsonProcessingException;
+import com.fasterxml.jackson.core.json.JsonWriteFeature;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import java.math.BigDecimal;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
+import java.util.HexFormat;
+import java.util.TreeMap;
 import java.util.UUID;
 
 import org.springframework.jdbc.core.JdbcTemplate;
@@ -12,6 +20,7 @@ import org.springframework.transaction.annotation.Transactional;
 /** Local persistence primitives for future authenticated handlers after a matching Gate decision. */
 @Repository
 public class PaymentEffectRepository {
+    private static final ObjectMapper PROOF_JSON = new ObjectMapper();
     private final JdbcTemplate jdbc;
     private final PaymentWriteModeRepository mode;
 
@@ -204,6 +213,63 @@ public class PaymentEffectRepository {
                     status, completed_at FROM payment_attempts WHERE attempt_id = ?
                 """, invocation.targetTransactionId(), orderId, attemptId));
         return outcome;
+    }
+
+    /** Record the sole final proof for a newly journaled Capture while its Attempt lock is held. */
+    @Transactional(propagation = Propagation.MANDATORY)
+    public void saveCaptureProof(CanonicalCaptureCommand command, Invocation invocation) {
+        var journal = jdbc.queryForMap("""
+                SELECT journal_id, completed_at, final_status,
+                    response_snapshot->>'orderId' AS order_id, response_snapshot->>'paymentId' AS payment_id,
+                    response_snapshot->>'reasonCode' AS reason_code, response_snapshot->>'amount' AS amount,
+                    response_snapshot->>'currency' AS currency, response_snapshot->>'debitEvidence' AS debit_evidence,
+                    (response_snapshot->>'retryable')::boolean AS retryable
+                FROM operation_journal
+                WHERE operation = 'CAPTURE' AND command_id = ? AND intent_id = ?
+                  AND target_transaction_id = ? AND idempotency_key = ? AND request_hash = ?
+                  AND hash_schema_version = 'canonical-v1' AND response_snapshot->>'attemptId' = ?
+                  AND final_status IN ('SUCCEEDED', 'FAILED')
+                """, command.commandId(), command.intentId(), invocation.targetTransactionId(),
+                command.idempotencyKey(), command.payloadHash(), command.attemptId().toString());
+        String evidenceId = UUID.randomUUID().toString();
+        var observedAt = (java.sql.Timestamp) journal.get("completed_at");
+        // This slice only records Capture's immutable final outcome. The unique stream key
+        // rejects a second binding for the same Attempt instead of assigning another version.
+        int version = 1;
+        var fields = new TreeMap<String, Object>();
+        fields.put("evidenceId", evidenceId);
+        fields.put("sourceService", "payment-service");
+        fields.put("orderId", journal.get("order_id"));
+        fields.put("intentId", command.intentId().toString());
+        fields.put("operation", "CAPTURE");
+        fields.put("commandId", command.commandId().toString());
+        fields.put("attemptId", command.attemptId().toString());
+        fields.put("resourceId", journal.get("payment_id"));
+        fields.put("status", journal.get("final_status"));
+        fields.put("reasonCode", journal.get("reason_code"));
+        fields.put("amount", journal.get("amount"));
+        fields.put("currency", journal.get("currency"));
+        fields.put("resourceVersion", version);
+        fields.put("observedAt", observedAt.toInstant().toString());
+        fields.put("commandPayloadHash", command.payloadHash());
+        var result = PROOF_JSON.createObjectNode()
+                .put("paymentId", (String) journal.get("payment_id"))
+                .put("debitEvidence", (String) journal.get("debit_evidence"))
+                .put("retryable", (Boolean) journal.get("retryable"));
+        try {
+            var preimage = PROOF_JSON.writer().without(JsonWriteFeature.WRITE_HEX_UPPER_CASE)
+                    .writeValueAsString(fields).getBytes(StandardCharsets.UTF_8);
+            String hash = HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(preimage));
+            requireOne(jdbc.update("""
+                    INSERT INTO payment_journal_proof_history
+                        (journal_id, intent_id, command_id, operation, attempt_id, resource_version,
+                         evidence_id, observed_at, evidence_hash, result)
+                    VALUES (?, ?, ?, 'CAPTURE', ?, ?, ?, ?, ?, CAST(? AS jsonb))
+                    """, journal.get("journal_id"), command.intentId(), command.commandId(), command.attemptId(),
+                    version, evidenceId, observedAt, hash, result.toString()));
+        } catch (JsonProcessingException | NoSuchAlgorithmException e) {
+            throw new IllegalStateException("Cannot hash Capture proof", e);
+        }
     }
 
     @Transactional(propagation = Propagation.MANDATORY)
