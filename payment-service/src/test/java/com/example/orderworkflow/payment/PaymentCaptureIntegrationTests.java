@@ -684,13 +684,7 @@ class PaymentCaptureIntegrationTests {
     @Test
     void refundDomainRollsBackNewRefundAndReplaysAfterSuccessfulRetry() {
         var f = effectFixture("refund_domain_transaction", 100);
-        UUID attempt = insertAttempt(f.jdbc(), f.obligation(), 1, false);
-        var capture = captureInvocation(f.jdbc(), attempt);
-        f.tx().execute(status -> f.effects().postCapture("ORDER-1", f.obligation(), "OWNER-1", attempt, capture));
-        String paymentId = f.jdbc().queryForObject("SELECT payment_id FROM payment_attempts WHERE attempt_id = ?",
-                String.class, attempt);
-        var identity = new CanonicalRefundIdentity("ORDER-1", paymentId, CanonicalRefundIdentity.Reason.ORDER_FAILED,
-                UUID.randomUUID(), UUID.randomUUID());
+        var identity = captureForRefund(f);
         var refunds = new RefundQueryRepository(f.jdbc());
         var service = new CanonicalRefundService(f.effects(), refunds);
         var failedInvocation = new PaymentEffectRepository.Invocation(identity.commandId(), identity.intentId(),
@@ -723,6 +717,137 @@ class PaymentCaptureIntegrationTests {
                 .containsExactlyInAnyOrder("DEBIT", "CREDIT");
         assertThat(f.jdbc().queryForList("SELECT operation FROM operation_journal", String.class))
                 .containsExactlyInAnyOrder("CAPTURE", "REFUND");
+    }
+
+    @Test
+    void concurrentRefundTransactionsReturnTheSameSnapshotAndPostOneCredit() throws Exception {
+        var f = effectFixture("refund_domain_race", 100);
+        var identity = captureForRefund(f);
+        var refunds = new RefundQueryRepository(f.jdbc());
+        var service = new CanonicalRefundService(f.effects(), refunds);
+        var first = refundGrant(f, identity, "REFUND-FIRST", 1);
+        var duplicate = refundGrant(f, identity, "REFUND-DUPLICATE", 2);
+        var wrongOwner = new CanonicalRefundService.VerifiedRefund(f.obligation(), "OTHER-OWNER",
+                identity.payloadHash(), first.invocation());
+        f.jdbc().update("INSERT INTO mock_accounts VALUES ('OTHER-ACCT', 'OTHER-OWNER', 'VND', 100, 0)");
+        assertThatThrownBy(() -> f.tx().execute(status -> service.refund(identity, wrongOwner)))
+                .isInstanceOf(IllegalStateException.class).hasMessageContaining("does not match the verified account");
+        var competingPid = new CompletableFuture<Integer>();
+        var executor = Executors.newSingleThreadExecutor();
+        try {
+            var result = f.tx().execute(status -> {
+                var snapshot = service.refund(identity, first);
+                var competing = executor.submit(() -> f.tx().execute(next -> {
+                    competingPid.complete(f.jdbc().queryForObject("SELECT pg_backend_pid()", Integer.class));
+                    return service.refund(identity, duplicate);
+                }));
+                awaitBlockedByCurrentTransaction(f.jdbc(), competingPid.orTimeout(10, TimeUnit.SECONDS).join());
+                return Map.entry(snapshot, competing);
+            });
+            assertThat(result.getValue().get(15, TimeUnit.SECONDS)).isEqualTo(result.getKey());
+            assertThat(refunds.findByKey(identity.idempotencyKey())).isEqualTo(result.getKey());
+        } finally {
+            executor.shutdownNow();
+        }
+        assertThat(f.jdbc().queryForObject("SELECT count(*) FROM refund_obligations", Integer.class)).isOne();
+        assertThat(f.jdbc().queryForObject("SELECT balance FROM mock_accounts WHERE principal_id = 'OWNER-1'",
+                Integer.class)).isEqualTo(100);
+        assertThat(f.jdbc().queryForObject("SELECT count(*) FROM payment_ledger WHERE direction = 'CREDIT'",
+                Integer.class)).isOne();
+        assertThat(f.jdbc().queryForList("""
+                SELECT target_transaction_id FROM operation_journal WHERE operation = 'REFUND'
+                """, String.class)).containsExactly("REFUND-FIRST");
+    }
+
+    @Test
+    void refundRejectsMissingUnknownAndFailedCaptureWithoutWriting() {
+        var f = effectFixture("refund_unverified_capture", 50);
+        var service = new CanonicalRefundService(f.effects(), new RefundQueryRepository(f.jdbc()));
+        var missing = new CanonicalRefundIdentity("ORDER-1", "PAY-MISSING", CanonicalRefundIdentity.Reason.ORDER_FAILED,
+                UUID.randomUUID(), UUID.randomUUID());
+        assertThatThrownBy(() -> f.tx().execute(status ->
+                service.refund(missing, refundGrant(f, missing, "REFUND-MISSING", 1))))
+                .isInstanceOf(IllegalStateException.class);
+
+        UUID attempt = insertAttempt(f.jdbc(), f.obligation(), 1, false);
+        String paymentId = f.jdbc().queryForObject("SELECT payment_id FROM payment_attempts WHERE attempt_id = ?",
+                String.class, attempt);
+        var identity = new CanonicalRefundIdentity("ORDER-1", paymentId, missing.reason(),
+                missing.intentId(), missing.commandId());
+        f.jdbc().update("UPDATE payment_attempts SET status = 'UNKNOWN' WHERE attempt_id = ?", attempt);
+        assertThatThrownBy(() -> f.tx().execute(status ->
+                service.refund(identity, refundGrant(f, identity, "REFUND-UNKNOWN", 1))))
+                .isInstanceOf(IllegalStateException.class);
+
+        f.jdbc().update("UPDATE payment_attempts SET status = 'IN_PROGRESS' WHERE attempt_id = ?", attempt);
+        var capture = captureInvocation(f.jdbc(), attempt);
+        var captureResult = f.tx().execute(status ->
+                f.effects().postCapture("ORDER-1", f.obligation(), "OWNER-1", attempt, capture));
+        assertThat(captureResult).isEqualTo("FAILED");
+        assertThatThrownBy(() -> f.tx().execute(status ->
+                service.refund(identity, refundGrant(f, identity, "REFUND-FAILED-CAPTURE", 1))))
+                .isInstanceOf(IllegalStateException.class);
+        assertThat(f.jdbc().queryForObject("SELECT count(*) FROM refund_obligations", Integer.class)).isZero();
+        assertThat(f.jdbc().queryForObject("SELECT count(*) FROM payment_ledger", Integer.class)).isZero();
+        assertThat(f.jdbc().queryForObject("SELECT balance FROM mock_accounts", Integer.class)).isEqualTo(50);
+        assertThat(f.jdbc().queryForList("SELECT operation FROM operation_journal", String.class)).containsExactly("CAPTURE");
+    }
+
+    @Test
+    void finalFailedRefundIsReadOnlyAndCannotPostCreditOnReplay() {
+        var f = effectFixture("refund_final_failed", 100);
+        var identity = captureForRefund(f);
+        var refunds = new RefundQueryRepository(f.jdbc());
+        var service = new CanonicalRefundService(f.effects(), refunds);
+        assertThatThrownBy(() -> refunds.findByRefundId("MISSING"))
+                .isInstanceOfSatisfying(PaymentException.class, e -> assertThat(e.status()).isEqualTo(404));
+        assertThatThrownBy(() -> refunds.findByKey(identity.idempotencyKey()))
+                .isInstanceOfSatisfying(PaymentException.class, e -> assertThat(e.code()).isEqualTo("REFUND_NOT_FOUND"));
+        assertThatThrownBy(() -> refunds.findByRefundId("invalid/id"))
+                .isInstanceOfSatisfying(PaymentException.class, e -> assertThat(e.code()).isEqualTo("INVALID_IDENTIFIER"));
+        assertThatThrownBy(() -> refunds.findByKey("invalid key"))
+                .isInstanceOfSatisfying(PaymentException.class, e -> assertThat(e.code()).isEqualTo("INVALID_IDEMPOTENCY_KEY"));
+        assertThat(f.jdbc().queryForObject("SELECT count(*) FROM refund_obligations", Integer.class)).isZero();
+
+        f.jdbc().update("""
+                INSERT INTO refund_obligations (refund_id, obligation_id, successful_attempt_id, idempotency_key,
+                    payload_hash, hash_schema_version, reason, amount, currency, command_id, intent_id,
+                    status, completed_at, manual_intervention, reason_code)
+                SELECT 'REF-FAILED', obligation_id, successful_attempt_id, ?, ?, 'canonical-v1',
+                    'ORDER_FAILED', amount, currency, ?, ?, 'FAILED', statement_timestamp(), TRUE, 'VERIFIED_FAILURE'
+                FROM payment_obligations WHERE obligation_id = ?
+                """, identity.idempotencyKey(), identity.payloadHash(), identity.commandId(), identity.intentId(),
+                f.obligation());
+        var before = f.jdbc().queryForObject("SELECT to_jsonb(r)::text FROM refund_obligations r", String.class);
+        var snapshot = refunds.findByRefundId("REF-FAILED");
+        assertThat(snapshot.status()).isEqualTo("FAILED");
+        assertThat(snapshot.refundedAt()).isNull();
+        assertThat(refunds.findByKey(identity.idempotencyKey())).isEqualTo(snapshot);
+        var replay = f.tx().execute(status -> service.refund(identity, refundGrant(f, identity, "FAILED-REPLAY", 2)));
+        assertThat(replay).isEqualTo(snapshot);
+        assertThat(f.jdbc().queryForObject("SELECT to_jsonb(r)::text FROM refund_obligations r", String.class))
+                .isEqualTo(before);
+        assertThat(f.jdbc().queryForObject("SELECT balance FROM mock_accounts", Integer.class)).isZero();
+        assertThat(f.jdbc().queryForList("SELECT direction FROM payment_ledger", String.class)).containsExactly("DEBIT");
+        assertThat(f.jdbc().queryForList("SELECT operation FROM operation_journal", String.class)).containsExactly("CAPTURE");
+    }
+
+    private static CanonicalRefundIdentity captureForRefund(EffectFixture fixture) {
+        UUID attempt = insertAttempt(fixture.jdbc(), fixture.obligation(), 1, false);
+        var capture = captureInvocation(fixture.jdbc(), attempt);
+        fixture.tx().execute(status ->
+                fixture.effects().postCapture("ORDER-1", fixture.obligation(), "OWNER-1", attempt, capture));
+        String paymentId = fixture.jdbc().queryForObject("SELECT payment_id FROM payment_attempts WHERE attempt_id = ?",
+                String.class, attempt);
+        return new CanonicalRefundIdentity("ORDER-1", paymentId, CanonicalRefundIdentity.Reason.ORDER_FAILED,
+                UUID.randomUUID(), UUID.randomUUID());
+    }
+
+    private static CanonicalRefundService.VerifiedRefund refundGrant(EffectFixture fixture,
+            CanonicalRefundIdentity identity, String transactionId, long generation) {
+        var invocation = new PaymentEffectRepository.Invocation(identity.commandId(), identity.intentId(),
+                transactionId, generation);
+        return new CanonicalRefundService.VerifiedRefund(fixture.obligation(), "OWNER-1", identity.payloadHash(), invocation);
     }
 
     @Test
