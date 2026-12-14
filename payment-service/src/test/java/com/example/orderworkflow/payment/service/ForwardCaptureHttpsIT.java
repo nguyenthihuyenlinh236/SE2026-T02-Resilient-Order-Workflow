@@ -8,17 +8,20 @@ import com.example.orderworkflow.payment.repository.PaymentEffectRepository;
 import com.example.orderworkflow.payment.repository.PaymentWriteModeRepository;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
+import com.zaxxer.hikari.HikariConfig;
+import com.zaxxer.hikari.HikariDataSource;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.time.Duration;
 import java.util.List;
 import org.flywaydb.core.Flyway;
-import org.junit.jupiter.api.Test;
 import org.springframework.aop.framework.ProxyFactory;
-import org.springframework.jdbc.core.JdbcTemplate;
-import org.springframework.jdbc.datasource.DataSourceTransactionManager;
 import org.springframework.jdbc.datasource.DriverManagerDataSource;
 import org.springframework.transaction.annotation.AnnotationTransactionAttributeSource;
 import org.springframework.transaction.interceptor.TransactionInterceptor;
+import org.junit.jupiter.api.Test;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.jdbc.datasource.DataSourceTransactionManager;
 import org.springframework.transaction.support.TransactionTemplate;
 
 /** Launched explicitly by forward_capture_https.py with a fresh Payment database. */
@@ -73,6 +76,89 @@ class ForwardCaptureHttpsIT {
         assertThat(jdbc.queryForObject("SELECT count(*) FROM operation_journal", Integer.class)).isOne();
         assertThat(jdbc.queryForList("SELECT attempt_id FROM payment_journal_proof_history", java.util.UUID.class))
                 .containsExactly(command.attemptId());
+    }
+
+    @Test
+    void experimentalAdapterReplaysAndRollsBackWithHttpsFixtures() throws Exception {
+        var config = new HikariConfig();
+        config.setJdbcUrl(env("PAYMENT_FIXTURE_JDBC"));
+        config.setUsername(env("PAYMENT_FIXTURE_USER"));
+        config.setPassword(System.getenv().getOrDefault("PGPASSWORD", ""));
+        config.setConnectionTimeout(500);
+        config.setMaximumPoolSize(2);
+        config.addDataSourceProperty("socketTimeout", "5");
+        try (var database = new HikariDataSource(config)) {
+            exercise(database);
+        }
+    }
+
+    private void exercise(HikariDataSource database) throws Exception {
+        Flyway.configure().dataSource(database).load().migrate();
+        var jdbc = new JdbcTemplate(database);
+        var manager = new DataSourceTransactionManager(database);
+        var mode = new PaymentWriteModeRepository(jdbc);
+        new TransactionTemplate(manager).executeWithoutResult(status -> mode.cutOverToCanonical());
+        jdbc.update("INSERT INTO mock_accounts VALUES ('ACCT-1', 'owner', 'VND', 175, 0)");
+
+        var json = new ObjectMapper();
+        var wire = Path.of(env("PAYMENT_FIXTURE_REQUEST"));
+        var envelope = (ObjectNode) json.readTree(Files.readAllBytes(wire));
+        String key = "payment:capture:" + envelope.path("obligationId").asText()
+                + ":" + envelope.path("attemptId").asText() + ":v1";
+        var command = CanonicalCaptureCommand.parse(envelope, envelope.path("commandId").asText(), "trace", key);
+        var stale = CanonicalCaptureCommand.parse(envelope.deepCopy().put("generation", 6),
+                command.commandId().toString(), "trace", key);
+        String token = env("PAYMENT_FIXTURE_TOKEN");
+        var gate = new PaymentOrderGateClient(env("PAYMENT_FIXTURE_GATE"), token, 500, 1500);
+        var journal = new CanonicalCaptureReplayRepository(jdbc, json);
+        var service = new CanonicalCaptureService(new PaymentEffectRepository(jdbc, mode), journal, gate);
+        var authority = new PaymentAttemptAuthorityClient(env("PAYMENT_FIXTURE_AUTHORITY"), token,
+                Duration.ofMillis(500));
+        var forward = new ExperimentalCaptureAttemptAdapter(manager, journal, authority, service);
+        var faultMode = Path.of(env("PAYMENT_FIXTURE_MODE"));
+
+        // The existing cold Gate denial is a separate baseline, outside the 5 s experiment.
+        Files.writeString(faultMode, "pass");
+        var baselineGate = new PaymentOrderGateClient(env("PAYMENT_FIXTURE_GATE"), token, 1000, 4000);
+        var baseline = new CanonicalCaptureService(new PaymentEffectRepository(jdbc, mode), journal, baselineGate);
+        assertThatThrownBy(() -> new TransactionTemplate(manager).execute(status -> baseline.captureWithGate(stale,
+                new CanonicalCaptureService.VerifiedAttempt("owner", stale.payloadHash(), 1))))
+                .isInstanceOfSatisfying(PaymentException.class, error -> assertThat(error.code()).isEqualTo("GATE_DENIED"));
+        assertRolledBack(jdbc);
+
+        for (String fault : List.of("authority-mismatch", "authority-timeout")) {
+            Files.writeString(faultMode, fault);
+            assertRejected(forward, command, "SERVICE_UNAVAILABLE");
+            assertRolledBack(jdbc);
+        }
+        for (String fault : List.of("timeout", "drop")) {
+            Files.writeString(faultMode, fault);
+            assertRejected(forward, command, "SERVICE_UNAVAILABLE");
+            assertRolledBack(jdbc);
+        }
+
+        Files.writeString(faultMode, "pass");
+        var fixtureGate = new PaymentOrderGateClient(env("PAYMENT_FIXTURE_AUTHORITY"), token, 500, 1500);
+        var fixtureService = new CanonicalCaptureService(new PaymentEffectRepository(jdbc, mode), journal, fixtureGate);
+        var successPath = new ExperimentalCaptureAttemptAdapter(manager, journal, authority, fixtureService);
+        var committed = successPath.captureAuthenticated(command);
+        assertThat(committed.path("status").asText()).isEqualTo("SUCCEEDED");
+        assertThat(committed.path("debitEvidence").asText()).isEqualTo("POSTED");
+        Files.writeString(faultMode, "authority-timeout");
+        assertThat(successPath.captureAuthenticated(command)).isEqualTo(committed);
+        Files.writeString(faultMode, "pass");
+        assertThat(jdbc.queryForObject("SELECT balance FROM mock_accounts", Integer.class)).isEqualTo(75);
+        assertThat(jdbc.queryForList("SELECT attempt_id FROM payment_ledger", java.util.UUID.class))
+                .containsExactly(command.attemptId());
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM operation_journal", Integer.class)).isOne();
+        assertThat(jdbc.queryForList("SELECT attempt_id FROM payment_journal_proof_history", java.util.UUID.class))
+                .containsExactly(command.attemptId());
+    }
+
+    private static void assertRejected(ExperimentalCaptureAttemptAdapter service, CanonicalCaptureCommand command,
+            String code) {
+        assertThatThrownBy(() -> service.captureAuthenticated(command))
+                .isInstanceOfSatisfying(PaymentException.class, error -> assertThat(error.code()).isEqualTo(code));
     }
 
     private static void assertRejected(CanonicalCaptureService service, CanonicalCaptureCommand command,

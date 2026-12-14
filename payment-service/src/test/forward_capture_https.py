@@ -14,6 +14,9 @@ import shutil
 import ssl
 import sys
 import tempfile
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from threading import Thread
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
@@ -126,10 +129,95 @@ class CaptureFixture(Fixture):
                                                claimToken=claim, generation=7)), encoding="utf-8")
 
     def verify(self):
+        if not self.args.experimental_authority:
+            self.run_capture_test()
+            self.verify_decisions()
+            return
+
+        wire = json.loads(self.request.read_text(encoding="utf-8"))
+        fixture = self
+
+        class Authority(BaseHTTPRequestHandler):
+            def do_GET(self):
+                if (self.path != f'/internal/v1/saga/capture-attempt-authorities/{wire["intentId"]}'
+                        or self.headers.get_all("Authorization") != [f"Bearer {fixture.outbound}"]
+                        or self.headers.get_all("X-Command-Id") != [wire["commandId"]]
+                        or self.headers.get_all("X-Correlation-Id") != ["trace"]
+                        or self.headers.get("Idempotency-Key") is not None):
+                    self.send_error(400)
+                    return
+                fixture.authority_calls += 1
+                mode = fixture.mode
+                if mode == "authority-timeout":
+                    time.sleep(2)
+                    return
+                names = ("intentId", "commandId", "obligationId", "attemptId", "orderId",
+                         "ownerPrincipalId", "payloadHash")
+                binding = {name: wire[name] for name in names}
+                if mode == "authority-mismatch":
+                    binding["attemptId"] = uid()
+                payload = canonical(dict(binding, ordinal=1)).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+
+            def do_POST(self):
+                if (self.path != "/internal/v1/saga/gate-invocations"
+                        or self.headers.get_all("Authorization") != [f"Bearer {fixture.outbound}"]):
+                    self.send_error(400)
+                    return
+                invocation = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                if (invocation.get("intentId") != wire["intentId"] or invocation.get("commandId") != wire["commandId"]
+                        or invocation.get("operation") != "CAPTURE"
+                        or invocation.get("payloadHash") != wire["payloadHash"]):
+                    self.send_error(400)
+                    return
+                fixture.accepted_targets.append(invocation["targetTransactionId"])
+                payload = canonical(dict(invocationId=invocation["invocationId"], decisionId=uid(),
+                                         decision="ACCEPTED", reasonCode=None, decidedAt="2026-01-01T00:00:00Z",
+                                         generation=invocation["generation"])).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+
+            def log_message(self, *_):
+                pass
+
+        self.authority_calls = 0
+        self.accepted_targets = []
+        with ThreadingHTTPServer(("127.0.0.1", 0), Authority) as authority:
+            context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            context.load_cert_chain(self.folder / "cert.pem", self.folder / "key.pem")
+            authority.socket = context.wrap_socket(authority.socket, server_side=True)
+            worker = Thread(target=authority.serve_forever, daemon=True)
+            worker.start()
+            try:
+                self.run_capture_test(authority.server_port)
+            finally:
+                authority.shutdown()
+                worker.join()
+
+        require(self.authority_calls == 5, "Expected five authority lookups and no GET on durable replay")
+        require([(status, body.get("decision"), body.get("reasonCode")) for status, body in self.decisions]
+                == [(200, "DENIED", "STALE_GENERATION"), (200, "ACCEPTED", None)],
+                "Expected real stale denial and real dropped ACCEPTED")
+        journal_target = self.sql(self.payment_db, "SELECT target_transaction_id FROM operation_journal")
+        require(self.accepted_targets == [journal_target] and bool(journal_target),
+                "Expected one fixture Gate target bound to the committed journal")
+        print("PASS D2-B FIXTURE: authority mismatch/timeout, real Gate timeout/lost ACCEPTED, "
+              "rollback, fixture Gate retry, replay without GET, one debit")
+
+    def run_capture_test(self, authority_port=None):
         maven = shutil.which("mvn")
         require(maven is not None, "Maven is required")
+        test = ("experimentalAdapterReplaysAndRollsBackWithHttpsFixtures" if authority_port
+                else "captureRollsBackOnRealGateDenialTimeoutAndLostAccepted")
         command = [maven, "-B", "-pl", "payment-service", "-am",
-                   "-Dtest=ForwardCaptureHttpsIT", "-Dsurefire.failIfNoSpecifiedTests=false",
+                   f"-Dtest=ForwardCaptureHttpsIT#{test}", "-Dsurefire.failIfNoSpecifiedTests=false",
                    f"-Djavax.net.ssl.trustStore={self.folder / 'trust.p12'}",
                    "-Djavax.net.ssl.trustStorePassword=fixture-pass"]
         if self.args.maven_repo:
@@ -138,8 +226,10 @@ class CaptureFixture(Fixture):
             PAYMENT_FIXTURE_JDBC=f"jdbc:postgresql://127.0.0.1:{self.args.pg_port}/{self.payment_db}",
             PAYMENT_FIXTURE_USER=self.args.pg_user, PAYMENT_FIXTURE_REQUEST=str(self.request),
             PAYMENT_FIXTURE_MODE=str(self.mode_file), PAYMENT_FIXTURE_TOKEN=self.outbound,
-            PAYMENT_FIXTURE_GATE=f"https://localhost:{self.proxy.server_port}"))
+            PAYMENT_FIXTURE_GATE=f"https://localhost:{self.proxy.server_port}",
+            PAYMENT_FIXTURE_AUTHORITY=f"https://localhost:{authority_port}"))
 
+    def verify_decisions(self):
         require([(status, body.get("decision"), body.get("reasonCode")) for status, body in self.decisions]
                 == [(200, "DENIED", "STALE_GENERATION"), (200, "ACCEPTED", None), (200, "ACCEPTED", None)],
                 "Expected stale denial, dropped ACCEPTED, and successful fresh ACCEPTED")
@@ -173,6 +263,9 @@ class CaptureFixture(Fixture):
         preimage = {name: value for name, value in envelope.items() if name != "evidenceHash"}
         require(len(envelope) == 16 and hashlib.sha256(canonical(preimage).encode()).hexdigest()
                 == envelope["evidenceHash"], "Capture proof hash mismatch")
+        if self.args.experimental_authority:
+            print("PASS D2-B FIXTURE PROOF: Payment HTTPS owner proof and hash")
+            return
         request = Request(f"https://localhost:{self.order_port}/internal/v1/saga/evidence",
                           canonical(envelope).encode(),
                           {"Content-Type": "application/json", "Authorization": f"Bearer {self.outbound}",
@@ -200,6 +293,8 @@ def main():
     parser.add_argument("--psql", default="psql")
     parser.add_argument("--openssl", default="openssl")
     parser.add_argument("--maven-repo")
+    parser.add_argument("--experimental-authority", action="store_true",
+                        help="exercise the 5 s Payment profile with fixture authority and Gate success")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="payment-forward-capture-") as folder:
         fixture = CaptureFixture(args, Path(folder))
