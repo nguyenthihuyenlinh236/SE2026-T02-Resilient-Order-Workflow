@@ -119,6 +119,7 @@ class OrderGateAuthorityIntegrationTests {
 
     @DynamicPropertySource
     static void database(DynamicPropertyRegistry properties) {
+        properties.add("order.capture-authority.statement-timeout", () -> "350ms");
         properties.add("spring.datasource.url", POSTGRES::getJdbcUrl);
         properties.add("spring.datasource.username", POSTGRES::getUsername);
         properties.add("spring.datasource.password", POSTGRES::getPassword);
@@ -2315,6 +2316,143 @@ class OrderGateAuthorityIntegrationTests {
             failRead.set(false);
             assertThat(driver.tick().action()).isEqualTo(Outcome.UNRESOLVED);
             assertThat(driver.held()).isEqualTo(held);
+        }
+    }
+
+    @Test
+    void captureAuthorityAuthenticatesBeforeValidatingRequest() throws Exception {
+        String path = "/internal/v1/saga/capture-attempt-authorities/not-a-uuid?unexpected=true";
+        assertThat(authorityRequest(path, null, null).statusCode()).isEqualTo(401);
+        assertThat(authorityRequest(path, INVENTORY_TOKEN, null).statusCode()).isEqualTo(403);
+        assertThat(authorityRequest(path, PAYMENT_TOKEN, null).statusCode()).isEqualTo(400);
+        var duplicateBearer = HttpRequest.newBuilder(uri(path)).GET()
+                .header("Authorization", "Bearer " + PAYMENT_TOKEN)
+                .header("Authorization", "Bearer " + PAYMENT_TOKEN).build();
+        assertThat(HTTP.send(duplicateBearer, HttpResponse.BodyHandlers.ofString()).statusCode()).isEqualTo(401);
+        String validPath = authorityPath(UUID.randomUUID());
+        String command = UUID.randomUUID().toString();
+        assertThat(authorityRequest(validPath, PAYMENT_TOKEN, command).statusCode()).isEqualTo(404);
+        assertThat(authorityRequest(validPath + "?unexpected=true", PAYMENT_TOKEN, command).statusCode()).isEqualTo(400);
+        for (String duplicate : java.util.List.of("X-Command-Id", "X-Correlation-Id", "Idempotency-Key")) {
+            var invalid = authorityBuilder(validPath, PAYMENT_TOKEN, command)
+                    .header(duplicate, command).GET().build();
+            assertThat(HTTP.send(invalid, HttpResponse.BodyHandlers.ofString()).statusCode()).isEqualTo(400);
+        }
+        var noCorrelation = HttpRequest.newBuilder(uri(validPath)).GET().header("Authorization", "Bearer " + PAYMENT_TOKEN)
+                .header("X-Command-Id", command).build();
+        assertThat(HTTP.send(noCorrelation, HttpResponse.BodyHandlers.ofString()).statusCode()).isEqualTo(400);
+        var body = authorityBuilder(validPath, PAYMENT_TOKEN, command)
+                .method("GET", HttpRequest.BodyPublishers.ofString("{}")).build();
+        assertThat(HTTP.send(body, HttpResponse.BodyHandlers.ofString()).statusCode()).isEqualTo(400);
+    }
+
+    @Test
+    void captureAuthorityReadsOnlyCommittedCurrentSendAndExactBinding() throws Exception {
+        var f = authorityFixture();
+        var capture = forwardIntent(f, "CAPTURE");
+        var command = capture.commandId().toString();
+        String path = authorityPath(capture.id());
+        assertError(authorityRequest(path, PAYMENT_TOKEN, command), 409, "CAPTURE_AUTHORITY_DENIED");
+        new TransactionTemplate(transactions).executeWithoutResult(tx -> {
+            jdbc.update("""
+                    UPDATE saga_intents SET status='DISPATCH_AUTHORIZED', dispatch_generation=?, dispatch_authorized_at=now()
+                    WHERE intent_id=?
+                    """, f.claim().generation(), capture.id());
+            assertThat(uncheckedAuthorityRequest(path, command).statusCode()).isEqualTo(409);
+            tx.setRollbackOnly();
+        });
+
+        send(step(capture), f.claim());
+        var current = persistence.findCurrentAttempt(f.orderId()).orElseThrow();
+        var before = authorityFootprint(capture.id());
+        var accepted = authorityRequest(path, PAYMENT_TOKEN, command);
+        assertThat(accepted.statusCode()).isEqualTo(200);
+        var expected = json.createObjectNode().put("intentId", capture.id().toString()).put("commandId", command)
+                .put("obligationId", current.obligationId().toString()).put("attemptId", current.attemptId().toString())
+                .put("orderId", f.orderId()).put("ownerPrincipalId", f.owner()).put("ordinal", 1)
+                .put("payloadHash", capture.hash());
+        assertThat(json.readTree(accepted.body())).isEqualTo(expected);
+        assertError(authorityRequest(path, PAYMENT_TOKEN, UUID.randomUUID().toString()), 409, "CAPTURE_AUTHORITY_DENIED");
+        new TransactionTemplate(transactions).executeWithoutResult(tx -> {
+            jdbc.update("UPDATE sagas SET forward_dispatch_open=false WHERE order_id=?", f.orderId());
+            var stillCommitted = uncheckedAuthorityRequest(path, command);
+            assertThat(stillCommitted.statusCode()).isEqualTo(200);
+            tx.setRollbackOnly();
+        });
+        assertThat(authorityFootprint(capture.id())).isEqualTo(before);
+        jdbc.update("UPDATE sagas SET forward_dispatch_open=false WHERE order_id=?", f.orderId());
+        assertError(authorityRequest(path, PAYMENT_TOKEN, command), 409, "CAPTURE_AUTHORITY_DENIED");
+    }
+
+    @Test
+    void captureAuthorityFailsClosedOnInconsistentRowsAndDatabaseTimeout() throws Exception {
+        var f = authorityFixture();
+        var capture = forwardIntent(f, "CAPTURE");
+        String path = authorityPath(capture.id());
+        String command = capture.commandId().toString();
+        send(step(capture), f.claim());
+        new TransactionTemplate(transactions).executeWithoutResult(tx -> {
+            jdbc.execute("LOCK TABLE saga_intents IN ACCESS EXCLUSIVE MODE");
+            // The lock is released only after this request returns, so success requires a bounded DB failure.
+            assertThat(uncheckedAuthorityRequest(path, command).statusCode()).isEqualTo(503);
+        });
+        assertThat(authorityRequest(path, PAYMENT_TOKEN, command).statusCode()).isEqualTo(200);
+        jdbc.update("UPDATE payment_attempts SET amount=amount+1 WHERE intent_id=?", capture.id());
+        assertError(authorityRequest(path, PAYMENT_TOKEN, command), 503, "SERVICE_UNAVAILABLE");
+        jdbc.update("UPDATE payment_attempts SET amount=amount-1 WHERE intent_id=?", capture.id());
+        jdbc.update("DELETE FROM saga_attempts WHERE step_id=?", step(capture));
+        assertError(authorityRequest(path, PAYMENT_TOKEN, command), 503, "SERVICE_UNAVAILABLE");
+    }
+
+    private Fixture authorityFixture() throws Exception {
+        var created = createForwardOrder();
+        var claim = persistence.initialClaim(created.orderId(), Duration.ofMinutes(2)).orElseThrow();
+        var f = new Fixture(created.orderId(), created.reservation(), created.owner(), claim);
+        var reserve = forwardIntent(f, "RESERVE");
+        send(step(reserve), claim);
+        UUID proof = acceptForwardEvidence(f, reserve, INVENTORY, null, f.reservation(), "RESERVED",
+                json.createObjectNode().put("orderId", f.orderId()).put("reservationId", f.reservation())
+                        .put("status", "RESERVED").put("reservedAt", Instant.now().toString()).putNull("reasonCode"));
+        assertThat(forwardProgress.advance(f.orderId(), claim.token(), claim.generation(), proof)).isTrue();
+        return f;
+    }
+
+    private Map<String, Object> authorityFootprint(UUID intent) {
+        return jdbc.queryForMap("""
+                SELECT to_jsonb(i)::text AS binding, to_jsonb(s)::text AS saga, to_jsonb(a)::text AS attempt,
+                  (SELECT count(*) FROM saga_audit WHERE saga_id=s.saga_id) AS audit_count,
+                  (SELECT count(*) FROM gate_invocations WHERE intent_id=i.intent_id) AS gate_count,
+                  (SELECT count(*) FROM saga_attempts sa JOIN saga_steps st USING(step_id)
+                    WHERE st.intent_id=i.intent_id) AS send_count
+                FROM saga_intents i JOIN sagas s USING(saga_id) JOIN payment_attempts a ON a.intent_id=i.intent_id
+                WHERE i.intent_id=?
+                """, intent);
+    }
+
+    private String authorityPath(UUID intent) {
+        return "/internal/v1/saga/capture-attempt-authorities/" + intent;
+    }
+
+    private HttpRequest.Builder authorityBuilder(String path, String token, String command) {
+        var request = HttpRequest.newBuilder(uri(path)).timeout(Duration.ofSeconds(5))
+                .header("X-Correlation-Id", "capture-authority-fixture");
+        if (token != null) request.header("Authorization", "Bearer " + token);
+        if (command != null) request.header("X-Command-Id", command);
+        return request;
+    }
+
+    private HttpResponse<String> authorityRequest(String path, String token, String command) throws Exception {
+        return HTTP.send(authorityBuilder(path, token, command).GET().build(), HttpResponse.BodyHandlers.ofString());
+    }
+
+    private HttpResponse<String> uncheckedAuthorityRequest(String path, String command) {
+        try {
+            return authorityRequest(path, PAYMENT_TOKEN, command);
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            throw new AssertionError(interrupted);
+        } catch (Exception failure) {
+            throw new AssertionError(failure);
         }
     }
 
