@@ -421,7 +421,7 @@ public class OrderStateRepository {
                     AND a.debit_evidence='POSTED' AND e.payload->>'debitEvidence'='POSTED'))
                   AND (NOT ? OR (i.operation='CAPTURE' AND i.command_id=a.command_id
                     AND i.payload_hash=a.payload_hash AND e.amount=a.amount AND e.currency=a.currency
-                    AND (e.status='SUCCEEDED' AND e.resource_id=a.payment_id
+                    AND (e.status='SUCCEEDED' AND (e.resource_id IS NULL OR e.resource_id=a.payment_id)
                          OR e.status='FAILED' AND a.debit_evidence='NO_DEBIT'
                             AND e.payload->>'debitEvidence'='NO_DEBIT')))
                 ORDER BY e.verified_at DESC,e.evidence_id LIMIT 1

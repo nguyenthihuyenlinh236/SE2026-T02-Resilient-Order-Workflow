@@ -154,6 +154,31 @@ class CompensationObligationCoordinatorIntegrationTests {
     }
 
     @Test
+    void refundIsEligibleWithNullableCaptureResourceId() {
+        var f = order();
+        var claim = expiry(f);
+        var attempt = captured(f, null);
+
+        var decision = evaluate(f, claim);
+        assertThat(decision.action()).isEqualTo(REFUND);
+        assertThat(decision.resourceId()).isEqualTo(payment(f));
+        assertThat(decision.attemptId()).isEqualTo(attempt);
+        assertThat(decision.amount()).isEqualByComparingTo(TOTAL);
+        assertThat(decision.currency()).isEqualTo("VND");
+    }
+
+    @Test
+    void refundWaitsWhenNonNullCaptureResourceIdDoesNotMatchPayment() {
+        var f = order();
+        var claim = expiry(f);
+        captured(f, "other-" + payment(f));
+
+        var decision = evaluate(f, claim);
+        assertThat(decision.action()).isEqualTo(WAITING);
+        assertThat(decision.reason()).isEqualTo("CAPTURE_UNRESOLVED");
+    }
+
+    @Test
     void undoRequiresExactCommitAndConsistentProjection() {
         var f = order();
         var claim = expiry(f);
@@ -282,6 +307,10 @@ class CompensationObligationCoordinatorIntegrationTests {
     }
 
     private UUID captured(Fixture f) {
+        return captured(f, payment(f));
+    }
+
+    private UUID captured(Fixture f, String evidenceResourceId) {
         var intent = intent(f, "CAPTURE", payment(f), null, null, false);
         var attempt = UUID.randomUUID();
         jdbc.update("""
@@ -293,7 +322,7 @@ class CompensationObligationCoordinatorIntegrationTests {
         jdbc.update("UPDATE saga_intents SET payment_attempt_id=? WHERE intent_id=?", attempt, intent.id());
         jdbc.update("UPDATE payment_obligations SET current_attempt_id=?,successful_attempt_id=? WHERE order_id=?",
                 attempt, attempt, f.order());
-        proof(f, intent, payment(f), attempt.toString(), "SUCCEEDED",
+        proof(f, intent, evidenceResourceId, attempt.toString(), "SUCCEEDED",
                 "{\"paymentId\":\"%s\",\"debitEvidence\":\"POSTED\"}".formatted(payment(f)), attempt, TOTAL, HASH);
         return attempt;
     }
