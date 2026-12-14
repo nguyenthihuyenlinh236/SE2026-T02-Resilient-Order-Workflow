@@ -353,6 +353,8 @@ Tối đa hai issue hoạt động trên toàn bộ agent và session của cùn
 
 Ưu tiên một issue chính trên critical path. Issue thứ hai phải độc lập hoặc đã nhận đủ dependency cho checkpoint. Giải phóng một slot trước khi bắt đầu issue thứ ba. Không chuyển label giả hoặc chia branch để né giới hạn. Ngoại lệ do nhóm trưởng xác nhận, kèm phạm vi và lý do.
 
+**Ngoại lệ nước rút do nhóm trưởng phê duyệt ngày 14/12/2026 (giờ Việt Nam):** từ 00:00 ngày 15/12 đến hết 19/12/2026, WIP mặc định vẫn là 2; chỉ Lan Anh (#57 test độc lập) và Hà (#66 chuẩn bị demo offline) được dùng tối đa một slot thứ ba ít rủi ro, sau preflight xác nhận không chồng file/branch/writer, đủ dependency và không làm chậm critical path. Linh giữ tối đa 2. Không dùng slot bổ sung cho source nghiệp vụ, migration, contract, runtime activation hoặc bỏ HOLD. Chờ reviewer thuần túy không tính WIP; không bắt đầu thêm issue nếu đã đủ slot. Trước 00:00 ngày 20/12, kết thúc hoặc bàn giao/dừng slot thứ ba để trở lại WIP tối đa 2. Mọi điều kiện §17.3–17.4, ownership, review, CI và quyền merge giữ nguyên.
+
 ### 17.3 Preflight và implementation plan
 
 Trước khi sửa source hoặc migration, xác minh repository, branch, working tree, HEAD và AGENTS.md trên `origin/dev`, G0 theo §3, issue ID, assignee, description, AC, label, quyền triển khai, WIP, dependency matrix và checkpoint thực tế, quyền sở hữu file/module, PR mở có thể xung đột và phạm vi được phép làm. Báo ngắn:
