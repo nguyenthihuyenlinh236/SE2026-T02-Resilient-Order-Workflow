@@ -20,12 +20,13 @@ import com.example.orderworkflow.order.api.OrderDtos.CatalogResponse;
 import com.example.orderworkflow.order.api.OrderDtos.CreateOrderRequest;
 import com.example.orderworkflow.order.api.OrderDtos.ErrorBody;
 import com.example.orderworkflow.order.api.OrderDtos.ErrorResponse;
-import com.example.orderworkflow.order.api.OrderDtos.OrderView;
+import com.example.orderworkflow.order.api.OrderDtos.GetOrderResponse;
 import com.example.orderworkflow.order.api.OrderDtos.OrderResponse;
 import com.example.orderworkflow.order.repository.OrderRecords.CatalogProduct;
 import com.example.orderworkflow.order.repository.CanonicalJson;
 import com.example.orderworkflow.order.repository.OrderRepository;
 import com.example.orderworkflow.order.repository.SagaRepository;
+import com.example.orderworkflow.order.repository.SagaPersistenceRepository;
 import com.example.orderworkflow.order.security.OrderPrincipal;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.JsonNode;
@@ -42,11 +43,14 @@ public class OrderService {
     private final Duration ttl;
     private final ObjectMapper objectMapper;
     private final SagaRepository sagaRepository;
+    private final SagaPersistenceRepository persistence;
 
-    public OrderService(OrderRepository repository, SagaRepository sagaRepository, ObjectMapper objectMapper,
+    public OrderService(OrderRepository repository, SagaRepository sagaRepository,
+            SagaPersistenceRepository persistence, ObjectMapper objectMapper,
             @org.springframework.beans.factory.annotation.Value("${order.ttl:15m}") Duration ttl) {
         this.repository = repository;
         this.sagaRepository = sagaRepository;
+        this.persistence = persistence;
         this.objectMapper = objectMapper;
         this.ttl = ttl;
         if (ttl.isZero() || ttl.isNegative()) {
@@ -151,11 +155,14 @@ public class OrderService {
     }
 
     @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
-    public OrderView get(String orderId, OrderPrincipal principal) {
+    public GetOrderResponse get(String orderId, OrderPrincipal principal) {
         String owner = requireCustomer(principal);
         validateIdentifier(orderId, "orderId");
-        return repository.findOwnedOrder(orderId, owner)
+        var order = repository.findOwnedOrder(orderId, owner)
                 .orElseThrow(() -> new OrderException(404, "ORDER_NOT_FOUND", "Order was not found"));
+        // Advisory only. A later request must recheck under the canonical mutation locks.
+        var eligibility = persistence.retryEligibility(orderId, owner);
+        return GetOrderResponse.from(order, eligibility.canRetryPayment(), eligibility.retryReason());
     }
 
     private static String requireCustomer(OrderPrincipal principal) {
