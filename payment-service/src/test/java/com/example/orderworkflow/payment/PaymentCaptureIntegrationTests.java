@@ -69,6 +69,7 @@ import com.example.orderworkflow.payment.repository.CanonicalCaptureReplayReposi
 import com.example.orderworkflow.payment.repository.PaymentEffectRepository;
 import com.example.orderworkflow.payment.repository.PaymentWriteModeRepository;
 import com.example.orderworkflow.payment.repository.RefundQueryRepository;
+import com.example.orderworkflow.payment.service.CanonicalRefundIdentity;
 import com.example.orderworkflow.payment.service.PaymentCaptureService;
 import com.example.orderworkflow.payment.service.CanonicalCaptureCommand;
 import com.example.orderworkflow.payment.service.CanonicalCaptureService;
@@ -604,12 +605,37 @@ class PaymentCaptureIntegrationTests {
         var attempt = insertAttempt(f.jdbc(), f.obligation(), 1, false);
         var capture = captureInvocation(f.jdbc(), attempt);
         f.tx().execute(status -> f.effects().postCapture("ORDER-1", f.obligation(), "OWNER-1", attempt, capture));
+        String paymentId = f.jdbc().queryForObject("SELECT payment_id FROM payment_attempts WHERE attempt_id = ?",
+                String.class, attempt);
         var refund = new PaymentEffectRepository.Invocation(UUID.randomUUID(), UUID.randomUUID(), "TX-REFUND", 1);
+        var identity = new CanonicalRefundIdentity("ORDER-1", paymentId, CanonicalRefundIdentity.Reason.ORDER_FAILED,
+                refund.intentId(), refund.commandId());
+        var wrongPayment = new CanonicalRefundIdentity("ORDER-1", "PAY-OTHER",
+                identity.reason(), identity.intentId(), identity.commandId());
+        assertThatThrownBy(() -> f.tx().execute(status ->
+                f.effects().lockVerifiedRefund(wrongPayment, f.obligation(), "OWNER-1")))
+                .isInstanceOf(IllegalStateException.class).hasMessageContaining("matching successful Capture debit");
+        var verified = f.tx().execute(status -> f.effects().lockVerifiedRefund(identity, f.obligation(), "OWNER-1"));
+        assertThat(verified.existingRefundId()).isEmpty();
+        assertThat(verified.successfulAttemptId()).isEqualTo(attempt);
+        assertThat(verified.amount()).isEqualByComparingTo("100.00");
+        assertThat(verified.currency()).isEqualTo("VND");
         f.jdbc().update("""
                 INSERT INTO refund_obligations (refund_id, obligation_id, successful_attempt_id, idempotency_key,
                     payload_hash, hash_schema_version, reason, amount, currency, command_id, intent_id)
-                VALUES ('REF-1', ?, ?, 'REFUND-KEY', repeat('b', 64), 'canonical-v1', 'ORDER_FAILED', 100, 'VND', ?, ?)
-                """, f.obligation(), attempt, refund.commandId(), refund.intentId());
+                VALUES ('REF-1', ?, ?, ?, ?, 'canonical-v1', 'ORDER_FAILED', 100, 'VND', ?, ?)
+                """, f.obligation(), attempt, identity.idempotencyKey(), identity.payloadHash(),
+                refund.commandId(), refund.intentId());
+        var replay = f.tx().execute(status -> f.effects().lockVerifiedRefund(identity, f.obligation(), "OWNER-1"));
+        assertThat(replay.existingRefundId()).contains("REF-1");
+        var conflict = new CanonicalRefundIdentity("ORDER-1", paymentId, CanonicalRefundIdentity.Reason.ORDER_EXPIRED,
+                identity.intentId(), identity.commandId());
+        assertThatThrownBy(() -> f.tx().execute(status ->
+                f.effects().lockVerifiedRefund(conflict, f.obligation(), "OWNER-1")))
+                .isInstanceOfSatisfying(PaymentException.class, error -> {
+                    assertThat(error.status()).isEqualTo(409);
+                    assertThat(error.code()).isEqualTo("IDEMPOTENCY_KEY_CONFLICT");
+                });
         for (var mismatch : List.of(
                 new PaymentEffectRepository.Invocation(UUID.randomUUID(), refund.intentId(), "TX-WRONG-COMMAND", 1),
                 new PaymentEffectRepository.Invocation(refund.commandId(), UUID.randomUUID(), "TX-WRONG-INTENT", 1))) {

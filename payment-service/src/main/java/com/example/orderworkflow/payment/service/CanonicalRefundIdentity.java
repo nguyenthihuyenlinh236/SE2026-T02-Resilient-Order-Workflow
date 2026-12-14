@@ -13,13 +13,13 @@ import java.util.UUID;
 import java.util.regex.Pattern;
 
 /** Business identity built from a validated Refund envelope and decoded payment path ID. */
-record CanonicalRefundIdentity(String orderId, String paymentId, Reason reason, UUID intentId, UUID commandId) {
+public record CanonicalRefundIdentity(String orderId, String paymentId, Reason reason, UUID intentId, UUID commandId) {
     private static final ObjectMapper JSON = new ObjectMapper();
     private static final Pattern IDENTIFIER = Pattern.compile(IDENTIFIER_PATTERN);
 
-    enum Reason { ORDER_FAILED, ORDER_EXPIRED, LATE_CAPTURE }
+    public enum Reason { ORDER_FAILED, ORDER_EXPIRED, LATE_CAPTURE }
 
-    CanonicalRefundIdentity {
+    public CanonicalRefundIdentity {
         if (orderId == null || paymentId == null || !IDENTIFIER.matcher(orderId).matches()
                 || !IDENTIFIER.matcher(paymentId).matches() || reason == null || intentId == null
                 || commandId == null) {
@@ -27,11 +27,11 @@ record CanonicalRefundIdentity(String orderId, String paymentId, Reason reason, 
         }
     }
 
-    String idempotencyKey() {
+    public String idempotencyKey() {
         return "payment:refund:" + orderId + ":" + paymentId + ":v1";
     }
 
-    String payloadHash() {
+    public String payloadHash() {
         var preimage = new TreeMap<>(Map.of("operation", "REFUND", "orderId", orderId,
                 "paymentId", paymentId, "reason", reason.name(), "intentId", intentId.toString(),
                 "commandId", commandId.toString()));
