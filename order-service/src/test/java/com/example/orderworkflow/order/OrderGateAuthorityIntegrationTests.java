@@ -25,6 +25,10 @@ import com.example.orderworkflow.order.repository.SagaPersistenceRepository.Clos
 import com.example.orderworkflow.order.repository.SagaPersistenceRepository.Evidence;
 import com.example.orderworkflow.order.repository.SagaPersistenceRepository.Intent;
 import com.example.orderworkflow.order.repository.SagaRepository;
+import com.example.orderworkflow.order.repository.DurableRetryRepository;
+import com.example.orderworkflow.order.recovery.OrderRetryPolicy.Action;
+import com.example.orderworkflow.order.recovery.OrderRetryPolicy.Observation;
+import com.example.orderworkflow.order.recovery.OrderRetryPolicyConfig;
 import com.example.orderworkflow.order.service.OrderException;
 import com.example.orderworkflow.order.service.OrderService;
 import com.example.orderworkflow.order.security.OrderPrincipal;
@@ -1561,6 +1565,61 @@ class OrderGateAuthorityIntegrationTests {
         assertThat(applicationContext.getBeansOfType(ForwardRunner.class)).isEmpty();
     }
 
+    @Autowired DurableRetryRepository durableRetry;
+
+    @Test
+    void enrolledForwardStepUsesOnlyItsDurableSlot() throws Exception {
+        var f = order();
+        var reserve = canonicalIntent(f, "RESERVE", Map.of("reservationId", f.reservation(), "storeId", "store",
+                "items", java.util.List.of(Map.of("sku", "SKU-1", "quantity", 1))));
+        var claim = f.claim();
+        assertThat(persistence.insertIntent(f.orderId(), claim.token(), claim.generation(), reserve)).isTrue();
+        UUID stepId = step(reserve);
+        var owner = new DurableRetryRepository.Owner(
+                claim.token(), claim.generation());
+        assertThat(durableRetry.enroll(stepId, owner,
+                OrderRetryPolicyConfig.demo())).isTrue();
+        var client = new com.example.orderworkflow.order.orchestration.ForwardHttpClient(
+                URI.create("https://localhost:" + OWNER.getAddress().getPort()), INVENTORY_TOKEN,
+                Duration.ofSeconds(5), HTTP.sslContext(), json);
+        var runner = new ForwardRunner(sagas,
+                new com.example.orderworkflow.order.orchestration.ForwardSagaOrchestrator(
+                        sagas, persistence, client, client), forwardProgress);
+        assertThat(runner.runOnce(new ForwardClaim(f.orderId(), claim))).isEqualTo(Outcome.WAITING);
+        assertThat(sagas.findRetryable(10)).noneMatch(step -> step.stepId().equals(stepId));
+        assertThatThrownBy(() -> sagas.insertFirstForwardSend(stepId, claim.token(), claim.generation()))
+                .isInstanceOf(IllegalStateException.class).hasMessageContaining("no current dispatch right");
+        assertThatThrownBy(() -> send(stepId, claim))
+                .isInstanceOf(IllegalStateException.class).hasMessageContaining("no current dispatch right");
+        assertThat(sagas.findAttempts(stepId)).isEmpty();
+
+        var slot = durableRetry.await(stepId, owner).orElseThrow();
+        var started = durableRetry.consume(slot, owner).orElseThrow();
+        assertThat(started.action()).isEqualTo(Action.SEND);
+        assertThat(started.commandId()).isEqualTo(reserve.commandId());
+        assertThat(durableRetry.consume(slot, owner)).isEmpty();
+        assertThat(sendCount(stepId)).isOne();
+        assertThat(sagas.findAttempts(stepId)).hasSize(1);
+
+        sagas.markForwardSendUncertain(stepId, started.attemptId(), claim.token(), claim.generation());
+        sagas.finishAttempt(started.attemptId(), "UNKNOWN", "LEGACY_TIMEOUT", null);
+        assertThat(sagas.updateStep(stepId, "NOT_STARTED", "UNKNOWN", "UNKNOWN", "{}",
+                null, Instant.now(), Instant.now(), "legacy", claim.token(), claim.generation())).isZero();
+        assertThat(sagas.findStep(stepId).orElseThrow().status()).isEqualTo("NOT_STARTED");
+        assertThat(sagas.findAttempts(stepId)).singleElement().satisfies(attempt ->
+                assertThat(attempt.finishedAt()).isNull());
+        assertThat(durableRetry.complete(stepId, owner, started.attemptId(),
+                Observation.UNKNOWN, null, "TIMEOUT")).isTrue();
+        assertThat(sagas.findReconciliationDue(10)).noneMatch(step -> step.stepId().equals(stepId));
+        for (String kind : java.util.List.of("QUERY", "BACKGROUND_QUERY")) {
+            assertThatThrownBy(() -> sagas.insertAttempt(stepId, kind, claim.token(), claim.generation()))
+                    .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("enrolled durable retry slot");
+        }
+        assertThat(sagas.findStep(stepId).orElseThrow().queryCount()).isZero();
+        assertThat(sagas.findStep(stepId).orElseThrow().backgroundQueryCount()).isZero();
+        assertThat(sagas.findAttempts(stepId)).hasSize(1);
+    }
+
     @Test
     void forwardRunnerClaimsOnlyOnceAndLeavesUnavailableSendUnresolved() throws Exception {
         var f = order();
@@ -1718,6 +1777,16 @@ class OrderGateAuthorityIntegrationTests {
                 worker.shutdownNow();
             }
             assertThat(driver.tick().slot()).isEqualTo(Slot.WAITING_EVIDENCE);
+            assertThat(runner.runOnce(claimed)).isEqualTo(Outcome.WAITING);
+            // Make the step eligible for legacy retry so the first-SEND guard is decisive.
+            scheduleRetry(stepId, claim);
+            assertThat(sagas.findRetryable(1000)).anyMatch(step -> step.stepId().equals(stepId));
+            assertThat(runner.runOnce(claimed)).isEqualTo(Outcome.WAITING);
+            assertThat(driver.tick().slot()).isEqualTo(Slot.UNRESOLVED);
+            assertThat(driver.held()).isEqualTo(claimed);
+            assertThatThrownBy(() -> sagas.insertFirstForwardSend(stepId, claim.token(), claim.generation()))
+                    .isInstanceOf(IllegalStateException.class).hasMessageContaining("no current dispatch right");
+            assertThat(sagas.findAttempts(stepId)).hasSize(1);
             assertThat(forwardProgress.advance(f.orderId(), claim.token(), claim.generation(),
                     UUID.randomUUID())).isFalse();
             assertThat(persistence.findCurrentAttempt(f.orderId()).orElseThrow().attemptId()).isNull();
