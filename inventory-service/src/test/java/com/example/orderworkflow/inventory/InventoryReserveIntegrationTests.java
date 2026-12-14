@@ -138,13 +138,42 @@ class InventoryReserveIntegrationTests {
                 com.example.orderworkflow.inventory.api.InventoryContractResponses.ReleaseResponse.class);
         assertThat(replayedInternal.getStatusCode()).isEqualTo(HttpStatus.OK);
         assertThat(replayedInternal.getBody().releasedAt()).isEqualTo(savedInternal.releasedAt());
+        for (int replayNumber = 2; replayNumber <= 10; replayNumber++) {
+            var replay = compensationPost("/internal/v1/reservations/" + internalRequest.reservationId() + "/release",
+                    internalRelease, internalKey, token,
+                    com.example.orderworkflow.inventory.api.InventoryContractResponses.ReleaseResponse.class);
+            assertThat(replay.getStatusCode()).as("Internal Release replay %d status", replayNumber)
+                    .isEqualTo(HttpStatus.OK);
+            assertThat(replay.getBody()).as("Internal Release replay %d body", replayNumber)
+                    .isEqualTo(replayedInternal.getBody());
+        }
+        assertThat(compensationState()).isEqualTo(before);
         var conflict = compensationPost(releasePath,
                 new ReleaseRequest(request.orderId(), request.reservationId(), "EXPIRED"), releaseKey, token, ApiError.class);
         assertThat(conflict.getStatusCode()).isEqualTo(HttpStatus.CONFLICT);
         assertThat(conflict.getBody().code()).isEqualTo("IDEMPOTENCY_KEY_CONFLICT");
+        var beforeCancelReplay = compensationState();
         for (String prefix : List.of("/internal/v1", "/api/v1/inventory")) {
-            assertThat(compensationPost(prefix + "/orders/ORDER-HISTORY/cancel", cancel, cancelKey, token, CancelResult.class)
-                    .getBody()).isEqualTo(savedCancel);
+            String cancelPath = prefix + "/orders/ORDER-HISTORY/cancel";
+            for (int replayNumber = 1; replayNumber <= 10; replayNumber++) {
+                var replay = compensationPost(cancelPath, cancel, cancelKey, token, CancelResult.class);
+                assertThat(replay.getStatusCode()).as("%s Cancel replay %d status", prefix, replayNumber)
+                        .isEqualTo(HttpStatus.OK);
+                assertThat(replay.getBody()).as("%s Cancel replay %d body", prefix, replayNumber)
+                        .isEqualTo(savedCancel);
+            }
+            assertThat(compensationState()).isEqualTo(beforeCancelReplay);
+
+            var changedCancel = new CancelRequest(cancel.orderId(), "EXPIRED");
+            var cancelConflict = compensationPost(cancelPath, changedCancel, cancelKey, token,
+                    com.fasterxml.jackson.databind.JsonNode.class);
+            assertThat(cancelConflict.getStatusCode()).isEqualTo(HttpStatus.CONFLICT);
+            var error = cancelConflict.getBody();
+            if (prefix.equals("/internal/v1")) {
+                error = error.path("error");
+            }
+            assertThat(error.path("code").asText()).isEqualTo("IDEMPOTENCY_KEY_CONFLICT");
+            assertThat(compensationState()).isEqualTo(beforeCancelReplay);
         }
         var released = query("/internal/v1/reservations/by-order/" + request.orderId(), token).getBody();
         assertThat(released.path("status").asText()).isEqualTo("RELEASED");
@@ -399,7 +428,22 @@ class InventoryReserveIntegrationTests {
         assertThat(service.reservation(request.reservationId()).status()).isEqualTo("RESERVED");
         assertThat(jdbc.queryForObject("SELECT count(*) FROM inventory_operations", Integer.class)).isOne();
         var committed = forward.commit(commit);
-        assertThat(forward.commit(commit)).isEqualTo(committed);
+        var stateAfterCommit = compensationState();
+        for (int replayNumber = 1; replayNumber <= 10; replayNumber++) {
+            assertThat(forward.commit(commit)).as("Commit replay %d", replayNumber).isEqualTo(committed);
+        }
+        assertThat(compensationState()).isEqualTo(stateAfterCommit);
+
+        var changedIdentity = new CommandIdentity("COMMIT", commitIdentity.orderId(), commitIdentity.reservationId(),
+                commitIdentity.commandId(), commitIdentity.intentId(), commitIdentity.key(),
+                "d".repeat(64), commitIdentity.hashVersion());
+        var changedCommit = new ForwardInventoryEnvelope.Commit(changedIdentity, "COMMIT-002", fence);
+        assertThatThrownBy(() -> forward.commit(changedCommit))
+                .isInstanceOfSatisfying(InventoryException.class, error -> {
+                    assertThat(error.status()).isEqualTo(409);
+                    assertThat(error.code()).isEqualTo("IDEMPOTENCY_KEY_CONFLICT");
+                });
+        assertThat(compensationState()).isEqualTo(stateAfterCommit);
         assertThat(jdbc.queryForMap("""
                 SELECT evidence_id, evidence_hash, resource_version, observed_at, result::text
                 FROM inventory_journal_proof_history WHERE operation = 'RESERVE'
