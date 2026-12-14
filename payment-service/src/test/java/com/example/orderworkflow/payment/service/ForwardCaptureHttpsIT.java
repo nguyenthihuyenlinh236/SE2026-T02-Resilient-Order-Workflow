@@ -71,6 +71,8 @@ class ForwardCaptureHttpsIT {
         assertThat(jdbc.queryForList("SELECT attempt_id FROM payment_ledger", java.util.UUID.class))
                 .containsExactly(command.attemptId());
         assertThat(jdbc.queryForObject("SELECT count(*) FROM operation_journal", Integer.class)).isOne();
+        assertThat(jdbc.queryForList("SELECT attempt_id FROM payment_journal_proof_history", java.util.UUID.class))
+                .containsExactly(command.attemptId());
     }
 
     private static void assertRejected(CanonicalCaptureService service, CanonicalCaptureCommand command,
@@ -81,7 +83,8 @@ class ForwardCaptureHttpsIT {
 
     private static void assertRolledBack(JdbcTemplate jdbc) {
         assertThat(jdbc.queryForObject("SELECT balance FROM mock_accounts", Integer.class)).isEqualTo(175);
-        for (String table : List.of("payment_obligations", "payment_attempts", "payment_ledger", "operation_journal")) {
+        for (String table : List.of("payment_obligations", "payment_attempts", "payment_ledger", "operation_journal",
+                "payment_journal_proof_history")) {
             assertThat(jdbc.queryForObject("SELECT count(*) FROM " + table, Integer.class)).isZero();
         }
     }

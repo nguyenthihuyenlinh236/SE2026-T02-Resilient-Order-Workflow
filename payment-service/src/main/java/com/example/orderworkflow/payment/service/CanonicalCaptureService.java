@@ -46,7 +46,9 @@ public class CanonicalCaptureService {
         gate.requireAccepted(command, invocationId, targetTransactionId);
         var accepted = new Invocation(command.commandId(), command.intentId(), targetTransactionId.toString(),
                 command.generation());
-        return applyCapture(command, grant.principalId(), grant.payloadHash(), grant.ordinal(), accepted);
+        var result = applyCapture(command, grant.principalId(), grant.payloadHash(), grant.ordinal(), accepted);
+        effects.saveCaptureProof(command, accepted);
+        return result;
     }
 
     /** The grant and accepted invocation are supplied by trusted authority, never by the Capture body. */
