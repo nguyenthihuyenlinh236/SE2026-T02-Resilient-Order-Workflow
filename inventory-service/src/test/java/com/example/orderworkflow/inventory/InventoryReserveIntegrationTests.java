@@ -22,6 +22,8 @@ import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
 import org.springframework.test.context.bean.override.mockito.MockitoSpyBean;
+import org.springframework.transaction.support.TransactionSynchronization;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 import org.testcontainers.containers.PostgreSQLContainer;
 import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
@@ -278,7 +280,7 @@ class InventoryReserveIntegrationTests {
     }
 
     @Test
-    void forwardCommitRollsBackWhenProofInsertFailsAndRetriesWithFreshGate() {
+    void forwardCommitRollsBackBeforeCommitAndRecoversAfterResponseLoss() {
         var request = request("STORE-A", "ITEM", 2);
         var reserveIdentity = new CommandIdentity("RESERVE", request.orderId(), request.reservationId(),
                 UUID.randomUUID().toString(), UUID.randomUUID().toString(), key(request),
@@ -293,6 +295,14 @@ class InventoryReserveIntegrationTests {
         var calls = new ArrayList<OrderGateClient.Invocation>();
         doAnswer(call -> {
             calls.add(call.getArgument(0));
+            if (calls.size() == 3) {
+                TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+                    @Override
+                    public void afterCommit() {
+                        throw new IllegalStateException("Fixture lost Commit response after durable commit");
+                    }
+                });
+            }
             return null;
         }).when(gate).requireAccepted(any(), eq("trace-1"));
         assertThat(forward.reserve(reserve).path("status").asText()).isEqualTo("RESERVED");
@@ -312,10 +322,22 @@ class InventoryReserveIntegrationTests {
             jdbc.execute("ALTER TABLE inventory_journal_proof_history DROP CONSTRAINT reject_test_commit_proof");
         }
 
-        var committed = forward.commit(commit);
-        assertThat(committed.status()).isEqualTo("COMMITTED");
+        assertThatThrownBy(() -> forward.commit(commit))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessage("Fixture lost Commit response after durable commit");
+
+        String byKey = "/internal/v1/inventory/operations/by-idempotency-key/"
+                + commitIdentity.key().replace(":", "%3A");
+        var lookup = query(byKey, "order_service_test_token_012345678901234567890");
+        assertThat(lookup.getStatusCode()).isEqualTo(HttpStatus.OK);
+        var saved = lookup.getBody().path("responsePayload");
+        assertThat(saved.path("status").asText()).isEqualTo("COMMITTED");
+        assertThat(saved.path("commitId").asText()).isEqualTo("COMMIT-001");
         var after = compensationState();
-        assertThat(forward.commit(commit)).isEqualTo(committed);
+        var replay = forward.commit(commit);
+        assertThat(replay.status()).isEqualTo(saved.path("status").asText());
+        assertThat(replay.commitId()).isEqualTo(saved.path("commitId").asText());
+        assertThat(replay.committedAt()).isEqualTo(java.time.Instant.parse(saved.path("committedAt").asText()));
         assertThat(compensationState()).isEqualTo(after);
         assertThat(jdbc.queryForObject("""
                 SELECT sold_quantity FROM inventory WHERE store_id = 'STORE-A' AND sku = 'ITEM'
