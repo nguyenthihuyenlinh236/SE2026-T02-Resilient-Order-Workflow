@@ -1,0 +1,310 @@
+[
+  {
+    "id": "capture-proof",
+    "requirements": [
+      "AC-10.2",
+      "AC-13.2",
+      "AC-13.3"
+    ],
+    "owner": "nguyenlananh290605-sudo",
+    "source": "#56/#113",
+    "source_sha": "1ba298c99bf53f401b24f3a9707b2fc9a6eb80e9",
+    "scope": "component",
+    "provenance": "independent-log",
+    "expected": "Capture proof regressions run at reviewed checkout",
+    "actual": "512 CI tests passed without failure/error/skip",
+    "status": "PASS",
+    "evidence_url": "https://github.com/nguyenthihuyenlinh236/SE2026-T02-Resilient-Order-Workflow/actions/runs/49118623583/job/151094591742",
+    "limitations": "HTTPS B1 execution only reported separately",
+    "blocker": "HP1 and cross-service authority integration",
+    "test": "Payment Capture/proof tests",
+    "command": "mvn -B clean verify",
+    "config": null,
+    "tested_base": "1c922dd05fbf109a4f14dda54012bdfebea09e9a",
+    "tested_checkout": "9265adc1d7d9252e811981992d1d33d013226beb"
+  },
+  {
+    "id": "refund",
+    "requirements": [
+      "AC-07.1",
+      "AC-07.4"
+    ],
+    "owner": "nguyenlananh290605-sudo",
+    "source": "#117",
+    "source_sha": "67a10dcce2968cada5a30dc77a8a18a5bafa3d1e",
+    "scope": "component",
+    "provenance": "independent-log",
+    "expected": "Refund component regressions pass",
+    "actual": "517 CI tests passed without failure/error/skip",
+    "status": "PASS",
+    "evidence_url": "https://github.com/nguyenthihuyenlinh236/SE2026-T02-Resilient-Order-Workflow/actions/runs/49216121226/job/151406875482",
+    "limitations": "FAILED seeded replay is scoped; no full Refund Gate/Closure",
+    "blocker": "Actual compensation and late Refund adapter",
+    "test": "Payment Refund regression",
+    "command": "mvn -B clean verify",
+    "config": null,
+    "tested_base": "d7c25283459286423841c6f233d7ae5be30fd261",
+    "tested_checkout": "593346837beb29b9743873f9adecda93aca8c0f1"
+  },
+  {
+    "id": "owner-fault-fixtures",
+    "requirements": [
+      "AC-09.1",
+      "AC-10.2",
+      "AC-11.2"
+    ],
+    "owner": "nguyenlananh290605-sudo",
+    "source": "#58/#118",
+    "source_sha": "f8643fe2e608c2720b3fb3208d5e3ccba52c9229",
+    "scope": "fixture",
+    "provenance": "accepted-handoff",
+    "expected": "Rollback pre-commit; journal survives simulated response loss",
+    "actual": "Accepted owner fixture: Inventory replay preserved sold quantity; Payment replay preserved single debit or zero debit on rejection",
+    "status": "PASS",
+    "evidence_url": "https://github.com/nguyenthihuyenlinh236/SE2026-T02-Resilient-Order-Workflow/issues/33#issuecomment-7694185976",
+    "limitations": "Exception afterCommit, no process death or network loss",
+    "blocker": "Approved cross-service crash/timeout adapter",
+    "test": "InventoryReserveIntegrationTests / PaymentCaptureIntegrationTests",
+    "command": null,
+    "config": {
+      "inventory_initial_stock": 8,
+      "inventory_quantity": 2,
+      "payment_capture": 100
+    },
+    "tested_base": "6ca7a09",
+    "tested_checkout_prefix": "bbe1626"
+  },
+  {
+    "id": "h08-contract",
+    "requirements": [
+      "AC-01.1",
+      "AC-01.2",
+      "AC-01.4",
+      "AC-12.1"
+    ],
+    "owner": "vuha410",
+    "source": "#32/#121",
+    "source_sha": "0b4c622e857d9907d757242cc111edf971b92680",
+    "scope": "scoped-http",
+    "provenance": "reported",
+    "expected": "HTTPS Create 202, replay unchanged, conflict 409",
+    "actual": "Reported seed-32 PENDING snapshot and session/CSRF cases; both GET sessions received 403",
+    "status": "PASS",
+    "evidence_url": "https://github.com/nguyenthihuyenlinh236/SE2026-T02-Resilient-Order-Workflow/issues/33#issuecomment-7704490999",
+    "limitations": "Original JSON unavailable; deny-all GET is not successful owner authorization",
+    "blocker": "GET #119 and approved HP runtime",
+    "test": "tests/happy-path/run.py",
+    "command": "python3 -B tests/happy-path/run.py contract --seed 32",
+    "config": {
+      "seed": 32,
+      "run_id": "dc3b67a497374a1490d118318180cff0"
+    }
+  },
+  {
+    "id": "h08-enospc",
+    "requirements": [
+      "AC-01.1",
+      "AC-01.2",
+      "AC-01.4",
+      "AC-12.1"
+    ],
+    "owner": "vuha410",
+    "source": "#32/#121",
+    "source_sha": "83fea8599d32819b649c71397bf454bb75176354",
+    "scope": "environment",
+    "provenance": "direct-artifact",
+    "expected": "Reach infra readiness and execute scenario",
+    "actual": "Smoke, contract and timeout each BLOCKED exit 2 at infra; cleanup complete",
+    "status": "BLOCKED",
+    "evidence_url": "https://github.com/nguyenthihuyenlinh236/SE2026-T02-Resilient-Order-Workflow/pull/121#issuecomment-7705663245",
+    "limitations": "No HTTP assertion or readiness timeout reached",
+    "blocker": "Preload pinned images on disposable Docker runner with sufficient disk",
+    "test": "tests/happy-path/run.py",
+    "command": null,
+    "config": {
+      "seed": 32
+    }
+  },
+  {
+    "id": "order-capture-authority",
+    "requirements": [
+      "AC-09.2",
+      "AC-13.2",
+      "AC-13.3"
+    ],
+    "owner": "nguyenthihuyenlinh236",
+    "source": "#49/#124",
+    "source_sha": "b0a6f298f3551a0ba652b79105dfb59b31a58633",
+    "scope": "component",
+    "provenance": "independent-log",
+    "expected": "Committed SEND binding, identity and fail-closed Order-side authority",
+    "actual": "547 CI tests passed without failure/error/skip",
+    "status": "PASS",
+    "evidence_url": "https://github.com/nguyenthihuyenlinh236/SE2026-T02-Resilient-Order-Workflow/actions/runs/49343898335/job/151846343363",
+    "limitations": "Order read-side only; no Payment Capture E2E",
+    "blocker": "Payment authority adapter #125 and approved integration",
+    "test": "OrderGateAuthorityIntegrationTests",
+    "command": "mvn -B clean verify",
+    "config": null,
+    "tested_base": "23b980e7267abaeb85598296017e698de7c1da31",
+    "tested_checkout": "5b0875821ff592fc84edf1270caa90cccac3aa46"
+  },
+  {
+    "id": "notification-ack-diagnostic",
+    "requirements": [
+      "AC-08.4",
+      "MQ-14"
+    ],
+    "owner": "vuha410",
+    "source": "#65/#101",
+    "source_sha": "e2f2ba3f588b2d14bd23a11eeea8d65475b9a43d",
+    "scope": "diagnostic",
+    "provenance": "direct-artifact",
+    "expected": "Correlate queue ACK delta with target delivery",
+    "actual": "Expected 1 actual 2 reproduced; artifact attributes one target ACK and one prior quarantine ACK",
+    "status": "FAIL",
+    "evidence_url": "https://github.com/nguyenthihuyenlinh236/SE2026-T02-Resilient-Order-Workflow/actions/runs/48735441779/artifacts/16497345142",
+    "limitations": "Maven exit 1; diagnosis does not verify system requirement",
+    "blocker": "Runtime acceptance remains independent",
+    "test": "NotificationBrokerIntakeTests.workerRecoversAnAckedTaskAcrossProcessDeath",
+    "command": "mvn -B clean verify",
+    "config": null
+  },
+  {
+    "id": "notification-ack-correction",
+    "requirements": [
+      "AC-08.4",
+      "MQ-14"
+    ],
+    "owner": "vuha410",
+    "source": "#65/#103",
+    "source_sha": "604f985ea3b2e720a016a53e76f6b48fee8c7e0d",
+    "scope": "component",
+    "provenance": "independent-log",
+    "expected": "Both worker crash cuts preserve durable task after one broker ACK",
+    "actual": "432 CI tests passed, both crash cuts reached SENT with one ACK",
+    "status": "PASS",
+    "evidence_url": "https://github.com/nguyenthihuyenlinh236/SE2026-T02-Resilient-Order-Workflow/actions/runs/48738274989/job/149823948593",
+    "limitations": "Isolated worker recovery harness; no proof of full HP2 or external exactly-once",
+    "blocker": "Approved terminal-event pipeline and observation",
+    "test": "NotificationBrokerIntakeTests.workerRecoversAnAckedTaskAcrossProcessDeath",
+    "command": "mvn -B clean verify",
+    "config": null,
+    "tested_base": "4366feb88039a7572ad64bebde55d320728d3580",
+    "tested_checkout": "f0cb23c89afcb2b1e73df1eff10a0e3481e6f2a5"
+  },
+  {
+    "id": "cp1-health",
+    "requirements": [
+      "AC-11.6"
+    ],
+    "owner": "vuha410",
+    "source": "#69/#123",
+    "source_sha": "9ced6e0d76266f7fa50938d6eadbb350b2b52fd0",
+    "scope": "infrastructure",
+    "provenance": "independent-log",
+    "expected": "Three isolated services reach HTTP health and cleanup",
+    "actual": "HTTP health 3/3, cleanup errors 0",
+    "status": "PASS",
+    "evidence_url": "https://github.com/nguyenthihuyenlinh236/SE2026-T02-Resilient-Order-Workflow/actions/runs/49333436103/job/151808602977",
+    "limitations": "Health and cleanup are not recovery SLA measurements",
+    "blocker": "Start/end recovery timestamps under approved fault scenario",
+    "test": "infra/cd/verify-backend.sh",
+    "command": "bash infra/cd/verify-backend.sh",
+    "config": null,
+    "tested_base": "71eb64f70b84e74ae831f3c5a252c98424e09d15",
+    "tested_checkout": "9e48149aa4ef1a6c54aa57d639bf7a2c8fee7546"
+  },
+  {
+    "id": "publisher",
+    "requirements": [
+      "AC-08.2",
+      "MQ-01",
+      "MQ-02",
+      "MQ-03",
+      "MQ-04",
+      "MQ-12",
+      "MQ-16"
+    ],
+    "owner": "vuha410",
+    "source": "#63/#83",
+    "source_sha": "90914e90ac366bae408c364350d2da2d800b1bda",
+    "scope": "component",
+    "provenance": "reported",
+    "expected": "Scoped component regressions exercise durable broker/DB behavior",
+    "actual": "259/259 CI reported; publisher 9/9 with broker routing, returns and retry",
+    "status": "PASS",
+    "evidence_url": "https://github.com/nguyenthihuyenlinh236/SE2026-T02-Resilient-Order-Workflow/actions/runs/47833789668/job/146679251615",
+    "limitations": "Crash before mark and confirm timeout were simulated",
+    "blocker": "Approved terminal-to-task runtime and observation required",
+    "test": "Publisher integration tests",
+    "command": "mvn -B clean verify"
+  },
+  {
+    "id": "notification-inbox",
+    "requirements": [
+      "AC-08.3",
+      "MQ-05",
+      "MQ-06",
+      "MQ-07",
+      "MQ-10"
+    ],
+    "owner": "vuha410",
+    "source": "#64/#86",
+    "source_sha": "59cb2560fc3fbdb7aa14ff4ffbd3721cfe2ff4a2",
+    "scope": "component",
+    "provenance": "reported",
+    "expected": "Scoped component regressions exercise durable broker/DB behavior",
+    "actual": "336/336 CI reported; Notification 30/30 and broker/PostgreSQL 10/10",
+    "status": "PASS",
+    "evidence_url": "https://github.com/nguyenthihuyenlinh236/SE2026-T02-Resilient-Order-Workflow/actions/runs/48266384718",
+    "limitations": "No full cross-service HP2 acceptance",
+    "blocker": "Approved terminal-to-task runtime and observation required",
+    "test": "NotificationBrokerIntakeTests",
+    "command": "mvn -B clean verify"
+  },
+  {
+    "id": "notification-worker",
+    "requirements": [
+      "AC-08.4",
+      "MQ-14"
+    ],
+    "owner": "vuha410",
+    "source": "#65/#94",
+    "source_sha": "ae2a9c711b09b0788a1987967a68bb907f5f7d9c",
+    "scope": "component",
+    "provenance": "reported",
+    "expected": "Scoped component regressions exercise durable broker/DB behavior",
+    "actual": "357/357 CI reported, Notification 45/45 and broker 13/13",
+    "status": "PASS",
+    "evidence_url": "https://github.com/nguyenthihuyenlinh236/SE2026-T02-Resilient-Order-Workflow/actions/runs/48568272296/job/149228953804",
+    "limitations": "Scoped Worker recovery before ACK measurement correction",
+    "blocker": "Approved terminal-to-task runtime and observation required",
+    "test": "NotificationBrokerIntakeTests",
+    "command": "mvn -B clean verify"
+  },
+  {
+    "id": "owner-fault-ci",
+    "requirements": [
+      "AC-09.1",
+      "AC-10.2",
+      "AC-11.2"
+    ],
+    "owner": "nguyenlananh290605-sudo",
+    "source": "#58/#118",
+    "source_sha": "11150dd668295446327236229b3e4907320003e9",
+    "scope": "fixture",
+    "provenance": "independent-log",
+    "expected": "Integrated fault fixture checkpoint passes Maven CI",
+    "actual": "544 CI tests passed without failure/error/skip",
+    "status": "PASS",
+    "evidence_url": "https://github.com/nguyenthihuyenlinh236/SE2026-T02-Resilient-Order-Workflow/actions/runs/49340790506/job/151835175712",
+    "limitations": "Exception afterCommit, no process death or network loss",
+    "blocker": "Approved cross-service crash/timeout adapter",
+    "test": "InventoryReserveIntegrationTests / PaymentCaptureIntegrationTests",
+    "command": "mvn -B clean verify",
+    "config": null,
+    "tested_base": "4104b25effbd58b2fcfd3ec04849528a6f4a1609",
+    "tested_checkout": "dad0b17453f64d3e3e4f873c1a54283ff6d12966"
+  }
+]
