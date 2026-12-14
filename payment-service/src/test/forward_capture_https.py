@@ -1,23 +1,27 @@
-"""Run the Payment D1 fixture against a built Order Boot jar and disposable PostgreSQL.
+"""Run Forward Capture and historical proof against built Order/Payment jars and PostgreSQL.
 
-Build Order with mvn -pl order-service -am -DskipTests package.
+Build both jars with mvn -pl order-service,payment-service -am -DskipTests package.
 Run this script with --pg-port PORT --pg-user USER, and optionally --psql,
 --openssl and --maven-repo. Maven, Java and keytool must be on PATH.
 """
 
 import argparse
 import hashlib
+import json
 import os
 from pathlib import Path
 import shutil
 import ssl
 import sys
 import tempfile
+from urllib.error import HTTPError
+from urllib.request import Request, urlopen
 
 ROOT = Path(__file__).resolve().parents[3]
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(ROOT / "inventory-service" / "src" / "test"))
 from forward_gate_https import Fixture, canonical, quote, require, run, uid
+from forward_gate_https import available_port
 
 
 class CaptureFixture(Fixture):
@@ -25,6 +29,7 @@ class CaptureFixture(Fixture):
         self.mode_file = folder / "proxy-mode"
         super().__init__(args, folder)
         self.payment_db = "gate_payment_" + uid().replace("-", "")
+        self.payment_port = available_port()
         self.created_databases = []
 
     @property
@@ -50,13 +55,20 @@ class CaptureFixture(Fixture):
             capture_output=True)
         self.tls = ssl.create_default_context(cafile=str(cert))
         self.proxy = self.proxy_server(cert, key)
-        self.boot("order-service", self.order_db, self.order_port, {
-            "ORDER_INTERNAL_PAYMENT_TOKEN": self.outbound,
-            "ORDER_INTERNAL_INVENTORY_TOKEN": "",
+        tls_options = {
             "SERVER_SSL_ENABLED": "true",
             "SERVER_SSL_KEY_STORE": (self.folder / "server.p12").as_uri(),
             "SERVER_SSL_KEY_STORE_PASSWORD": "fixture-pass",
             "SERVER_SSL_KEY_STORE_TYPE": "PKCS12",
+        }
+        self.boot("order-service", self.order_db, self.order_port, {
+            **tls_options, "ORDER_INTERNAL_PAYMENT_TOKEN": self.outbound,
+            "ORDER_INTERNAL_INVENTORY_TOKEN": "",
+            "ORDER_EVIDENCE_PROOF_PAYMENT_BASE_URL": f"https://localhost:{self.payment_port}",
+            "ORDER_EVIDENCE_PROOF_PAYMENT_BEARER_TOKEN": self.inbound,
+        })
+        self.boot("payment-service", self.payment_db, self.payment_port, {
+            **tls_options, "PAYMENT_INTERNAL_ORDER_TOKEN": self.inbound,
         })
 
     def seed_capture(self):
@@ -93,6 +105,7 @@ class CaptureFixture(Fixture):
                       amount="100.00", currency="VND", intentId=self.intent_id, commandId=command)
         digest = hashlib.sha256(canonical(dict(fields, operation="CAPTURE")).encode()).hexdigest()
         capture_key = f"payment:capture:{obligation}:{attempt}:v1"
+        self.capture_key = capture_key
         self.sql(self.order_db, f"""
             BEGIN;
             INSERT INTO saga_intents(intent_id,saga_id,operation,command_id,idempotency_key,request_payload,
@@ -141,6 +154,39 @@ class CaptureFixture(Fixture):
         require(journal_target == targets[-1], "Payment journal is bound to the wrong Gate transaction")
         print("PASS CAPTURE: real stale denial, timeout, lost ACCEPTED, rollback, fresh retry, replay, one debit")
 
+    def verify_proof(self):
+        command = json.loads(self.request.read_text(encoding="utf-8"))
+        path = (f'/internal/v1/journal-proofs/{self.intent_id}/versions/1'
+                f'?operation=CAPTURE&commandId={command["commandId"]}')
+        headers = {"Authorization": f"Bearer {self.inbound}", "X-Correlation-Id": "trace"}
+        request = Request(f"https://localhost:{self.payment_port}{path}", headers=headers)
+        with urlopen(request, context=self.tls, timeout=5) as response:
+            proof = json.load(response)
+        require(len(proof) == 20 and proof["commandKey"] == self.capture_key
+                and proof["commandPayloadHash"] == command["payloadHash"]
+                and proof["attemptId"] == command["attemptId"] and proof["resourceVersion"] == 1
+                and proof["amount"] == "100.00" and proof["status"] == "SUCCEEDED"
+                and proof["result"] == {"paymentId": proof["resourceId"], "debitEvidence": "POSTED", "retryable": False}
+                and proof["closure"] is None and proof["tombstone"] is None, "Unexpected Capture proof")
+        envelope = {name: value for name, value in proof.items()
+                    if name not in {"result", "commandKey", "closure", "tombstone"}}
+        preimage = {name: value for name, value in envelope.items() if name != "evidenceHash"}
+        require(len(envelope) == 16 and hashlib.sha256(canonical(preimage).encode()).hexdigest()
+                == envelope["evidenceHash"], "Capture proof hash mismatch")
+        request = Request(f"https://localhost:{self.order_port}/internal/v1/saga/evidence",
+                          canonical(envelope).encode(),
+                          {"Content-Type": "application/json", "Authorization": f"Bearer {self.outbound}",
+                           "X-Command-Id": command["commandId"], "X-Correlation-Id": "trace",
+                           "Idempotency-Key": f'evidence:payment-service:CAPTURE:{proof["evidenceId"]}:v1'})
+        try:
+            with urlopen(request, context=self.tls, timeout=10) as response:
+                receipt = json.load(response)
+                require(response.status == 202 and receipt["disposition"] == "ACCEPTED"
+                        and receipt["evidenceId"] == proof["evidenceId"], f"Unexpected Order receipt: {receipt}")
+        except HTTPError as error:
+            raise AssertionError(f"Order B1 rejected Capture proof: {error.code} {error.read().decode()}") from None
+        print("PASS CAPTURE PROOF: Payment HTTPS owner proof verified by Order B1")
+
     def close(self):
         super().close()
         for database in reversed(self.created_databases):
@@ -161,6 +207,7 @@ def main():
             fixture.start()
             fixture.seed_capture()
             fixture.verify()
+            fixture.verify_proof()
         finally:
             fixture.close()
 
