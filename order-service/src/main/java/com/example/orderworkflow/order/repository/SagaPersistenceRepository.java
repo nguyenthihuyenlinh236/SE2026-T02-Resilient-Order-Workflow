@@ -37,6 +37,10 @@ public class SagaPersistenceRepository {
     // All guard writers serialize on Order first. In particular this covers the
     // absence of a current Attempt, intent or evidence row when deciding under lock.
     Optional<LockedSaga> lock(String orderId) {
+        return lock(orderId, null);
+    }
+
+    Optional<LockedSaga> lock(String orderId, UUID stepId) {
         if (!TransactionSynchronizationManager.isActualTransactionActive()) {
             throw new IllegalStateException("Saga guards require an enclosing transaction");
         }
@@ -61,9 +65,14 @@ public class SagaPersistenceRepository {
                     ON p.obligation_id=a.obligation_id AND p.current_attempt_id=a.attempt_id
                 WHERE p.order_id=? FOR UPDATE OF a
                 """, orderId);
+        jdbc.queryForList("SELECT obligation_id FROM saga_obligations WHERE saga_id=? ORDER BY obligation_id FOR UPDATE", locked.id());
         jdbc.queryForList("SELECT intent_id FROM saga_intents WHERE saga_id=? ORDER BY intent_id FOR UPDATE", locked.id());
         jdbc.queryForList("SELECT evidence_id FROM verified_evidence WHERE order_id=? ORDER BY evidence_id FOR UPDATE", orderId);
-        jdbc.queryForList("SELECT obligation_id FROM saga_obligations WHERE saga_id=? ORDER BY obligation_id FOR UPDATE", locked.id());
+        if (stepId != null && jdbc.queryForList(
+                "SELECT step_id FROM saga_steps WHERE saga_id=? AND step_id=? FOR UPDATE",
+                locked.id(), stepId).isEmpty()) {
+            return Optional.empty();
+        }
         return Optional.of(new LockedSaga(locked.id(), locked.status(), locked.branch(), locked.claim(),
                 jdbc.queryForObject("SELECT clock_timestamp()", Timestamp.class)));
     }

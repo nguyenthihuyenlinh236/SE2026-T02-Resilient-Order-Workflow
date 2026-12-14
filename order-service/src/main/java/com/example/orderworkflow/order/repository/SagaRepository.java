@@ -130,7 +130,8 @@ public class SagaRepository {
                 WHERE o.status='PENDING' AND o.expire_at>clock_timestamp()
                   AND s.status='RUNNING' AND s.branch='SUCCESS' AND s.forward_dispatch_open AND s.claim_token IS NULL
                   AND i.operation='RESERVE' AND i.status='AUTHORIZED' AND i.hash_schema_version='canonical-v1'
-                  AND st.saga_id=s.saga_id AND st.status='NOT_STARTED' AND st.attempt_count=0
+                  AND st.saga_id=s.saga_id AND st.retry_revision IS NULL
+                  AND st.status='NOT_STARTED' AND st.attempt_count=0
                 ORDER BY o.expire_at,o.order_id LIMIT 1 FOR UPDATE OF o SKIP LOCKED
                 """, String.class);
         return candidates.stream().findFirst().flatMap(orderId -> persistence.lock(orderId)
@@ -173,7 +174,8 @@ public class SagaRepository {
                   AND s.status='RUNNING' AND s.branch='SUCCESS' AND s.forward_dispatch_open
                   AND s.claim_token=? AND s.generation=? AND s.lease_until>clock_timestamp()
                   AND i.hash_schema_version='canonical-v1'
-                  AND (proof.evidence_id IS NOT NULL OR (i.status='AUTHORIZED' AND st.status='NOT_STARTED'
+                  AND (proof.evidence_id IS NOT NULL OR (st.retry_revision IS NULL
+                       AND i.status='AUTHORIZED' AND st.status='NOT_STARTED'
                        AND st.attempt_count=0 AND st.next_attempt_at IS NULL))
                 """, (rs, row) -> new ForwardWork(rs.getObject(1, UUID.class),
                 rs.getObject(2, UUID.class)), orderId, claim.token(), claim.generation()).stream().findFirst();
@@ -183,7 +185,7 @@ public class SagaRepository {
         return jdbc.query("""
                 SELECT st.* FROM saga_steps st JOIN saga_intents i ON i.intent_id=st.intent_id
                 JOIN sagas s ON s.saga_id=st.saga_id
-                WHERE st.status IN ('NOT_STARTED','IN_PROGRESS')
+                WHERE st.retry_revision IS NULL AND st.status IN ('NOT_STARTED','IN_PROGRESS')
                   AND (st.next_attempt_at IS NULL OR st.next_attempt_at<=clock_timestamp())
                   AND (st.attempt_count=0 OR (st.failure_class='TRANSIENT' AND st.next_attempt_at IS NOT NULL))
                   AND st.attempt_count<?
@@ -196,7 +198,7 @@ public class SagaRepository {
     }
 
     public List<SagaStep> findReconciliationDue(int limit) {
-        return jdbc.query("SELECT * FROM saga_steps WHERE status IN ('UNKNOWN','IN_PROGRESS') "
+        return jdbc.query("SELECT * FROM saga_steps WHERE retry_revision IS NULL AND status IN ('UNKNOWN','IN_PROGRESS') "
                 + "AND next_query_at<=clock_timestamp() ORDER BY next_query_at LIMIT ?",
                 (rs, n) -> step(rs), limit);
     }
@@ -210,80 +212,70 @@ public class SagaRepository {
 
     @Transactional(timeoutString = "${order.dispatch.transaction-timeout-seconds:5}")
     public UUID insertAttempt(UUID stepId, String kind, UUID token, long generation) {
-        return insertAttempt(stepId, kind, token, generation, false);
+        if (!"SEND".equals(kind)) {
+            throw new IllegalArgumentException("QUERY requires an enrolled durable retry slot");
+        }
+        return insertUnenrolledSend(stepId, token, generation, DispatchMode.LEGACY);
     }
 
     @Transactional(timeoutString = "${order.dispatch.transaction-timeout-seconds:5}")
     public UUID insertFirstForwardSend(UUID stepId, UUID token, long generation) {
-        return insertAttempt(stepId, "SEND", token, generation, true);
+        return insertUnenrolledSend(stepId, token, generation, DispatchMode.FIRST_FORWARD);
     }
 
-    private UUID insertAttempt(UUID stepId, String kind, UUID token, long generation, boolean firstForwardSend) {
-        boolean send = "SEND".equals(kind);
-        if (send) {
-            if (!TransactionAspectSupport.currentTransactionStatus().isNewTransaction()) {
-                throw new IllegalStateException("SEND authorization must commit before returning to the caller");
-            }
-            applyLockTimeout();
+    private UUID insertUnenrolledSend(UUID stepId, UUID token, long generation, DispatchMode mode) {
+        if (!TransactionAspectSupport.currentTransactionStatus().isNewTransaction()) {
+            throw new IllegalStateException("SEND authorization must commit before returning to the caller");
         }
-        var guard = lockStepOwner(stepId, token, generation);
-        if (guard.isEmpty()) throw new IllegalStateException("Stale Saga claim");
-        var saga = guard.get();
+        applyLockTimeout();
+        var saga = lockStepOwner(stepId, token, generation)
+                .orElseThrow(() -> new IllegalStateException("Stale Saga claim"));
         Timestamp now = saga.now();
         UUID id = UUID.randomUUID();
-        Integer sequenceNo;
-        Dispatch dispatch = null;
-        if (send) {
-            dispatch = findDispatch(stepId, saga, firstForwardSend).orElseThrow(() ->
-                    new IllegalStateException("Intent has no current dispatch right"));
-            if (!orders.permitsDispatch(dispatch.orderId(), saga, dispatch.operation(), dispatch.intentId(),
-                    dispatch.attemptId(), dispatch.payload())) {
-                throw new IllegalStateException("Intent has no current dispatch right");
-            }
-            int updated = jdbc.update("""
-                    UPDATE saga_intents SET dispatch_generation=?,status='DISPATCH_AUTHORIZED',
-                        dispatch_authorized_at=?,updated_at=? WHERE intent_id=?
-                    """, generation, now, now, dispatch.intentId());
-            if (updated != 1) throw new IllegalStateException("Dispatch intent disappeared");
-            sequenceNo = jdbc.queryForObject("""
-                    UPDATE saga_steps SET attempt_count=attempt_count+1,saga_generation=?,next_attempt_at=NULL,
-                        updated_at=? WHERE step_id=? RETURNING attempt_count
-                    """, Integer.class, generation, now, stepId);
-        } else if ("QUERY".equals(kind)) {
-            sequenceNo = jdbc.queryForObject("UPDATE saga_steps SET query_count=query_count+1,"
-                    + "updated_at=? WHERE step_id=? AND status IN ('UNKNOWN','IN_PROGRESS') "
-                    + "AND query_count<30 RETURNING query_count", Integer.class, now, stepId);
-        } else if ("BACKGROUND_QUERY".equals(kind)) {
-            sequenceNo = jdbc.queryForObject("UPDATE saga_steps SET background_query_count=background_query_count+1,"
-                    + "updated_at=? WHERE step_id=? AND status='UNKNOWN' "
-                    + "RETURNING background_query_count", Integer.class, now, stepId);
-        } else {
-            throw new IllegalArgumentException("Unsupported attempt kind: " + kind);
+        Dispatch dispatch = findDispatch(stepId, saga, mode).orElseThrow(() ->
+                new IllegalStateException("Intent has no current dispatch right"));
+        if (!orders.permitsDispatch(dispatch.orderId(), saga, dispatch.operation(), dispatch.intentId(),
+                dispatch.attemptId(), dispatch.payload())) {
+            throw new IllegalStateException("Intent has no current dispatch right");
         }
+        int updated = jdbc.update("""
+                UPDATE saga_intents SET dispatch_generation=?,status='DISPATCH_AUTHORIZED',
+                    dispatch_authorized_at=?,updated_at=? WHERE intent_id=?
+                """, generation, now, now, dispatch.intentId());
+        if (updated != 1) throw new IllegalStateException("Dispatch intent disappeared");
+        int sequenceNo = jdbc.queryForObject("""
+                UPDATE saga_steps SET attempt_count=attempt_count+1,saga_generation=?,next_attempt_at=NULL,
+                    updated_at=? WHERE step_id=? RETURNING attempt_count
+                """, Integer.class, generation, now, stepId);
         jdbc.update("INSERT INTO saga_attempts(attempt_id,step_id,kind,sequence_no,started_at) VALUES (?,?,?,?,?)",
-                id, stepId, kind, sequenceNo, now);
-        if (dispatch != null) {
-            jdbc.update("""
-                    INSERT INTO saga_audit(audit_id,saga_id,order_id,actor_type,action,new_state,correlation_id,happened_at)
-                    SELECT gen_random_uuid(),st.saga_id,?,'WORKER','SEND_AUTHORIZED',
-                        jsonb_build_object('intentId',?::text,'sendAttemptId',?::text,
-                            'operation',st.operation,'generation',?::bigint,'sequenceNo',?::integer),
-                        st.correlation_id,?
-                    FROM saga_steps st WHERE st.step_id=?
-                    """, dispatch.orderId(), dispatch.intentId(), id, generation, sequenceNo, now, stepId);
-        }
+                id, stepId, "SEND", sequenceNo, now);
+        jdbc.update("""
+                INSERT INTO saga_audit(audit_id,saga_id,order_id,actor_type,action,new_state,correlation_id,happened_at)
+                SELECT gen_random_uuid(),st.saga_id,?,'WORKER','SEND_AUTHORIZED',
+                    jsonb_build_object('intentId',?::text,'sendAttemptId',?::text,
+                        'operation',st.operation,'generation',?::bigint,'sequenceNo',?::integer),
+                    st.correlation_id,?
+                FROM saga_steps st WHERE st.step_id=?
+                """, dispatch.orderId(), dispatch.intentId(), id, generation, sequenceNo, now, stepId);
         return id;
     }
 
-    private record Dispatch(String orderId, UUID intentId, String operation, UUID attemptId, JsonNode payload) {}
+    record Dispatch(String orderId, UUID intentId, String operation, UUID attemptId, JsonNode payload) {}
+
+    private enum DispatchMode { FIRST_FORWARD, LEGACY, DURABLE_SLOT }
+
+    Optional<Dispatch> findDurableDispatch(UUID stepId, SagaPersistenceRepository.LockedSaga saga) {
+        return findDispatch(stepId, saga, DispatchMode.DURABLE_SLOT);
+    }
 
     private Optional<Dispatch> findDispatch(UUID stepId, SagaPersistenceRepository.LockedSaga saga,
-            boolean firstForwardSend) {
+            DispatchMode mode) {
         return jdbc.query("""
                 SELECT s.order_id,i.intent_id,i.operation,i.payment_attempt_id,i.request_payload
                 FROM saga_steps st JOIN saga_intents i ON i.intent_id=st.intent_id JOIN sagas s ON st.saga_id=s.saga_id
                 WHERE st.step_id=? AND st.saga_id=? AND i.saga_id=st.saga_id AND i.hash_schema_version='canonical-v1'
                   AND (i.status='AUTHORIZED' OR (i.status='DISPATCH_AUTHORIZED' AND i.dispatch_generation<=s.generation))
+                  AND (st.retry_revision IS NOT NULL)=?
                   AND st.status IN ('NOT_STARTED','IN_PROGRESS') AND st.attempt_count<?
                   AND (NOT ? OR (i.operation IN ('RESERVE','CAPTURE','COMMIT') AND i.status='AUTHORIZED'
                        AND st.status='NOT_STARTED' AND st.attempt_count=0 AND st.next_attempt_at IS NULL))
@@ -294,7 +286,8 @@ public class SagaRepository {
                     AND e.evidence_hash IS NOT NULL AND e.status NOT IN ('UNKNOWN','IN_PROGRESS','EFFECT_UNRESOLVED'))
                 """, (rs, row) -> new Dispatch(rs.getString("order_id"), rs.getObject("intent_id", UUID.class),
                 rs.getString("operation"), rs.getObject("payment_attempt_id", UUID.class),
-                readPayload(rs.getString("request_payload"))), stepId, saga.id(), sendBudget, firstForwardSend, saga.now())
+                readPayload(rs.getString("request_payload"))), stepId, saga.id(),
+                mode == DispatchMode.DURABLE_SLOT, sendBudget, mode == DispatchMode.FIRST_FORWARD, saga.now())
                 .stream().findFirst();
     }
 
@@ -319,7 +312,7 @@ public class SagaRepository {
                 UPDATE saga_steps st SET status='UNKNOWN',failure_class='UNKNOWN',
                     unknown_since=COALESCE(st.unknown_since,?),next_query_at=?,updated_at=?
                 FROM saga_attempts a
-                WHERE st.step_id=? AND st.status IN ('NOT_STARTED','IN_PROGRESS')
+                WHERE st.step_id=? AND st.retry_revision IS NULL AND st.status IN ('NOT_STARTED','IN_PROGRESS')
                     AND a.attempt_id=? AND a.step_id=st.step_id AND a.sequence_no=st.attempt_count
                     AND a.kind='SEND'
                 """, lock.now(), lock.now(), lock.now(), stepId, sendId);
@@ -327,7 +320,7 @@ public class SagaRepository {
 
     public void finishAttempt(UUID attemptId, String outcome, String errorCode, String errorMessage) {
         jdbc.update("UPDATE saga_attempts SET finished_at=clock_timestamp(),outcome=?,error_code=?,error_message=? "
-                + "WHERE attempt_id=? AND finished_at IS NULL", outcome, errorCode, errorMessage, attemptId);
+                + "WHERE attempt_id=? AND finished_at IS NULL AND slot_revision IS NULL", outcome, errorCode, errorMessage, attemptId);
     }
 
     public List<Attempt> findAttempts(UUID stepId) {
@@ -347,7 +340,7 @@ public class SagaRepository {
         return jdbc.update("UPDATE saga_steps SET status=?,result_payload=CAST(? AS jsonb),next_attempt_at=?,"
                 + "unknown_since=?,next_query_at=?,failure_class=?,last_error=?,updated_at=?,"
                 + "completed_at=? "
-                + "WHERE step_id=? AND status=? AND status NOT IN ('SUCCEEDED','FAILED')", target, resultPayload, ts(nextAttemptAt), ts(unknownSince),
+                + "WHERE step_id=? AND retry_revision IS NULL AND status=? AND status NOT IN ('SUCCEEDED','FAILED')", target, resultPayload, ts(nextAttemptAt), ts(unknownSince),
                 ts(nextQueryAt), failureClass, error, now, List.of("SUCCEEDED", "FAILED").contains(target) ? now : null, stepId, expected);
     }
 
