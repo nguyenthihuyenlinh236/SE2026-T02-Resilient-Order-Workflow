@@ -57,6 +57,7 @@ import com.example.orderworkflow.order.repository.OrderGateAuthority.Invocation;
         "spring.flyway.enabled=true", "spring.sql.init.mode=never",
         "management.health.rabbit.enabled=false", "order.ttl=15m",
         "order.auth.login-limit=1000", "order.auth.csrf-limit=1000"})
+@org.junit.jupiter.api.extension.ExtendWith(org.springframework.boot.test.system.OutputCaptureExtension.class)
 class OrderIntegrationTests {
     @Container
     static final PostgreSQLContainer<?> POSTGRES = new PostgreSQLContainer<>("postgres:16-alpine");
@@ -177,8 +178,106 @@ class OrderIntegrationTests {
         assertDenied("ORDER_ACCESS_DENIED", () -> orders.get(created.orderId(), principal("customer-two")));
         assertDenied("ORDER_NOT_FOUND", () -> orders.get("ORD-missing", principal("customer-one")));
         assertDenied("INVALID_IDENTIFIER", () -> orders.get("bad.id", principal("customer-one")));
-        assertThat(http.exchange("/api/v1/orders/" + created.orderId(), HttpMethod.GET,
-                new HttpEntity<>(customerSession), JsonNode.class).getStatusCode()).isEqualTo(HttpStatus.FORBIDDEN);
+        assertThat(read(created.orderId(), customerSession, 200)).isEqualTo(json.<JsonNode>valueToTree(found));
+        read("ORD-missing", customerSession, 404);
+        read("bad.id", customerSession, 400);
+    }
+
+    private JsonNode read(String id, HttpHeaders headers, int status) {
+        var response = http.exchange("/api/v1/orders/" + id, HttpMethod.GET, new HttpEntity<>(headers), JsonNode.class);
+        assertThat(response.getStatusCode().value()).isEqualTo(status);
+        assertThat(response.getHeaders().getCacheControl()).contains("no-store");
+        var body = response.getBody();
+        assertThat(body.toString()).doesNotContain("ORDER_READ:", "password", "claimToken", "generation",
+                "ledger", "balance", "payloadHash", "PRIVATE_DIAGNOSTIC");
+        if (status != 200) {
+            assertThat(body.size()).isOne();
+            assertThat(body.at("/error/code").asText()).isEqualTo(switch (status) {
+                case 400 -> "INVALID_IDENTIFIER";
+                case 401 -> "UNAUTHENTICATED";
+                case 403 -> "ORDER_ACCESS_DENIED";
+                case 404 -> "ORDER_NOT_FOUND";
+                default -> "SERVICE_UNAVAILABLE";
+            });
+        }
+        return body;
+    }
+
+    private void reader() {
+        jdbc.update("""
+                INSERT INTO users(principal_id,username,password_hash,display_name,roles,status)
+                VALUES ('OP-1','reader',?,'Reader',ARRAY['OPERATOR'],'ACTIVE')
+                """, passwordHash);
+    }
+
+    @Test
+    void exactGrantIsReadOnlyAndRevocationUsesOneSnapshot(
+            org.springframework.boot.test.system.CapturedOutput output) throws Exception {
+        var body = request(items(item("SKU-001", 1)));
+        var a = create("own-a", body).getBody().orderId();
+        var b = create("own-b", body).getBody().orderId();
+        reader();
+        var before = readModelState();
+        var other = login("customer-two");
+        other.set("X-Principal-Id", "CUSTOMER-001");
+        read(a, other, 403);
+        var session = login("reader");
+        read(a, session, 403);
+        jdbc.update("UPDATE users SET roles=array_append(roles,?) WHERE username='reader'", "ORDER_READ:" + a);
+        read(a, session, 200);
+        var op = login("reader");
+        var me = http.exchange("/api/v1/auth/me", HttpMethod.GET, new HttpEntity<>(op), JsonNode.class).getBody();
+        assertThat(me.path("roles").toString()).isEqualTo("[\"OPERATOR\"]");
+        assertThat(me.toString()).doesNotContain("ORDER_READ:", "password");
+        read(b, op, 403);
+        read("ORD-absent", op, 404);
+        op.set("Idempotency-Key", "op-mutation");
+        for (String path : List.of("/api/v1/orders", "/api/v1/orders/" + a + "/payment-attempts")) {
+            assertThat(http.postForEntity(path, new HttpEntity<>(body, op), JsonNode.class)
+                    .getStatusCode()).isEqualTo(HttpStatus.FORBIDDEN);
+        }
+        var executor = Executors.newSingleThreadExecutor();
+        try {
+            var read = new TransactionTemplate(transactions).execute(tx -> {
+                jdbc.execute("LOCK TABLE order_items IN ACCESS EXCLUSIVE MODE");
+                var pending = executor.submit(() -> read(a, op, 200));
+                awaitWaitingQuery("relation", "%FROM order_items WHERE order_id=%");
+                jdbc.update("UPDATE users SET roles=ARRAY['OPERATOR'] WHERE username='reader'");
+                return pending;
+            });
+            assertThat(read.get(10, java.util.concurrent.TimeUnit.SECONDS).path("orderId").asText()).isEqualTo(a);
+        } finally {
+            executor.shutdownNow();
+        }
+        read(a, op, 403);
+        assertThat(readModelState()).isEqualTo(before);
+        var audit = output.getAll().lines().filter(line -> line.contains("operation=GET_ORDER")).toList();
+        assertThat(String.join("\n", audit)).contains("orderId=" + a + " principalId=OP-1 role=OPERATOR outcome=200",
+                "orderId=" + a + " principalId=OP-1 role=OPERATOR outcome=403", "correlationId=")
+                .doesNotContain("ORDER_READ:", "order-test-password", op.getFirst("Cookie"), op.getFirst("X-CSRF-TOKEN"),
+                        "claimToken", "payloadHash", "generation", "ledger", "balance");
+    }
+
+    @Test
+    void identityLossInvalidatesSessionAndDatabaseFailureNeverUsesCachedAccess() {
+        var id = create("identity", request(items(item("SKU-001", 1)))).getBody().orderId();
+        jdbc.execute("ALTER TABLE users RENAME COLUMN roles TO unavailable");
+        try {
+            read(id, customerSession, 503);
+        } finally {
+            jdbc.execute("ALTER TABLE users RENAME COLUMN unavailable TO roles");
+        }
+        reader();
+        for (var change : List.of("roles=ARRAY['CUSTOMER']", "roles=ARRAY[]::text[]", "status='DISABLED'")) {
+            var session = login("reader");
+            jdbc.update("UPDATE users SET " + change + " WHERE username='reader'");
+            read(id, session, 401);
+            jdbc.update("UPDATE users SET roles=ARRAY['OPERATOR'],status='ACTIVE' WHERE username='reader'");
+            read(id, session, 401);
+        }
+        var deleted = login("reader");
+        jdbc.update("DELETE FROM users WHERE username='reader'");
+        read(id, deleted, 401);
     }
 
     @Test
@@ -290,19 +389,21 @@ class OrderIntegrationTests {
         jdbc.update("UPDATE payment_attempts SET reason_code='PRIVATE_DIAGNOSTIC' WHERE attempt_id=?", failed);
         jdbc.update("UPDATE payment_obligations SET current_attempt_id=? WHERE obligation_id=?", failed, obligation);
         var result = orders.get(created.orderId(), owner);
+        read(created.orderId(), customerSession, 200);
+        assertThat(jdbc.queryForObject("SELECT reason_code FROM payment_attempts WHERE attempt_id=?", String.class,
+                failed)).isEqualTo("PRIVATE_DIAGNOSTIC");
         assertThat(result.attempts().get(0).reasonCode()).isNull();
         assertThat(result.canRetryPayment()).isFalse();
         assertThat(result.retryReason()).isNull();
     }
 
     @Test
-    void orderReadAndPaymentAttemptRoutesRemainClosed() {
+    void onlyAuthenticatedReadOpensAndPaymentAttemptRemainsClosed() {
         var created = create("closed-routes", request(items(item("SKU-001", 1)))).getBody();
         String path = "/api/v1/orders/" + created.orderId();
         assertDenied("UNAUTHENTICATED", () -> orders.get(created.orderId(), null));
         assertThat(http.getForEntity(path, ErrorResponse.class).getStatusCode()).isEqualTo(HttpStatus.UNAUTHORIZED);
-        assertThat(http.exchange(path, HttpMethod.GET, new HttpEntity<>(customerSession), ErrorResponse.class)
-                .getStatusCode()).isEqualTo(HttpStatus.FORBIDDEN);
+        read(created.orderId(), customerSession, 200);
         assertThat(http.postForEntity(path + "/payment-attempts",
                 new HttpEntity<>("{}", headers("disabled-attempt")), ErrorResponse.class).getStatusCode())
                 .isEqualTo(HttpStatus.FORBIDDEN);
@@ -334,6 +435,11 @@ class OrderIntegrationTests {
                 UNION ALL SELECT to_jsonb(t)::text FROM saga_attempts t
                 UNION ALL SELECT to_jsonb(v)::text FROM verified_evidence v
                 UNION ALL SELECT to_jsonb(q)::text FROM order_payment_attempt_requests q
+                UNION ALL SELECT to_jsonb(e)::text FROM saga_steps e
+                UNION ALL SELECT to_jsonb(e)::text FROM saga_obligations e
+                UNION ALL SELECT to_jsonb(e)::text FROM gate_invocations e
+                UNION ALL SELECT to_jsonb(e)::text FROM saga_audit e
+                UNION ALL SELECT to_jsonb(e)::text FROM idempotency_records e
                 UNION ALL SELECT to_jsonb(e)::text FROM outbox_events e
                 ORDER BY 1
                 """, String.class);
@@ -350,6 +456,7 @@ class OrderIntegrationTests {
         assertThat(replay.getStatusCode()).isEqualTo(HttpStatus.ACCEPTED);
         assertThat(replay.getBody()).isEqualTo(first.getBody());
         assertThat(replay.getBody().status()).isEqualTo("PENDING");
+        assertThat(read(first.getBody().orderId(), customerSession, 200).path("status").asText()).isEqualTo("CONFIRMED");
         assertThat(orders.get(first.getBody().orderId(), principal("customer-one")).status()).isEqualTo("CONFIRMED");
         assertThat(count("orders")).isOne();
         assertThat(count("order_items")).isOne();
@@ -777,6 +884,10 @@ class OrderIntegrationTests {
     }
 
     private HttpHeaders login(String username) {
+        return login(http, username, "order-test-password");
+    }
+
+    static HttpHeaders login(TestRestTemplate http, String username, String password) {
         var bootstrap = http.getForEntity("/api/v1/auth/csrf", JsonNode.class);
         assertThat(bootstrap.getStatusCode()).isEqualTo(HttpStatus.OK);
         var headers = new HttpHeaders();
@@ -784,7 +895,7 @@ class OrderIntegrationTests {
         headers.set(HttpHeaders.COOKIE, sessionCookie(bootstrap.getHeaders()));
         headers.set("X-CSRF-TOKEN", bootstrap.getBody().path("token").asText());
         var login = http.postForEntity("/api/v1/auth/login",
-                new HttpEntity<>(Map.of("username", username, "password", "order-test-password"), headers), Void.class);
+                new HttpEntity<>(Map.of("username", username, "password", password), headers), Void.class);
         assertThat(login.getStatusCode()).isEqualTo(HttpStatus.NO_CONTENT);
         headers.set(HttpHeaders.COOKIE, sessionCookie(login.getHeaders()));
         headers.remove("X-CSRF-TOKEN");

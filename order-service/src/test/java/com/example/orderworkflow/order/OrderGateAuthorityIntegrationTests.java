@@ -1988,6 +1988,35 @@ class OrderGateAuthorityIntegrationTests {
         return principal;
     }
 
+    @Autowired org.springframework.security.crypto.password.PasswordEncoder encoder;
+
+    @Test
+    void verifiedRetryIsOwnerOnlyWhileAttemptOutcomeIsShared() throws Exception {
+        var f = retryableFailure();
+        String password = UUID.randomUUID().toString();
+        var hash = encoder.encode(password);
+        jdbc.update("UPDATE users SET password_hash=? WHERE principal_id=?", hash, f.owner());
+        jdbc.update("""
+                INSERT INTO users(principal_id,username,password_hash,roles,status)
+                VALUES ('OP-1','reader',?,ARRAY['OPERATOR',?],'ACTIVE')
+                """, hash, "ORDER_READ:" + f.orderId());
+        var http = new org.springframework.boot.test.web.client.TestRestTemplate();
+        http.getRestTemplate().setRequestFactory(new org.springframework.http.client.JdkClientHttpRequestFactory(HTTP));
+        http.getRestTemplate().setUriTemplateHandler(new org.springframework.web.util.DefaultUriBuilderFactory(uri("").toString()));
+        var owner = OrderIntegrationTests.login(http, f.owner(), password);
+        var operator = OrderIntegrationTests.login(http, "reader", password);
+        var path = "/api/v1/orders/" + f.orderId();
+        var mine = http.exchange(path, org.springframework.http.HttpMethod.GET,
+                new org.springframework.http.HttpEntity<>(owner), ObjectNode.class).getBody();
+        var theirs = http.exchange(path, org.springframework.http.HttpMethod.GET,
+                new org.springframework.http.HttpEntity<>(operator), ObjectNode.class).getBody();
+        assertThat(mine.required("canRetryPayment").asBoolean()).isTrue();
+        assertThat(theirs.required("canRetryPayment").asBoolean()).isFalse();
+        assertThat(theirs.required("retryReason").isNull()).isTrue();
+        assertThat(theirs.at("/attempts/0/retryable").asBoolean()).isTrue();
+        assertThat(mine.put("canRetryPayment", false)).isEqualTo(theirs);
+    }
+
     private Fixture retryableFailure() throws Exception {
         var f = order();
         jdbc.update("UPDATE users SET roles=ARRAY['CUSTOMER'] WHERE principal_id=?", f.owner());

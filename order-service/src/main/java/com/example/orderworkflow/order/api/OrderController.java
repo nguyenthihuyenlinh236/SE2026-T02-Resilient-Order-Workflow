@@ -12,6 +12,7 @@ import org.springframework.validation.BeanPropertyBindingResult;
 import org.springframework.validation.BindException;
 import org.springframework.validation.Validator;
 import org.springframework.web.bind.annotation.GetMapping;
+import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestHeader;
@@ -21,6 +22,7 @@ import org.springframework.web.context.request.WebRequest;
 
 import com.example.orderworkflow.order.api.OrderDtos.CatalogResponse;
 import com.example.orderworkflow.order.api.OrderDtos.CreateOrderRequest;
+import com.example.orderworkflow.order.api.OrderDtos.GetOrderResponse;
 import com.example.orderworkflow.order.repository.CanonicalJson;
 import com.example.orderworkflow.order.security.OrderPrincipal;
 import com.example.orderworkflow.order.service.OrderService;
@@ -64,6 +66,14 @@ public class OrderController {
         var result = service.create(request, principal, idempotencyKey, correlationId);
         return ResponseEntity.status(result.status()).header("X-Correlation-Id", result.correlationId())
                 .body(result.body());
+    }
+
+    @GetMapping("/api/v1/orders/{orderId}")
+    public ResponseEntity<GetOrderResponse> get(@PathVariable String orderId,
+            @AuthenticationPrincipal OrderPrincipal principal) {
+        var result = service.get(orderId, principal);
+        return ResponseEntity.ok().cacheControl(CacheControl.noStore())
+                .header("X-Correlation-Id", result.correlationId()).body(result);
     }
 
     @GetMapping("/api/v1/catalog/items")

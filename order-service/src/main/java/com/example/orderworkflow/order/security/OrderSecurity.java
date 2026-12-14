@@ -118,6 +118,8 @@ class OrderSecurity {
                         .requestMatchers(HttpMethod.POST, "/api/v1/auth/login", "/api/v1/auth/logout").permitAll()
                         .requestMatchers(HttpMethod.GET, "/api/v1/auth/me")
                             .hasAnyAuthority("PUBLIC_CUSTOMER", "PUBLIC_OPERATOR")
+                        .requestMatchers(HttpMethod.GET, "/api/v1/orders/{orderId}")
+                            .hasAnyAuthority("PUBLIC_CUSTOMER", "PUBLIC_OPERATOR")
                         .requestMatchers(HttpMethod.POST, "/api/v1/orders").hasAuthority("PUBLIC_CUSTOMER")
                         .requestMatchers(HttpMethod.GET, "/api/v1/catalog/items").hasAuthority("PUBLIC_CUSTOMER")
                         .anyRequest().denyAll())

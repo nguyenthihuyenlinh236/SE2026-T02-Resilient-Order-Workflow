@@ -141,6 +141,7 @@ class OrderAuthIntegrationTests {
         expect(request("POST", AUTH + "/logout", session, bootstrap.token(), null), 403);
         expect(request("POST", AUTH + "/logout", session, refreshed.token(), null), 204);
         expect(request("GET", AUTH + "/me", session, null, null), 401);
+        expect(request("GET", "/api/v1/orders/ORD-1", session, null, null), 401);
         assertThat(output.getAll()).contains("Order login accepted")
                 .doesNotContain(bootstrap.token(), refreshed.token(), PASSWORD, session, "{bcrypt}");
     }
@@ -186,6 +187,7 @@ class OrderAuthIntegrationTests {
 
         expect(request("GET", AUTH + "/me", session, null, null), 200);
         now.updateAndGet(t -> t.plusSeconds(30));
+        expect(request("GET", "/api/v1/orders/" + orderId, session, null, null), 401);
         expect(HTTP.send(create, HttpResponse.BodyHandlers.ofString()), 401);
         expect(request("GET", AUTH + "/me", session, null, null), 401);
         var afterExpiry = bootstrap(session);
@@ -236,7 +238,7 @@ class OrderAuthIntegrationTests {
         expect(login, 204);
         String session = cookieValue(cookie(login, "ROWSESSION"));
         var authorizedSession = bootstrap(session);
-        expect(request("GET", "/api/v1/orders/ORD-MISSING", session, null, null), 403);
+        expect(request("GET", "/api/v1/orders/ORD-MISSING", session, null, null), 404);
         expect(request("POST", "/api/v1/orders", session, null,
                 "{\"customerId\":\"AUTH-LEGACY\"}"), 403);
         var forgedCreate = HttpRequest.newBuilder(uri("/api/v1/orders"))
