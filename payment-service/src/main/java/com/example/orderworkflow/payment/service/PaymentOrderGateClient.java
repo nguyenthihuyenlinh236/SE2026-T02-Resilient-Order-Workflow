@@ -162,7 +162,7 @@ public class PaymentOrderGateClient {
         return new PaymentException(503, "SERVICE_UNAVAILABLE", "Order Gate could not authorize this Capture transaction");
     }
 
-    private static final class BoundedBody implements HttpResponse.BodySubscriber<byte[]> {
+    static final class BoundedBody implements HttpResponse.BodySubscriber<byte[]> {
         private final ByteArrayOutputStream bytes = new ByteArrayOutputStream();
         private final CompletableFuture<byte[]> body = new CompletableFuture<>();
         private Flow.Subscription subscription;
@@ -183,7 +183,7 @@ public class PaymentOrderGateClient {
             for (var buffer : buffers) {
                 if (buffer.remaining() > MAX_RESPONSE_BYTES - bytes.size()) {
                     subscription.cancel();
-                    body.completeExceptionally(new IOException("Order Gate response is too large"));
+                    body.completeExceptionally(new IOException("Order response is too large"));
                     return;
                 }
                 byte[] chunk = new byte[buffer.remaining()];
