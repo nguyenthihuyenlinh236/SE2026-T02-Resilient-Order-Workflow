@@ -35,7 +35,8 @@ class PaymentOrderAuthentication implements WebMvcConfigurer, HandlerInterceptor
 
     @Override
     public void addInterceptors(InterceptorRegistry registry) {
-        registry.addInterceptor(this).addPathPatterns("/internal/v1/payments/**").order(-1);
+        registry.addInterceptor(this).addPathPatterns("/internal/v1/payments/**", PaymentJournalProofController.PATH)
+                .order(-1);
     }
 
     @Override
