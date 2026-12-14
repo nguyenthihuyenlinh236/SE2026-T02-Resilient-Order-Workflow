@@ -68,6 +68,7 @@ import com.example.orderworkflow.payment.repository.CaptureRepository;
 import com.example.orderworkflow.payment.repository.CanonicalCaptureReplayRepository;
 import com.example.orderworkflow.payment.repository.PaymentEffectRepository;
 import com.example.orderworkflow.payment.repository.PaymentWriteModeRepository;
+import com.example.orderworkflow.payment.repository.RefundQueryRepository;
 import com.example.orderworkflow.payment.service.PaymentCaptureService;
 import com.example.orderworkflow.payment.service.CanonicalCaptureCommand;
 import com.example.orderworkflow.payment.service.CanonicalCaptureService;
@@ -642,6 +643,11 @@ class PaymentCaptureIntegrationTests {
         assertThat(f.jdbc().queryForObject("SELECT balance FROM mock_accounts", Integer.class)).isEqualTo(100);
         assertThat(f.jdbc().queryForList("SELECT direction FROM payment_ledger", String.class))
                 .containsExactlyInAnyOrder("DEBIT", "CREDIT");
+        var refundQuery = new RefundQueryRepository(f.jdbc());
+        var succeeded = refundQuery.findByRefundId("REF-1");
+        assertThat(succeeded.status()).isEqualTo("SUCCEEDED");
+        assertThat(succeeded.refundedAt()).isNotNull();
+        assertThat(refundQuery.findByKey(succeeded.idempotencyKey())).isEqualTo(succeeded);
         assertThat(f.jdbc().queryForMap("""
                 SELECT command_id, intent_id, target_transaction_id FROM operation_journal WHERE operation = 'REFUND'
                 """)).containsEntry("command_id", refund.commandId()).containsEntry("intent_id", refund.intentId())
@@ -672,6 +678,17 @@ class PaymentCaptureIntegrationTests {
 
         var database = migratedDatabase(schema, "7");
         var jdbc = new JdbcTemplate(database);
+        var refundQuery = new RefundQueryRepository(jdbc);
+        var pending = refundQuery.findByRefundId("REF-1");
+        assertThat(refundQuery.findByKey("REFUND-KEY")).isEqualTo(pending);
+        assertThat(pending.orderId()).isEqualTo("ORDER-1");
+        assertThat(pending.paymentId()).isEqualTo(jdbc.queryForObject("SELECT payment_id FROM payment_attempts", String.class));
+        assertThat(pending.amount()).isEqualTo("100.00");
+        assertThat(pending.currency()).isEqualTo("VND");
+        assertThat(pending.reason()).isEqualTo("ORDER_FAILED");
+        assertThat(pending.createdAt()).isNotNull();
+        assertThat(pending.status()).isEqualTo("IN_PROGRESS");
+        assertThat(pending.refundedAt()).isNull();
         var tx = new TransactionTemplate(new DataSourceTransactionManager(database));
         var effects = new PaymentEffectRepository(jdbc, new PaymentWriteModeRepository(jdbc));
         var invocation = new PaymentEffectRepository.Invocation(UUID.randomUUID(), UUID.randomUUID(), "TX-UNBOUND", 1);
