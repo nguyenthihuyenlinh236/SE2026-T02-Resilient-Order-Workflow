@@ -16,7 +16,6 @@ import org.springframework.boot.web.servlet.ServletListenerRegistrationBean;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.http.HttpMethod;
-import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.security.authentication.AnonymousAuthenticationToken;
 import org.springframework.security.authentication.AuthenticationManager;
 import org.springframework.security.authentication.ProviderManager;
@@ -24,7 +23,6 @@ import org.springframework.security.authentication.dao.DaoAuthenticationProvider
 import org.springframework.security.config.annotation.web.builders.HttpSecurity;
 import org.springframework.security.core.context.SecurityContextHolder;
 import org.springframework.security.core.userdetails.UserDetailsService;
-import org.springframework.security.core.userdetails.UsernameNotFoundException;
 import org.springframework.security.crypto.factory.PasswordEncoderFactories;
 import org.springframework.security.crypto.password.PasswordEncoder;
 import org.springframework.security.web.SecurityFilterChain;
@@ -41,22 +39,6 @@ class OrderSecurity {
     @Bean
     PasswordEncoder orderPasswordEncoder() {
         return PasswordEncoderFactories.createDelegatingPasswordEncoder();
-    }
-
-    @Bean
-    UserDetailsService orderUsers(JdbcTemplate jdbc) {
-        return username -> jdbc.query("""
-                SELECT principal_id, username, password_hash, display_name, roles
-                FROM users WHERE username=? AND status='ACTIVE'
-                """, (rs, row) -> {
-            String[] roles = (String[]) rs.getArray("roles").getArray();
-            if (!OrderPrincipal.acceptsRoles(roles)) {
-                throw new UsernameNotFoundException("Invalid credentials");
-            }
-            return new OrderPrincipal(rs.getString("principal_id"), rs.getString("username"),
-                    rs.getString("password_hash"), rs.getString("display_name"), roles);
-        }, username).stream().findFirst()
-                .orElseThrow(() -> new UsernameNotFoundException("Invalid credentials"));
     }
 
     @Bean
@@ -97,7 +79,8 @@ class OrderSecurity {
 
     @Bean
     SecurityFilterChain orderSecurityFilterChain(HttpSecurity http, ObjectMapper json, AuthSettings settings, Clock clock,
-            HttpSessionSecurityContextRepository contexts, HttpSessionCsrfTokenRepository tokens) throws Exception {
+            HttpSessionSecurityContextRepository contexts, HttpSessionCsrfTokenRepository tokens,
+            PublicAccounts accounts) throws Exception {
         var masking = new XorCsrfTokenRequestAttributeHandler();
         var headerOnly = new CsrfTokenRequestHandler() {
             @Override
@@ -115,7 +98,7 @@ class OrderSecurity {
                 .securityContext(context -> context.securityContextRepository(contexts))
                 .csrf(csrf -> csrf.csrfTokenRepository(tokens).csrfTokenRequestHandler(headerOnly))
                 .logout(logout -> logout.disable())
-                .addFilterBefore(new AuthRequestGuard(settings, json, clock), CsrfFilter.class)
+                .addFilterBefore(new AuthRequestGuard(settings, json, clock, accounts), CsrfFilter.class)
                 .requestCache(cache -> cache.disable())
                 .exceptionHandling(errors -> errors
                         .authenticationEntryPoint((request, response, error) ->
@@ -133,7 +116,8 @@ class OrderSecurity {
                         .requestMatchers(HttpMethod.GET, "/actuator/health").permitAll()
                         .requestMatchers(HttpMethod.GET, "/api/v1/auth/csrf").permitAll()
                         .requestMatchers(HttpMethod.POST, "/api/v1/auth/login", "/api/v1/auth/logout").permitAll()
-                        .requestMatchers(HttpMethod.GET, "/api/v1/auth/me").hasAuthority("PUBLIC_CUSTOMER")
+                        .requestMatchers(HttpMethod.GET, "/api/v1/auth/me")
+                            .hasAnyAuthority("PUBLIC_CUSTOMER", "PUBLIC_OPERATOR")
                         .requestMatchers(HttpMethod.POST, "/api/v1/orders").hasAuthority("PUBLIC_CUSTOMER")
                         .requestMatchers(HttpMethod.GET, "/api/v1/catalog/items").hasAuthority("PUBLIC_CUSTOMER")
                         .anyRequest().denyAll())

@@ -248,15 +248,43 @@ class OrderAuthIntegrationTests {
         expect(request("GET", "/api/v1/catalog/items?storeId=AUTH-STORE", null, null, null), 401);
     }
 
-    @Test
-    void forgedPublicRolesDoNotProvisionOperatorOrServicePrivileges() throws Exception {
-        var bootstrap = bootstrap(null);
-        for (String username : List.of("operator", "svc-role")) {
-            var rejected = login(bootstrap, username, PASSWORD);
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {
+            "OPERATOR,ORDER_READ:*", "OPERATOR,ORDER_READ:ORD-*", "OPERATOR,ORDER_READ:",
+            "CUSTOMER,OPERATOR", "OPERATOR,SERVICE_OPERATOR_RECONCILE", "OPERATOR,UNKNOWN",
+            "OPERATOR,ORDER_READ:ORD-MISSING", "CUSTOMER,ORDER_READ:ORD-MISSING", "OPERATOR,OPERATOR"})
+    void malformedRolesNeverBecomePublicAuthorities(String roles) throws Exception {
+        jdbc.update("UPDATE users SET roles=string_to_array(?, ',') WHERE username='operator'", roles);
+        try {
+            var rejected = login(bootstrap(null), "operator", PASSWORD);
             expect(rejected, 401);
             assertThat(json.readTree(rejected.body()).at("/error/code").asText()).isEqualTo("INVALID_CREDENTIALS");
+        } finally {
+            jdbc.update("UPDATE users SET roles=ARRAY['OPERATOR'] WHERE username='operator'");
         }
+    }
+
+    @Test
+    void operatorIsAnIdentityOnlyAndServiceRolesCannotLogin() throws Exception {
+        var bootstrap = bootstrap(null);
+        var rejected = login(bootstrap, "svc-role", PASSWORD);
+        expect(rejected, 401);
+        assertThat(json.readTree(rejected.body()).at("/error/code").asText()).isEqualTo("INVALID_CREDENTIALS");
         expect(request("GET", AUTH + "/me", bootstrap.session(), null, null), 401);
+        var login = login(bootstrap, "operator", PASSWORD);
+        expect(login, 204);
+        var session = cookieValue(cookie(login, "ROWSESSION"));
+        var me = request("GET", AUTH + "/me", session, null, null);
+        expect(me, 200);
+        assertThat(json.readTree(me.body()).path("roles")).isEqualTo(json.createArrayNode().add("OPERATOR"));
+        expect(request("GET", "/internal/v1/reconciliation/orders/ORD-1", session, null, null), 401);
+        jdbc.update("UPDATE users SET roles=ARRAY['CUSTOMER'] WHERE username='operator'");
+        try {
+            expect(request("GET", AUTH + "/me", session, null, null), 401);
+        } finally {
+            jdbc.update("UPDATE users SET roles=ARRAY['OPERATOR'] WHERE username='operator'");
+        }
+        expect(request("GET", AUTH + "/me", session, null, null), 401);
     }
 
     @Test

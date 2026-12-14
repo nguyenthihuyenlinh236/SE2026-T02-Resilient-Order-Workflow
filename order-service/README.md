@@ -72,3 +72,17 @@ Invoke-RestMethod -Uri "http://localhost:8081/api/v1/orders/$($order.orderId)"
 
 GET trả trạng thái hiện tại của Order. ID sai định dạng trả `400 INVALID_IDENTIFIER`; Order
 không tồn tại trả `404 ORDER_NOT_FOUND`.
+
+### CR-O01-GET-01 — Quản trị Operator đọc đơn
+
+Ở profile `demo`, cung cấp đồng thời `ORDER_DEMO_OPERATOR_PRINCIPAL_ID`, `ORDER_DEMO_OPERATOR_USERNAME` và `ORDER_DEMO_OPERATOR_PASSWORD` qua kho bí mật lúc chạy. Bỏ trống cả ba để không tạo tài khoản. Seed chỉ thêm OPERATOR chưa có quyền, không ghi đè tài khoản hay phục hồi quyền khi restart.
+
+Chỉ quản trị viên được chỉ định dùng tài khoản PostgreSQL cá nhân thuộc nhóm quản trị `order_access_admin` do DBA quản lý ngoài ứng dụng. Không dùng superuser, tài khoản dùng chung hay runtime. DBA giới hạn quyền đọc/khóa Order và cập nhật users, tách quyền quản trị khỏi runtime. Bật thu thập log PostgreSQL mức LOG và lưu kết quả psql trong kênh kiểm toán có kiểm soát trước khi thao tác. Không đưa mật khẩu vào lệnh. Từ gốc repo, kết nối tới order_db qua cấu hình psql bảo mật và chạy một lệnh cho mỗi quyết định đã duyệt.
+
+```sh
+psql -X -d order_db -v action=grant -v principal=OP-01 -v order_id=ORD-001 -v correlation=REQ-001 -f infra/postgres/operator-access.sql
+psql -X -d order_db -v action=revoke -v principal=OP-01 -v order_id=ORD-001 -v correlation=REQ-002 -f infra/postgres/operator-access.sql
+psql -X -d order_db -v action=disable -v principal=OP-01 -v order_id='' -v correlation=REQ-003 -f infra/postgres/operator-access.sql
+```
+
+Đối chiếu transaction ID của bản ghi server với kết quả commit và mã yêu cầu. Chỉ ghi nhận thành công sau COMMIT. Nếu mất kết nối phải xác minh lại trong DB trước khi kết luận. Thu hồi grant không cấp quyền khác. Không có API quản trị. Client chỉ đọc vai trò danh tính qua `/api/v1/auth/me`.

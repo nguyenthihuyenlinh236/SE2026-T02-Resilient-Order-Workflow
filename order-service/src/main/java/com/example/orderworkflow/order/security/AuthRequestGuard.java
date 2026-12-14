@@ -11,18 +11,21 @@ import jakarta.servlet.FilterChain;
 import jakarta.servlet.ServletException;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
+import org.springframework.dao.DataAccessException;
 import org.springframework.security.core.context.SecurityContextHolder;
 import org.springframework.web.filter.OncePerRequestFilter;
 
 final class AuthRequestGuard extends OncePerRequestFilter {
     static final String AUTHENTICATED_AT = AuthRequestGuard.class.getName() + ".authenticatedAt";
+    private final PublicAccounts accounts;
     private final AuthSettings settings;
     private final ObjectMapper json;
     private final Clock clock;
     private final Map<String, int[]> sourceCounts = new HashMap<>();
     private Instant windowEnd = Instant.EPOCH;
 
-    AuthRequestGuard(AuthSettings settings, ObjectMapper json, Clock clock) {
+    AuthRequestGuard(AuthSettings settings, ObjectMapper json, Clock clock, PublicAccounts accounts) {
+        this.accounts = accounts;
         this.settings = settings;
         this.json = json;
         this.clock = clock;
@@ -54,7 +57,29 @@ final class AuthRequestGuard extends OncePerRequestFilter {
                 return;
             }
         }
+        String path = request.getServletPath();
+        var auth = SecurityContextHolder.getContext().getAuthentication();
+        if (auth != null && auth.getPrincipal() instanceof OrderPrincipal principal
+                && (path.equals("/api/v1/auth/me") || path.equals("/api/v1/orders")
+                    || path.equals("/api/v1/catalog/items"))) {
+            try {
+                if (!accounts.current(principal)) {
+                    invalidate(request);
+                    OrderSecurity.writeError(json, response, 401, "UNAUTHENTICATED", "Authentication required");
+                    return;
+                }
+            } catch (DataAccessException unavailable) {
+                OrderSecurity.writeError(json, response, 503, "SERVICE_UNAVAILABLE", "Authentication unavailable");
+                return;
+            }
+        }
         chain.doFilter(request, response);
+    }
+
+    static void invalidate(HttpServletRequest request) {
+        var session = request.getSession(false);
+        if (session != null) session.invalidate();
+        SecurityContextHolder.clearContext();
     }
 
     private static boolean sameOrigin(HttpServletRequest request) {
