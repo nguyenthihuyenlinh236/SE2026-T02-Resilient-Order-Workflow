@@ -1,0 +1,128 @@
+import json
+import unittest
+from unittest.mock import Mock, patch
+import evidence
+import run
+
+
+class HarnessTests(unittest.TestCase):
+    cfg = run.config(32, 30, "owned-local")
+
+    def test_config(self):
+        for args in [(32, 30, "staging"), (32, 0, "owned-local"), (-1, 30, "owned-local")]:
+            with self.assertRaises(ValueError):
+                run.config(*args)
+        with self.assertRaises(TypeError):
+            run.config()
+
+    def test_plan(self):
+        with patch.object(run, "LocalStack") as stack:
+            a, b = [run.run("plan", self.cfg) for _ in range(2)]
+            self.assertEqual(a["config"], b["config"])
+            self.assertNotEqual(a["run_id"], b["run_id"])
+            self.assertEqual(a["status"], "NOT_RUN")
+            stack.assert_not_called()
+
+    def test_blocked(self):
+        for name in ("hp1", "hp2"):
+            result = run.run(name, self.cfg)
+            self.assertEqual((result["status"], result["exit"]), ("BLOCKED", 2))
+            with self.assertRaises(ValueError):
+                getattr(evidence, name)({"source": "fixture"})
+
+    def test_database(self):
+        db = Mock()
+        db.sql.return_value = '["off"]'
+        with self.assertRaises(AssertionError):
+            run.inspect_db(db, "inventory")
+        self.assertIn("READ ONLY", db.sql.call_args.args[1])
+        with self.assertRaises(KeyError):
+            run.inspect_db(db, "other")
+
+    def test_start_failure_cleanup_and_redaction(self):
+        cleaned = []
+
+        def start(env, timeout):
+            env.stack.callback(cleaned.append, env.id)
+            raise RuntimeError("secret=DO_NOT_PRINT")
+
+        with patch.object(run.infra, "service_jars", return_value=({}, "17")), \
+                patch.object(run.LocalStack, "start", start):
+            report = run.run("smoke", self.cfg)
+        self.assertEqual(cleaned, [report["run_id"]])
+        self.assertEqual(report["status"], "FAIL")
+        self.assertNotIn("DO_NOT_PRINT", json.dumps(report))
+
+    def test_wrong_label(self):
+        env = run.LocalStack("a" * 32, Mock())
+        env.docker = Mock(return_value=Mock(stdout="another owner"))
+        with self.assertRaises(RuntimeError):
+            env.cleanup("container", "b" * 64)
+        self.assertEqual(env.docker.call_count, 1)
+
+    def test_early_exit_and_timeout(self):
+        with self.assertRaises(AssertionError):
+            run.alive(Mock(**{"poll.return_value": 1}))
+        with self.assertRaises(TimeoutError):
+            run.infra.wait_for("never ready", lambda left: False, .01)
+
+    def test_smoke_no_promotion(self):
+        with patch.object(run.infra, "service_jars", return_value=({}, "17")), \
+                patch.object(run, "LocalStack") as cls, patch.object(run, "order_service") as order, patch.object(run, "seed_stack") as seed:
+            env = cls.return_value
+            env.database_readiness.return_value = [{"passed": True}]
+            seed.return_value = [{"passed": True}]
+            env.service.return_value.poll.return_value = None
+            order.return_value = [env.service.return_value]
+            report = run.run("smoke", self.cfg)
+            self.assertEqual((report["hp1"], report["hp2"]), ("BLOCKED", "BLOCKED"))
+            seed.return_value = [{"passed": False}]
+            self.assertEqual(run.run("smoke", self.cfg)["status"], "FAIL")
+
+    def test_cleanup_preserves_primary_error(self):
+        report = {}
+        with self.assertRaisesRegex(ValueError, "primary"):
+            with run.resources(report) as stack:
+                stack.callback(Mock(side_effect=RuntimeError("cleanup")))
+                raise ValueError("primary")
+        self.assertEqual(report["cleanup"], "failed")
+
+    def test_mismatch_before_network(self):
+        with patch.object(run, "LocalStack") as stack:
+            for cfg in ({}, dict(self.cfg, target="foreign")):
+                self.assertEqual(run.run("contract", cfg)["status"], "FAIL")
+            stack.assert_not_called()
+
+    def test_order_invariants(self):
+        trace = dict(source="cross-service-runtime", accepted=202, initial="PENDING",
+                     owner_poll=True, order_id="o", correlation_id="c", attempt_id="a",
+                     debits=1, commits=1, outbox_count=1, status="CONFIRMED", event_id="e",
+                     replay_unchanged=True, confirmed_at="2026-12-01T00:00:00Z",
+                     expire_at="2026-12-01T00:05:00Z")
+        trace["effects"] = [dict(order_id="o", correlation_id="c", kind=k, gate="ACCEPTED",
+                                 command_id=k, verified=True, attempt_id="a")
+                            for k in ("RESERVE", "CAPTURE", "COMMIT", "CONFIRM")]
+        evidence.hp1(trace)
+        for bad in [dict(debits=2), dict(confirmed_at=trace["expire_at"]),
+                    dict(effects=trace["effects"][::-1])]:
+            with self.assertRaises(ValueError):
+                evidence.hp1({**trace, **bad})
+
+    def test_hp2_requires_ack_after_commit_and_matching_receipt(self):
+        payload = {"orderId": "o", "status": "CONFIRMED", "confirmedAt": "2026-12-01T00:01:00Z"}
+        raw = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()
+        event = dict(eventId="e", aggregateId="o", correlationId="c", eventType="OrderConfirmed",
+                     schemaVersion=1, payload=payload, occurredAt=payload["confirmedAt"],
+                     payloadHash=evidence.sha256(raw).hexdigest())
+        key = "notification:e:OrderConfirmed:internal"
+        trace = dict(source="cross-service-runtime", order_id="o", correlation_id="c",
+                     outbox=event, published=event, consumed=event, outbox_count=1,
+                     timeline=["terminal_commit", "publish", "consume", "inbox_task_commit", "broker_ack"],
+                     broker_ack_delta=1, notification_id=key, task_id="t", provider_keys=[key, key],
+                     inbox_count=1, task_count=1, receipts=1, effects=1,
+                     before="snapshot", failed="snapshot", recovered="snapshot")
+        evidence.hp2(trace)
+        for bad in [dict(receipts=2), dict(provider_keys=["other"]), dict(broker_ack_delta=0),
+                    dict(timeline=trace["timeline"][::-1]), dict(failed="changed")]:
+            with self.assertRaises(ValueError):
+                evidence.hp2({**trace, **bad})
