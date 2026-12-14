@@ -1,10 +1,12 @@
 package com.example.orderworkflow.payment.repository;
 
 import com.example.orderworkflow.payment.service.CanonicalCaptureCommand;
+import com.example.orderworkflow.payment.service.CanonicalRefundIdentity;
+import com.example.orderworkflow.payment.service.PaymentException;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.core.json.JsonWriteFeature;
-import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import java.math.BigDecimal;
 import java.math.BigInteger;
 import java.nio.charset.StandardCharsets;
@@ -49,6 +51,8 @@ public class PaymentEffectRepository {
     private record Attempt(UUID id, String paymentId, int ordinal, UUID commandId, UUID intentId,
             String key, String hash, String hashVersion, String status, String debitEvidence, boolean retryable) {}
     private record LockedCapture(Account account, BigDecimal amount, boolean hydrate, String existingPaymentId) {}
+    public record LockedRefund(UUID successfulAttemptId, BigDecimal amount, String currency,
+            Optional<String> existingRefundId) {}
 
     /** Serialize a Capture replay check and any subsequent write with other Capture transactions. */
     @Transactional(propagation = Propagation.MANDATORY)
@@ -163,6 +167,69 @@ public class PaymentEffectRepository {
             Invocation invocation) {
         var obligation = lockActiveObligation(orderId, obligationId, verifiedPrincipalId);
         lockRefundScope(obligationId, obligation, refundId, invocation);
+    }
+
+    /** Verify debit and classify replay in the same transaction that would create the Refund. */
+    @Transactional(propagation = Propagation.MANDATORY)
+    public LockedRefund lockVerifiedRefund(CanonicalRefundIdentity identity, UUID obligationId,
+            String verifiedPrincipalId) {
+        var obligation = lockActiveObligation(identity.orderId(), obligationId, verifiedPrincipalId);
+        UUID attemptId = obligation.successfulAttempt();
+        lockAttempt(obligationId, attemptId);
+        var debit = jdbc.query("""
+                SELECT l.amount, l.currency
+                FROM payment_attempts a
+                JOIN payment_ledger l ON l.obligation_id = a.obligation_id AND l.attempt_id = a.attempt_id
+                WHERE a.obligation_id = ? AND a.attempt_id = ? AND a.payment_id = ?
+                  AND a.status = 'SUCCEEDED' AND a.debit_evidence = 'POSTED'
+                  AND l.direction = 'DEBIT' AND l.source_status = 'SUCCEEDED'
+                  AND l.account_id = ? AND l.amount = ? AND l.currency = ?
+                """, (rs, row) -> new AccountDebit(rs.getBigDecimal(1), rs.getString(2)),
+                obligationId, attemptId, identity.paymentId(), obligation.accountId(),
+                obligation.amount(), obligation.currency()).stream().findFirst()
+                .orElseThrow(() -> rejected("Refund requires the matching successful Capture debit"));
+
+        var existing = jdbc.query("""
+                SELECT refund_id, idempotency_key, command_id, intent_id, payload_hash, hash_schema_version
+                FROM refund_obligations WHERE obligation_id = ? AND successful_attempt_id = ? FOR UPDATE
+                """, (rs, row) -> {
+                    if (!identity.idempotencyKey().equals(rs.getString("idempotency_key"))
+                            || !identity.commandId().equals(rs.getObject("command_id", UUID.class))
+                            || !identity.intentId().equals(rs.getObject("intent_id", UUID.class))
+                            || !"canonical-v1".equals(rs.getString("hash_schema_version"))
+                            || !identity.payloadHash().equals(rs.getString("payload_hash"))) {
+                        throw new PaymentException(409, "IDEMPOTENCY_KEY_CONFLICT",
+                                "Refund identity does not match the existing Refund");
+                    }
+                    return rs.getString("refund_id");
+                }, obligationId, attemptId).stream().findFirst();
+        return new LockedRefund(attemptId, debit.amount(), debit.currency(), existing);
+    }
+
+    private record AccountDebit(BigDecimal amount, String currency) {}
+
+    public record PreparedRefund(String refundId, boolean replay) {}
+
+    @Transactional(propagation = Propagation.MANDATORY)
+    public PreparedRefund prepareRefund(CanonicalRefundIdentity identity, UUID obligationId,
+            String verifiedPrincipalId) {
+        var scope = lockVerifiedRefund(identity, obligationId, verifiedPrincipalId);
+        if (scope.existingRefundId().isPresent()) {
+            return new PreparedRefund(scope.existingRefundId().orElseThrow(), true);
+        }
+
+        String refundId = UUID.randomUUID().toString();
+        int inserted = jdbc.update("""
+                INSERT INTO refund_obligations (refund_id, obligation_id, successful_attempt_id, idempotency_key,
+                    payload_hash, hash_schema_version, reason, amount, currency, command_id, intent_id)
+                VALUES (?, ?, ?, ?, ?, 'canonical-v1', ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING
+                """, refundId, obligationId, scope.successfulAttemptId(), identity.idempotencyKey(),
+                identity.payloadHash(), identity.reason().name(), scope.amount(), scope.currency(),
+                identity.commandId(), identity.intentId());
+        if (inserted != 1) {
+            throw new PaymentException(409, "IDEMPOTENCY_KEY_CONFLICT", "Refund identity is already bound");
+        }
+        return new PreparedRefund(refundId, false);
     }
 
     @Transactional(propagation = Propagation.MANDATORY)
