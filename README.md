@@ -38,7 +38,7 @@ docker info
 Nếu chưa có repository trên máy:
 
 ```powershell
-git clone --branch dev https://github.com/nguyenthihuyenlinh236/SE2026-T02-Resilient-Order-Workflow.git
+git clone -c core.autocrlf=false --branch dev https://github.com/nguyenthihuyenlinh236/SE2026-T02-Resilient-Order-Workflow.git
 cd SE2026-T02-Resilient-Order-Workflow
 ```
 
@@ -143,7 +143,7 @@ Mở Docker Desktop, kiểm tra `docker info`, rồi xem trạng thái và log:
 
 ```powershell
 docker compose ps -a
-docker compose logs --tail 100 postgres rabbitmq rabbitmq-topology
+docker compose logs --tail 100 postgres notification-db-bootstrap rabbitmq rabbitmq-topology
 ```
 
 ### Cổng đang được sử dụng

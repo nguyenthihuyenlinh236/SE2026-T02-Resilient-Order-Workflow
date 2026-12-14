@@ -9,6 +9,8 @@
 
 Notification có database và role runtime/migration riêng. Compose gốc provision hạ tầng; [CP1](../../infra/cd/README.md) chỉ khởi động ba backend. Frontend có [hướng dẫn mock và Order HTTPS](../../frontend/README.md) riêng.
 
+Trên Windows, bootstrap Notification cần script shell dùng LF. Nếu container bootstrap báo `set: Illegal option` hoặc lỗi cú pháp từ `sh`, kiểm `git ls-files --eol infra/postgres/bootstrap-notification.sh`. Nếu hiện `w/crlf`, dùng checkout mới theo lệnh clone trong README để giữ LF. Giữ nguyên checkout và volume đang có dữ liệu.
+
 ## Smoke và dữ liệu kiểm thử
 
 - **CP1 trên Linux cô lập:** chạy `bash infra/cd/verify-backend.sh` theo [prerequisites CP1](../../infra/cd/README.md#chạy-trong-môi-trường-dùng-một-lần). Kỳ vọng reactor thành công, ba backend HTTP 200/UP và cleanup thành công. Lưu revision, link CI/log đã lọc và kết quả từng health check.
@@ -23,3 +25,7 @@ Notification có database và role runtime/migration riêng. Compose gốc provi
 | Outbox tồn đọng | Khi publisher đã được bật trong môi trường được duyệt, source đăng ký `order.outbox.pending`, `order.outbox.oldest.seconds`, `order.outbox.publish.attempts` (tag `outcome`), cùng counter `order.outbox.publish.stale` và `order.outbox.publish.retry`. Dùng collector đã cấu hình hoặc log đã lọc; health riêng không xác minh đã publish. |
 
 Các ca restart thật, runtime compensation, HP1/HP2 và ngưỡng cảnh báo chờ bằng chứng tích hợp và quyết định của owner tương ứng. Giữ ledger, journal, Outbox và dữ liệu volume để phục vụ đối soát.
+
+## Kết quả kiểm tra runbook
+
+Ngày 14/12/2026, kiểm hạ tầng từ source commit `da257d9` trên Windows với Docker Engine 29.9.2 và Compose v5.6.1. Sau khi xuất source giữ LF, `docker compose up -d --wait` báo cả bốn container healthy. Truy vấn `pg_database` trả `order_db`, `inventory_db`, `payment_db` và `notification_db`. Project kiểm thử dùng cổng và credentials riêng, rồi chạy `docker compose down`. Kiểm frontend bằng `npm --prefix frontend run lint` và `npm --prefix frontend run build`, cả hai đạt trên Node 24.16.0. Lượt chạy này xác minh hạ tầng và build frontend; kiểm HTTP của các ứng dụng Java vẫn là bước riêng.
