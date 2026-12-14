@@ -70,6 +70,7 @@ import com.example.orderworkflow.payment.repository.PaymentEffectRepository;
 import com.example.orderworkflow.payment.repository.PaymentWriteModeRepository;
 import com.example.orderworkflow.payment.repository.RefundQueryRepository;
 import com.example.orderworkflow.payment.service.CanonicalRefundIdentity;
+import com.example.orderworkflow.payment.service.CanonicalRefundService;
 import com.example.orderworkflow.payment.service.PaymentCaptureService;
 import com.example.orderworkflow.payment.service.CanonicalCaptureCommand;
 import com.example.orderworkflow.payment.service.CanonicalCaptureService;
@@ -678,6 +679,50 @@ class PaymentCaptureIntegrationTests {
                 SELECT command_id, intent_id, target_transaction_id FROM operation_journal WHERE operation = 'REFUND'
                 """)).containsEntry("command_id", refund.commandId()).containsEntry("intent_id", refund.intentId())
                 .containsEntry("target_transaction_id", retry.targetTransactionId());
+    }
+
+    @Test
+    void refundDomainRollsBackNewRefundAndReplaysAfterSuccessfulRetry() {
+        var f = effectFixture("refund_domain_transaction", 100);
+        UUID attempt = insertAttempt(f.jdbc(), f.obligation(), 1, false);
+        var capture = captureInvocation(f.jdbc(), attempt);
+        f.tx().execute(status -> f.effects().postCapture("ORDER-1", f.obligation(), "OWNER-1", attempt, capture));
+        String paymentId = f.jdbc().queryForObject("SELECT payment_id FROM payment_attempts WHERE attempt_id = ?",
+                String.class, attempt);
+        var identity = new CanonicalRefundIdentity("ORDER-1", paymentId, CanonicalRefundIdentity.Reason.ORDER_FAILED,
+                UUID.randomUUID(), UUID.randomUUID());
+        var refunds = new RefundQueryRepository(f.jdbc());
+        var service = new CanonicalRefundService(f.effects(), refunds);
+        var failedInvocation = new PaymentEffectRepository.Invocation(identity.commandId(), identity.intentId(),
+                "REFUND-FAIL", 1);
+        var failedGrant = new CanonicalRefundService.VerifiedRefund(f.obligation(), "OWNER-1",
+                identity.payloadHash(), failedInvocation);
+
+        f.jdbc().execute("ALTER TABLE operation_journal ADD CONSTRAINT reject_refund_domain CHECK (operation <> 'REFUND')");
+        assertThatThrownBy(() -> f.tx().execute(status -> service.refund(identity, failedGrant)))
+                .isInstanceOf(DataIntegrityViolationException.class).hasStackTraceContaining("reject_refund_domain");
+        assertThat(f.jdbc().queryForObject("SELECT count(*) FROM refund_obligations", Integer.class)).isZero();
+        assertThat(f.jdbc().queryForObject("SELECT balance FROM mock_accounts", Integer.class)).isZero();
+        assertThat(f.jdbc().queryForList("SELECT direction FROM payment_ledger", String.class)).containsExactly("DEBIT");
+        assertThat(f.jdbc().queryForList("SELECT operation FROM operation_journal", String.class)).containsExactly("CAPTURE");
+
+        f.jdbc().execute("ALTER TABLE operation_journal DROP CONSTRAINT reject_refund_domain");
+        var retryInvocation = new PaymentEffectRepository.Invocation(identity.commandId(), identity.intentId(),
+                "REFUND-RETRY", 2);
+        var retryGrant = new CanonicalRefundService.VerifiedRefund(f.obligation(), "OWNER-1",
+                identity.payloadHash(), retryInvocation);
+        var succeeded = f.tx().execute(status -> service.refund(identity, retryGrant));
+        assertThat(succeeded.status()).isEqualTo("SUCCEEDED");
+        assertThat(succeeded.amount()).isEqualTo("100.00");
+        assertThat(succeeded.refundedAt()).isNotNull();
+        var replay = f.tx().execute(status -> service.refund(identity, retryGrant));
+        assertThat(replay).isEqualTo(succeeded);
+        assertThat(refunds.findByKey(identity.idempotencyKey())).isEqualTo(succeeded);
+        assertThat(f.jdbc().queryForObject("SELECT balance FROM mock_accounts", Integer.class)).isEqualTo(100);
+        assertThat(f.jdbc().queryForList("SELECT direction FROM payment_ledger", String.class))
+                .containsExactlyInAnyOrder("DEBIT", "CREDIT");
+        assertThat(f.jdbc().queryForList("SELECT operation FROM operation_journal", String.class))
+                .containsExactlyInAnyOrder("CAPTURE", "REFUND");
     }
 
     @Test

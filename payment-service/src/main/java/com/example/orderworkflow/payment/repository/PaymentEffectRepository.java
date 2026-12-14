@@ -196,6 +196,30 @@ public class PaymentEffectRepository {
 
     private record AccountDebit(BigDecimal amount, String currency) {}
 
+    public record PreparedRefund(String refundId, boolean replay) {}
+
+    @Transactional(propagation = Propagation.MANDATORY)
+    public PreparedRefund prepareRefund(CanonicalRefundIdentity identity, UUID obligationId,
+            String verifiedPrincipalId) {
+        var scope = lockVerifiedRefund(identity, obligationId, verifiedPrincipalId);
+        if (scope.existingRefundId().isPresent()) {
+            return new PreparedRefund(scope.existingRefundId().orElseThrow(), true);
+        }
+
+        String refundId = UUID.randomUUID().toString();
+        int inserted = jdbc.update("""
+                INSERT INTO refund_obligations (refund_id, obligation_id, successful_attempt_id, idempotency_key,
+                    payload_hash, hash_schema_version, reason, amount, currency, command_id, intent_id)
+                VALUES (?, ?, ?, ?, ?, 'canonical-v1', ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING
+                """, refundId, obligationId, scope.successfulAttemptId(), identity.idempotencyKey(),
+                identity.payloadHash(), identity.reason().name(), scope.amount(), scope.currency(),
+                identity.commandId(), identity.intentId());
+        if (inserted != 1) {
+            throw new PaymentException(409, "IDEMPOTENCY_KEY_CONFLICT", "Refund identity is already bound");
+        }
+        return new PreparedRefund(refundId, false);
+    }
+
     @Transactional(propagation = Propagation.MANDATORY)
     public String postCapture(String orderId, UUID obligationId, String verifiedPrincipalId, UUID attemptId,
             Invocation invocation) {
