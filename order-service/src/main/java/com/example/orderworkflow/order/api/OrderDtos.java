@@ -35,7 +35,7 @@ public final class OrderDtos {
     public record AttemptView(UUID attemptId, String paymentId, String status, String reasonCode,
             boolean retryable) { }
 
-    // Internal projection until the authoritative retry read model is available.
+    // Order-owned data before the advisory retry decision is attached.
     public record OrderView(String orderId, String status, Instant createdAt, Instant expireAt, String storeId,
             List<PricedItem> items, String totalAmount, String currency, String consentReference,
             String reservationStatus, UUID obligationId, UUID currentAttemptId,

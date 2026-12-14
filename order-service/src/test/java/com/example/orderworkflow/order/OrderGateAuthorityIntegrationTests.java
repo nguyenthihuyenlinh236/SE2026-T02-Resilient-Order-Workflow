@@ -26,6 +26,8 @@ import com.example.orderworkflow.order.repository.SagaPersistenceRepository.Evid
 import com.example.orderworkflow.order.repository.SagaPersistenceRepository.Intent;
 import com.example.orderworkflow.order.repository.SagaRepository;
 import com.example.orderworkflow.order.service.OrderException;
+import com.example.orderworkflow.order.service.OrderService;
+import com.example.orderworkflow.order.security.OrderPrincipal;
 import com.example.orderworkflow.order.service.OrderStateMachine;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -135,6 +137,7 @@ class OrderGateAuthorityIntegrationTests {
 
     @Autowired JdbcTemplate jdbc;
     @Autowired SagaPersistenceRepository persistence;
+    @Autowired OrderService orders;
     @Autowired SagaRepository sagas;
     @Autowired OrderGateAuthority gate;
     @Autowired OrderEvidenceIntake evidence;
@@ -390,6 +393,10 @@ class OrderGateAuthorityIntegrationTests {
         assertThat(persistence.findCurrentAttempt(f.orderId()).orElseThrow().status()).isEqualTo("NOT_STARTED");
         assertThat(persistence.applyCaptureEvidence(f.orderId(), f.claim().token(), f.claim().generation(), storedEvidenceId(PAYMENT, receiptId.toString())))
                 .isTrue();
+        jdbc.update("UPDATE users SET roles=ARRAY['CUSTOMER'] WHERE principal_id=?", f.owner());
+        var paid = orders.get(f.orderId(), customer(f));
+        assertThat(paid.attempts()).singleElement().satisfies(a -> assertThat(a.status()).isEqualTo("SUCCEEDED"));
+        assertThat(paid.canRetryPayment()).isFalse();
         send(step(commit), f.claim());
         assertThat(decide(invocation(f, commit, f.claim(), "tx-commit", INVENTORY, null)).decision())
                 .isEqualTo("ACCEPTED");
@@ -1904,6 +1911,9 @@ class OrderGateAuthorityIntegrationTests {
                 .isEqualTo(orderStatus);
         assertThat(persistence.retryEligibility(f.orderId(), f.owner()).canRetryPayment())
                 .isEqualTo("FAILED".equals(result) && retryable);
+        var read = orders.get(f.orderId(), customer(f));
+        assertThat(read.canRetryPayment()).isEqualTo("FAILED".equals(result) && retryable);
+        assertThat(read.retryReason()).isEqualTo("FAILED".equals(result) ? null : "ATTEMPT_ALREADY_OPEN");
         assertThat(machine.confirm(f.orderId(), f.claim().token(), f.claim().generation()))
                 .isEqualTo(OrderStateMachine.Transition.REJECTED);
         assertThat(machine.fail(f.orderId(), f.claim().token(), f.claim().generation()))
@@ -1932,9 +1942,14 @@ class OrderGateAuthorityIntegrationTests {
                 fixture.orderId(), operation);
     }
 
-    @ParameterizedTest
-    @org.junit.jupiter.params.provider.ValueSource(booleans = {true, false})
-    void manualAttemptCommitsReplayWithoutCreatingSendOrChangingClaim(boolean retainClaim) throws Exception {
+    private OrderPrincipal customer(Fixture f) {
+        var principal = org.mockito.Mockito.mock(OrderPrincipal.class);
+        org.mockito.Mockito.when(principal.principalId()).thenReturn(f.owner());
+        org.mockito.Mockito.when(principal.roles()).thenReturn(java.util.List.of("CUSTOMER"));
+        return principal;
+    }
+
+    private Fixture retryableFailure() throws Exception {
         var f = order();
         jdbc.update("UPDATE users SET roles=ARRAY['CUSTOMER'] WHERE principal_id=?", f.owner());
         var old = capture(f, true);
@@ -1949,9 +1964,54 @@ class OrderGateAuthorityIntegrationTests {
                 persistedEvidence)).isTrue();
         assertThat(persistence.retryEligibility(f.orderId(), f.owner()).canRetryPayment()).isTrue();
 
-        var principal = org.mockito.Mockito.mock(com.example.orderworkflow.order.security.OrderPrincipal.class);
-        org.mockito.Mockito.when(principal.principalId()).thenReturn(f.owner());
-        org.mockito.Mockito.when(principal.roles()).thenReturn(java.util.List.of("CUSTOMER"));
+        return f;
+    }
+
+    @ParameterizedTest
+    @CsvSource({"expired,410", "closed,409", "cancelled,409", "missing,409", "inconsistent,409"})
+    void advisoryReadAndLockedAuthorizationRecheckTheSameGuards(String change, int status) throws Exception {
+        var f = retryableFailure();
+        var principal = customer(f);
+        var eligible = orders.get(f.orderId(), principal);
+        assertThat(eligible.canRetryPayment()).isTrue();
+        assertThat(eligible.retryReason()).isNull();
+        switch (change) {
+            case "expired" -> jdbc.update("UPDATE orders SET expire_at=clock_timestamp() WHERE order_id=?", f.orderId());
+            case "closed" -> jdbc.update("UPDATE sagas SET forward_dispatch_open=false WHERE order_id=?", f.orderId());
+            case "cancelled" -> {
+                var cancel = intent(f, f.claim(), "CANCEL", Map.of());
+                assertThat(persistence.recordVerifiedEvidence(f.orderId(), new Evidence(UUID.randomUUID(), cancel.id(),
+                        cancel.commandId(), null, f.orderId(), INVENTORY, "CANCEL", f.orderId(), "1",
+                        "CANCELLATION_RECORDED", "{\"reservationStatus\":\"RELEASED\"}", cancel.hash(), "d".repeat(64),
+                        "canonical-v1", null, null, null, Instant.now()))).isTrue();
+            }
+            case "missing" -> jdbc.update("DELETE FROM verified_evidence WHERE order_id=? AND operation='CAPTURE'",
+                    f.orderId());
+            case "inconsistent" -> jdbc.update("""
+                    UPDATE verified_evidence SET command_payload_hash=repeat('f',64)
+                    WHERE order_id=? AND operation='CAPTURE'
+                    """, f.orderId());
+            default -> throw new AssertionError(change);
+        }
+        var denied = orders.get(f.orderId(), principal);
+        assertThat(denied.canRetryPayment()).isFalse();
+        assertThat(denied.retryReason()).isNull();
+        assertThatThrownBy(() -> attemptAuthorization.authorize(principal, f.orderId(), "fresh", "MOCK_BALANCE", "consent"))
+                .isInstanceOfSatisfying(OrderException.class, error -> assertThat(error.status()).isEqualTo(status));
+        assertThat(orders.get(f.orderId(), principal)).isEqualTo(denied);
+    }
+
+    @ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans = {true, false})
+    void manualAttemptCommitsReplayWithoutCreatingSendOrChangingClaim(boolean retainClaim) throws Exception {
+        var f = retryableFailure();
+        var principal = customer(f);
+        var eligible = orders.get(f.orderId(), principal);
+        assertThat(eligible.canRetryPayment()).isTrue();
+        assertThat(eligible.retryReason()).isNull();
+        var allowed = json.valueToTree(eligible);
+        assertThat(allowed.path("canRetryPayment").isBoolean()).isTrue();
+        assertThat(allowed.path("canRetryPayment").booleanValue()).isTrue();
         if (!retainClaim) {
             jdbc.update("UPDATE sagas SET claim_token=NULL,claimed_at=NULL,lease_until=NULL WHERE order_id=?",
                     f.orderId());
@@ -2002,6 +2062,10 @@ class OrderGateAuthorityIntegrationTests {
                 """, Integer.class, next)).isZero();
         assertThat(persistence.retryEligibility(f.orderId(), f.owner()))
                 .isEqualTo(new SagaPersistenceRepository.RetryEligibility(false, "ATTEMPT_ALREADY_OPEN"));
+        var opened = orders.get(f.orderId(), principal);
+        assertThat(opened.currentAttemptId()).isEqualTo(next);
+        assertThat(opened.canRetryPayment()).isFalse();
+        assertThat(opened.retryReason()).isEqualTo("ATTEMPT_ALREADY_OPEN");
         assertThatThrownBy(() -> attemptAuthorization.authorize(principal, f.orderId(), "another", "MOCK_BALANCE", "consent"))
                 .isInstanceOfSatisfying(OrderException.class, error -> assertThat(error.status()).isEqualTo(409));
 
