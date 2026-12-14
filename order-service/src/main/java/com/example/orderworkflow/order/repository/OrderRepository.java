@@ -129,7 +129,9 @@ public class OrderRepository {
                     """, (rs, row) -> new PricedItem(rs.getString(1), rs.getInt(2),
                             rs.getBigDecimal(3).toPlainString(), rs.getBigDecimal(4).toPlainString()), orderId);
             var attempts = jdbc.query("""
-                    SELECT attempt_id, payment_id, status, reason_code, retryable
+                    SELECT attempt_id, payment_id, status,
+                        CASE WHEN reason_code = 'PROVIDER_DECLINED' THEN reason_code END AS public_reason,
+                        retryable
                     FROM payment_attempts WHERE obligation_id=? ORDER BY ordinal
                     """, (rs, row) -> new AttemptView(rs.getObject(1, UUID.class), rs.getString(2),
                             rs.getString(3), rs.getString(4), rs.getBoolean(5)), summary.obligationId());

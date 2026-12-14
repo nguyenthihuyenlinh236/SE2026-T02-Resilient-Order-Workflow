@@ -47,7 +47,6 @@ import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
 
 import com.example.orderworkflow.order.api.OrderDtos.ErrorResponse;
-import com.example.orderworkflow.order.api.OrderDtos.GetOrderResponse;
 import com.example.orderworkflow.order.api.OrderDtos.OrderResponse;
 import com.example.orderworkflow.order.repository.SagaRepository;
 import com.example.orderworkflow.order.repository.OrderGateAuthority;
@@ -186,7 +185,7 @@ class OrderIntegrationTests {
     void getOrderWireContractKeepsNullableFieldsWithoutDefaultingRetryEligibility() {
         var created = create("read-wire", request(items(item("SKU-001", 2)))).getBody();
         var projection = orders.get(created.orderId(), principal("customer-one"));
-        JsonNode response = json.valueToTree(GetOrderResponse.from(projection, false, null));
+        JsonNode response = json.valueToTree(projection);
 
         assertThat(response.properties()).extracting(Map.Entry::getKey).containsExactlyInAnyOrder(
                 "orderId", "status", "createdAt", "expireAt", "storeId", "items", "totalAmount", "currency",
@@ -211,17 +210,15 @@ class OrderIntegrationTests {
         assertThat(response.path("items").get(0)).isEqualTo(json.createObjectNode()
                 .put("sku", "SKU-001").put("quantity", 2).put("unitPrice", "125000.00").put("lineTotal", "250000.00"));
 
-        JsonNode allowed = json.valueToTree(GetOrderResponse.from(projection, true, null));
-        assertThat(allowed.path("canRetryPayment").isBoolean()).isTrue();
-        assertThat(allowed.path("canRetryPayment").booleanValue()).isTrue();
-
         // Exercise the nullable join with a read-side fixture that has no obligation row.
         jdbc.update("DELETE FROM payment_obligations WHERE order_id=?", created.orderId());
         var withoutObligation = orders.get(created.orderId(), principal("customer-one"));
-        JsonNode missing = json.valueToTree(GetOrderResponse.from(withoutObligation, false, null));
+        JsonNode missing = json.valueToTree(withoutObligation);
         assertThat(missing.path("obligationId").isNull()).isTrue();
         assertThat(missing.path("currentAttemptId").isNull()).isTrue();
         assertThat(missing.path("attempts")).isEmpty();
+        assertThat(withoutObligation.canRetryPayment()).isFalse();
+        assertThat(withoutObligation.retryReason()).isNull();
     }
 
     @Test
@@ -238,7 +235,7 @@ class OrderIntegrationTests {
 
         var before = readModelState();
         var projection = orders.get(created.orderId(), principal("customer-one"));
-        JsonNode response = json.valueToTree(GetOrderResponse.from(projection, false, "ATTEMPT_ALREADY_OPEN"));
+        JsonNode response = json.valueToTree(projection);
         assertThat(response.path("reservationStatus").textValue()).isEqualTo("RESERVED");
         assertThat(response.path("obligationId").textValue()).isEqualTo(obligation.toString());
         assertThat(response.path("currentAttemptId").textValue()).isEqualTo(current.toString());
@@ -249,6 +246,53 @@ class OrderIntegrationTests {
                 json.createObjectNode().put("attemptId", current.toString()).putNull("paymentId")
                         .put("status", "NOT_STARTED").putNull("reasonCode").put("retryable", false));
         assertThat(readModelState()).isEqualTo(before);
+    }
+
+    @Test
+    void readUsesOneSnapshotAcrossOrderItemsAttemptsAndRetryDecision() throws Exception {
+        var created = create("snapshot", request(items(item("SKU-001", 1)))).getBody();
+        var owner = principal("customer-one");
+        UUID obligation = orders.get(created.orderId(), owner).obligationId();
+        var executor = Executors.newSingleThreadExecutor();
+        try {
+            var read = new TransactionTemplate(transactions).execute(tx -> {
+                // Pause the reader after its order summary, before collections and eligibility.
+                jdbc.execute("LOCK TABLE order_items IN ACCESS EXCLUSIVE MODE");
+                var pending = executor.submit(() -> orders.get(created.orderId(), owner));
+                awaitWaitingQuery("relation", "%FROM order_items WHERE order_id=%");
+                UUID attempt = seedAttempt(obligation, 1, "NOT_STARTED");
+                jdbc.update("UPDATE payment_obligations SET current_attempt_id=? WHERE obligation_id=?",
+                        attempt, obligation);
+                jdbc.update("UPDATE product_catalog SET unit_price=1 WHERE store_id='STORE-001' AND sku='SKU-001'");
+                return pending;
+            });
+            var before = read.get(15, TimeUnit.SECONDS);
+            assertThat(before.currentAttemptId()).isNull();
+            assertThat(before.attempts()).isEmpty();
+            assertThat(before.retryReason()).isNull();
+            var after = orders.get(created.orderId(), owner);
+            assertThat(after.attempts()).singleElement().satisfies(a ->
+                    assertThat(a.attemptId()).isEqualTo(after.currentAttemptId()));
+            assertThat(after.retryReason()).isEqualTo("ATTEMPT_ALREADY_OPEN");
+            assertThat(after.items()).isEqualTo(before.items());
+            assertThat(after.items().get(0).unitPrice()).isEqualTo("125000.00");
+        } finally {
+            executor.shutdownNow();
+        }
+    }
+
+    @Test
+    void unverifiedFailureCannotGrantRetryOrExposePrivateReason() {
+        var created = create("no-proof", request(items(item("SKU-001", 1)))).getBody();
+        var owner = principal("customer-one");
+        UUID obligation = orders.get(created.orderId(), owner).obligationId();
+        UUID failed = seedAttempt(obligation, 1, "FAILED");
+        jdbc.update("UPDATE payment_attempts SET reason_code='PRIVATE_DIAGNOSTIC' WHERE attempt_id=?", failed);
+        jdbc.update("UPDATE payment_obligations SET current_attempt_id=? WHERE obligation_id=?", failed, obligation);
+        var result = orders.get(created.orderId(), owner);
+        assertThat(result.attempts().get(0).reasonCode()).isNull();
+        assertThat(result.canRetryPayment()).isFalse();
+        assertThat(result.retryReason()).isNull();
     }
 
     @Test
@@ -286,6 +330,10 @@ class OrderIntegrationTests {
                 UNION ALL SELECT to_jsonb(a)::text FROM payment_attempts a
                 UNION ALL SELECT to_jsonb(r)::text FROM order_idempotency r
                 UNION ALL SELECT to_jsonb(s)::text FROM sagas s
+                UNION ALL SELECT to_jsonb(i)::text FROM saga_intents i
+                UNION ALL SELECT to_jsonb(t)::text FROM saga_attempts t
+                UNION ALL SELECT to_jsonb(v)::text FROM verified_evidence v
+                UNION ALL SELECT to_jsonb(q)::text FROM order_payment_attempt_requests q
                 UNION ALL SELECT to_jsonb(e)::text FROM outbox_events e
                 ORDER BY 1
                 """, String.class);
@@ -573,6 +621,26 @@ class OrderIntegrationTests {
         assertThat(replay.getHeaders().getFirst("X-Correlation-Id")).isEqualTo("corr-test");
         assertThat(count("orders")).isZero();
         assertThat(create("new-key", body).getStatusCode()).isEqualTo(HttpStatus.ACCEPTED);
+    }
+
+    @Test
+    void catalogRejectsMissingOrUnknownStoreAndUsesDecimalStringPrices() {
+        String path = "/api/v1/catalog/items";
+        var session = new HttpEntity<>(customerSession);
+        var invalid = http.exchange(path, HttpMethod.GET, session, ErrorResponse.class);
+        assertThat(invalid.getStatusCode()).isEqualTo(HttpStatus.BAD_REQUEST);
+        assertThat(invalid.getBody().error().code()).isEqualTo("INVALID_STORE");
+        var absent = http.exchange(path + "?storeId=ABSENT", HttpMethod.GET, session, ErrorResponse.class);
+        assertThat(absent.getStatusCode()).isEqualTo(HttpStatus.NOT_FOUND);
+        assertThat(absent.getBody().error().code()).isEqualTo("CATALOG_NOT_FOUND");
+        var catalog = http.exchange(path + "?storeId=STORE-002", HttpMethod.GET, session, JsonNode.class).getBody();
+        assertThat(catalog.properties()).extracting(Map.Entry::getKey)
+                .containsExactlyInAnyOrder("storeId", "currency", "priceVersion", "items");
+        assertThat(catalog.path("storeId").textValue()).isEqualTo("STORE-002");
+        assertThat(catalog.path("currency").textValue()).isEqualTo("VND");
+        assertThat(catalog.path("priceVersion").textValue()).isNotBlank();
+        assertThat(catalog.path("items")).containsExactly(json.createObjectNode().put("sku", "SKU-001")
+                .put("name", "Other store product").put("unitPrice", "1.00").put("availableForOrder", true));
     }
 
     @Test
