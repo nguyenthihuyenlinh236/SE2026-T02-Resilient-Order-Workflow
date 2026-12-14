@@ -1,0 +1,25 @@
+# Runbook local APP-08
+
+## Khởi động và xác minh
+
+1. Làm theo [README gốc](../../README.md#yêu-cầu) với JDK 17, Maven và Docker Compose v2. Ghi revision bằng `git rev-parse HEAD`. Dùng checkout và dữ liệu thử riêng.
+2. Tạo `.env` từ mẫu nếu chưa có. Điền thông tin thử cho PostgreSQL, RabbitMQ, Notification và capacity topology đã được duyệt. Terminal chạy Maven cần biến môi trường riêng. Kiểm `docker compose config --quiet` trước khi chạy và giữ bản cấu hình chứa credential trên máy.
+3. Chạy `docker compose up -d --wait`, kiểm `docker compose ps` cho PostgreSQL, DB bootstrap Notification, RabbitMQ và topology. Sau đó khởi động Order, Inventory và Payment theo [README](../../README.md#chạy-và-kiểm-tra). Flyway dùng migration đi kèm revision của từng service.
+4. Kiểm `/actuator/health` trên 8081, 8082 và 8083. Dừng khi health khác UP hoặc Flyway báo lỗi. Lưu tên service, revision và thông báo lỗi đã loại dữ liệu nhạy cảm. Xem hướng dẫn dừng trong README để giữ dữ liệu local.
+
+Notification có database và role runtime/migration riêng. Compose gốc provision hạ tầng; [CP1](../../infra/cd/README.md) chỉ khởi động ba backend. Frontend có [hướng dẫn mock và Order HTTPS](../../frontend/README.md) riêng.
+
+## Smoke và dữ liệu kiểm thử
+
+- **CP1 trên Linux cô lập:** chạy `bash infra/cd/verify-backend.sh` theo [prerequisites CP1](../../infra/cd/README.md#chạy-trong-môi-trường-dùng-một-lần). Kỳ vọng reactor thành công, ba backend HTTP 200/UP và cleanup thành công. Lưu revision, link CI/log đã lọc và kết quả từng health check.
+- **Rollback và replay trên PostgreSQL:** dùng [seed và lệnh Maven của #58](https://github.com/nguyenthihuyenlinh236/SE2026-T02-Resilient-Order-Workflow/issues/33#issuecomment-7691285405). Testcontainers tạo DB riêng. Inventory Commit có một journal/proof và bán 2 đơn vị; Payment Capture 100 VND từ số dư 175 còn 75 và có một debit. Cả hai giữ kết quả khi replay sau lỗi mô phỏng sau commit.
+
+## Quan sát và xử lý
+
+| Tình huống | Kiểm tra và điểm dừng |
+|---|---|
+| Service không lên hoặc migration lỗi | Kiểm `docker compose ps -a`, health và lỗi Flyway đầu tiên. Đối chiếu revision, DB/role và migration history theo quyền đọc. Dừng khi checksum lệch hoặc kết nối nhầm DB. Chuyển owner xử lý. |
+| Mất phản hồi sau Commit/Capture | Đối chiếu correlation ID, command ID, intent ID, key và journal/proof qua giao diện đã xác thực hoặc test fixture. Kết quả chưa rõ cần giữ nguyên identity để đối soát. Dừng nếu evidence lệch hoặc thiếu. |
+| Outbox tồn đọng | Khi publisher đã được bật trong môi trường được duyệt, source đăng ký `order.outbox.pending`, `order.outbox.oldest.seconds`, `order.outbox.publish.attempts` (tag `outcome`), cùng counter `order.outbox.publish.stale` và `order.outbox.publish.retry`. Dùng collector đã cấu hình hoặc log đã lọc; health riêng không xác minh đã publish. |
+
+Các ca restart thật, runtime compensation, HP1/HP2 và ngưỡng cảnh báo chờ bằng chứng tích hợp và quyết định của owner tương ứng. Giữ ledger, journal, Outbox và dữ liệu volume để phục vụ đối soát.

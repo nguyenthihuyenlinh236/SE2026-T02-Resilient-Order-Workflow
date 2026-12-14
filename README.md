@@ -1,6 +1,6 @@
-# Resilient Order Workflow — Microservices Skeleton
+# Resilient Order Workflow
 
-Bộ khung ban đầu cho ba Spring Boot microservices độc lập, dùng Java 17, Maven, PostgreSQL và RabbitMQ. Issue SETUP-01 chỉ thiết lập nền tảng chạy và kiểm tra sức khỏe; chưa triển khai nghiệp vụ đặt hàng, Saga hoặc Outbox.
+APP-08 minh họa quy trình đặt hàng phân tán với Java 17, Spring Boot, PostgreSQL và RabbitMQ. Xem [runbook local](docs/operations/local-runbook.md) để biết cách kiểm tra hạ tầng, thu bằng chứng và xử lý lỗi.
 
 ## Thành phần
 
@@ -9,7 +9,8 @@ Bộ khung ban đầu cho ba Spring Boot microservices độc lập, dùng Java 
 - `payment-service` — cổng mặc định `8083`, database `payment_db`.
 - PostgreSQL — cổng `5432`; script `infra/postgres/init-databases.sql` tạo ba database.
 - RabbitMQ — cổng AMQP `5672`, giao diện quản trị `15672`.
-- `docs/` — tài liệu hiện có của nhóm, được giữ nguyên.
+- `notification-service` — module xử lý thông báo với database `notification_db`.
+- `frontend/` — giao diện Auth/Catalog/Cart và checkout mô phỏng. Xem [hướng dẫn frontend](frontend/README.md).
 
 ## Yêu cầu
 
@@ -37,7 +38,7 @@ docker info
 Nếu chưa có repository trên máy:
 
 ```powershell
-git clone --branch feature/setup-01-skeleton https://github.com/nguyenthihuyenlinh236/SE2026-T02-Resilient-Order-Workflow.git
+git clone --branch dev https://github.com/nguyenthihuyenlinh236/SE2026-T02-Resilient-Order-Workflow.git
 cd SE2026-T02-Resilient-Order-Workflow
 ```
 
@@ -46,8 +47,8 @@ Nếu đã có repository, mở terminal tại thư mục đó:
 ```powershell
 git status
 git fetch origin
-git switch feature/setup-01-skeleton
-git pull --ff-only origin feature/setup-01-skeleton
+git switch dev
+git pull --ff-only origin dev
 ```
 
 Nếu có thay đổi chưa commit hoặc Git báo không thể chuyển/cập nhật nhánh, hãy lưu và xử lý các thay đổi trước; không dùng reset/clean để xóa chúng. Trong VS Code, chọn **File → Open Folder** để mở thư mục gốc có `pom.xml` và `docker-compose.yml`.
@@ -98,7 +99,7 @@ $env:MANAGEMENT_HEALTH_RABBIT_ENABLED = "false"
 mvn -pl payment-service spring-boot:run
 ```
 
-Giữ ba terminal mở và đợi mỗi service báo `Started ...Application`. Mở terminal thứ tư để chạy các lệnh kiểm tra bên dưới. Frontend hiện chỉ là placeholder; chưa có giao diện, API đặt hàng hoặc bước chạy `npm`.
+Giữ ba terminal mở và đợi mỗi service báo `Started ...Application`. Mở terminal thứ tư để chạy các lệnh kiểm tra bên dưới. Có thể chạy frontend mock riêng theo [hướng dẫn frontend](frontend/README.md). Chế độ kết nối Order thật cần HTTPS và dữ liệu kiểm thử như hướng dẫn tại đó.
 
 Khi cả ba service và hạ tầng đang chạy, kiểm tra endpoint:
 
@@ -124,7 +125,7 @@ Lần chạy sau dùng lại `docker compose up -d --wait` rồi chạy ba servi
 docker compose down
 ```
 
-Lưu ý: script tạo database của PostgreSQL chỉ chạy khi volume dữ liệu được khởi tạo lần đầu. Nếu dùng volume cũ chưa có ba database, hãy kiểm tra dữ liệu local trước khi quyết định tạo lại volume; lệnh `docker compose down -v` sẽ xóa dữ liệu trong volume.
+Script tạo ba database backend chỉ chạy khi PostgreSQL khởi tạo volume lần đầu. Với volume đã tồn tại, kiểm tra kết nối và database theo runbook trước khi thay đổi dữ liệu.
 
 ## Cấu hình
 
@@ -190,11 +191,12 @@ Workflow được cấu hình tại `.github/workflows/ci.yml`:
 mvn -B clean verify
 ```
 
-Maven build và chạy kiểm thử cho cả ba module:
+Maven build và chạy kiểm thử cho bốn module backend:
 
 - `order-service`
 - `inventory-service`
 - `payment-service`
+- `notification-service`
 
 Nếu bất kỳ module nào build hoặc kiểm thử thất bại, CI báo thất bại.
 
@@ -221,11 +223,7 @@ Không bỏ qua test hoặc vô hiệu hóa kiểm tra chỉ để làm CI xanh.
 
 ### Phạm vi kiểm thử
 
-CI này kiểm tra khả năng build và các bài kiểm thử Maven hiện có. Các smoke test của skeleton không yêu cầu PostgreSQL và RabbitMQ đang chạy.
-
-**CI xanh chưa chứng minh các service kết nối được hạ tầng thực tế.** Kiểm thử tích hợp cần khởi động PostgreSQL, RabbitMQ và các service, sau đó xác minh kết nối và `/actuator/health` theo hướng dẫn chạy local.
-
-Workflow không tự deploy ứng dụng.
+Maven CI chạy build và test của reactor, gồm các ca tích hợp dùng Docker Testcontainers. [Backend Delivery CP1](infra/cd/README.md) kiểm thêm build image và HTTP health của Order, Inventory, Payment trong môi trường tạm. HP1, HP2 và recovery xuyên service cần bằng chứng runtime riêng.
 
 ### Điều kiện merge
 
