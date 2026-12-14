@@ -59,6 +59,7 @@ import org.springframework.test.web.servlet.setup.MockMvcBuilders;
 import org.springframework.transaction.support.TransactionTemplate;
 import org.springframework.transaction.annotation.AnnotationTransactionAttributeSource;
 import org.springframework.transaction.interceptor.TransactionInterceptor;
+import org.springframework.transaction.support.TransactionSynchronization;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
 import org.springframework.web.servlet.HandlerInterceptor;
 import org.testcontainers.containers.PostgreSQLContainer;
@@ -1103,7 +1104,7 @@ class PaymentCaptureIntegrationTests {
 
     @ParameterizedTest
     @ValueSource(ints = {175, 50})
-    void forwardCaptureUsesFreshGatePerTransactionAndRollsBackBeforeReplay(int balance) throws Exception {
+    void forwardCaptureRollsBackBeforeCommitAndRecoversAfterResponseLoss(int balance) throws Exception {
         var db = migratedDatabase("capture_forward_transaction_" + balance, "8");
         var jdbc = new JdbcTemplate(db);
         var manager = new DataSourceTransactionManager(db);
@@ -1133,11 +1134,19 @@ class PaymentCaptureIntegrationTests {
             targets.add(call.getArgument(2));
             if (invocations.size() == 1) throw new PaymentException(409, "GATE_DENIED", "Denied by fixture");
             if (invocations.size() == 2) throw new PaymentException(503, "SERVICE_UNAVAILABLE", "Lost fixture response");
+            if (invocations.size() == 4) {
+                TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+                    @Override
+                    public void afterCommit() {
+                        throw new IllegalStateException("Fixture lost Capture response after durable commit");
+                    }
+                });
+            }
             return null;
         }).when(gate).requireAccepted(eq(command), any(UUID.class), any(UUID.class));
 
-        var service = new CanonicalCaptureService(new PaymentEffectRepository(jdbc, mode),
-                new CanonicalCaptureReplayRepository(jdbc, new ObjectMapper()), gate);
+        var journal = new CanonicalCaptureReplayRepository(jdbc, new ObjectMapper());
+        var service = new CanonicalCaptureService(new PaymentEffectRepository(jdbc, mode), journal, gate);
         var interceptor = new TransactionInterceptor();
         interceptor.setTransactionManager(manager);
         interceptor.setTransactionAttributeSource(new AnnotationTransactionAttributeSource());
@@ -1173,7 +1182,10 @@ class PaymentCaptureIntegrationTests {
         }
 
         boolean funded = balance >= 100;
-        var committed = forward.captureWithGate(command, grant);
+        assertThatThrownBy(() -> forward.captureWithGate(command, grant))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessage("Fixture lost Capture response after durable commit");
+        var committed = journal.replay(command, "OWNER-1").orElseThrow();
         assertThat(committed.path("status").asText()).isEqualTo(funded ? "SUCCEEDED" : "FAILED");
         String proofSql = "SELECT to_jsonb(p)::text FROM payment_journal_proof_history p";
         var proof = jdbc.queryForObject(proofSql, String.class);
