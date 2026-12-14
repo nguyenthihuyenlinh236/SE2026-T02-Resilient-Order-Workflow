@@ -28,6 +28,15 @@ import org.springframework.transaction.annotation.Transactional;
 public class PaymentEffectRepository {
     private static final ObjectMapper PROOF_JSON = new ObjectMapper();
     private final JdbcTemplate jdbc;
+
+    /** Apply bounded SQL waits only inside the current Capture transaction. */
+    @Transactional(propagation = Propagation.MANDATORY)
+    public void boundCaptureStatements(long millis) {
+        if (millis < 1) throw new PaymentException(503, "SERVICE_UNAVAILABLE", "Capture deadline expired");
+        String limit = millis + "ms";
+        jdbc.queryForList("SELECT set_config('lock_timeout', ?, true), set_config('statement_timeout', ?, true)",
+                limit, limit);
+    }
     private final PaymentWriteModeRepository mode;
 
     public PaymentEffectRepository(JdbcTemplate jdbc, PaymentWriteModeRepository mode) {
