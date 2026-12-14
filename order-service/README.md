@@ -1,79 +1,94 @@
 # Order Service – Create và Get Order
 
-Order Service chạy mặc định tại `http://localhost:8081` và sở hữu `order_db`.
+## Demo HTTPS cục bộ
 
-## Chạy profile demo
+Từ thư mục gốc, dùng Bash, JDK 17, Maven, Docker, OpenSSL, curl và jq. Nếu chưa có JAR của checkout hiện tại, chạy `mvn -B -pl order-service package`. Dùng curl 7.63+ và shell sạch, tắt trace và để trống cổng 8081. Ví dụ chạy riêng Order với PostgreSQL 16 tạm thời trên loopback. Publisher mặc định tắt. Demo bỏ kiểm tra health RabbitMQ như `OrderDemoProfileTests`, chỉ để thử Create/Get.
 
-Khởi động PostgreSQL và RabbitMQ từ thư mục gốc repository:
+Chạy trọn khối dưới đây. Mỗi lần chạy tạo chứng thư localhost, tài khoản và mật khẩu mới. Chỉ dùng trong môi trường demo cô lập. Khi thoát, script dừng Order, xóa container cùng dữ liệu tạm và xóa thư mục chứa khóa, cookie và token.
 
-```powershell
-docker compose up -d --wait
-$env:SPRING_PROFILES_ACTIVE = "demo"
-mvn -pl order-service spring-boot:run
-```
-
-Flyway tự tạo `product_catalog`, `orders`, `order_items` và `idempotency_records`.
-Profile `demo` nạp các SKU mẫu `SKU-001`, `SKU-002` và `SKU-INACTIVE` cho `STORE-001`.
-
-## Tạo Order
-
-`POST /api/v1/orders` yêu cầu hai header:
-
-- `X-Client-Id`: định danh kỹ thuật của caller, tối đa 128 ký tự theo định dạng Identifier.
-- `Idempotency-Key`: khóa cho một yêu cầu tạo Order logic, 1–512 ký tự ASCII hiển thị và không có whitespace.
-
-`X-Client-Id` hiện chỉ dùng để tạo scope idempotency `(clientId, key)`. Nó không phải bằng
-chứng xác thực và không được suy ra từ `customerId`. Khi bổ sung authentication, giá trị này
-phải được lấy hoặc đối chiếu với principal tin cậy tại gateway/service.
-
-```powershell
-$headers = @{
-    "X-Client-Id"       = "CLIENT-001"
-    "Idempotency-Key"   = "create-order-demo-001"
-    "X-Correlation-Id"  = "corr-demo-001"
+```bash
+(
+set -euo pipefail
+umask 077
+tmp=$(mktemp -d)
+cleanup() {
+  if [[ -n ${app:-} ]]; then kill "$app" 2>/dev/null || true; wait "$app" || true; fi
+  if [[ -n ${db:-} ]]; then docker stop "$db" >/dev/null || true; fi
+  rm -rf -- "$tmp"
 }
+app= db=
+trap cleanup EXIT
+export POSTGRES_HOST=127.0.0.1 POSTGRES_USER=demo_app
+db=$(POSTGRES_PASSWORD=$(openssl rand -hex 32) docker run --rm -d -p 127.0.0.1::5432 -e POSTGRES_PASSWORD postgres:16-alpine)
+export POSTGRES_PASSWORD=$(openssl rand -hex 24)
+export POSTGRES_PORT=$(docker port "$db" 5432/tcp | cut -d: -f2)
+for i in {1..60}; do
+  if docker exec "$db" pg_isready -h 127.0.0.1 -U postgres >/dev/null; then break; fi
+  sleep 1
+done
+# Tài khoản ứng dụng riêng, chỉ sở hữu DB demo để Flyway tạo schema.
+docker exec -i "$db" psql -X -U postgres -v ON_ERROR_STOP=1 <<SQL
+CREATE ROLE demo_app LOGIN PASSWORD '$POSTGRES_PASSWORD';
+CREATE DATABASE order_db OWNER demo_app;
+SQL
 
-$body = @{
-    customerId = "CUSTOMER-001"
-    storeId = "STORE-001"
-    items = @(
-        @{ sku = "SKU-001"; quantity = 2 }
-        @{ sku = "SKU-002"; quantity = 1 }
-    )
-} | ConvertTo-Json -Depth 4
+export SPRING_PROFILES_ACTIVE=demo ORDER_SERVICE_PORT=8081 SERVER_ADDRESS=127.0.0.1
+export ORDER_AUTH_SECURE_COOKIES=true MANAGEMENT_HEALTH_RABBIT_ENABLED=false
+export SERVER_SSL_ENABLED=true SERVER_SSL_KEY_STORE_TYPE=PKCS12
+export SERVER_SSL_KEY_STORE="file:$tmp/server.p12"
+export SERVER_SSL_KEY_STORE_PASSWORD=$(openssl rand -hex 24)
+keytool -genkeypair -alias demo -keyalg RSA -storetype PKCS12 -validity 1 \
+  -keystore "$tmp/server.p12" -storepass:env SERVER_SSL_KEY_STORE_PASSWORD \
+  -dname CN=localhost -ext SAN=dns:localhost
+keytool -exportcert -rfc -alias demo -keystore "$tmp/server.p12" \
+  -storepass:env SERVER_SSL_KEY_STORE_PASSWORD -file "$tmp/localhost.pem"
 
-$order = Invoke-RestMethod -Method Post `
-    -Uri "http://localhost:8081/api/v1/orders" `
-    -Headers $headers -ContentType "application/json" -Body $body
-
-$order
-```
-
-Response `202 Accepted`:
-
-```json
-{
-  "orderId": "ORD-...",
-  "status": "PENDING",
-  "createdAt": "2026-11-14T03:00:00Z",
-  "expireAt": "2026-11-14T03:15:00Z",
-  "correlationId": "corr-demo-001"
+export ORDER_DEMO_PRINCIPAL_ID="DEMO-$(openssl rand -hex 8)"
+export ORDER_DEMO_USERNAME="user-$(openssl rand -hex 8)"
+export ORDER_DEMO_PASSWORD=$(openssl rand -hex 24)
+java -jar order-service/target/order-service-0.0.1-SNAPSHOT.jar >"$tmp/order.log" 2>&1 &
+app=$!
+origin=https://localhost:8081
+api=$origin/api/v1
+touch "$tmp/cookies"
+request() {
+  curl -q -4 -fsS -w '%{stderr}HTTP %{http_code} %{url_effective}\n' --noproxy localhost --cacert "$tmp/localhost.pem" \
+    -b "$tmp/cookies" -c "$tmp/cookies" -H "Origin: $origin" "$@"
 }
+for i in {1..90}; do
+  if request "$origin/actuator/health" 2>/dev/null | jq -e '.status=="UP"' >/dev/null; then break; fi
+  kill -0 "$app" || break
+  sleep 1
+done
+request "$origin/actuator/health" | jq -e '.status=="UP"'
+csrf() {
+  request "$api/auth/csrf" | jq -er '"X-CSRF-TOKEN: " + (.token | select(length > 0))' >"$tmp/csrf"
+}
+csrf
+jq -n '{username:env.ORDER_DEMO_USERNAME,password:env.ORDER_DEMO_PASSWORD}' |
+  request -H @"$tmp/csrf" -H 'Content-Type: application/json' --data-binary @- "$api/auth/login"
+csrf
+request "$api/auth/me" | jq -e '.roles == ["CUSTOMER"]'
+key=$(openssl rand -hex 16)
+order=$(request -H @"$tmp/csrf" -H "Idempotency-Key: $key" -H 'Content-Type: application/json' \
+  --data '{"storeId":"STORE-001","items":[{"sku":"SKU-001","quantity":2}],"paymentMethod":"MOCK_BALANCE","paymentConsent":true}' \
+  "$api/orders")
+jq . <<<"$order"
+id=$(jq -er '.orderId' <<<"$order")
+request "$api/orders/$id" | jq .
+request -X POST -H @"$tmp/csrf" "$api/auth/logout"
+)
 ```
 
-Gửi lại cùng `X-Client-Id`, `Idempotency-Key` và payload đã chuẩn hóa sẽ trả response tạo
-Order ban đầu. Cùng scope/key nhưng payload khác trả `409 IDEMPOTENCY_KEY_CONFLICT`.
+## Hợp đồng API14 §4 và §13
 
-## Tra cứu Order
+- Bootstrap CSRF tạo phiên. Login thành công trả 204 và thay phiên. Giữ cookie `ROWSESSION` mới, lấy lại CSRF trước khi POST Create hoặc logout (204). GET dùng session, không yêu cầu CSRF.
+- Chỉ CUSTOMER tạo đơn. Server xác định owner từ principal và giá từ catalog. Profile demo có SKU-001 và SKU-002 tại STORE-001. Chỉ gửi `paymentConsent: true` khi khách hàng đã đồng ý thanh toán.
+- Create trả 202 với orderId, status PENDING, createdAt, expireAt và correlationId. Dùng một `Idempotency-Key` (1–512 ký tự ASCII hiển thị, không khoảng trắng) cho mỗi yêu cầu logic. Cùng principal, key và payload chuẩn hóa trả lại snapshot 202 ban đầu. Đổi payload trả 409 IDEMPOTENCY_KEY_CONFLICT.
+- GET trả 200, `Cache-Control: no-store`, trạng thái hiện tại, thời gian, correlationId, store, snapshot giá từng item và tổng tiền dạng chuỗi thập phân, currency, consentReference, reservationStatus, obligationId, currentAttemptId và attempts. Owner nhận gợi ý retry hiện hành. OPERATOR có grant đúng đơn chỉ được đọc, luôn nhận canRetryPayment=false và retryReason=null. attempts[].retryable mô tả kết quả nghiệp vụ.
+- GET trả 400 INVALID_IDENTIFIER nếu ID sai, 401 UNAUTHENTICATED nếu phiên không hợp lệ, 403 ORDER_ACCESS_DENIED nếu thiếu quyền hoặc 404 ORDER_NOT_FOUND nếu không có đơn.
 
-```powershell
-Invoke-RestMethod -Uri "http://localhost:8081/api/v1/orders/$($order.orderId)"
-```
-
-GET trả trạng thái hiện tại của Order. ID sai định dạng trả `400 INVALID_IDENTIFIER`; Order
-không tồn tại trả `404 ORDER_NOT_FOUND`.
-
-### CR-O01-GET-01 — Quản trị Operator đọc đơn
+## CR-O01-GET-01 — Quản trị Operator đọc đơn
 
 Ở profile `demo`, cung cấp đồng thời `ORDER_DEMO_OPERATOR_PRINCIPAL_ID`, `ORDER_DEMO_OPERATOR_USERNAME` và `ORDER_DEMO_OPERATOR_PASSWORD` qua kho bí mật lúc chạy. Bỏ trống cả ba để không tạo tài khoản. Seed chỉ thêm OPERATOR chưa có quyền, không ghi đè tài khoản hay phục hồi quyền khi restart.
 
