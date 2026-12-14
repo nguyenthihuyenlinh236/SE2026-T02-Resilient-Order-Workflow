@@ -1240,6 +1240,19 @@ Query chuẩn: `GET /internal/v1/inventory/operations/{operationId}` hoặc `GET
 
 ### 13.4. Gate, Closure và Evidence
 
+#### Trusted Capture Attempt authority (F01)
+
+`GET /internal/v1/saga/capture-attempt-authorities/{intentId}` dùng HTTPS, đúng một Bearer credential của Payment và đúng một `X-Correlation-Id` và `X-Command-Id`. Xác thực và phân quyền trước validation. `intentId` và command header là UUID kỹ thuật canonical. Request không có body, query hoặc `Idempotency-Key`.
+
+Response 200 có đúng tám field non-null `intentId, commandId, obligationId, attemptId, orderId, ownerPrincipalId, ordinal, payloadHash`. Bốn technical ID là UUID canonical, Order và principal là Identifier, ordinal là số nguyên dương và hash là canonical Capture SHA-256. Order chỉ đọc snapshot committed nhất quán của current Capture Attempt, obligation, SEND đã commit, owner, consent và giá đã lưu. GET không đổi state, không gọi ngược service và không cấp quyền debit.
+
+GET trả 401 khi credential thiếu/trùng/sai, 403 cho service khác, 400 khi request/tracing không hợp lệ, 404 khi binding thật sự không có, 409 khi command xung đột hoặc binding hiện tại không đủ điều kiện, và 503 khi dữ liệu lưu mâu thuẫn hoặc dependency không khả dụng. Không suy NO_EFFECT từ 404 hoặc timeout.
+
+Payment xác thực và kiểm canonical Capture hash của caller trước lookup; hash sai trả 400. Exact authenticated replay từ journal đứng trước GET. Cache miss gọi GET ngoài effect transaction, đối chiếu bảy field với command đã validate và kiểm ordinal dương; 200 sai schema/identity/hash trả 503 và ghi audit an toàn, không dùng replay để che integrity mismatch. Trong target transaction, kiểm lại replay, scope và ordinal dưới khóa, xin Gate mới, rồi commit debit, journal và proof nguyên tử. Mất response sau commit hoặc commit chưa rõ giữ UNKNOWN và đối soát/replay theo định danh cũ.
+
+Profile thử nghiệm 5.000 ms gồm local replay 250 ms, authority GET 750 ms, pool/lock 500 ms, Gate 1.500 ms (connect 500 ms đã tính trong Gate), effect/commit 1.250 ms và transport/reply 750 ms. Dùng ngân sách còn lại theo đồng hồ monotonic ở phía gọi, không reset khi fallback, chừa ngân sách cho các pha sau. Các cap Order-side phải phù hợp với deadline còn lại; không truyền deadline giữa service trong CR này. Các giá trị này phục vụ đo thử, chưa là SLA hoặc mặc định production.
+
+
 | Contract | Trường bắt buộc | Kết quả |
 |---|---|---|
 | `POST /internal/v1/saga/gate-invocations` | invocation/intent/business command/target transaction/fencing theo exact contract dưới | `ACCEPTED/DENIED`; chỉ đúng invocation/transaction |

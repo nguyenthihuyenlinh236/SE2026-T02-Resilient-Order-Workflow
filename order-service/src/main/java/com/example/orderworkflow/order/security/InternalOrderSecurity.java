@@ -63,6 +63,8 @@ class InternalOrderSecurity {
                         .hasAuthority(ServiceCredentials.EVIDENCE_WRITE)
                         .requestMatchers(HttpMethod.GET, "/internal/v1/saga/evidence/{evidenceId}")
                         .hasAuthority(ServiceCredentials.EVIDENCE_READ)
+                        .requestMatchers(HttpMethod.GET, "/internal/v1/saga/capture-attempt-authorities/{intentId}")
+                        .hasAuthority(ServiceCredentials.CAPTURE_AUTHORITY_READ)
                         // Operator credentials are not provisioned by this checkpoint.
                         .requestMatchers(HttpMethod.GET, "/internal/v1/reconciliation/orders/{orderId}")
                         .hasAuthority("SERVICE_OPERATOR_RECONCILE")
@@ -97,7 +99,7 @@ class InternalOrderSecurity {
             }
             var context = SecurityContextHolder.createEmptyContext();
             context.setAuthentication(UsernamePasswordAuthenticationToken.authenticated(
-                    caller.get(), null, credentials.authorities()));
+                    caller.get(), null, credentials.authorities(caller.get())));
             SecurityContextHolder.setContext(context);
             String correlation = tracingIdentifier(request, CORRELATION);
             if (correlation != null) response.setHeader(CORRELATION, correlation);

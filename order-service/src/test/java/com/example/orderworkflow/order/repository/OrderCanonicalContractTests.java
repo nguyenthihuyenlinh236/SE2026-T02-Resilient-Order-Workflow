@@ -37,7 +37,7 @@ class OrderCanonicalContractTests {
                 """);
         String businessHash = CanonicalJson.sha256(business);
         assertThat(businessHash).isEqualTo("9349cb9508f1ca639766741c31ac5ab14a0649556760892e712b21df6de0202d");
-        var gate = new OrderGateAuthority(null, null, null, json, java.time.Duration.ofSeconds(1));
+        var gate = new OrderGateAuthority(null, null, null, json, java.time.Duration.ofSeconds(1), java.time.Duration.ZERO);
         var invocation = new OrderGateAuthority.Invocation(UUID.fromString("10000000-0000-0000-0000-000000000001"),
                 "ORD-001", UUID.fromString("20000000-0000-0000-0000-000000000001"), "COMMIT",
                 UUID.fromString("30000000-0000-0000-0000-000000000001"), "TX-1", null, businessHash,
