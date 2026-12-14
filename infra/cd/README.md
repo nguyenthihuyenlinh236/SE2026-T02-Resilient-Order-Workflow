@@ -19,21 +19,6 @@ bash infra/cd/verify-backend.sh
 
 ## Phát hành và rollback (chưa kích hoạt)
 
-CP1 hiện không sinh bản phát hành. Chỉ sau khi nhóm duyệt gate và có manifest đầy đủ mới dùng ba image đã phát hành. Kiểm tra quyền đọc, SHA, digest, backup và tương thích schema với owner. Trên môi trường demo được duyệt, đặt `CD_IMAGE_PREFIX` theo manifest, `CD_IMAGE_TAG` bằng SHA đầy đủ và cấu hình các biến #62 trong env riêng. Dùng project demo độc lập. Ví dụ với Bash, sau khi đã xuất các biến trên:
-
-```bash
-dc=(docker compose -p app08-demo -f docker-compose.yml -f infra/cd/compose.backend.yml)
-for svc in order-service inventory-service payment-service; do
-  docker pull "$CD_IMAGE_PREFIX-$svc:$CD_IMAGE_TAG"
-done
-# Chỉ tiếp tục sau khi đối chiếu đủ ba RepoDigests với manifest.
-"${dc[@]}" up -d --wait --wait-timeout 180
-for pair in order-service:8081 inventory-service:8082 payment-service:8083; do
-  addr=$("${dc[@]}" port "${pair%:*}" "${pair#*:}")
-  curl -fsS --max-time 5 "http://$addr/actuator/health" | jq -e '.status=="UP"'
-done
-```
-
-Khi rollback tương thích, giữ project, credentials và dữ liệu, chọn lại SHA cũ đã đối chiếu đủ ba digest rồi kiểm tra health và nghiệp vụ. Nếu migration không tương thích, dừng để lập kế hoạch phục hồi cùng owner. Không sửa checksum, không xóa volume để rollback.
-
-Smoke chỉ chứng minh khởi động và health. HP1, HP2, full-stack, Notification/Frontend images và release manifest còn phụ thuộc CP2 cùng #32/#33, #52/#66.
+Xem [CP1 release preparation](release/README.md) cho template inert, manifest
+mẫu, kiểm tra offline và đề xuất pull/run/rollback theo digest. Overlay ở đây
+chỉ phục vụ smoke stack tạm của PR CI.

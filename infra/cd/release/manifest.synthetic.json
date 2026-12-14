@@ -1,0 +1,33 @@
+{
+  "schemaVersion": 1,
+  "evidenceKind": "synthetic",
+  "releaseId": "synthetic-example-only",
+  "repository": "example/backend",
+  "sourceCommit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "sourceRef": "refs/heads/dev",
+  "builtAt": "2026-12-14T00:00:00Z",
+  "workflowRunId": "1",
+  "verify": "PASS",
+  "smoke": "PASS",
+  "migrationEvidence": "synthetic-compatibility-example",
+  "services": {
+    "order-service": {
+      "imageRepository": "ghcr.io/example/order-service",
+      "shaTag": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "digest": "sha256:1111111111111111111111111111111111111111111111111111111111111111",
+      "imageReference": "ghcr.io/example/order-service@sha256:1111111111111111111111111111111111111111111111111111111111111111"
+    },
+    "inventory-service": {
+      "imageRepository": "ghcr.io/example/inventory-service",
+      "shaTag": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "digest": "sha256:2222222222222222222222222222222222222222222222222222222222222222",
+      "imageReference": "ghcr.io/example/inventory-service@sha256:2222222222222222222222222222222222222222222222222222222222222222"
+    },
+    "payment-service": {
+      "imageRepository": "ghcr.io/example/payment-service",
+      "shaTag": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "digest": "sha256:3333333333333333333333333333333333333333333333333333333333333333",
+      "imageReference": "ghcr.io/example/payment-service@sha256:3333333333333333333333333333333333333333333333333333333333333333"
+    }
+  }
+}

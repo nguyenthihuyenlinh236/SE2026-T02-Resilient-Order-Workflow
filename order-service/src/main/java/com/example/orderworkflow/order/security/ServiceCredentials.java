@@ -14,6 +14,7 @@ final class ServiceCredentials {
     static final String GATE_INVOKE = "SERVICE_GATE_INVOKE";
     static final String GATE_READ = "SERVICE_GATE_READ";
     static final String EVIDENCE_WRITE = "SERVICE_EVIDENCE_WRITE";
+    static final String CAPTURE_AUTHORITY_READ = "SERVICE_CAPTURE_AUTHORITY_READ";
     static final String EVIDENCE_READ = "SERVICE_EVIDENCE_READ";
 
     private static final Pattern TOKEN = Pattern.compile("[A-Za-z0-9_-]{43,128}");
@@ -53,8 +54,10 @@ final class ServiceCredentials {
         return Optional.ofNullable(service).map(ServicePrincipal::new);
     }
 
-    List<SimpleGrantedAuthority> authorities() {
-        return DESTINATION_ROLES;
+    List<SimpleGrantedAuthority> authorities(ServicePrincipal caller) {
+        if (!"payment-service".equals(caller.serviceId())) return DESTINATION_ROLES;
+        return java.util.stream.Stream.concat(DESTINATION_ROLES.stream(),
+                java.util.stream.Stream.of(new SimpleGrantedAuthority(CAPTURE_AUTHORITY_READ))).toList();
     }
 
     private static byte[] sha256(String secret) {

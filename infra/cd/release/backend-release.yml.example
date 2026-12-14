@@ -1,0 +1,14 @@
+{
+  "name": "CP1 backend release preparation",
+  "on": {},
+  "permissions": {"contents": "read"},
+  "jobs": {},
+  "x-release-plan": {
+    "status": "PROPOSED / NOT EXECUTED",
+    "services": ["order-service", "inventory-service", "payment-service"],
+    "verification": "Pin the approved integrated dev SHA and check out that exact commit. Run mvn -B clean verify through infra/cd/verify-backend.sh, build non-root Java 17 images from those tested JARs, and run timed HTTP health smoke with its ephemeral stack.",
+    "publication": "Separate future approval and scoped registry identity required. Reject failed verify, build, smoke or cleanup. Future tags use full Git SHA; verify registry digests before generating the manifest. Never use latest as release evidence.",
+    "evidence": "Record exact source SHA, run provenance, JAR checksums, per-service digest, verify/smoke outcomes and migration compatibility. Keep only redacted evidence.",
+    "cleanup": "Reuse verify-backend.sh project-scoped cleanup for ephemeral infrastructure. Never prune the daemon or remove production volumes."
+  }
+}
