@@ -1058,7 +1058,8 @@ class OrderGateAuthorityIntegrationTests {
                 String captured = UUID.randomUUID().toString();
                 var successful = envelope(f, capture.intent(), captured, PAYMENT, capture.attempt(), null,
                         "SUCCEEDED", 1);
-                assertThat(intake(successful, capture.intent(), captureResult("POSTED", false)).disposition())
+                var captureProof = captureResult("POSTED", false).put("paymentId", "PAY-" + captured);
+                assertThat(intake(successful, capture.intent(), captureProof).disposition())
                         .isEqualTo(Disposition.ACCEPTED);
                 assertThat(persistence.applyCaptureEvidence(f.orderId(), f.claim().token(), f.claim().generation(),
                         storedEvidenceId(PAYMENT, captured))).isTrue();
