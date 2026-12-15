@@ -183,7 +183,7 @@ public class SagaPersistenceRepository {
                   AND e.operation='CAPTURE' AND e.command_id=a.command_id
                   AND e.command_payload_hash=a.payload_hash
                   AND e.source_service='payment-service' AND e.status='SUCCEEDED'
-                  AND e.entity_id=a.attempt_id::text AND e.resource_id=a.payment_id
+                  AND e.entity_id=a.attempt_id::text AND (e.resource_id IS NULL OR e.resource_id=a.payment_id)
                   AND e.amount=a.amount AND e.currency=a.currency
                   AND e.payload->>'paymentId'=a.payment_id
                   AND e.payload->>'debitEvidence'='POSTED' AND e.evidence_hash IS NOT NULL
@@ -577,6 +577,42 @@ public class SagaPersistenceRepository {
                         VALUES (?,?,?,?,?,?,?) ON CONFLICT(order_id,type,related_entity_id) DO NOTHING
                         """, obligation.id(), s.id(), orderId, obligation.type(), obligation.ownerService(),
                         obligation.entityId(), s.now()) == 1).orElse(false);
+    }
+
+    boolean ensureOpenCompensationObligation(LockedSaga saga, String orderId, String type, String owner, String entity) {
+        var matching = jdbc.query("""
+                SELECT saga_id=? AND order_id=? AND type=? AND owner_service=?
+                    AND related_entity_id=? AND status='OPEN' AS compatible
+                FROM saga_obligations WHERE (saga_id=? OR order_id=?)
+                  AND (CASE WHEN ?='PAYMENT_REFUND' THEN type='PAYMENT_REFUND'
+                            ELSE type IN ('INVENTORY_CANCEL','INVENTORY_RELEASE','INVENTORY_UNDO_COMMIT') END)
+                LIMIT 2
+                """, (rs, row) -> rs.getBoolean("compatible"),
+                saga.id(), orderId, type, owner, entity, saga.id(), orderId, type);
+        if (!matching.isEmpty()) return matching.size() == 1 && matching.get(0);
+        requireOne(jdbc.update("""
+                INSERT INTO saga_obligations(obligation_id,saga_id,order_id,type,owner_service,related_entity_id,opened_at)
+                VALUES (?,?,?,?,?,?,?)
+                """, UUID.randomUUID(), saga.id(), orderId, type, owner, entity, saga.now()));
+        return true;
+    }
+
+    boolean hasOpenCompensationBinding(LockedSaga saga, String orderId, UUID commandId, String key, String hash) {
+        return Boolean.TRUE.equals(jdbc.queryForObject("""
+                SELECT count(*)=1 FROM saga_intents i JOIN saga_steps st ON st.intent_id=i.intent_id
+                  AND st.saga_id=i.saga_id AND st.operation=i.operation AND st.command_id=i.command_id
+                  AND st.idempotency_key=i.idempotency_key AND st.payload_hash=i.payload_hash
+                  AND st.hash_schema_version=i.hash_schema_version AND st.request_payload=i.request_payload
+                JOIN saga_obligations o ON o.saga_id=i.saga_id AND o.order_id=? AND o.status='OPEN'
+                  AND o.type=CASE WHEN i.operation='REFUND' THEN 'PAYMENT_REFUND' ELSE 'INVENTORY_'||i.operation END
+                  AND o.owner_service=CASE WHEN i.operation='REFUND' THEN 'payment-service' ELSE 'inventory-service' END
+                  AND o.related_entity_id=CASE i.operation WHEN 'CANCEL' THEN i.request_payload->>'orderId'
+                      WHEN 'REFUND' THEN i.request_payload->>'paymentId' ELSE i.request_payload->>'reservationId' END
+                WHERE i.saga_id=? AND i.command_id=? AND i.idempotency_key=? AND i.payload_hash=?
+                  AND i.request_payload->>'orderId'=? AND i.hash_schema_version='canonical-v1'
+                  AND (i.operation<>'UNDO_COMMIT' OR i.request_payload->>'undoId' IS NOT NULL)
+                  AND (i.operation<>'REFUND' OR i.payment_attempt_id IS NOT NULL)
+                """, Boolean.class, orderId, saga.id(), commandId, key, hash, orderId));
     }
 
     // Each checklist type has a distinct operation, final outcome and identity.
