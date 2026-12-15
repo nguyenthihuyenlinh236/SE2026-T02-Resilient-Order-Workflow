@@ -6,9 +6,12 @@ import java.sql.SQLException;
 import java.sql.Timestamp;
 import java.time.Duration;
 import java.time.OffsetDateTime;
+import java.util.Comparator;
 import java.util.List;
 import java.util.Optional;
+import java.util.Set;
 import java.util.UUID;
+import java.util.stream.Stream;
 
 import org.springframework.jdbc.core.JdbcTemplate;
 import com.fasterxml.jackson.databind.JsonNode;
@@ -242,6 +245,11 @@ public class OrderStateRepository {
     private record Proof(UUID command, String debit, String retryable, String commitId, UUID evidenceId) { }
 
     private Optional<Proof> inventoryProof(String orderId, String resource, String operation, String status) {
+        return inventoryProof(orderId, resource, operation, status, null);
+    }
+
+    private Optional<Proof> inventoryProof(String orderId, String resource, String operation, String status,
+            String excludedCommitId) {
         return jdbc.query("""
                 SELECT e.command_id,e.payload->>'commitId',e.evidence_id FROM verified_evidence e
                 JOIN saga_intents i ON i.intent_id=e.intent_id JOIN sagas s ON s.saga_id=i.saga_id
@@ -253,9 +261,10 @@ public class OrderStateRepository {
                   AND (e.operation NOT IN ('COMMIT','UNDO_COMMIT') OR (e.payload->>'commitId' IS NOT NULL
                     AND (e.operation='COMMIT' OR i.request_payload->>'commitId'=e.payload->>'commitId')))
                   AND (e.operation<>'CANCEL' OR e.payload->>'reservationStatus' IN ('RELEASED','REJECTED','NOT_CREATED'))
+                  AND (?::text IS NULL OR e.payload->>'commitId'<>?)
                 ORDER BY e.verified_at DESC,e.evidence_id LIMIT 1
                 """, (rs, n) -> new Proof(rs.getObject(1, UUID.class), null, null, rs.getString(2), rs.getObject(3, UUID.class)),
-                orderId, resource, resource, operation, status).stream().findFirst();
+                orderId, resource, resource, operation, status, excludedCommitId, excludedCommitId).stream().findFirst();
     }
 
     // Used after the canonical lock and clock by both SEND authorization and a new Gate decision.
@@ -395,6 +404,10 @@ public class OrderStateRepository {
     }
 
     private Optional<Proof> captureProof(String orderId, Facts facts, String status) {
+        return captureProof(orderId, facts, status, false);
+    }
+
+    private Optional<Proof> captureProof(String orderId, Facts facts, String status, boolean exactDecisionProof) {
         return jdbc.query("""
                 SELECT e.command_id,e.payload->>'debitEvidence',e.payload->>'retryable'
                 FROM verified_evidence e JOIN payment_attempts a ON a.attempt_id=e.payment_attempt_id
@@ -406,9 +419,14 @@ public class OrderStateRepository {
                   AND (e.status='FAILED' OR (e.amount=a.amount AND e.currency=a.currency
                     AND a.payment_id IS NOT NULL AND e.payload->>'paymentId'=a.payment_id
                     AND a.debit_evidence='POSTED' AND e.payload->>'debitEvidence'='POSTED'))
+                  AND (NOT ? OR (i.operation='CAPTURE' AND i.command_id=a.command_id
+                    AND i.payload_hash=a.payload_hash AND e.amount=a.amount AND e.currency=a.currency
+                    AND (e.status='SUCCEEDED' AND (e.resource_id IS NULL OR e.resource_id=a.payment_id)
+                         OR e.status='FAILED' AND a.debit_evidence='NO_DEBIT'
+                            AND e.payload->>'debitEvidence'='NO_DEBIT')))
                 ORDER BY e.verified_at DESC,e.evidence_id LIMIT 1
                 """, (rs, n) -> new Proof(rs.getObject(1, UUID.class), rs.getString(2), rs.getString(3), null, null), orderId, facts.attempt(), status, status, facts.amount(),
-                facts.currency()).stream().findFirst();
+                facts.currency(), exactDecisionProof).stream().findFirst();
     }
 
     private Optional<Proof> refundProof(String orderId, Facts facts) {
@@ -433,6 +451,181 @@ public class OrderStateRepository {
                 "payment:refund:" + orderId + ":" + facts.paymentId() + ":v1").stream().findFirst();
     }
 
+    public enum CompensationAction { WAITING, CANCEL, RELEASE, UNDO_COMMIT, REFUND, TERMINAL_CHECK }
+
+    public record IntentIdentity(UUID commandId, String key, String hash) { }
+
+    public record CompensationDecision(CompensationAction action, String reason, String resourceId, String commitId,
+            UUID attemptId, BigDecimal amount, String currency, IntentIdentity existingIntent) {
+        private static CompensationDecision waiting(String reason, IntentIdentity identity) {
+            return new CompensationDecision(CompensationAction.WAITING, reason, null, null, null, null, null, identity);
+        }
+
+        private static CompensationDecision inventory(CompensationAction action, String resourceId, String commitId) {
+            return new CompensationDecision(action, null, resourceId, commitId, null, null, null, null);
+        }
+    }
+
+    public CompensationDecision evaluateCompensation(String orderId, UUID token, long generation, Duration lockTimeout) {
+        jdbc.queryForObject("SELECT set_config('lock_timeout', ?, true)", String.class, lockTimeout.toMillis() + "ms");
+        var locked = persistence.lock(orderId).filter(s -> s.claimable() && s.owns(token, generation));
+        if (locked.isEmpty()) return CompensationDecision.waiting("NO_CURRENT_CLAIM", null);
+        var saga = locked.get();
+        var order = facts(orderId);
+        if (!("FAILURE".equals(saga.branch()) && "COMPENSATING".equals(order.status())
+                || "EXPIRY".equals(saga.branch()) && "EXPIRING".equals(order.status()))) {
+            return CompensationDecision.waiting("NO_COMPENSATION_BRANCH", null);
+        }
+
+        var capture = persistence.captureResolution(saga.id());
+        boolean posted = order.attempt() != null && order.attempt().equals(order.successfulAttempt())
+                && order.paymentId() != null && captureProof(orderId, order, "SUCCEEDED", true).isPresent();
+        boolean noDebit = order.successfulAttempt() == null && !"SUCCEEDED".equals(order.legacyCapture())
+                && (capture == SagaPersistenceRepository.CaptureResolution.NO_EFFECT
+                    || captureProof(orderId, order, "FAILED", true).filter(p -> "NO_DEBIT".equals(p.debit())).isPresent()
+                    || "NOT_STARTED".equals(order.legacyCapture())
+                        && (order.attempt() == null || "NOT_STARTED".equals(order.attemptStatus())));
+        var captureDispatch = unresolvedDispatch(saga.id(), "CAPTURE");
+        if (capture.unresolved() || hasOtherCaptureSuccess(order) || conflictingCaptureEvidence(orderId, order.attempt())
+                || !posted && !noDebit || captureDispatch.isPresent()) {
+            return CompensationDecision.waiting("CAPTURE_UNRESOLVED", captureDispatch.orElse(null));
+        }
+
+        var inventory = inventoryDecision(order, saga);
+        var refund = posted ? refundDecision(order, saga) : Optional.<CompensationDecision>empty();
+        if (refund.filter(d -> "REFUND_MANUAL".equals(d.reason()) || "REFUND_EVIDENCE_CONFLICT".equals(d.reason())).isPresent()) {
+            return refund.orElseThrow();
+        }
+        // Lexical action order breaks ties between independent eligible lanes; it imposes no execution order.
+        var eligible = Stream.concat(inventory.stream(), refund.stream())
+                .filter(d -> d.action() != CompensationAction.WAITING)
+                .min(Comparator.comparing(d -> d.action().name()));
+        if (eligible.isPresent()) return eligible.get();
+        if (refund.isPresent()) return refund.get();
+        if (inventory.isPresent()) return inventory.get();
+
+        String target = "FAILURE".equals(saga.branch()) ? "FAILED" : "EXPIRED";
+        return terminalProof(orderId, saga, order, target).isPresent()
+                ? CompensationDecision.inventory(CompensationAction.TERMINAL_CHECK, orderId, null)
+                : CompensationDecision.waiting("TERMINAL_PROOF_OR_OBLIGATIONS_OPEN", unresolvedDispatch(saga.id(), null).orElse(null));
+    }
+
+    private boolean conflictingCaptureEvidence(String orderId, UUID attemptId) {
+        if (attemptId == null) return false;
+        return Boolean.TRUE.equals(jdbc.queryForObject("""
+                SELECT COUNT(DISTINCT e.status)>1
+                FROM verified_evidence e JOIN saga_intents i ON i.intent_id=e.intent_id
+                WHERE e.order_id=? AND e.payment_attempt_id=? AND i.payment_attempt_id=e.payment_attempt_id
+                  AND e.operation='CAPTURE' AND i.operation=e.operation AND e.source_service='payment-service'
+                  AND e.command_id=i.command_id AND e.command_payload_hash=i.payload_hash
+                  AND e.evidence_hash IS NOT NULL AND e.status IN ('FAILED','SUCCEEDED','NO_EFFECT')
+                """, Boolean.class, orderId, attemptId));
+    }
+
+    private Optional<CompensationDecision> inventoryDecision(Facts order, SagaPersistenceRepository.LockedSaga saga) {
+        String id = order.orderId();
+        String reservation = order.reservation();
+        var commit = inventoryProof(id, reservation, "COMMIT", "COMMITTED");
+        var undo = inventoryProof(id, reservation, "UNDO_COMMIT", "RELEASED");
+        var release = inventoryProof(id, reservation, "RELEASE", "RELEASED");
+        var cancel = inventoryProof(id, id, "CANCEL", "CANCELLATION_RECORDED");
+        var reserved = inventoryProof(id, reservation, "RESERVE", "RESERVED");
+        var rejected = inventoryProof(id, reservation, "RESERVE", "REJECTED");
+        if (reserved.isPresent() && rejected.isPresent()
+                || commit.isPresent() && (release.isPresent() || cancel.isPresent()
+                    || undo.isPresent() && !commit.get().commitId().equals(undo.get().commitId()))
+                || commit.isEmpty() && undo.isPresent()
+                || commit.filter(p -> inventoryProof(id, reservation, "COMMIT", "COMMITTED", p.commitId()).isPresent())
+                        .isPresent()) {
+            return waitingDecision("INVENTORY_EVIDENCE_CONFLICT", null);
+        }
+        var operation = commit.isPresent() ? CompensationAction.UNDO_COMMIT
+                : unresolvedDispatch(saga.id(), "RESERVE").isPresent() ? CompensationAction.CANCEL : CompensationAction.RELEASE;
+        if (commit.isPresent() && undo.isPresent() || release.isPresent() || cancel.isPresent()) {
+            // Terminal proof still checks the original Reserve dispatch independently of any Cancel.
+            return Optional.empty();
+        }
+        var existing = existingCompensation(saga.id(), false);
+        if (existing.isPresent()) return waitingDecision("INVENTORY_INTENT_EXISTS", existing.get());
+        var commitDispatch = unresolvedDispatch(saga.id(), "COMMIT");
+        if (commitDispatch.isPresent() || commit.isEmpty() && unresolvedCommit(saga.id())) {
+            return waitingDecision("COMMIT_UNRESOLVED", commitDispatch.orElse(null));
+        }
+
+        if (commit.isPresent() && "COMMITTED".equals(order.reservationStatus())) {
+            if (blocksObligation(saga.id(), "INVENTORY_%", "INVENTORY_UNDO_COMMIT", reservation)) {
+                return waitingDecision("INVENTORY_OBLIGATION_EXISTS", null);
+            }
+            return Optional.of(CompensationDecision.inventory(operation, reservation, commit.get().commitId()));
+        }
+        if (commit.isPresent() || "COMMITTED".equals(order.reservationStatus())) {
+            return waitingDecision("INVENTORY_PROJECTION_PENDING", null);
+        }
+        if (rejected.isPresent()) {
+            return "REJECTED".equals(order.reservationStatus()) ? Optional.empty()
+                    : waitingDecision("INVENTORY_PROJECTION_PENDING", null);
+        }
+        if (operation == CompensationAction.CANCEL && (Set.of("NOT_CREATED", "UNKNOWN").contains(order.reservationStatus())
+                || reserved.isPresent() && "RESERVED".equals(order.reservationStatus()))) {
+            if (blocksObligation(saga.id(), "INVENTORY_%", "INVENTORY_CANCEL", id)) {
+                return waitingDecision("INVENTORY_OBLIGATION_EXISTS", null);
+            }
+            return Optional.of(CompensationDecision.inventory(operation, id, null));
+        }
+        if (reserved.isPresent() && "RESERVED".equals(order.reservationStatus())) {
+            if (blocksObligation(saga.id(), "INVENTORY_%", "INVENTORY_RELEASE", reservation)) {
+                return waitingDecision("INVENTORY_OBLIGATION_EXISTS", null);
+            }
+            return Optional.of(CompensationDecision.inventory(CompensationAction.RELEASE, reservation, null));
+        }
+        return waitingDecision("RESERVATION_PROOF_REQUIRED", null);
+    }
+
+    private Optional<CompensationDecision> refundDecision(Facts order, SagaPersistenceRepository.LockedSaga saga) {
+        var existing = existingCompensation(saga.id(), true);
+        boolean failed = existing.isPresent() && Boolean.TRUE.equals(jdbc.queryForObject("""
+                SELECT EXISTS(SELECT 1 FROM verified_evidence e JOIN saga_intents i ON i.intent_id=e.intent_id
+                  WHERE i.saga_id=? AND i.operation='REFUND' AND e.operation=i.operation AND e.order_id=?
+                    AND i.idempotency_key=? AND e.command_id=i.command_id AND e.command_payload_hash=i.payload_hash
+                    AND e.source_service='payment-service' AND e.evidence_hash IS NOT NULL AND e.status='FAILED'
+                    AND i.payment_attempt_id=? AND e.payment_attempt_id=i.payment_attempt_id
+                    AND e.resource_id=? AND e.payload->>'paymentId'=e.resource_id
+                    AND e.payload->>'refundId'=e.entity_id AND e.amount=? AND e.currency=?)
+                """, Boolean.class, saga.id(), order.orderId(), existing.get().key(), order.successfulAttempt(),
+                order.paymentId(), order.amount(), order.currency()));
+        var refunded = refundProof(order.orderId(), order);
+        if (failed) return waitingDecision(refunded.isPresent() ? "REFUND_EVIDENCE_CONFLICT" : "REFUND_MANUAL", existing.get());
+        if (refunded.isPresent()) return Optional.empty();
+        if (existing.isPresent()) return waitingDecision("REFUND_INTENT_EXISTS", existing.get());
+        if (Set.of("IN_PROGRESS", "UNKNOWN", "FAILED", "SUCCEEDED").contains(order.legacyRefund())
+                || blocksObligation(saga.id(), "PAYMENT_REFUND", "PAYMENT_REFUND", order.paymentId())) {
+            return waitingDecision("REFUND_PROOF_REQUIRED", null);
+        }
+        return Optional.of(new CompensationDecision(CompensationAction.REFUND, null, order.paymentId(), null,
+                order.successfulAttempt(), order.amount(), order.currency(), null));
+    }
+
+    private Optional<CompensationDecision> waitingDecision(String reason, IntentIdentity identity) {
+        return Optional.of(CompensationDecision.waiting(reason, identity));
+    }
+
+    private Optional<IntentIdentity> existingCompensation(UUID sagaId, boolean refund) {
+        return jdbc.query("""
+                SELECT command_id,idempotency_key,payload_hash FROM saga_intents
+                WHERE saga_id=? AND (CASE WHEN ? THEN operation='REFUND'
+                    ELSE operation IN ('RELEASE','CANCEL','UNDO_COMMIT') END)
+                ORDER BY created_at,intent_id LIMIT 1
+                """, (rs, n) -> new IntentIdentity(rs.getObject(1, UUID.class), rs.getString(2), rs.getString(3)),
+                sagaId, refund).stream().findFirst();
+    }
+
+    private boolean blocksObligation(UUID sagaId, String scope, String type, String entity) {
+        return Boolean.TRUE.equals(jdbc.queryForObject("""
+                SELECT EXISTS(SELECT 1 FROM saga_obligations WHERE saga_id=? AND type LIKE ?
+                    AND (status='CLOSED' OR type<>? OR related_entity_id<>?))
+                """, Boolean.class, sagaId, scope, type, entity));
+    }
+
     private boolean hasOpenObligations(String orderId) {
         return Boolean.TRUE.equals(jdbc.queryForObject("""
                 SELECT EXISTS(SELECT 1 FROM saga_obligations WHERE order_id=? AND status='OPEN')
@@ -440,9 +633,14 @@ public class OrderStateRepository {
     }
 
     private boolean hasUnresolvedDispatch(UUID sagaId) {
-        return Boolean.TRUE.equals(jdbc.queryForObject("""
-                SELECT EXISTS(SELECT 1 FROM saga_intents i JOIN sagas s ON s.saga_id=i.saga_id
+        return unresolvedDispatch(sagaId, null).isPresent();
+    }
+
+    private Optional<IntentIdentity> unresolvedDispatch(UUID sagaId, String operation) {
+        return jdbc.query("""
+                SELECT i.command_id,i.idempotency_key,i.payload_hash FROM saga_intents i JOIN sagas s USING(saga_id)
                   JOIN orders o ON o.order_id=s.order_id WHERE i.saga_id=?
+                  AND (?::text IS NULL OR i.operation=?)
                   AND (i.status IN ('DISPATCH_AUTHORIZED','LEGACY_UNVERIFIED')
                        OR i.status='CLOSED' AND i.dispatch_authorized_at IS NOT NULL)
                   AND NOT EXISTS (SELECT 1 FROM verified_evidence e WHERE e.intent_id=i.intent_id AND e.order_id=o.order_id
@@ -461,8 +659,10 @@ public class OrderStateRepository {
                       OR (i.operation='REFUND' AND e.source_service='payment-service' AND e.status='SUCCEEDED')
                       OR (i.operation='CLOSURE' AND e.status='NO_EFFECT'
                           AND e.source_service IN ('inventory-service','payment-service'))
-                    )))
-                """, Boolean.class, sagaId));
+                    ))
+                ORDER BY i.created_at,i.intent_id LIMIT 1
+                """, (rs, n) -> new IntentIdentity(rs.getObject(1, UUID.class), rs.getString(2), rs.getString(3)),
+                sagaId, operation, operation).stream().findFirst();
     }
 
     private boolean hasOtherCaptureSuccess(Facts facts) {
@@ -492,6 +692,24 @@ public class OrderStateRepository {
         if (lock.isEmpty()) return Optional.empty();
         var saga = lock.get();
         var facts = facts(orderId);
+        var proof = terminalProof(orderId, saga, facts, target);
+        if (proof.isEmpty()) return Optional.empty();
+        String timestampColumn = switch (target) {
+            case "CONFIRMED" -> "confirmed_at";
+            case "FAILED" -> "failed_at";
+            case "EXPIRED" -> "expired_at";
+            default -> throw new IllegalArgumentException("Unsupported terminal Order status");
+        };
+        requireOne(jdbc.update("UPDATE orders SET status=?," + timestampColumn + "=?,terminal_at=?,updated_at=?,"
+                + "version=version+1 WHERE order_id=? AND version=? AND status=?",
+                target, saga.now(), saga.now(), saga.now(), orderId, facts.version(), facts.status()));
+        completeSaga(saga);
+        return Optional.of(new EventData(facts.correlationId(), facts.failureReason(), saga.now().toInstant(),
+                proof.get().command(), facts.version()+1));
+    }
+
+    private Optional<Proof> terminalProof(String orderId, SagaPersistenceRepository.LockedSaga saga, Facts facts,
+            String target) {
         var captureResolution = persistence.captureResolution(saga.id());
         if (captureResolution.unresolved() || hasOpenObligations(orderId)
                 || hasUnresolvedDispatch(saga.id()) || hasOtherCaptureSuccess(facts)) {
@@ -522,19 +740,7 @@ public class OrderStateRepository {
             }
             proof = inventoryClosure(orderId, facts);
         }
-        if (proof.isEmpty()) return Optional.empty();
-        String timestampColumn = switch (target) {
-            case "CONFIRMED" -> "confirmed_at";
-            case "FAILED" -> "failed_at";
-            case "EXPIRED" -> "expired_at";
-            default -> throw new IllegalArgumentException("Unsupported terminal Order status");
-        };
-        requireOne(jdbc.update("UPDATE orders SET status=?," + timestampColumn + "=?,terminal_at=?,updated_at=?,"
-                + "version=version+1 WHERE order_id=? AND version=? AND status=?",
-                target, saga.now(), saga.now(), saga.now(), orderId, facts.version(), facts.status()));
-        completeSaga(saga);
-        return Optional.of(new EventData(facts.correlationId(), facts.failureReason(), saga.now().toInstant(),
-                proof.get().command(), facts.version()+1));
+        return proof;
     }
 
     private void completeSaga(SagaPersistenceRepository.LockedSaga saga) {
