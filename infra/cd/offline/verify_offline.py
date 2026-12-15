@@ -125,7 +125,7 @@ def docker(*args):
     # Use the local socket explicitly. Never query a configured remote context,
     # publish, pull or start an image. Subprocess output is not copied to reports.
     return subprocess.run((*DOCKER, *args), capture_output=True, text=True, timeout=10,
-                          env={"PATH": os.defpath, "LANG": "C.UTF-8"}, check=False)
+                          env={"PATH": "/usr/local/bin:" + os.defpath, "LANG": "C.UTF-8"}, check=False)
 
 
 def inspect_image(name, entry, record):
