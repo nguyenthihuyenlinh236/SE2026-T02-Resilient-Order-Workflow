@@ -23,7 +23,6 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "resilience"))
 import harness as infra
 
 BLOCKERS = {
-    "owner_poll": "#119 not integrated: GET Order remains deny-all; owner 200 and foreign access NOT_RUN",
     "hp1": "#45 runtime + real forward Gates, Attempt/proof delivery and activation",
     "hp2": "real terminal from HP1, publisher/consumer/ACK and worker authorization",
     "rollback": "no authorized rollback injection adapter",
@@ -31,7 +30,8 @@ BLOCKERS = {
 }
 TABLES = {
     "order": "orders order_items sagas saga_steps saga_intents saga_attempts payment_obligations "
-             "payment_attempts outbox_events verified_evidence gate_invocations order_idempotency",
+             "payment_attempts outbox_events verified_evidence gate_invocations order_idempotency "
+             "order_payment_attempt_requests",
     "inventory": "inventory reservations reservation_items inventory_operations",
     "payment": "mock_accounts payment_obligations payment_attempts payment_ledger",
     "notification": "notification.inbox_messages notification.notification_tasks "
@@ -157,6 +157,49 @@ def seed_stack(env, seed):
     return checks
 
 
+GET_FIELDS = set(("orderId status createdAt expireAt storeId items totalAmount currency consentReference "
+                  "reservationStatus obligationId currentAttemptId attempts canRetryPayment retryReason "
+                  "correlationId").split())
+
+
+def assert_order_view(view, created, quantity, consent):
+    check(isinstance(view, dict) and view.keys() == GET_FIELDS, "owner GET schema")
+    for field in ("orderId", "createdAt", "expireAt", "correlationId"):
+        check(view[field] == created[field], "owner GET " + field)
+    check(view["status"] == "PENDING" and view["storeId"] == "STORE-001", "owner GET state")
+    # The isolated Order demo profile supplies SKU-001 at 125000.00 VND.
+    total = f"{125000 * quantity}.00"
+    check(view["items"] == [{"sku": "SKU-001", "quantity": quantity,
+                             "unitPrice": "125000.00", "lineTotal": total}]
+          and type(view["items"][0]["quantity"]) is int
+          and view["totalAmount"] == total and view["currency"] == "VND", "owner GET pricing")
+    check(isinstance(consent, str) and bool(consent) and view["consentReference"] == consent,
+          "owner GET consent")
+    check(view["reservationStatus"] == "NOT_CREATED" and view["attempts"] == []
+          and view["canRetryPayment"] is False
+          and all(view[field] is None for field in ("obligationId", "currentAttemptId", "retryReason")),
+          "owner GET pre-dispatch projection")
+
+
+def assert_error(data, expected, correlation):
+    check(isinstance(data, dict) and data.keys() == {"error"} and isinstance(data["error"], dict),
+          "error envelope")
+    error = data["error"]
+    check(error.keys() == {"code", "message", "details", "retryable", "correlationId"}
+          and error["code"] == expected and isinstance(error["message"], str) and bool(error["message"])
+          and isinstance(error["details"], list) and error["retryable"] is False
+          and isinstance(correlation, str) and bool(correlation)
+          and error["correlationId"] == correlation, "error envelope")
+
+
+def unchanged_snapshot(env, report, stage, expected):
+    actual = snapshot(env)
+    report.setdefault("snapshots", {})[stage] = actual
+    passed = actual == expected
+    report["assertions"].append(infra.assertion(stage + " snapshot unchanged", True, passed))
+    check(passed, stage + " snapshot changed")
+
+
 def contract(env, order, report):
     process, port, context, password = order
     trace = "h08-" + report["run_id"]
@@ -168,9 +211,9 @@ def contract(env, order, report):
     base = "https://127.0.0.1:" + str(port) + "/api/v1/"
     results = report["assertions"]
 
-    def request(http, name, path, status, body=None, token=None, error=None):
+    def request(http, name, path, status, body=None, token=None, error=None, request_trace=trace):
         alive(process)
-        headers = {"X-Correlation-Id": trace, "Accept": "application/json"}
+        headers = {"X-Correlation-Id": request_trace, "Accept": "application/json"}
         if body is not None:
             headers["Content-Type"] = "application/json"
         if path == "orders":
@@ -185,17 +228,23 @@ def contract(env, order, report):
         with response:
             results.append(infra.assertion(name, status, response.status))
             check(response.status == status, name)
+            if path.startswith("orders/"):
+                check(response.headers.get("Cache-Control") == "no-store", name + " cache")
             if status == 204:
                 check(not response.read(), name)
                 return
             check(response.headers.get_content_type() == "application/json", name)
             data = json.load(response)
             if error:
-                e = data["error"]
-                check(e["code"] == error and e["message"] and isinstance(e["details"], list)
-                      and e["retryable"] is False and e["correlationId"]
-                      == response.headers["X-Correlation-Id"], name)
-            if status == 202:
+                actual_code = data.get("error", {}).get("code") if isinstance(data, dict) and isinstance(data.get("error"), dict) else None
+                # Never serialize arbitrary server fields in the report.
+                observed = actual_code if actual_code in {
+                    "UNAUTHENTICATED", "FORBIDDEN", "VALIDATION_ERROR", "ORDER_ACCESS_DENIED",
+                    "ORDER_NOT_FOUND", "IDEMPOTENCY_KEY_CONFLICT",
+                } else "UNRECOGNIZED"
+                results.append(infra.assertion(name + " error code", error, observed))
+                assert_error(data, error, response.headers["X-Correlation-Id"])
+            if status == 202 or path.startswith("orders/") and status == 200:
                 check(data["correlationId"] == trace == response.headers["X-Correlation-Id"], name)
             return data
 
@@ -215,45 +264,62 @@ def contract(env, order, report):
 
     initial = snapshot(env)
     report["before"] = initial
-    request(client(context)[1], "anonymous", "orders/ORD-MISSING", 401, error="UNAUTHENTICATED")
     http, csrf = login("h08-owner")
     body = dict(storeId="STORE-001", paymentMethod="MOCK_BALANCE", paymentConsent=True,
                 items=[dict(sku="SKU-001", quantity=report["config"]["quantity"])])
+    request(client(context)[1], "anonymous create", "orders", 401, body, error="UNAUTHENTICATED")
     missing = body.copy()
     del missing["paymentConsent"]
     request(http, "no csrf", "orders", 403, body, error="FORBIDDEN")
     for name, invalid in [("missing consent", missing), ("false consent", dict(body, paymentConsent=False)),
                           ("invalid items", dict(body, items=[]))]:
         request(http, name, "orders", 400, invalid, csrf, "VALIDATION_ERROR")
-    check(snapshot(env) == initial, "invalid effects")
+    unchanged_snapshot(env, report, "negative validation", initial)
     created = request(http, "create", "orders", 202, body, csrf)
     oid = created["orderId"]
-    check(re.fullmatch(r"[A-Za-z0-9_-]{1,128}", oid) and created["status"] == "PENDING"
-          and created["createdAt"] and created["expireAt"], "accepted")
+    check(created.keys() == {"orderId", "status", "createdAt", "expireAt", "correlationId"}
+          and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}", oid) and created["status"] == "PENDING"
+          and datetime.fromisoformat(created["createdAt"]) < datetime.fromisoformat(created["expireAt"]),
+          "accepted")
     report.update(order_id=oid, correlation_id=trace)
     committed = snapshot(env)
     for table in ("orders", "order_items", "sagas", "saga_intents", "saga_steps", "order_idempotency"):
         check(committed["order"][table][0] == 1, table)
-    check(env.sql("order_db", "BEGIN READ ONLY; SELECT order_id,status,correlation_id,consent_status "
-              "FROM orders WHERE owner_principal_id='H08-owner'; COMMIT;").splitlines()[1]
-          == f"{oid}|PENDING|{trace}|VERIFIED", "committed identity")
+    identity = env.sql("order_db", """BEGIN READ ONLY;
+        SELECT json_build_array(order_id,status,correlation_id,consent_status,payment_consent_reference)
+        FROM orders WHERE owner_principal_id='H08-owner'; COMMIT;""").splitlines()
+    *stored, consent = json.loads(next(line for line in identity if line.startswith("[")))
+    check(stored == [oid, "PENDING", trace, "VERIFIED"], "committed identity")
+    report["committed"] = committed
     for service in ("inventory", "payment", "notification"):
         check(committed[service] == initial[service], service)
     for table in ("outbox_events", "saga_attempts", "payment_attempts"):
         check(committed["order"][table][0] == 0, table)
-    # OrderIntegrationTests protects the closed public surface until #119.
-    # 403 for both sessions proves no data exposure, not an owner authorization decision.
-    request(http, "closed GET (owner)", "orders/" + oid, 403, error="FORBIDDEN")
+    path = "orders/" + oid
+    owner_view = request(http, "owner GET", path, 200, request_trace=trace + "-read")
+    assert_order_view(owner_view, created, report["config"]["quantity"], consent)
+    unchanged_snapshot(env, report, "owner GET", committed)
+    report["owner_get"] = "PASS"
+
     other, _ = login("h08-other")
-    request(other, "closed GET (other)", "orders/" + oid, 403, error="FORBIDDEN")
-    report["owner_poll"] = "BLOCKED"
+    request(other, "foreign GET", path, 403, error="ORDER_ACCESS_DENIED")
+    unchanged_snapshot(env, report, "foreign GET", committed)
+    report["foreign_get"] = "PASS"
+
+    request(client(context)[1], "anonymous GET", path, 401, error="UNAUTHENTICATED")
+    missing_id = "H08-MISSING"
+    count = env.sql("order_db", "BEGIN READ ONLY; SELECT count(*) FROM orders WHERE order_id='H08-MISSING'; COMMIT;")
+    check(count.splitlines()[1] == "0", "absent fixture order")
+    request(http, "missing GET", "orders/" + missing_id, 404, error="ORDER_NOT_FOUND")
+    unchanged_snapshot(env, report, "anonymous and missing GET", committed)
+
     check(request(http, "replay", "orders", 202, body, csrf) == created, "replay identity")
+    unchanged_snapshot(env, report, "exact replay", committed)
     request(http, "conflict", "orders", 409, dict(body, items=[dict(sku="SKU-001", quantity=5)]),
             csrf, "IDEMPOTENCY_KEY_CONFLICT")
-    report["committed"] = committed
-    report["after"] = snapshot(env)
-    check(report["after"] == committed, "replay/owner/conflict effects")
-    results.append(infra.assertion("stable snapshots", True, report["after"] == committed))
+    check(request(http, "owner GET after conflict", path, 200) == owner_view, "stable owner response")
+    unchanged_snapshot(env, report, "conflict and final owner GET", committed)
+    report["after"] = report["snapshots"]["conflict and final owner GET"]
 
 
 class LocalStack(infra.LocalRun):
@@ -356,6 +422,7 @@ def run(mode, cfg):
                   sha=infra.git_value("rev-parse", "HEAD"),
                   dirty=bool(infra.git_value("status", "--porcelain")),
                   assertions=[], timeline=[], cleanup="not started",
+                  owner_get="NOT_RUN", foreign_get="NOT_RUN",
                   dependencies=BLOCKERS, hp1="BLOCKED", hp2="BLOCKED",
                   scope="isolated HTTP + owner DB" if mode == "contract" else mode,
                   requirements=["AC-01.1", "AC-01.2", "AC-01.4", "AC-12.1"] if mode == "contract" else [])
