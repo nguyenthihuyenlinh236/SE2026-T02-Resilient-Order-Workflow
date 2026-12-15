@@ -14,6 +14,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.util.List;
+import java.util.UUID;
 import org.flywaydb.core.Flyway;
 import org.springframework.aop.framework.ProxyFactory;
 import org.springframework.jdbc.datasource.DriverManagerDataSource;
@@ -109,7 +110,7 @@ class ForwardCaptureHttpsIT {
         var stale = CanonicalCaptureCommand.parse(envelope.deepCopy().put("generation", 6),
                 command.commandId().toString(), "trace", key);
         String token = env("PAYMENT_FIXTURE_TOKEN");
-        var gate = new PaymentOrderGateClient(env("PAYMENT_FIXTURE_GATE"), token, 500, 1500);
+        var gate = measuredGate(env("PAYMENT_FIXTURE_GATE"), token, "fault-proxy");
         var journal = new CanonicalCaptureReplayRepository(jdbc, json);
         var service = new CanonicalCaptureService(new PaymentEffectRepository(jdbc, mode), journal, gate);
         var authority = new PaymentAttemptAuthorityClient(env("PAYMENT_FIXTURE_AUTHORITY"), token,
@@ -138,10 +139,18 @@ class ForwardCaptureHttpsIT {
         }
 
         Files.writeString(faultMode, "pass");
-        var fixtureGate = new PaymentOrderGateClient(env("PAYMENT_FIXTURE_AUTHORITY"), token, 500, 1500);
-        var fixtureService = new CanonicalCaptureService(new PaymentEffectRepository(jdbc, mode), journal, fixtureGate);
-        var successPath = new ExperimentalCaptureAttemptAdapter(manager, journal, authority, fixtureService);
+        String realGate = System.getenv().getOrDefault("PAYMENT_FIXTURE_REAL_GATE", "");
+        boolean integrated = !realGate.isBlank();
+        var successGate = measuredGate(integrated ? realGate : env("PAYMENT_FIXTURE_AUTHORITY"), token,
+                integrated ? "integrated" : "fixture");
+        var successService = new CanonicalCaptureService(new PaymentEffectRepository(jdbc, mode), journal, successGate);
+        var successPath = new ExperimentalCaptureAttemptAdapter(manager, journal, authority, successService);
+        long start = System.nanoTime();
         var committed = successPath.captureAuthenticated(command);
+        long elapsed = Duration.ofNanos(System.nanoTime() - start).toMillis();
+        assertThat(elapsed).isLessThan(4250);
+        System.out.printf("Capture %s adapter_ms=%d (reply/transport reserve 750 ms)%n",
+                integrated ? "integrated" : "fixture", elapsed);
         assertThat(committed.path("status").asText()).isEqualTo("SUCCEEDED");
         assertThat(committed.path("debitEvidence").asText()).isEqualTo("POSTED");
         Files.writeString(faultMode, "authority-timeout");
@@ -153,6 +162,22 @@ class ForwardCaptureHttpsIT {
         assertThat(jdbc.queryForObject("SELECT count(*) FROM operation_journal", Integer.class)).isOne();
         assertThat(jdbc.queryForList("SELECT attempt_id FROM payment_journal_proof_history", java.util.UUID.class))
                 .containsExactly(command.attemptId());
+    }
+
+    private static PaymentOrderGateClient measuredGate(String origin, String token, String route) {
+        return new PaymentOrderGateClient(origin, token, 500, 1500) {
+            @Override
+            void requireAccepted(CanonicalCaptureCommand command, UUID invocationId, UUID targetTransactionId,
+                    Duration remaining) {
+                long start = System.nanoTime();
+                try {
+                    super.requireAccepted(command, invocationId, targetTransactionId, remaining);
+                } finally {
+                    System.out.printf("Gate %s elapsed_ms=%d cap_ms=%d%n", route,
+                            Duration.ofNanos(System.nanoTime() - start).toMillis(), remaining.toMillis());
+                }
+            }
+        };
     }
 
     private static void assertRejected(ExperimentalCaptureAttemptAdapter service, CanonicalCaptureCommand command,
