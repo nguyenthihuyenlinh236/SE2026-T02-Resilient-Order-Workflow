@@ -27,14 +27,17 @@ final class AuthRequestGuard extends OncePerRequestFilter {
     private final AuthSettings settings;
     private final ObjectMapper json;
     private final Clock clock;
+    private final boolean attemptEnabled;
     private final Map<String, int[]> sourceCounts = new HashMap<>();
     private Instant windowEnd = Instant.EPOCH;
 
-    AuthRequestGuard(AuthSettings settings, ObjectMapper json, Clock clock, PublicAccounts accounts) {
+    AuthRequestGuard(AuthSettings settings, ObjectMapper json, Clock clock, PublicAccounts accounts,
+            boolean attemptEnabled) {
         this.accounts = accounts;
         this.settings = settings;
         this.json = json;
         this.clock = clock;
+        this.attemptEnabled = attemptEnabled;
     }
 
     @Override
@@ -94,7 +97,7 @@ final class AuthRequestGuard extends OncePerRequestFilter {
         var auth = SecurityContextHolder.getContext().getAuthentication();
         if (auth != null && auth.getPrincipal() instanceof OrderPrincipal principal
                 && (path.equals("/api/v1/auth/me") || path.equals("/api/v1/orders")
-                    || path.equals("/api/v1/catalog/items"))) {
+                    || path.equals("/api/v1/catalog/items") || attemptEnabled && OrderSecurity.isAttemptPost(request))) {
             try {
                 if (!accounts.current(principal)) {
                     invalidate(request);

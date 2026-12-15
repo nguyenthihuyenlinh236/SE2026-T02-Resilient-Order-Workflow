@@ -12,7 +12,7 @@ def require(condition, label):
 def hp1(trace):
     require(trace["source"] == "cross-service-runtime", "source")
     require(trace["accepted"] == 202 and trace["initial"] == "PENDING", "create")
-    require(trace["owner_poll"] and trace["order_id"] and trace["correlation_id"], "owner")
+    require(trace["owner_poll"] is True and trace["order_id"] and trace["correlation_id"], "owner")
     steps = trace["effects"]
     require([e["kind"] for e in steps] == ["RESERVE", "CAPTURE", "COMMIT", "CONFIRM"], "order")
     for effect in steps:
