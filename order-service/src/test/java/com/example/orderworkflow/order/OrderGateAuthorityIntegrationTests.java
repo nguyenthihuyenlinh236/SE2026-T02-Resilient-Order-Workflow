@@ -68,6 +68,10 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.http.HttpHeaders;
+import org.springframework.http.HttpEntity;
+import org.springframework.http.HttpMethod;
+import org.springframework.http.ResponseEntity;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.test.web.server.LocalServerPort;
 import org.springframework.jdbc.core.JdbcTemplate;
@@ -119,6 +123,7 @@ class OrderGateAuthorityIntegrationTests {
 
     @DynamicPropertySource
     static void database(DynamicPropertyRegistry properties) {
+        properties.add("order.payment-attempt.http-enabled", () -> true);
         properties.add("order.capture-authority.statement-timeout", () -> "350ms");
         properties.add("spring.datasource.url", POSTGRES::getJdbcUrl);
         properties.add("spring.datasource.username", POSTGRES::getUsername);
@@ -2185,6 +2190,197 @@ class OrderGateAuthorityIntegrationTests {
         org.mockito.Mockito.when(principal.principalId()).thenReturn("other-owner");
         assertThatThrownBy(() -> attemptAuthorization.authorize(principal, f.orderId(), accepted.getKey(), "MOCK_BALANCE", "consent"))
                 .isInstanceOfSatisfying(OrderException.class, error -> assertThat(error.status()).isEqualTo(403));
+    }
+
+    private static final String ATTEMPT_BODY = """
+            {"paymentMethod":"MOCK_BALANCE","consentReference":"consent"}
+            """;
+
+    @Test
+    void attemptHttpChecksSessionCsrfCurrentRoleAndOwnerBeforeReplay() throws Exception {
+        var fixture = retryableFailure();
+        var http = attemptClient();
+        var owner = attemptLogin(http, fixture);
+        var noCsrf = new HttpHeaders();
+        noCsrf.putAll(owner);
+        noCsrf.remove("X-CSRF-TOKEN");
+        assertThat(attemptPost(http, fixture, new HttpHeaders(), "key", ATTEMPT_BODY).getStatusCode().value())
+                .isEqualTo(401);
+        assertThat(attemptPost(http, fixture, noCsrf, "key", ATTEMPT_BODY).getStatusCode().value()).isEqualTo(403);
+
+        var accepted = attemptPost(http, fixture, owner, "key", ATTEMPT_BODY);
+        assertThat(accepted.getStatusCode().value()).isEqualTo(202);
+        var snapshot = accepted.getBody();
+        assertThat(snapshot.propertyStream().map(Map.Entry::getKey)).containsExactlyInAnyOrder(
+                "orderId", "obligationId", "attemptId", "commandId", "status", "reasonCode", "amount",
+                "currency", "acceptedAt");
+        assertThat(snapshot.path("orderId").asText()).isEqualTo(fixture.orderId());
+        assertThat(snapshot.path("status").asText()).isEqualTo("NOT_STARTED");
+        assertThat(snapshot.path("reasonCode").isNull()).isTrue();
+        assertThat(snapshot.path("amount").asText()).isEqualTo("100.00");
+
+        var other = order();
+        jdbc.update("UPDATE users SET roles=ARRAY['CUSTOMER'] WHERE principal_id=?", other.owner());
+        assertThat(attemptPost(http, fixture, attemptLogin(http, other), "key", ATTEMPT_BODY)
+                .getStatusCode().value()).isEqualTo(403);
+
+        var operator = order();
+        jdbc.update("UPDATE users SET roles=ARRAY['OPERATOR',?] WHERE principal_id=?",
+                "ORDER_READ:" + fixture.orderId(), operator.owner());
+        assertThat(attemptPost(http, fixture, attemptLogin(http, operator), "key", ATTEMPT_BODY)
+                .getStatusCode().value()).isEqualTo(403);
+
+        jdbc.update("UPDATE orders SET expire_at=clock_timestamp() WHERE order_id=?", fixture.orderId());
+        var replay = attemptPost(http, fixture, owner, "key", ATTEMPT_BODY);
+        assertThat(replay.getStatusCode().value()).isEqualTo(202);
+        assertThat(replay.getBody()).isEqualTo(snapshot);
+        assertThat(attemptPost(http, fixture, owner, "key", ATTEMPT_BODY.replace("consent\"", "other\""))
+                .getStatusCode().value()).isEqualTo(409);
+        jdbc.update("UPDATE users SET roles=ARRAY['OPERATOR'] WHERE principal_id=?", fixture.owner());
+        assertThat(attemptPost(http, fixture, owner, "key", ATTEMPT_BODY).getStatusCode().value()).isEqualTo(401);
+    }
+
+    @Test
+    void attemptHttpRejectsMalformedInputAndRechecksEligibility() throws Exception {
+        var fixture = retryableFailure();
+        var http = attemptClient();
+        var owner = attemptLogin(http, fixture);
+        for (String body : java.util.List.of("{}", "{bad", ATTEMPT_BODY.replace("}", ",\"amount\":1}"),
+                ATTEMPT_BODY.replace("}", ",\"paymentMethod\":\"MOCK_BALANCE\"}"))) {
+            assertThat(attemptPost(http, fixture, owner, "key", body).getStatusCode().value()).isEqualTo(400);
+        }
+        assertThat(attemptPost(http, fixture, owner, null, ATTEMPT_BODY).getStatusCode().value()).isEqualTo(400);
+        assertThat(attemptPost(http, fixture, owner, "bad key", ATTEMPT_BODY).getStatusCode().value()).isEqualTo(400);
+        var duplicate = new HttpHeaders();
+        duplicate.putAll(owner);
+        duplicate.add("Idempotency-Key", "other");
+        assertThat(attemptPost(http, fixture, duplicate, "key", ATTEMPT_BODY).getStatusCode().value()).isEqualTo(400);
+        assertThat(attemptPost(http, fixture, owner, "key", ATTEMPT_BODY.replace("consent\"", "other\""))
+                .getStatusCode().value()).isEqualTo(403);
+        jdbc.update("UPDATE orders SET expire_at=clock_timestamp() WHERE order_id=?", fixture.orderId());
+        assertThat(attemptPost(http, fixture, owner, "key", ATTEMPT_BODY).getStatusCode().value()).isEqualTo(410);
+    }
+
+    @ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"UNKNOWN", "IN_PROGRESS"})
+    void attemptHttpRejectsUnresolvedCapture(String status) throws Exception {
+        var fixture = order();
+        jdbc.update("UPDATE users SET roles=ARRAY['CUSTOMER'] WHERE principal_id=?", fixture.owner());
+        var capture = capture(fixture, true);
+        jdbc.update("UPDATE payment_attempts SET status=? WHERE attempt_id=?", status, capture.attempt());
+        var http = attemptClient();
+        var owner = attemptLogin(http, fixture);
+        assertThat(attemptPost(http, fixture, owner, "key", ATTEMPT_BODY).getStatusCode().value()).isEqualTo(409);
+    }
+
+    @Test
+    void attemptHttpRejectsUnpairedSurrogatesWithoutChangingDurableState() throws Exception {
+        var fixture = retryableFailure();
+        var http = attemptClient();
+        var owner = attemptLogin(http, fixture);
+        String consent = "consent-Đ-😀";
+        jdbc.update("UPDATE orders SET payment_consent_reference=? WHERE order_id=?", consent, fixture.orderId());
+        var valid = ATTEMPT_BODY.replace("consent\"", consent + "\"");
+
+        var before = attemptHttpState(fixture);
+        for (String surrogate : java.util.List.of("\\uD800", "\\uDC00")) {
+            var rejected = attemptPost(http, fixture, owner, "unicode-key",
+                    ATTEMPT_BODY.replace("consent\"", surrogate + "\""));
+            assertThat(rejected.getStatusCode().value()).isEqualTo(400);
+            assertThat(rejected.getBody().at("/error/code").asText()).isEqualTo("VALIDATION_ERROR");
+            assertThat(attemptHttpState(fixture)).isEqualTo(before);
+        }
+
+        var accepted = attemptPost(http, fixture, owner, "unicode-key", valid);
+        assertThat(accepted.getStatusCode().value()).isEqualTo(202);
+        var after = attemptHttpState(fixture);
+        var escaped = valid.replace("😀", "\\uD83D\\uDE00");
+        var replay = attemptPost(http, fixture, owner, "unicode-key", escaped);
+        assertThat(replay.getStatusCode().value()).isEqualTo(202);
+        assertThat(replay.getBody()).isEqualTo(accepted.getBody());
+        assertThat(attemptHttpState(fixture)).isEqualTo(after);
+    }
+
+    private Map<String, Object> attemptHttpState(Fixture fixture) {
+        return jdbc.queryForMap("""
+                SELECT
+                    (SELECT jsonb_agg(to_jsonb(a) ORDER BY a.attempt_id)
+                     FROM payment_attempts a JOIN payment_obligations p USING(obligation_id)
+                     WHERE p.order_id=?) AS attempts,
+                    (SELECT p.current_attempt_id FROM payment_obligations p WHERE p.order_id=?) AS current_attempt,
+                    (SELECT jsonb_agg(to_jsonb(i) ORDER BY i.intent_id)
+                     FROM saga_intents i JOIN sagas s USING(saga_id) WHERE s.order_id=?) AS intents,
+                    (SELECT jsonb_agg(to_jsonb(r) ORDER BY r.attempt_id)
+                     FROM order_payment_attempt_requests r WHERE r.order_id=?) AS replay
+                """, fixture.orderId(), fixture.orderId(), fixture.orderId(), fixture.orderId());
+    }
+
+    @Test
+    void attemptHttpSerializesRacingKeysAndRollsBackWhenReplayWriteFails() throws Exception {
+        var fixture = retryableFailure();
+        var http = attemptClient();
+        var owner = attemptLogin(http, fixture);
+        var before = persistence.findCurrentAttempt(fixture.orderId());
+        jdbc.execute("ALTER TABLE order_payment_attempt_requests ADD CONSTRAINT attempt_http_reject "
+                + "CHECK (idempotency_key <> 'test-rollback') NOT VALID");
+        try {
+            assertThat(attemptPost(http, fixture, owner, "test-rollback", ATTEMPT_BODY).getStatusCode().value())
+                    .isEqualTo(503);
+            assertThat(persistence.findCurrentAttempt(fixture.orderId())).isEqualTo(before);
+            assertThat(jdbc.queryForObject("SELECT count(*) FROM saga_intents i JOIN sagas s USING(saga_id) "
+                    + "WHERE s.order_id=? AND i.operation='CAPTURE'", Integer.class, fixture.orderId())).isOne();
+        } finally {
+            jdbc.execute("ALTER TABLE order_payment_attempt_requests DROP CONSTRAINT attempt_http_reject");
+        }
+
+        var start = new CountDownLatch(1);
+        var workers = Executors.newFixedThreadPool(2);
+        try {
+            var first = workers.submit(() -> {
+                start.await();
+                return attemptPost(http, fixture, owner, "first", ATTEMPT_BODY).getStatusCode().value();
+            });
+            var second = workers.submit(() -> {
+                start.await();
+                return attemptPost(http, fixture, owner, "second", ATTEMPT_BODY).getStatusCode().value();
+            });
+            start.countDown();
+            assertThat(java.util.List.of(first.get(10, TimeUnit.SECONDS), second.get(10, TimeUnit.SECONDS)))
+                    .containsExactlyInAnyOrder(202, 409);
+        } finally {
+            workers.shutdownNow();
+        }
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM order_payment_attempt_requests WHERE order_id=?",
+                Integer.class, fixture.orderId())).isOne();
+        assertThat(jdbc.queryForObject("""
+                SELECT count(*) FROM order_payment_attempt_requests r
+                JOIN payment_attempts a USING(attempt_id) JOIN saga_intents i USING(intent_id)
+                WHERE r.order_id=? AND i.status='AUTHORIZED' AND i.dispatch_authorized_at IS NULL
+                  AND i.dispatch_generation IS NULL
+                """, Integer.class, fixture.orderId())).isOne();
+    }
+
+    private org.springframework.boot.test.web.client.TestRestTemplate attemptClient() {
+        var http = new org.springframework.boot.test.web.client.TestRestTemplate();
+        http.getRestTemplate().setRequestFactory(new org.springframework.http.client.JdkClientHttpRequestFactory(HTTP));
+        http.getRestTemplate().setUriTemplateHandler(new org.springframework.web.util.DefaultUriBuilderFactory(uri("").toString()));
+        return http;
+    }
+
+    private HttpHeaders attemptLogin(org.springframework.boot.test.web.client.TestRestTemplate http, Fixture fixture) {
+        String password = UUID.randomUUID().toString();
+        jdbc.update("UPDATE users SET password_hash=? WHERE principal_id=?", encoder.encode(password), fixture.owner());
+        return OrderIntegrationTests.login(http, fixture.owner(), password);
+    }
+
+    private ResponseEntity<ObjectNode> attemptPost(org.springframework.boot.test.web.client.TestRestTemplate http,
+            Fixture fixture, HttpHeaders session, String key, String body) {
+        var headers = new HttpHeaders();
+        headers.putAll(session);
+        headers.setContentType(org.springframework.http.MediaType.APPLICATION_JSON);
+        if (key != null) headers.add("Idempotency-Key", key);
+        return http.exchange("/api/v1/orders/" + fixture.orderId() + "/payment-attempts", HttpMethod.POST,
+                new HttpEntity<>(body, headers), ObjectNode.class);
     }
 
     @Autowired OrderService orderService;
