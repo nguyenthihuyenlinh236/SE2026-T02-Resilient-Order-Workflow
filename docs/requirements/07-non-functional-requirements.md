@@ -204,6 +204,7 @@ Hệ thống phải lưu thông tin đủ để truy vết Order/Saga, xác đ�
 4. Khi vượt ngưỡng retry hoặc compensation thất bại theo D-03, hệ thống tạo cảnh báo hoặc bản ghi cảnh báo có thể truy vấn.
 5. Kiểm tra log của các kịch bản thanh toán không chứa thông tin xác thực, dữ liệu thẻ đầy đủ hoặc bí mật thanh toán không cần thiết.
 6. Có thể truy vấn lịch sử của một Order theo `Order ID` và lần theo các bước Saga liên quan.
+7. CR-O01-GET-01: ghi audit có cấu trúc cho GET Order thành công, bị từ chối và thao tác quản trị cấp/thu hồi/vô hiệu hóa. Ghi thời điểm, correlation ID, thao tác, kết quả, Order ID đã xác thực khi áp dụng, principal ID và vai trò khi xác định được. Thay đổi quyền phải truy được quản trị viên thực hiện và tài khoản đích. Không ghi mật khẩu, cookie, session/CSRF token, bí mật, toàn bộ grant, payload, dữ liệu tài chính hoặc metadata fencing.
 
 **Truy vết:** FR-12, FR-13, FR-14, FR-15; BR-10, BR-12, BR-13; EC-03, EC-06, EC-08, EC-09, EC-11; D-03, D-04, D-05, D-06, D-08.
 

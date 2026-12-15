@@ -779,6 +779,16 @@ erDiagram
 
 ### 14.1. Order: ownership, obligation, intent và evidence
 
+**CR-O01-GET-01 — quản trị quyền đọc.** Dùng `users.roles TEXT[]` hiện có, không migration. Tài khoản public có đúng một vai trò danh tính CUSTOMER hoặc OPERATOR. Chỉ OPERATOR được kèm các phần tử `ORDER_READ:<orderId>` với Identifier hợp lệ theo API14 và Order tồn tại khi cấp. So khớp nguyên giá trị, phân biệt hoa thường. Cấm wildcard, khớp tiền tố, vai trò hỗn hợp, service, quyền lạ hoặc sai định dạng. Không cấp quyền qua dữ liệu client.
+
+Chỉ quản trị viên được chỉ định dùng danh tính riêng thuộc nhóm `order_access_admin`. DBA tách quyền quản trị khỏi tài khoản runtime, không dùng superuser hoặc tài khoản chung. Trong một transaction khóa dòng users theo principal_id FOR UPDATE, kiểm danh tính OPERATOR và khi cấp kiểm Order đích FOR KEY SHARE. Thêm đúng một grant nếu chưa có, xóa đúng grant khi thu hồi hoặc đặt status DISABLED khi vô hiệu hóa. Cập nhật updated_at trong cùng transaction. Không ghi đè mảng từ snapshot cũ. Thay đổi trong DB là nguyên tử. Lỗi kiểm tra hoặc thực thi SQL trước COMMIT làm hủy transaction.
+
+Mọi thay đổi phải có audit theo NFR-08. Trước khi thao tác, phải bảo đảm thu thập PostgreSQL LOG và lưu biên nhận psql trong kênh kiểm toán được bảo vệ. Dừng nếu chưa bảo đảm các điều kiện này. Script `infra/postgres/operator-access.sql` phát LOG `applied_pending_commit` kèm thời điểm, quản trị viên, tài khoản đích, thao tác, Order ID khi áp dụng, correlation ID và transaction ID. Sau COMMIT thành công, psql xuất biên nhận `committed` với cùng transaction ID. Đối chiếu hai bản ghi với yêu cầu đã duyệt qua correlation ID. LOG trước COMMIT không chứng minh thay đổi đã commit.
+
+Thu thập LOG và lưu biên nhận nằm ngoài transaction. Lỗi thu thập không tự rollback dữ liệu. Nếu mất kết nối, thiếu bằng chứng hoặc kết quả COMMIT chưa rõ, dừng thao tác, báo DBA và đối chiếu trạng thái trong DB, lịch sử thay đổi, log và biên nhận theo các ID trên. Ghi lại kết quả xử lý trong kênh kiểm toán. Không mặc định thành công, thất bại hoặc chạy lại khi chưa xác minh.
+
+Demo chỉ dùng credential tiêm lúc chạy và hash bằng encoder hiện có, chỉ INSERT khi chưa có, không tự cấp grant, khôi phục quyền hoặc kích hoạt lại khi restart.
+
 Order sở hữu UUID của intent, command, Attempt, Payment Obligation, claim và Gate decision. Các khóa/tham chiếu kỹ thuật tương ứng của Order có kiểu PostgreSQL `uuid` theo migration hiện hành, kể cả invocation UUID do destination sinh. Order serialize nguyên giá trị thành chuỗi UUID canonical khi trao đổi, kể cả con trỏ current Attempt khi có giá trị.
 
 Giữ `orders` làm aggregate root nhưng tách collection có cardinality nhiều để tránh hai nguồn trạng thái:
@@ -817,7 +827,7 @@ Data dictionary bắt buộc:
 
 | Bảng | Cột tối thiểu và constraint |
 |---|---|
-| `users` | `principal_id varchar(128) PK`, username UNIQUE, password_hash, display_name, roles, status, created/updated; không lưu session secret dạng rõ |
+| `users` | `principal_id varchar(128) PK`, username UNIQUE, password_hash, display_name, roles TEXT[] (danh tính và grant chính xác theo §14.1), status, created/updated; không lưu session secret dạng rõ |
 | `mock_accounts` | `account_id varchar(128) PK`, principal_id logical trusted/UNIQUE (không FK tới Order users), currency, balance numeric CHECK >=0, version bigint |
 | `payment_obligations` | obligation_id PK, order_id UNIQUE, owner_principal_id NOT NULL, account_id FK nội bộ, amount CHECK >0, currency, successful_attempt_id nullable, status, version; GUARD_ONLY yêu cầu account_id/amount/currency/successful_attempt_id đều NULL, ACTIVE yêu cầu account_id/amount/currency có giá trị; pointer chỉ tới SUCCEEDED cùng obligation |
 | `payment_attempts` | attempt_id PK, payment_id UNIQUE, obligation_id FK, ordinal CHECK >0, command_id, intent_id, idempotency_key UNIQUE, payload_hash, status, reason_code, retryable, debit_evidence, timestamps; UNIQUE(obligation_id,ordinal) |
