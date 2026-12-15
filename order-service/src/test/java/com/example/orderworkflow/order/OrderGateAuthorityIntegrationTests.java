@@ -2274,6 +2274,48 @@ class OrderGateAuthorityIntegrationTests {
     }
 
     @Test
+    void attemptHttpRejectsUnpairedSurrogatesWithoutChangingDurableState() throws Exception {
+        var fixture = retryableFailure();
+        var http = attemptClient();
+        var owner = attemptLogin(http, fixture);
+        String consent = "consent-Đ-😀";
+        jdbc.update("UPDATE orders SET payment_consent_reference=? WHERE order_id=?", consent, fixture.orderId());
+        var valid = ATTEMPT_BODY.replace("consent\"", consent + "\"");
+
+        var before = attemptHttpState(fixture);
+        for (String surrogate : java.util.List.of("\\uD800", "\\uDC00")) {
+            var rejected = attemptPost(http, fixture, owner, "unicode-key",
+                    ATTEMPT_BODY.replace("consent\"", surrogate + "\""));
+            assertThat(rejected.getStatusCode().value()).isEqualTo(400);
+            assertThat(rejected.getBody().at("/error/code").asText()).isEqualTo("VALIDATION_ERROR");
+            assertThat(attemptHttpState(fixture)).isEqualTo(before);
+        }
+
+        var accepted = attemptPost(http, fixture, owner, "unicode-key", valid);
+        assertThat(accepted.getStatusCode().value()).isEqualTo(202);
+        var after = attemptHttpState(fixture);
+        var escaped = valid.replace("😀", "\\uD83D\\uDE00");
+        var replay = attemptPost(http, fixture, owner, "unicode-key", escaped);
+        assertThat(replay.getStatusCode().value()).isEqualTo(202);
+        assertThat(replay.getBody()).isEqualTo(accepted.getBody());
+        assertThat(attemptHttpState(fixture)).isEqualTo(after);
+    }
+
+    private Map<String, Object> attemptHttpState(Fixture fixture) {
+        return jdbc.queryForMap("""
+                SELECT
+                    (SELECT jsonb_agg(to_jsonb(a) ORDER BY a.attempt_id)
+                     FROM payment_attempts a JOIN payment_obligations p USING(obligation_id)
+                     WHERE p.order_id=?) AS attempts,
+                    (SELECT p.current_attempt_id FROM payment_obligations p WHERE p.order_id=?) AS current_attempt,
+                    (SELECT jsonb_agg(to_jsonb(i) ORDER BY i.intent_id)
+                     FROM saga_intents i JOIN sagas s USING(saga_id) WHERE s.order_id=?) AS intents,
+                    (SELECT jsonb_agg(to_jsonb(r) ORDER BY r.attempt_id)
+                     FROM order_payment_attempt_requests r WHERE r.order_id=?) AS replay
+                """, fixture.orderId(), fixture.orderId(), fixture.orderId(), fixture.orderId());
+    }
+
+    @Test
     void attemptHttpSerializesRacingKeysAndRollsBackWhenReplayWriteFails() throws Exception {
         var fixture = retryableFailure();
         var http = attemptClient();

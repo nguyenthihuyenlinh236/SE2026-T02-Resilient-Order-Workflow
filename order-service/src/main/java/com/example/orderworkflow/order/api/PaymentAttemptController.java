@@ -55,6 +55,7 @@ public class PaymentAttemptController {
         JsonNode payload;
         try {
             payload = CanonicalJson.object(json, body);
+            CanonicalJson.encode(payload); // Reject escaped unpaired surrogates before authorization.
         } catch (IOException | IllegalArgumentException malformed) {
             throw invalid();
         }
