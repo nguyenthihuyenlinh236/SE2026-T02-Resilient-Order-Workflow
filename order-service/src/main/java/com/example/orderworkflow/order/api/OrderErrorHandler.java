@@ -53,6 +53,10 @@ public class OrderErrorHandler {
 
     @ExceptionHandler({DataAccessException.class, TransactionException.class, IllegalStateException.class})
     ResponseEntity<ErrorResponse> infrastructure(RuntimeException exception, HttpServletRequest request) {
+        if ("GET".equals(request.getMethod()) && request.getServletPath().startsWith("/api/v1/orders/")) {
+            log.error("Order read unavailable type={}", exception.getClass().getSimpleName());
+            return response(503, "SERVICE_UNAVAILABLE", "Order read unavailable", List.of(), request, true);
+        }
         log.error("Order persistence failure", exception);
         boolean retryable = exception instanceof TransientDataAccessException
                 || exception instanceof RecoverableDataAccessException
@@ -78,7 +82,9 @@ public class OrderErrorHandler {
     private static ResponseEntity<ErrorResponse> response(int status, String code, String message,
             List<ErrorDetail> details, HttpServletRequest request, boolean retryable) {
         String correlationId = request.getHeader("X-Correlation-Id");
-        if (correlationId == null || correlationId.isBlank() || correlationId.length() > 128) {
+        if (correlationId == null || correlationId.isBlank() || correlationId.length() > 128
+                || (request.getServletPath().startsWith("/api/v1/orders/")
+                    && !correlationId.matches("[A-Za-z0-9][A-Za-z0-9_-]{0,127}"))) {
             correlationId = UUID.randomUUID().toString();
         }
         return ResponseEntity.status(status).header("X-Correlation-Id", correlationId)

@@ -6,23 +6,32 @@ import java.time.Clock;
 import java.time.Instant;
 import java.util.HashMap;
 import java.util.Map;
+import java.util.regex.Pattern;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import jakarta.servlet.FilterChain;
 import jakarta.servlet.ServletException;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
+import org.springframework.dao.DataAccessException;
 import org.springframework.security.core.context.SecurityContextHolder;
 import org.springframework.web.filter.OncePerRequestFilter;
 
 final class AuthRequestGuard extends OncePerRequestFilter {
+    private static final Logger log = LoggerFactory.getLogger(AuthRequestGuard.class);
+    private static final Pattern ORDER_READ = Pattern.compile("/api/v1/orders/([^/]+)");
+    private static final Pattern IDENTIFIER = Pattern.compile("[A-Za-z0-9][A-Za-z0-9_-]{0,127}");
     static final String AUTHENTICATED_AT = AuthRequestGuard.class.getName() + ".authenticatedAt";
+    private final PublicAccounts accounts;
     private final AuthSettings settings;
     private final ObjectMapper json;
     private final Clock clock;
     private final Map<String, int[]> sourceCounts = new HashMap<>();
     private Instant windowEnd = Instant.EPOCH;
 
-    AuthRequestGuard(AuthSettings settings, ObjectMapper json, Clock clock) {
+    AuthRequestGuard(AuthSettings settings, ObjectMapper json, Clock clock, PublicAccounts accounts) {
+        this.accounts = accounts;
         this.settings = settings;
         this.json = json;
         this.clock = clock;
@@ -30,6 +39,33 @@ final class AuthRequestGuard extends OncePerRequestFilter {
 
     @Override
     protected void doFilterInternal(HttpServletRequest request, HttpServletResponse response, FilterChain chain)
+            throws ServletException, IOException {
+        var path = ORDER_READ.matcher(request.getServletPath());
+        if (!"GET".equals(request.getMethod()) || !path.matches()) {
+            enforce(request, response, chain);
+            return;
+        }
+        // Capture identity before expiry/revocation clears the context. Never log scoped grants.
+        var auth = SecurityContextHolder.getContext().getAuthentication();
+        var reader = auth != null && auth.getPrincipal() instanceof OrderPrincipal p ? p : null;
+        response.setHeader("Cache-Control", "no-store");
+        try {
+            enforce(request, response, chain);
+        } finally {
+            int status = response.getStatus();
+            if (status == 401 && reader != null) invalidate(request);
+            log.info("operation=GET_ORDER time={} correlationId={} orderId={} principalId={} role={} outcome={}",
+                    clock.instant(), safe(OrderSecurity.correlationId(response)), safe(path.group(1)),
+                    reader == null ? "-" : safe(reader.principalId()),
+                    reader == null ? "-" : reader.roles().get(0), status);
+        }
+    }
+
+    private static String safe(String identifier) {
+        return IDENTIFIER.matcher(identifier).matches() ? identifier : "-";
+    }
+
+    private void enforce(HttpServletRequest request, HttpServletResponse response, FilterChain chain)
             throws ServletException, IOException {
         var session = request.getSession(false);
         if (session != null && session.getAttribute(AUTHENTICATED_AT) instanceof Instant authenticatedAt
@@ -54,7 +90,29 @@ final class AuthRequestGuard extends OncePerRequestFilter {
                 return;
             }
         }
+        String path = request.getServletPath();
+        var auth = SecurityContextHolder.getContext().getAuthentication();
+        if (auth != null && auth.getPrincipal() instanceof OrderPrincipal principal
+                && (path.equals("/api/v1/auth/me") || path.equals("/api/v1/orders")
+                    || path.equals("/api/v1/catalog/items"))) {
+            try {
+                if (!accounts.current(principal)) {
+                    invalidate(request);
+                    OrderSecurity.writeError(json, response, 401, "UNAUTHENTICATED", "Authentication required");
+                    return;
+                }
+            } catch (DataAccessException unavailable) {
+                OrderSecurity.writeError(json, response, 503, "SERVICE_UNAVAILABLE", "Authentication unavailable");
+                return;
+            }
+        }
         chain.doFilter(request, response);
+    }
+
+    static void invalidate(HttpServletRequest request) {
+        var session = request.getSession(false);
+        if (session != null) session.invalidate();
+        SecurityContextHolder.clearContext();
     }
 
     private static boolean sameOrigin(HttpServletRequest request) {

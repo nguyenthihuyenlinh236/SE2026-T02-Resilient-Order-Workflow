@@ -30,6 +30,7 @@ import com.example.orderworkflow.order.service.OrderService;
 @SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT,
         properties = "management.health.rabbit.enabled=false")
 class OrderDemoProfileTests {
+    private static final String OPERATOR_PASSWORD = UUID.randomUUID().toString();
     private static final String DEMO_PASSWORD = UUID.randomUUID().toString();
     @Container
     static final PostgreSQLContainer<?> POSTGRES = new PostgreSQLContainer<>("postgres:16-alpine");
@@ -42,6 +43,9 @@ class OrderDemoProfileTests {
         properties.add("ORDER_DEMO_PRINCIPAL_ID", () -> "DEMO-AUTH-TEST");
         properties.add("ORDER_DEMO_USERNAME", () -> "demo-auth-test");
         properties.add("ORDER_DEMO_PASSWORD", () -> DEMO_PASSWORD);
+        properties.add("ORDER_DEMO_OPERATOR_PRINCIPAL_ID", () -> "DEMO-OP");
+        properties.add("ORDER_DEMO_OPERATOR_USERNAME", () -> "demo-op");
+        properties.add("ORDER_DEMO_OPERATOR_PASSWORD", () -> OPERATOR_PASSWORD);
     }
 
     @Autowired JdbcTemplate jdbc;
@@ -71,6 +75,53 @@ class OrderDemoProfileTests {
         assertThat(http.getForEntity("/api/v1/orders/" + created.body().path("orderId").asText(),
                 String.class).getStatusCode())
                 .isEqualTo(HttpStatus.UNAUTHORIZED);
+    }
+
+    @Test
+    void restartingDemoCannotRestoreGrantsOrReactivateOperator() throws Exception {
+        String query = "SELECT roles::text,status,password_hash FROM users WHERE principal_id='DEMO-OP'";
+        var initial = jdbc.queryForMap(query);
+        assertThat(initial).containsEntry("roles", "{OPERATOR}").containsEntry("status", "ACTIVE");
+        assertThat(encoder.matches(OPERATOR_PASSWORD, (String) initial.get("password_hash"))).isTrue();
+        var created = orders.create(new CreateOrderRequest("STORE-001", List.of(new ItemRequest("SKU-001", 1)),
+                        "MOCK_BALANCE", true),
+                (com.example.orderworkflow.order.security.OrderPrincipal) users.loadUserByUsername("demo-auth-test"),
+                "operator-restart", "operator-restart");
+        String order = created.body().path("orderId").asText();
+        POSTGRES.copyFileToContainer(org.testcontainers.utility.MountableFile.forHostPath(
+                "../infra/postgres/operator-access.sql"), "/tmp/operator-access.sql");
+        jdbc.execute("CREATE ROLE order_access_admin NOLOGIN");
+        jdbc.execute("CREATE ROLE test_admin LOGIN IN ROLE order_access_admin");
+        jdbc.execute("CREATE ROLE test_unassigned LOGIN");
+        jdbc.execute("GRANT SELECT,UPDATE(roles,status,updated_at) ON users TO order_access_admin");
+        jdbc.execute("GRANT SELECT(order_id),UPDATE(order_id) ON orders TO order_access_admin");
+        assertThat(administer("test_unassigned", "grant", order)).isNotZero();
+        assertThat(administer("test_admin", "grant", "*")).isNotZero();
+        assertThat(administer("test_admin", "grant", "ORD-absent")).isNotZero();
+        assertThat(jdbc.queryForMap(query)).isEqualTo(initial);
+        assertThat(administer("test_admin", "grant", order)).isZero();
+        assertThat(administer("test_admin", "grant", order)).isZero();
+        assertThat(jdbc.queryForMap(query)).containsEntry("roles", "{OPERATOR,ORDER_READ:" + order + "}");
+        assertThat(administer("test_admin", "revoke", order)).isZero();
+        seed.run(null);
+        assertThat(jdbc.queryForMap(query)).isEqualTo(initial);
+        assertThat(administer("test_admin", "disable", "")).isZero();
+        assertThat(administer("test_admin", "grant", order)).isNotZero();
+        seed.run(null);
+        assertThat(jdbc.queryForMap(query)).containsEntry("status", "DISABLED").containsEntry("roles", "{OPERATOR}");
+    }
+
+    private int administer(String actor, String action, String order) throws Exception {
+        var result = POSTGRES.execInContainer("psql", "-X", "-U", POSTGRES.getUsername(), "-d",
+                POSTGRES.getDatabaseName(), "-v", "action=" + action, "-v", "principal=DEMO-OP",
+                "-v", "order_id=" + order, "-v", "correlation=TEST-48", "-c",
+                "SET SESSION AUTHORIZATION " + actor, "-f", "/tmp/operator-access.sql");
+        if (result.getExitCode() == 0) assertThat(result.getStdout()).contains("outcome=committed");
+        else if ("test_admin".equals(actor) && "grant".equals(action) && order.startsWith("ORD-")
+                && !"ORD-absent".equals(order)) {
+            assertThat(result.getStderr()).contains("Invalid operator account");
+        }
+        return result.getExitCode();
     }
 
     @Test
