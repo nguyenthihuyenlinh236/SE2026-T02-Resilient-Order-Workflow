@@ -16,6 +16,14 @@ Trên Windows, bootstrap Notification cần script shell dùng LF. Nếu contain
 - **CP1 trên Linux cô lập:** chạy `bash infra/cd/verify-backend.sh` theo [prerequisites CP1](../../infra/cd/README.md#chạy-trong-môi-trường-dùng-một-lần). Kỳ vọng reactor thành công, ba backend HTTP 200/UP và cleanup thành công. Lưu revision, link CI/log đã lọc và kết quả từng health check.
 - **Rollback và replay trên PostgreSQL:** dùng [seed và lệnh Maven của #58](https://github.com/nguyenthihuyenlinh236/SE2026-T02-Resilient-Order-Workflow/issues/33#issuecomment-7691285405). Testcontainers tạo DB riêng. Inventory Commit có một journal/proof và bán 2 đơn vị; Payment Capture 100 VND từ số dư 175 còn 75 và có một debit. Cả hai giữ kết quả khi replay sau lỗi mô phỏng sau commit.
 
+## Chuẩn bị demo offline
+
+1. Chốt với Hà (#66/#69) revision và kịch bản chạy. Trên máy demo, chuẩn bị trước đúng image và artifact của revision đã chốt, gồm image hạ tầng, JAR backend và frontend nếu dùng. Đối chiếu digest hoặc checksum với bằng chứng phát hành có sẵn. Nếu kịch bản cần build hoặc chạy test tại chỗ, nạp sẵn dependencies Maven/npm và kiểm lệnh offline trước buổi demo.
+2. Chuẩn bị project Compose riêng, cấu hình cổng và credential thử, chứng chỉ TLS và CA đã được máy demo tin cậy, cùng seed cục bộ cho kịch bản đã chọn. Giữ khóa và credential ngoài repo. Kiểm tra khởi động và health trước khi tập ngắt mạng.
+3. Khi demo, dùng artifact đã nạp và endpoint loopback. Với Compose, dùng `docker compose up -d --wait --pull never --no-build` trên đúng project và env đã chuẩn bị. Không chạy bước cần registry, tải dependency hoặc truy cập Internet. Dừng nếu thiếu artifact, TLS hoặc seed.
+
+Chạy thử khi ngắt mạng **chưa được xác minh**. Khi Hà chạy rehearsal #66, ghi revision, artifact, lệnh, trạng thái health và kết quả kịch bản để bổ sung bằng chứng.
+
 ## Quan sát và xử lý
 
 | Tình huống | Kiểm tra và điểm dừng |
