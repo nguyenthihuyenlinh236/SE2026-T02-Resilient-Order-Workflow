@@ -1,0 +1,191 @@
+name: O10 offline preparation
+on:
+  push:
+    branches: [diagnostic/69-offline-artifact-preparation]
+    paths: [.github/workflows/o10-offline-artifact-preparation.yml]
+permissions:
+  contents: read
+jobs:
+  prepare:
+    if: github.event.created && github.run_attempt == '1' && github.repository == 'nguyenthihuyenlinh236/SE2026-T02-Resilient-Order-Workflow'
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    env:
+      APP: 29249311afdbcb1cec5845b2011a9aec40f58da2
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ env.APP }}
+          persist-credentials: false
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+          cache: maven
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+      - name: Preflight and build
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$APP"
+          test -z "$(git status --porcelain)"
+          uname -sm
+          test "$(uname -m)" = x86_64
+          test "$(node -p 'process.versions.node.split(".")[0]')" -ge 22
+          java -version
+          mvn -v
+          node -v
+          npm -v
+          docker version
+          docker compose version
+          df -h /
+          df -i /
+          docker system df
+          test "$(df -Pk . | awk 'NR==2 {print $4}')" -ge 8388608
+          echo 'Running full Maven verification'
+          mvn -B clean verify > "$RUNNER_TEMP/maven" 2>&1
+          sed -i 's/\x1B\[[0-9;]*m//g;s/\r$//' "$RUNNER_TEMP/maven"
+          grep -E '^\[INFO\] (Tests run: [0-9]+, Failures: [0-9]+, Errors: [0-9]+, Skipped: [0-9]+$|BUILD SUCCESS$)' "$RUNNER_TEMP/maven"
+          npm --prefix frontend ci
+          npm --prefix frontend run lint
+          NO_COLOR=1 npm --prefix frontend test > "$RUNNER_TEMP/tests" 2>&1
+          npm --prefix frontend run build
+          git diff --exit-code --quiet
+      - name: Validate and stage only approved outputs
+        shell: python
+        run: |
+          from pathlib import Path
+          from datetime import datetime, timezone
+          import hashlib, json, os, platform, re, shutil, subprocess, zipfile
+          e=os.environ
+          tmp=Path(e['RUNNER_TEMP'])
+          root=tmp/'offline-kit-29249311'
+          root.mkdir()
+          def check(condition, label):
+              if not condition:
+                  raise SystemExit(label)
+          def sha(p):
+              return hashlib.sha256(p.read_bytes()).hexdigest()
+          def save(name,data):
+              (root/name).write_text(json.dumps(data,indent=2)+'\n')
+          def cmd(*args):
+              return subprocess.check_output(args,text=True).strip()
+          def inspect(name, data):
+              check(not re.search(rb'(?i)-----BEGIN [^\n]*PRIVATE KEY|github_pat_|gh[pousr]_[a-z0-9]{30}|AKIA[A-Z0-9]{16}|Bearer [A-Za-z0-9._-]{16,}|\$\{[^}]*PASSWORD:[^}]+\}',data), 'Restricted content: '+name)
+          def public(path):
+              return subprocess.check_output(['git','show',e['APP']+':'+path])
+          positions={'order':(22,27),'inventory':(14,19),'payment':(13,18)}
+          variables=['POSTGRES_PASSWORD','RABBITMQ_PASSWORD']
+          def screen(name,data):
+              if name=="src/app.js":
+                  data=re.sub(rb"\bconst password = element\(",b"element(",data)
+              inspect(name,data)
+              check(not re.search(rb'''(?im)(?:password|passwd|api[_-]?key|authorization|secret|access[_-]?token|bearer[_-]?token|credential|cookie)["']?[ \t]*[:=][ \t]*["']?(?!\$\{)[a-z0-9_/+.~-]{4,}|://[^\s/:]+:[^\s/@]+@|\$\{[^}]*?(?:TOKEN|SECRET|KEY|CREDENTIAL):[^}]+\}''',data),'credential pattern '+name)
+          def verify_resources(service,resources):
+              prefix=service+'-service/src/main/resources/'
+              expected=cmd('git','ls-tree','-r','--name-only',e['APP'],'--',prefix).splitlines()
+              check(set(resources)=={p[len(prefix):] for p in expected},'resource inventory')
+              check('application.yml' in resources,'missing application config')
+              for n,data in resources.items():
+                  check(data==public(prefix+n),'source mismatch')
+                  if n=='application.yml':
+                      lines=data.splitlines(keepends=True)
+                      for line,var in zip(positions[service],variables):
+                          match=re.fullmatch(rb'    password: (\$\{'+var.encode()+rb':[^{}\s]+\})',lines[line-1].rstrip())
+                          check(match is not None,'fixture position')
+                          lines[line-1]=lines[line-1].replace(match[1],b'')
+                      data=b''.join(lines)
+                  screen(n,data)
+          def stage(src,dest):
+              check(src.is_file() and not src.is_symlink() and src.stat().st_size, 'invalid file')
+              target=root/dest
+              target.parent.mkdir(parents=True,exist_ok=True)
+              shutil.copyfile(src,target)
+              check(sha(src)==sha(target),'copy mismatch')
+          modules=['order','inventory','payment','notification']
+          check('BUILD SUCCESS' in (tmp/'maven').read_text(),'Maven verification')
+          counts=re.findall(r'Tests run: (\d+), Failures: 0, Errors: 0, Skipped: 0$',(tmp/'maven').read_text().replace('\r',''),re.M)
+          check(len(counts)==4 and all(map(int,counts)), 'reactor counts')
+          for s in modules[:3]:
+              mod=s+'-service'
+              p=Path(mod)/'target'/(mod+'-0.0.1-SNAPSHOT.jar')
+              with zipfile.ZipFile(p) as z:
+                  check(z.testzip() is None,'CRC')
+                  mf=z.read('META-INF/MANIFEST.MF').decode().replace('\r\n ','').splitlines()
+                  for field,base,cl in [('Main-Class','','org.springframework.boot.loader.launch.JarLauncher'),('Start-Class','BOOT-INF/classes/',f'com.example.orderworkflow.{s}.{s.title()}ServiceApplication')]:
+                      check(field+': '+cl in mf,'launcher')
+                      z.getinfo(base+cl.replace('.','/')+'.class')
+                  check(len(z.namelist())==len(set(z.namelist())),'duplicate entry')
+                  resources={}
+                  for n in z.namelist():
+                      if n.endswith('/'):
+                          continue
+                      check(not n.lower().endswith(('.env','.pem','.p12','.key','.jks','.dump','.npmrc','.pfx','.keystore')) and '..' not in Path(n).parts and not n.startswith('/'),'restricted entry')
+                      if n.startswith('BOOT-INF/classes/') and not n.endswith('.class'):
+                          resources[n.removeprefix('BOOT-INF/classes/')]=z.read(n)
+                      elif not n.endswith('.jar'):
+                          check(not n.lower().endswith(('.yaml','.yml','.properties','.json','.xml')) or n.startswith('META-INF/maven/'),'unexpected config')
+                          screen(n,z.read(n))
+                  verify_resources(s,resources)
+                  print(s,'packaged resources match source, verified fixture names',variables)
+              stage(p,'backend/'+mod+'/'+p.name)
+          web=Path('frontend/dist')
+          paths=['index.html','styles.css']+['src/'+s+'.js' for s in 'app auth cart catalog shop views'.split()]
+          check(not web.is_symlink() and not any(p.is_symlink() for p in web.rglob('*')), 'symlink')
+          check(sorted(paths)==sorted(str(p.relative_to(web)) for p in web.rglob('*') if p.is_file()), 'unexpected frontend')
+          for n in paths+['package-lock.json']:
+              p=Path('frontend')/n if n=='package-lock.json' else web/n
+              check(p.read_bytes()==public('frontend/'+n),'frontend mismatch')
+              screen(n,p.read_bytes())
+              stage(p,str(p))
+          tree=hashlib.sha256(json.dumps([[n,sha(web/n)] for n in sorted(paths)],separators=(',',':')).encode()).hexdigest()
+          tests=(tmp/'tests').read_text()
+          passed=re.search(r'(?m)^(?:#|ℹ) pass (\d+)',tests)
+          check(passed and int(passed[1])>0,'frontend count')
+          print('frontend tests passed',passed[1])
+          refs=list(dict.fromkeys(re.findall(r'^    image: (\S+)$',Path('docker-compose.yml').read_text(),re.M)))
+          check(len(refs)==3 and refs[0]=='postgres:16' and all('@sha256:' in r for r in refs[1:]),'pins')
+          images=[]
+          preload=[]
+          for ref in refs:
+              subprocess.run(['docker','pull',ref],check=True)
+              meta=json.loads(cmd('docker','image','inspect',ref))[0]
+              digests=[d.split('@')[1] for d in meta['RepoDigests'] if d.split('@')[0].split('/')[-1]==ref.split(':')[0]]
+              digest=ref.split('@')[1] if '@' in ref else digests[0]
+              check(digest in digests,'unobserved digest')
+              check(re.fullmatch('sha256:[a-f0-9]{64}',digest) and ('@' not in ref or ref.endswith(digest)), 'digest')
+              plat=meta['Os']+'/'+meta['Architecture']
+              check(plat=='linux/amd64','platform')
+              images.append(dict(reference=ref,digest=digest,image_id=meta['Id'],platform=plat,size=meta['Size']))
+              pinned=ref.split('@')[0]+'@'+digest
+              preload.append('docker pull --platform '+plat+' '+pinned)
+              if '@' not in ref:
+                  preload.append('docker tag '+meta['Id']+' '+ref)
+              preload.append("docker image inspect --format '{{.Os}}/{{.Architecture}} {{.Id}} {{json .RepoDigests}}' "+ref)
+          save('images.json',images)
+          (root/'README.md').write_text('Preparation only. Download from Actions and unzip into a new directory. Run sha256sum -c SHA256SUMS from its root (Linux/WSL). Check manifest source against git rev-parse HEAD at the approved checkout. Verify Linux amd64, use a dedicated demo Docker host without existing conflicting tags. While online run and compare IDs, digests and platform with images.json before disconnecting:\n\n'+ '\n'.join(preload)+'\n\nStage backend/<module> JARs with Java 17 and frontend/dist with its lockfile. Use the same revision for Compose and HTTPS proxy. Supply NEW synthetic credentials via external runtime configuration for ALL services and Compose. Never commit or package them. Verify effective overrides without printing values, check loopback isolation, and stop if any fallback is in use. Never use defaults on shared, exposed or production systems. Prepare trusted TLS/CA, config and seed separately per docs/operations/local-runbook.md. Check health locally first. Auth/Catalog/Cart only, Create/Get separately over HTTPS. Checkout MOCK. No image archives, demo and offline rehearsal NOT_RUN. No RC or deployment.\n')
+          files={str(p.relative_to(root)):dict(size=p.stat().st_size,sha256=sha(p)) for p in root.rglob('*') if p.is_file()}
+          run=e['GITHUB_SERVER_URL']+'/'+e['GITHUB_REPOSITORY']+'/actions/runs/'+e['GITHUB_RUN_ID']
+          versions={k:cmd(*v).splitlines()[0] for k,v in dict(jdk=['javac','-version'],maven=['mvn','-v'],node=['node','-v'],npm=['npm','-v'],docker=['docker','--version'],compose=['docker','compose','version']).items()}
+          manifest=dict(issue=69,purpose='rehearsal preparation',source=e['APP'],repository=e['GITHUB_REPOSITORY'],workflow=e['GITHUB_SHA'],run=run,job=e['GITHUB_JOB'],utc=datetime.now(timezone.utc).isoformat(),os=platform.platform(),arch=platform.machine(),versions=versions,files=files,images=images,image_archives='NOT_INCLUDED',demo='NOT_RUN',preload='NOT_RUN',candidate=dict(sha=e['APP'],source=None),final_rc=False,frontend_tree=tree,frontend_pass=int(passed[1]),npm_steps='ci lint test build PASS',maven_pass=dict(zip(modules,map(int,counts))),failures=0,errors=0,skipped=0)
+          manifest.update(status='PREPARED',candidate_status='NOT_CONFIRMED',limitations=['No image archives','External credentials, isolation, TLS, seed and offline demo NOT_RUN'],verified_fixture_defaults=6,packaged_config={s:dict(matches_public_source=True,variables=variables) for s in positions})
+          save('manifest.json',manifest)
+          allowed={'README.md','images.json','manifest.json','frontend/package-lock.json'}|{'frontend/dist/'+n for n in paths}|{f'backend/{s}-service/{s}-service-0.0.1-SNAPSHOT.jar' for s in positions}
+          check(not any(p.is_symlink() for p in root.rglob('*')) and {str(p.relative_to(root)) for p in root.rglob('*') if p.is_file()}==allowed,'upload inventory')
+          for n in ('README.md','images.json','manifest.json'):
+              screen(n,(root/n).read_bytes())
+          print(json.dumps(manifest))
+          print('manifest SHA256',sha(root/'manifest.json'))
+          (root/'SHA256SUMS').write_text(''.join(sha(root/n)+'  '+n+'\n' for n in sorted([*files,'manifest.json'])))
+          subprocess.run(['sha256sum','-c','SHA256SUMS'],cwd=root,check=True)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: o10-offline-preparation-29249311
+          path: ${{ runner.temp }}/offline-kit-29249311/
+          if-no-files-found: error
+          retention-days: 14
+      - name: Report failure without exposing raw logs
+        if: failure()
+        run: echo 'Preparation failed. No rerun authorized.' >> "$GITHUB_STEP_SUMMARY"
