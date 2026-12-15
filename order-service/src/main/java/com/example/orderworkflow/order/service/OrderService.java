@@ -28,6 +28,7 @@ import com.example.orderworkflow.order.repository.OrderRepository;
 import com.example.orderworkflow.order.repository.SagaRepository;
 import com.example.orderworkflow.order.repository.SagaPersistenceRepository;
 import com.example.orderworkflow.order.security.OrderPrincipal;
+import com.example.orderworkflow.order.security.PublicAccounts;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -44,13 +45,15 @@ public class OrderService {
     private final ObjectMapper objectMapper;
     private final SagaRepository sagaRepository;
     private final SagaPersistenceRepository persistence;
+    private final PublicAccounts accounts;
 
     public OrderService(OrderRepository repository, SagaRepository sagaRepository,
-            SagaPersistenceRepository persistence, ObjectMapper objectMapper,
+            SagaPersistenceRepository persistence, PublicAccounts accounts, ObjectMapper objectMapper,
             @org.springframework.beans.factory.annotation.Value("${order.ttl:15m}") Duration ttl) {
         this.repository = repository;
         this.sagaRepository = sagaRepository;
         this.persistence = persistence;
+        this.accounts = accounts;
         this.objectMapper = objectMapper;
         this.ttl = ttl;
         if (ttl.isZero() || ttl.isNegative()) {
@@ -156,12 +159,17 @@ public class OrderService {
 
     @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
     public GetOrderResponse get(String orderId, OrderPrincipal principal) {
-        String owner = requireCustomer(principal);
         validateIdentifier(orderId, "orderId");
-        var order = repository.findOwnedOrder(orderId, owner)
+        if (principal == null || !accounts.current(principal)) {
+            throw new OrderException(401, "UNAUTHENTICATED", "Authentication required");
+        }
+        var order = repository.findReadableOrder(orderId, principal.principalId())
                 .orElseThrow(() -> new OrderException(404, "ORDER_NOT_FOUND", "Order was not found"));
+        if (!principal.roles().contains("CUSTOMER")) {
+            return GetOrderResponse.from(order, false, null);
+        }
         // Advisory only. A later request must recheck under the canonical mutation locks.
-        var eligibility = persistence.retryEligibility(orderId, owner);
+        var eligibility = persistence.retryEligibility(orderId, principal.principalId());
         return GetOrderResponse.from(order, eligibility.canRetryPayment(), eligibility.retryReason());
     }
 
