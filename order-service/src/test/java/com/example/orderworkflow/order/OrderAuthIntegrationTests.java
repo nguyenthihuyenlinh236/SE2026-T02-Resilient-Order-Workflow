@@ -250,6 +250,15 @@ class OrderAuthIntegrationTests {
         expect(request("GET", "/api/v1/catalog/items?storeId=AUTH-STORE", null, null, null), 401);
     }
 
+    @Test
+    void paymentAttemptRouteIsDeniedByDefault() throws Exception {
+        var authenticated = login(bootstrap(null), CUSTOMER, PASSWORD);
+        expect(authenticated, 204);
+        var session = bootstrap(cookieValue(cookie(authenticated, "ROWSESSION")));
+        expect(request("POST", "/api/v1/orders/ORD-MISSING/payment-attempts", session.session(), session.token(),
+                "{\"paymentMethod\":\"MOCK_BALANCE\",\"consentReference\":\"consent\"}"), 403);
+    }
+
     @org.junit.jupiter.params.ParameterizedTest
     @org.junit.jupiter.params.provider.ValueSource(strings = {
             "OPERATOR,ORDER_READ:*", "OPERATOR,ORDER_READ:ORD-*", "OPERATOR,ORDER_READ:",
