@@ -129,12 +129,12 @@ class ForwardCaptureHttpsIT {
 
         for (String fault : List.of("authority-mismatch", "authority-timeout")) {
             Files.writeString(faultMode, fault);
-            assertRejected(forward, command, "SERVICE_UNAVAILABLE");
+            assertRejected(forward, command, fault);
             assertRolledBack(jdbc);
         }
         for (String fault : List.of("timeout", "drop")) {
             Files.writeString(faultMode, fault);
-            assertRejected(forward, command, "SERVICE_UNAVAILABLE");
+            assertRejected(forward, command, "gate-" + fault);
             assertRolledBack(jdbc);
         }
 
@@ -154,7 +154,9 @@ class ForwardCaptureHttpsIT {
         assertThat(committed.path("status").asText()).isEqualTo("SUCCEEDED");
         assertThat(committed.path("debitEvidence").asText()).isEqualTo("POSTED");
         Files.writeString(faultMode, "authority-timeout");
+        long replayStart = System.nanoTime();
         assertThat(successPath.captureAuthenticated(command)).isEqualTo(committed);
+        System.out.printf("Capture replay_ms=%d%n", Duration.ofNanos(System.nanoTime() - replayStart).toMillis());
         Files.writeString(faultMode, "pass");
         assertThat(jdbc.queryForObject("SELECT balance FROM mock_accounts", Integer.class)).isEqualTo(75);
         assertThat(jdbc.queryForList("SELECT attempt_id FROM payment_ledger", java.util.UUID.class))
@@ -181,9 +183,16 @@ class ForwardCaptureHttpsIT {
     }
 
     private static void assertRejected(ExperimentalCaptureAttemptAdapter service, CanonicalCaptureCommand command,
-            String code) {
+            String fault) {
+        long start = System.nanoTime();
         assertThatThrownBy(() -> service.captureAuthenticated(command))
-                .isInstanceOfSatisfying(PaymentException.class, error -> assertThat(error.code()).isEqualTo(code));
+                .isInstanceOfSatisfying(PaymentException.class, error -> {
+                    assertThat(error.status()).isEqualTo(503);
+                    assertThat(error.code()).isEqualTo("SERVICE_UNAVAILABLE");
+                });
+        long elapsed = Duration.ofNanos(System.nanoTime() - start).toMillis();
+        System.out.printf("Capture fault=%s adapter_ms=%d%n", fault, elapsed);
+        assertThat(elapsed).as("Capture budget for %s", fault).isLessThan(4250);
     }
 
     private static void assertRejected(CanonicalCaptureService service, CanonicalCaptureCommand command,
