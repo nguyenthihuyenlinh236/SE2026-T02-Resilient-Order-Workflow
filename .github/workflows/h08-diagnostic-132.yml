@@ -1,0 +1,128 @@
+name: H08 diagnostic 132
+on:
+  push:
+    branches: [diagnostic/32-h08-runtime-132]
+    paths: [.github/workflows/h08-diagnostic-132.yml]
+permissions:
+  contents: read
+jobs:
+  verify:
+    if: github.event.created && github.run_attempt == '1' && github.repository == 'nguyenthihuyenlinh236/SE2026-T02-Resilient-Order-Workflow'
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    env:
+      APP: 68237f910f8172cd26ad0a6f701638936ecbfadd
+    steps:
+      - name: Provenance
+        run: |
+          OUT="$RUNNER_TEMP/h08-safe"
+          echo "OUT=$OUT" >> "$GITHUB_ENV"
+          mkdir "$OUT"
+          printf 'source=%s\nworkflow=%s\n' "$APP" "$GITHUB_SHA" > "$OUT/revision.txt"
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ env.APP }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+          cache: maven
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: Preflight and isolated verification
+        timeout-minutes: 34
+        shell: bash
+        run: |
+          set -euo pipefail
+          stage=preflight
+          trap 'rc=$?; echo "$stage exit=$rc" | tee -a "$OUT/status.txt"; exit "$rc"' EXIT
+          test "$(git rev-parse HEAD)" = "$APP"
+          git merge-base origin/dev HEAD
+          df -h /
+          df -i /
+          docker version
+          docker info --format '{{.Driver}} {{.DockerRootDir}}'
+          docker system df
+          java -version
+          mvn -v
+          python3 -V
+          test -S /var/run/docker.sock
+          stage=postgres
+          docker pull postgres:16
+          stage=rabbit
+          docker pull rabbitmq:4.4.1-management@sha256:096d7dbf919aa460f19c26ae553e2fd970cc3f468710402a4a980a8944de6173
+          docker system df
+          df -h /
+          run_h08() {
+            stage=$1
+            shift
+            local rc=0
+            python3 -B tests/happy-path/run.py "$stage" --seed 32 "$@" > "$RUNNER_TEMP/$stage.json" 2>"$RUNNER_TEMP/$stage.err" || rc=$?
+            echo "$stage exit=$rc" >> "$OUT/status.txt"
+            return "$rc"
+          }
+          run_h08 plan
+          stage=unittest
+          python3 -B -m unittest discover -s tests/happy-path -v > "$RUNNER_TEMP/unit" 2>&1
+          echo 'unittest exit=0' >> "$OUT/status.txt"
+          stage=maven
+          mvn -B clean verify > "$RUNNER_TEMP/build" 2>&1
+          echo 'maven exit=0' >> "$OUT/status.txt"
+          sha256sum {order,inventory,payment,notification}-service/target/*-service-*.jar > "$OUT/jars.txt"
+          docker image inspect postgres:16-alpine --format '{{.Id}}'
+          run_h08 smoke --timeout 90
+          run_h08 contract
+          stage=complete
+      - name: Filter reports and verify assertions
+        if: always()
+        shell: python
+        run: |
+          import json, os, pathlib, re, subprocess
+          tmp = pathlib.Path(os.environ["RUNNER_TEMP"])
+          out = pathlib.Path(os.environ["OUT"])
+          for name in ("unit","build"):
+              src = tmp/name
+              lines = src.read_text(errors="replace").splitlines() if src.exists() else []
+              safe = [s for s in lines if re.fullmatch(r"(Ran \d+ tests in [0-9.]+s|OK|FAILED \([a-z=, 0-9]+\)|\[INFO\] (BUILD (SUCCESS|FAILURE)|Tests run: \d+, Failures: \d+, Errors: \d+, Skipped: \d+))",s)]
+              for marker in ("429", "No space left on device", "Non-resolvable parent POM", "Could not transfer artifact", "COMPILATION ERROR", "There are test failures", "Docker environment", "Connection timed out"):
+                  if any(marker in line for line in lines):
+                      safe.append(marker)
+              print(safe)
+              (out/(name+".txt")).write_text("\n".join(safe))
+          ok = True
+          for mode in ("plan","smoke","contract"):
+              src = tmp/(mode+".json")
+              if not src.exists() or not src.stat().st_size:
+                  ok = False
+                  continue
+              d = json.loads(src.read_text())
+              keys = "issue scenario config run_id at finished status baseline sha dirty assertions timeline cleanup owner_get foreign_get hp1 hp2 stage java artifacts environment before committed after snapshots order_id correlation_id error exit".split()
+              data = {k:d[k] for k in keys if k in d}
+              raw = json.dumps(data)
+              if re.search(r"(?i)password|bearer |cookie|authorization|private key|jdbc:|https?://|token|secret|/home/",raw):
+                  ok = False
+                  continue
+              (out/src.name).write_text(raw)
+              print(mode, d["status"], d["exit"], d.get("stage"), len(d["assertions"]), d["cleanup"])
+              print(raw)
+              ok &= d["sha"] == os.environ["APP"] and d["exit"] == 0 and d["scenario"] == mode and d["config"]["seed"] == 32
+              if mode == "plan":
+                  ok &= d["status"] == "NOT_RUN"
+                  continue
+              ok &= d["status"] == "PASS" and d["cleanup"] == "complete" and bool(d["assertions"]) and all(a["passed"] for a in d["assertions"])
+              for cmd in (["ps","-aq"],["network","ls","-q"]):
+                  ok &= not subprocess.check_output(["docker",*cmd,"--filter","label=app08.issue33.run="+d["run_id"]]).strip()
+              if mode == "contract":
+                  ok &= d["owner_get"] == d["foreign_get"] == "PASS" and bool(d.get("committed")) and d.get("after") == d.get("committed")
+          if not ok:
+              raise SystemExit("Incomplete or failed evidence")
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: h08-132
+          path: ${{ env.OUT }}/
+          if-no-files-found: error
+          retention-days: 14
