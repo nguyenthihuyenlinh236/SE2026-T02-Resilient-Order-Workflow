@@ -1,0 +1,13 @@
+# Opt-in Order-side limits for the F01 5 s experiment. Keep forward activation separate.
+spring:
+  datasource:
+    hikari:
+      connection-timeout: 250
+order:
+  capture-authority:
+    statement-timeout: 350ms
+    transaction-timeout-seconds: 1
+  gate:
+    lock-timeout: 200ms
+    statement-timeout: 400ms
+    transaction-timeout-seconds: 1

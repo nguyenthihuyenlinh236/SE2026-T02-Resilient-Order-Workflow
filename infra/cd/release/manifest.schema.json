@@ -1,0 +1,163 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "CP1 backend release manifest",
+  "type": "object",
+  "properties": {
+    "schemaVersion": {
+      "const": 1
+    },
+    "evidenceKind": {
+      "enum": [
+        "synthetic",
+        "release"
+      ]
+    },
+    "releaseId": {
+      "type": "string",
+      "pattern": "^[a-zA-Z0-9][a-zA-Z0-9._-]{0,79}$"
+    },
+    "repository": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$"
+    },
+    "sourceCommit": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{40}$"
+    },
+    "sourceRef": {
+      "const": "refs/heads/dev"
+    },
+    "builtAt": {
+      "type": "string",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$"
+    },
+    "workflowRunId": {
+      "type": "string",
+      "pattern": "^[1-9][0-9]{0,19}$"
+    },
+    "verify": {
+      "const": "PASS"
+    },
+    "smoke": {
+      "const": "PASS"
+    },
+    "migrationEvidence": {
+      "type": "string",
+      "pattern": "^[a-zA-Z0-9][a-zA-Z0-9._-]{0,79}$"
+    },
+    "previousReleaseId": {
+      "type": "string",
+      "pattern": "^[a-zA-Z0-9][a-zA-Z0-9._-]{0,79}$"
+    },
+    "services": {
+      "type": "object",
+      "properties": {
+        "order-service": {
+          "type": "object",
+          "properties": {
+            "imageRepository": {
+              "type": "string",
+              "pattern": "^ghcr\\.io/[a-z0-9._-]+/[a-z0-9._-]+$"
+            },
+            "shaTag": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{40}$"
+            },
+            "digest": {
+              "type": "string",
+              "pattern": "^sha256:[0-9a-f]{64}$"
+            },
+            "imageReference": {
+              "type": "string",
+              "pattern": "^ghcr\\.io/[a-z0-9._-]+/[a-z0-9._-]+@sha256:[0-9a-f]{64}$"
+            }
+          },
+          "required": [
+            "imageRepository",
+            "shaTag",
+            "digest",
+            "imageReference"
+          ],
+          "additionalProperties": false
+        },
+        "inventory-service": {
+          "type": "object",
+          "properties": {
+            "imageRepository": {
+              "type": "string",
+              "pattern": "^ghcr\\.io/[a-z0-9._-]+/[a-z0-9._-]+$"
+            },
+            "shaTag": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{40}$"
+            },
+            "digest": {
+              "type": "string",
+              "pattern": "^sha256:[0-9a-f]{64}$"
+            },
+            "imageReference": {
+              "type": "string",
+              "pattern": "^ghcr\\.io/[a-z0-9._-]+/[a-z0-9._-]+@sha256:[0-9a-f]{64}$"
+            }
+          },
+          "required": [
+            "imageRepository",
+            "shaTag",
+            "digest",
+            "imageReference"
+          ],
+          "additionalProperties": false
+        },
+        "payment-service": {
+          "type": "object",
+          "properties": {
+            "imageRepository": {
+              "type": "string",
+              "pattern": "^ghcr\\.io/[a-z0-9._-]+/[a-z0-9._-]+$"
+            },
+            "shaTag": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{40}$"
+            },
+            "digest": {
+              "type": "string",
+              "pattern": "^sha256:[0-9a-f]{64}$"
+            },
+            "imageReference": {
+              "type": "string",
+              "pattern": "^ghcr\\.io/[a-z0-9._-]+/[a-z0-9._-]+@sha256:[0-9a-f]{64}$"
+            }
+          },
+          "required": [
+            "imageRepository",
+            "shaTag",
+            "digest",
+            "imageReference"
+          ],
+          "additionalProperties": false
+        }
+      },
+      "required": [
+        "order-service",
+        "inventory-service",
+        "payment-service"
+      ],
+      "additionalProperties": false
+    }
+  },
+  "required": [
+    "schemaVersion",
+    "evidenceKind",
+    "releaseId",
+    "repository",
+    "sourceCommit",
+    "sourceRef",
+    "builtAt",
+    "workflowRunId",
+    "verify",
+    "smoke",
+    "migrationEvidence",
+    "services"
+  ],
+  "additionalProperties": false
+}

@@ -34,14 +34,18 @@ public class OrderGateAuthority {
     private final OrderStateRepository orders;
     private final ObjectMapper json;
     private final long lockTimeoutMillis;
+    private final long statementTimeoutMillis;
 
     public OrderGateAuthority(JdbcTemplate jdbc, SagaPersistenceRepository persistence, OrderStateRepository orders,
-            ObjectMapper json, @Value("${order.gate.lock-timeout:1s}") Duration lockTimeout) {
+            ObjectMapper json, @Value("${order.gate.lock-timeout:1s}") Duration lockTimeout,
+            @Value("${order.gate.statement-timeout:0ms}") Duration statementTimeout) {
         this.jdbc = jdbc;
         this.persistence = persistence;
         this.orders = orders;
         this.json = json;
         lockTimeoutMillis = lockTimeout.toMillis();
+        if (statementTimeout.isNegative()) throw new IllegalArgumentException("Gate statement timeout cannot be negative");
+        statementTimeoutMillis = statementTimeout.toMillis();
         if (lockTimeoutMillis < 1) throw new IllegalArgumentException("Gate lock timeout must be positive");
     }
 
@@ -71,6 +75,10 @@ public class OrderGateAuthority {
         validate(caller, key, correlationId, request);
         String requestHash = requestHash(request);
         jdbc.queryForObject("SELECT set_config('lock_timeout', ?, true)", String.class, lockTimeoutMillis + "ms");
+        if (statementTimeoutMillis > 0) {
+            jdbc.queryForObject("SELECT set_config('statement_timeout', ?, true)", String.class,
+                    statementTimeoutMillis + "ms");
+        }
         var saga = persistence.lock(request.orderId()).orElseThrow(OrderGateAuthority::notFound);
         var intent = findIntent(request.intentId(), saga.id()).orElseThrow(OrderGateAuthority::notFound);
         validateIntent(caller, request, intent);
