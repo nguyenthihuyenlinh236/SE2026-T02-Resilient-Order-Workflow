@@ -94,20 +94,47 @@ class HarnessTests(unittest.TestCase):
                 self.assertEqual(run.run("contract", cfg)["status"], "FAIL")
             stack.assert_not_called()
 
+    def test_filtered_owner_failure_id(self):
+        with patch.object(run, "execute", side_effect=AssertionError("owner.read.headerCorrelation")):
+            self.assertEqual(run.run("contract", self.cfg)["assertion_id"], "owner.read.headerCorrelation")
+
+    def test_single_obligation_for_created_order(self):
+        env = Mock()
+        oid = str(run.uuid4())
+        env.sql.return_value = f"BEGIN\n{oid}\nCOMMIT"
+        self.assertEqual(run.read_obligation(env, "ORD-1"), oid)
+        db, sql = env.sql.call_args.args
+        self.assertEqual(db, "order_db")
+        self.assertIn("BEGIN READ ONLY", sql)
+        self.assertIn("WHERE order_id='ORD-1'", sql)
+
+    def test_missing_or_multiple_obligations(self):
+        env = Mock()
+        for rows in ([], [str(run.uuid4()), str(run.uuid4())]):
+            env.sql.return_value = "\n".join(["BEGIN", *rows, "COMMIT"])
+            with self.subTest(count=len(rows)), self.assertRaisesRegex(AssertionError, "owner.db.count"):
+                run.read_obligation(env, "ORD-1")
+
     def test_owner_view_rejects_wrong_or_extra_data(self):
         created = dict(orderId="ORD-1", createdAt="start", expireAt="end", correlationId="trace")
+        obligation = str(run.uuid4())
         view = dict(**created, status="PENDING", storeId="STORE-001", currency="VND",
                     items=[dict(sku="SKU-001", quantity=2, unitPrice="125000.00", lineTotal="250000.00")],
                     totalAmount="250000.00", consentReference="consent", reservationStatus="NOT_CREATED",
-                    obligationId=None, currentAttemptId=None, attempts=[], canRetryPayment=False, retryReason=None)
-        run.assert_order_view(view, created, 2, "consent")
-        for delta in (dict(orderId="ORD-2"), dict(status="CONFIRMED"), dict(obligationId="invalid"),
+                    obligationId=obligation, currentAttemptId=None, attempts=[], canRetryPayment=False, retryReason=None)
+        run.assert_order_view(view, created, 2, "consent", obligation)
+        for value, label in ((None, "uuid"), ("invalid", "uuid"), (obligation.replace("-", ""), "uuid"),
+                             (str(run.uuid4()), "match")):
+            with self.subTest(label=label), self.assertRaisesRegex(AssertionError, "owner.obligation." + label):
+                run.assert_order_view(view | {"obligationId": value}, created, 2, "consent", obligation)
+        for delta in (dict(orderId="ORD-2"), dict(status="CONFIRMED"), dict(currentAttemptId=obligation),
+                      dict(retryReason="retry"), dict(attempts=[{}]), dict(reservationStatus="RESERVED"),
                       dict(canRetryPayment=0), dict(claimToken="internal"), dict(totalAmount="0.00")):
             with self.subTest(delta=delta), self.assertRaises(AssertionError):
-                run.assert_order_view(view | delta, created, 2, "consent")
+                run.assert_order_view(view | delta, created, 2, "consent", obligation)
         with self.assertRaises(AssertionError):
             run.assert_order_view({key: value for key, value in view.items() if key != "retryReason"},
-                                  created, 2, "consent")
+                                  created, 2, "consent", obligation)
 
     def test_get_errors_distinguish_owner_denial_and_validate_envelope(self):
         for code in ("ORDER_ACCESS_DENIED", "UNAUTHENTICATED", "ORDER_NOT_FOUND", "IDEMPOTENCY_KEY_CONFLICT"):
@@ -122,7 +149,7 @@ class HarnessTests(unittest.TestCase):
         report = {"assertions": []}
         expected = {"order": {"orders": [1, "before"]}}
         actual = {"order": {"orders": [1, "after"]}}
-        with patch.object(run, "snapshot", return_value=actual), self.assertRaisesRegex(AssertionError, "owner GET"):
+        with patch.object(run, "snapshot", return_value=actual), self.assertRaisesRegex(AssertionError, r"^owner\.snapshot$"):
             run.unchanged_snapshot(Mock(), report, "owner GET", expected)
         self.assertEqual(report["snapshots"]["owner GET"], actual)
         self.assertFalse(report["assertions"][0]["passed"])

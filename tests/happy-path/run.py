@@ -16,7 +16,7 @@ import tempfile
 import threading
 from urllib.error import HTTPError
 from urllib.request import build_opener, HTTPSHandler, HTTPCookieProcessor, ProxyHandler, Request
-from uuid import uuid4
+from uuid import UUID, uuid4
 from zipfile import ZipFile
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "resilience"))
@@ -162,23 +162,46 @@ GET_FIELDS = set(("orderId status createdAt expireAt storeId items totalAmount c
                   "correlationId").split())
 
 
-def assert_order_view(view, created, quantity, consent):
-    check(isinstance(view, dict) and view.keys() == GET_FIELDS, "owner GET schema")
+def canonical_uuid(value):
+    if not isinstance(value, str):
+        return False
+    try:
+        return str(UUID(value)) == value
+    except ValueError:
+        return False
+
+
+def read_obligation(env, order_id):
+    check(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}", order_id), "owner.db.order")
+    rows = env.sql("order_db", f"""BEGIN READ ONLY;
+        SELECT obligation_id FROM payment_obligations WHERE order_id='{order_id}';
+        COMMIT;""").splitlines()
+    check(len(rows) == 3 and rows[0] == "BEGIN" and rows[-1] == "COMMIT", "owner.db.count")
+    check(canonical_uuid(rows[1]), "owner.db.uuid")
+    return rows[1]
+
+
+def assert_order_view(view, created, quantity, consent, obligation):
+    check(isinstance(view, dict) and view.keys() == GET_FIELDS, "owner.schema")
     for field in ("orderId", "createdAt", "expireAt", "correlationId"):
-        check(view[field] == created[field], "owner GET " + field)
-    check(view["status"] == "PENDING" and view["storeId"] == "STORE-001", "owner GET state")
-    # The isolated Order demo profile supplies SKU-001 at 125000.00 VND.
+        check(view[field] == created[field], "owner." + field)
+    check(view["status"] == "PENDING", "owner.status")
+    check(view["storeId"] == "STORE-001", "owner.store")
     total = f"{125000 * quantity}.00"
     check(view["items"] == [{"sku": "SKU-001", "quantity": quantity,
                              "unitPrice": "125000.00", "lineTotal": total}]
-          and type(view["items"][0]["quantity"]) is int
-          and view["totalAmount"] == total and view["currency"] == "VND", "owner GET pricing")
+          and type(view["items"][0]["quantity"]) is int, "owner.pricing.items")
+    check(view["totalAmount"] == total, "owner.pricing.total")
+    check(view["currency"] == "VND", "owner.pricing.currency")
     check(isinstance(consent, str) and bool(consent) and view["consentReference"] == consent,
-          "owner GET consent")
-    check(view["reservationStatus"] == "NOT_CREATED" and view["attempts"] == []
-          and view["canRetryPayment"] is False
-          and all(view[field] is None for field in ("obligationId", "currentAttemptId", "retryReason")),
-          "owner GET pre-dispatch projection")
+          "owner.consent")
+    check(canonical_uuid(view["obligationId"]), "owner.obligation.uuid")
+    check(view["obligationId"] == obligation, "owner.obligation.match")
+    check(view["reservationStatus"] == "NOT_CREATED", "owner.reservation")
+    check(view["attempts"] == [], "owner.attempts")
+    check(view["currentAttemptId"] is None, "owner.currentAttempt")
+    check(view["canRetryPayment"] is False, "owner.canRetry")
+    check(view["retryReason"] is None, "owner.retryReason")
 
 
 def assert_error(data, expected, correlation):
@@ -197,7 +220,8 @@ def unchanged_snapshot(env, report, stage, expected):
     report.setdefault("snapshots", {})[stage] = actual
     passed = actual == expected
     report["assertions"].append(infra.assertion(stage + " snapshot unchanged", True, passed))
-    check(passed, stage + " snapshot changed")
+    check(passed, {"owner GET": "owner.snapshot", "conflict and final owner GET": "owner.final.snapshot"}
+          .get(stage, stage + " snapshot changed"))
 
 
 def contract(env, order, report):
@@ -227,14 +251,22 @@ def contract(env, order, report):
             response = exc
         with response:
             results.append(infra.assertion(name, status, response.status))
-            check(response.status == status, name)
+            owner = name in ("owner GET", "owner GET after conflict")
+            label = "owner.final" if name == "owner GET after conflict" else "owner.read"
+            check(response.status == status, label + ".http" if owner else name)
             if path.startswith("orders/"):
-                check(response.headers.get("Cache-Control") == "no-store", name + " cache")
+                check(response.headers.get("Cache-Control") == "no-store", label + ".cache" if owner else name + " cache")
             if status == 204:
                 check(not response.read(), name)
                 return
-            check(response.headers.get_content_type() == "application/json", name)
-            data = json.load(response)
+            check(response.headers.get_content_type() == "application/json",
+                  label + ".contentType" if owner else name)
+            try:
+                data = json.load(response)
+            except ValueError:
+                if owner:
+                    raise AssertionError(label + ".json") from None
+                raise
             if error:
                 actual_code = data.get("error", {}).get("code") if isinstance(data, dict) and isinstance(data.get("error"), dict) else None
                 # Never serialize arbitrary server fields in the report.
@@ -244,7 +276,10 @@ def contract(env, order, report):
                 } else "UNRECOGNIZED"
                 results.append(infra.assertion(name + " error code", error, observed))
                 assert_error(data, error, response.headers["X-Correlation-Id"])
-            if status == 202 or path.startswith("orders/") and status == 200:
+            if owner:
+                check(isinstance(data, dict) and data.get("correlationId") == trace, label + ".bodyCorrelation")
+                check(response.headers.get("X-Correlation-Id") == trace, label + ".headerCorrelation")
+            elif status == 202 or path.startswith("orders/") and status == 200:
                 check(data["correlationId"] == trace == response.headers["X-Correlation-Id"], name)
             return data
 
@@ -296,8 +331,10 @@ def contract(env, order, report):
     for table in ("outbox_events", "saga_attempts", "payment_attempts"):
         check(committed["order"][table][0] == 0, table)
     path = "orders/" + oid
+    obligation = read_obligation(env, oid)
     owner_view = request(http, "owner GET", path, 200, request_trace=trace + "-read")
-    assert_order_view(owner_view, created, report["config"]["quantity"], consent)
+    assert_order_view(owner_view, created, report["config"]["quantity"], consent, obligation)
+    results.append(infra.assertion("owner.obligation.match", True, owner_view["obligationId"] == obligation))
     unchanged_snapshot(env, report, "owner GET", committed)
     report["owner_get"] = "PASS"
 
@@ -317,7 +354,7 @@ def contract(env, order, report):
     unchanged_snapshot(env, report, "exact replay", committed)
     request(http, "conflict", "orders", 409, dict(body, items=[dict(sku="SKU-001", quantity=5)]),
             csrf, "IDEMPOTENCY_KEY_CONFLICT")
-    check(request(http, "owner GET after conflict", path, 200) == owner_view, "stable owner response")
+    check(request(http, "owner GET after conflict", path, 200) == owner_view, "owner.final.identity")
     unchanged_snapshot(env, report, "conflict and final owner GET", committed)
     report["after"] = report["snapshots"]["conflict and final owner GET"]
 
@@ -431,6 +468,8 @@ def run(mode, cfg):
     except (Exception, KeyboardInterrupt) as exc:
         code = 130 if isinstance(exc, KeyboardInterrupt) else 2 if isinstance(exc, infra.Blocked) else 1
         report.update(status="BLOCKED" if code == 2 else "FAIL", error=type(exc).__name__)
+        if type(exc) is AssertionError and re.fullmatch(r"owner[.][a-zA-Z.]+", str(exc)):
+            report["assertion_id"] = str(exc)
         if type(exc) is AssertionError or (type(exc) is RuntimeError and re.fullmatch(
                 r"(?:inventory|notification|payment) exited before readiness \(exit -?[0-9]+\)", str(exc))):
             report["diagnostic"] = str(exc)
