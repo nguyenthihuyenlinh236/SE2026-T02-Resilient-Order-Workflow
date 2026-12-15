@@ -5,6 +5,7 @@ import java.sql.SQLException;
 import java.sql.Timestamp;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.List;
 import java.util.Objects;
 import java.util.stream.Stream;
 import java.util.Optional;
@@ -98,19 +99,136 @@ public class DurableRetryRepository {
     /** Resumes from persisted history. An obsolete waiter is invalidated by a revision change. */
     @Transactional
     public boolean recover(UUID stepId, Owner owner) {
-        return lock(stepId, owner).filter(step -> step.revision() != null).map(step -> {
-            if (step.inFlight() != null) {
-                // A current holder can still be sending. Only a fenced successor can resolve the gap.
-                return step.generation() != owner.generation() && finish(step, owner, step.inFlight(),
-                        Observation.UNKNOWN, null, "DISPATCH_OUTCOME_UNKNOWN");
+        return lock(stepId, owner).filter(step -> step.revision() != null)
+                .map(step -> recoverLocked(step, owner)).orElse(false);
+    }
+
+    private boolean recoverLocked(Step step, Owner owner) {
+        if (step.inFlight() != null) {
+            // A current holder can still be sending. Only a fenced successor can resolve the gap.
+            return step.generation() != owner.generation() && finish(step, owner, step.inFlight(),
+                    Observation.UNKNOWN, null, "DISPATCH_OUTCOME_UNKNOWN");
+        }
+        if (step.slot() == null) return false;
+        var current = new Decision(step.reason(), step.slot(), step.state().unknownSince());
+        var next = new OrderRetryPolicy(step.config()).resume(step.operation(), step.state(), current, step.now());
+        if (step.generation() == owner.generation() && step.waiter() == null && next.equals(current)) return false;
+        store(step, step.revision() + 1, owner.generation(), next);
+        return true;
+    }
+
+    public record RecoveryCursor(UUID sagaId, UUID stepId) {}
+
+    public record RecoveryCandidate(RecoveryCursor cursor, String orderId, UUID intentId, String branch,
+            String stepStatus, long revision, long slotGeneration, long observedGeneration) {}
+
+    public enum RecoveryDisposition {
+        RECOVERED, NO_CHANGE, CANDIDATE_CHANGED, OWNERSHIP_REQUIRED, UNCLAIMED,
+        OUTSIDE_RECOVERY_SCOPE, FINAL_EVIDENCE, LIVE_WAITER, CURRENT_IN_FLIGHT, TAKEOVER_REJECTED, DATABASE_REJECTED
+    }
+
+    public record RecoveryResult(RecoveryDisposition disposition, Owner acquiredOwner) {}
+
+    // A scan snapshot carries no lease token and confers no authority.
+    public List<RecoveryCandidate> scanRecovery(RecoveryCursor after, int limit) {
+        if (limit < 1 || limit > 100) throw new IllegalArgumentException("Recovery page must contain 1 to 100 rows");
+        return jdbc.query("""
+                SELECT st.saga_id,st.step_id,s.order_id,st.intent_id,s.branch,st.status,
+                    st.retry_revision,st.retry_generation,s.generation
+                FROM saga_steps st JOIN sagas s USING(saga_id)
+                WHERE st.retry_revision IS NOT NULL
+                  AND (st.retry_in_flight IS NOT NULL OR st.retry_waiter IS NOT NULL OR
+                       (st.retry_phase IS NOT NULL AND (s.generation<>st.retry_generation OR
+                        s.lease_until<=clock_timestamp() OR s.claim_token IS NULL OR
+                        COALESCE(st.next_attempt_at,st.next_query_at)<=clock_timestamp())))
+                  AND (?::uuid IS NULL OR (st.saga_id,st.step_id)>(?::uuid,?::uuid))
+                ORDER BY st.saga_id,st.step_id LIMIT ?
+                """, (rs, row) -> new RecoveryCandidate(
+                new RecoveryCursor(rs.getObject(1, UUID.class), rs.getObject(2, UUID.class)),
+                rs.getString(3), rs.getObject(4, UUID.class), rs.getString(5), rs.getString(6),
+                rs.getLong(7), rs.getLong(8), rs.getLong(9)), after == null ? null : after.sagaId(),
+                after == null ? null : after.sagaId(), after == null ? null : after.stepId(), limit);
+    }
+
+    /**
+     * Caller attests that this exact waiter has stopped, and must still own its current claim.
+     * A scan never supplies this handle.
+     */
+    public record StoppedExecution(Awaited waiter) {
+        public StoppedExecution { Objects.requireNonNull(waiter); }
+    }
+
+    @Transactional(timeoutString = "${order.dispatch.transaction-timeout-seconds:5}")
+    public RecoveryResult recoverCandidate(RecoveryCandidate candidate, Owner currentOwner,
+            StoppedExecution stoppedExecution, Duration lease) {
+        var tx = TransactionAspectSupport.currentTransactionStatus();
+        if (!tx.isNewTransaction()) throw new IllegalStateException("Recovery requires an independent transaction");
+        jdbc.queryForObject("SELECT set_config('lock_timeout', '1000ms', true)", String.class);
+
+        UUID stepId = candidate.cursor().stepId();
+        var guard = persistence.lock(candidate.orderId(), stepId);
+        if (guard.isEmpty()) return result(RecoveryDisposition.CANDIDATE_CHANGED);
+        var saga = guard.get();
+        boolean current = currentOwner != null && saga.owns(currentOwner.token(), currentOwner.generation());
+        if (!saga.id().equals(candidate.cursor().sagaId()) || !saga.branch().equals(candidate.branch())
+                || (saga.claim().generation() != candidate.observedGeneration()
+                        && !(current && saga.claim().generation() - 1 == candidate.observedGeneration()))) {
+            return result(RecoveryDisposition.CANDIDATE_CHANGED);
+        }
+        if (saga.claim().token() == null) return result(RecoveryDisposition.UNCLAIMED);
+        if (!current && (currentOwner != null || saga.claim().leaseUntil().isAfter(saga.now().toInstant()))) {
+            return result(RecoveryDisposition.OWNERSHIP_REQUIRED);
+        }
+        if (!saga.claimable() || !Boolean.TRUE.equals(jdbc.queryForObject("""
+                SELECT status IN ('PENDING','EXPIRING','COMPENSATING','COMPENSATION_FAILED')
+                    AND (status<>'PENDING' OR expire_at>?) FROM orders WHERE order_id=?
+                """, Boolean.class, saga.now(), candidate.orderId()))) {
+            return result(RecoveryDisposition.OUTSIDE_RECOVERY_SCOPE);
+        }
+
+        var found = jdbc.query("""
+                SELECT st.* FROM saga_steps st JOIN saga_intents i ON i.intent_id=st.intent_id
+                WHERE st.step_id=? AND st.saga_id=? AND st.intent_id=? AND st.retry_revision=?
+                    AND st.retry_generation=? AND st.retry_branch=? AND st.status=?
+                    AND st.status IN ('NOT_STARTED','IN_PROGRESS','UNKNOWN')
+                    AND i.saga_id=st.saga_id AND i.operation=st.operation
+                    AND i.hash_schema_version='canonical-v1' AND st.hash_schema_version='canonical-v1'
+                    AND i.payload_hash=st.payload_hash AND i.status IN ('AUTHORIZED','DISPATCH_AUTHORIZED')
+                """, (rs, row) -> step(rs, candidate.orderId(), saga), stepId, saga.id(), candidate.intentId(),
+                candidate.revision(), candidate.slotGeneration(), saga.branch(), candidate.stepStatus())
+                .stream().findFirst();
+        if (found.isEmpty()) return result(RecoveryDisposition.CANDIDATE_CHANGED);
+        var step = found.get();
+        if (step.generation() > saga.claim().generation()) return result(RecoveryDisposition.CANDIDATE_CHANGED);
+        if (finalEvidence(step)) return result(RecoveryDisposition.FINAL_EVIDENCE);
+        if (current) {
+            if (step.generation() == currentOwner.generation()) {
+                if (step.inFlight() != null) return result(RecoveryDisposition.CURRENT_IN_FLIGHT);
+                if (step.waiter() != null && !stoppedWaiterMatches(step, stoppedExecution)) {
+                    return result(RecoveryDisposition.LIVE_WAITER);
+                }
             }
-            if (step.slot() == null) return false;
-            var current = new Decision(step.reason(), step.slot(), step.state().unknownSince());
-            var next = new OrderRetryPolicy(step.config()).resume(step.operation(), step.state(), current, step.now());
-            if (step.generation() == owner.generation() && step.waiter() == null && next.equals(current)) return false;
-            store(step, step.revision() + 1, owner.generation(), next);
-            return true;
-        }).orElse(false);
+            return result(recoverLocked(step, currentOwner) ? RecoveryDisposition.RECOVERED : RecoveryDisposition.NO_CHANGE);
+        }
+        if (step.slot() == null && step.inFlight() == null) return result(RecoveryDisposition.NO_CHANGE);
+        var claim = persistence.replaceClaim(saga, UUID.randomUUID(), lease);
+        var successor = new Owner(claim.token(), claim.generation());
+        if (!recoverLocked(step, successor)) {
+            tx.setRollbackOnly();
+            return result(RecoveryDisposition.TAKEOVER_REJECTED);
+        }
+        return new RecoveryResult(RecoveryDisposition.RECOVERED, successor);
+    }
+
+    private static boolean stoppedWaiterMatches(Step step, StoppedExecution stopped) {
+        if (stopped == null) return false;
+        var waiter = stopped.waiter();
+        return step.id().equals(waiter.stepId()) && step.revision() == waiter.revision()
+                && step.waiter().equals(waiter.nonce());
+    }
+
+    private static RecoveryResult result(RecoveryDisposition disposition) {
+        return new RecoveryResult(disposition, null);
     }
 
     @Transactional(timeoutString = "${order.dispatch.transaction-timeout-seconds:5}")
@@ -250,13 +368,14 @@ public class DurableRetryRepository {
     private void store(Step step, long revision, long generation, Decision decision) {
         Slot slot = decision.slot();
         boolean send = slot != null && slot.action() == Action.SEND;
-        jdbc.update("""
+        int updated = jdbc.update("""
                 UPDATE saga_steps SET retry_revision=?,retry_generation=?,retry_phase=?,retry_reason=?,
                     retry_waiter=NULL,retry_in_flight=NULL,unknown_since=?,next_attempt_at=?,next_query_at=?,
                     updated_at=? WHERE step_id=?
                 """, revision, generation, slot == null ? null : slot.action().name(), decision.reason().name(),
                 ts(decision.unknownSince()), send ? ts(slot.dueAt()) : null,
                 !send && slot != null ? ts(slot.dueAt()) : null, ts(step.now()), step.id());
+        if (updated != 1) throw new IllegalStateException("Locked retry step was not updated");
     }
 
     private boolean finalEvidence(Step step) {

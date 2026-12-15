@@ -14,6 +14,10 @@ import java.util.UUID;
 import java.util.stream.Stream;
 
 import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.interceptor.TransactionAspectSupport;
+
+import com.example.orderworkflow.order.repository.SagaPersistenceRepository.Intent;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.SerializationFeature;
@@ -467,11 +471,92 @@ public class OrderStateRepository {
     }
 
     public CompensationDecision evaluateCompensation(String orderId, UUID token, long generation, Duration lockTimeout) {
-        jdbc.queryForObject("SELECT set_config('lock_timeout', ?, true)", String.class, lockTimeout.toMillis() + "ms");
-        var locked = persistence.lock(orderId).filter(s -> s.claimable() && s.owns(token, generation));
-        if (locked.isEmpty()) return CompensationDecision.waiting("NO_CURRENT_CLAIM", null);
+        return lockCompensation(orderId, token, generation, lockTimeout)
+                .map(saga -> evaluateCompensation(saga, facts(orderId)))
+                .orElseGet(() -> CompensationDecision.waiting("NO_CURRENT_CLAIM", null));
+    }
+
+    public record CompensationMaterialization(CompensationDecision decision, Intent createdIntent) { }
+
+    @Transactional(timeoutString = "${order.gate.transaction-timeout-seconds:5}")
+    public CompensationMaterialization materializeCompensation(String orderId, UUID token, long generation,
+            Duration lockTimeout) {
+        if (!TransactionAspectSupport.currentTransactionStatus().isNewTransaction()) {
+            throw new IllegalStateException("Compensation intent requires its own Order transaction");
+        }
+        var locked = lockCompensation(orderId, token, generation, lockTimeout);
+        if (locked.isEmpty()) {
+            return new CompensationMaterialization(CompensationDecision.waiting("NO_CURRENT_CLAIM", null), null);
+        }
         var saga = locked.get();
         var order = facts(orderId);
+        var decision = evaluateCompensation(saga, order);
+        if (decision.action() == CompensationAction.WAITING || decision.action() == CompensationAction.TERMINAL_CHECK) {
+            if (("INVENTORY_INTENT_EXISTS".equals(decision.reason()) || "REFUND_INTENT_EXISTS".equals(decision.reason()))
+                    && !persistence.hasOpenCompensationBinding(saga, orderId, decision.existingIntent().commandId(),
+                            decision.existingIntent().key(), decision.existingIntent().hash())) {
+                decision = CompensationDecision.waiting("INCOMPLETE_COMPENSATION_BINDING", decision.existingIntent());
+            }
+            return new CompensationMaterialization(decision, null);
+        }
+        boolean refund = decision.action() == CompensationAction.REFUND;
+        String type = refund ? "PAYMENT_REFUND" : "INVENTORY_" + decision.action().name();
+        String owner = refund ? "payment-service" : "inventory-service";
+        if (!persistence.ensureOpenCompensationObligation(saga, orderId, type, owner, decision.resourceId())) {
+            return new CompensationMaterialization(CompensationDecision.waiting("COMPENSATION_OBLIGATION_CONFLICT", null), null);
+        }
+        var intent = compensationIntent(orderId, saga.branch(), decision);
+        persistence.insertIntent(saga, intent);
+        return new CompensationMaterialization(decision, intent);
+    }
+
+    private Optional<SagaPersistenceRepository.LockedSaga> lockCompensation(String orderId, UUID token, long generation,
+            Duration lockTimeout) {
+        jdbc.queryForObject("SELECT set_config('lock_timeout', ?, true)", String.class, lockTimeout.toMillis() + "ms");
+        return persistence.lock(orderId).filter(s -> s.claimable() && s.owns(token, generation));
+    }
+
+    private Intent compensationIntent(String orderId, String branch, CompensationDecision decision) {
+        var intentId = UUID.randomUUID();
+        var commandId = UUID.randomUUID();
+        String operation = decision.action().name();
+        String reason = "FAILURE".equals(branch) ? "ORDER_FAILED" : "ORDER_EXPIRED";
+        String resource = decision.resourceId();
+        var payload = json.createObjectNode().put("operation", operation).put("orderId", orderId)
+                .put("intentId", intentId.toString());
+        JsonNode preimage = payload;
+        String key = switch (decision.action()) {
+            case CANCEL, RELEASE -> {
+                var fields = json.createArrayNode().add(operation).add(orderId);
+                if (decision.action() == CompensationAction.CANCEL) {
+                    payload.put("reason", reason);
+                    fields.add(reason);
+                } else {
+                    payload.put("reservationId", resource);
+                    fields.add(resource);
+                }
+                payload.put("commandId", commandId.toString());
+                preimage = fields.add(intentId.toString()).add(commandId.toString());
+                yield decision.action() == CompensationAction.CANCEL ? "inventory:cancel:" + orderId + ":v1"
+                        : "inventory:release:" + orderId + ":" + resource + ":v1";
+            }
+            case UNDO_COMMIT -> {
+                payload.put("reservationId", resource).put("commitId", decision.commitId())
+                        .put("undoId", UUID.randomUUID().toString()).put("reason", reason);
+                yield "inventory:undo-commit:" + orderId + ":" + resource + ":" + decision.commitId() + ":v1";
+            }
+            case REFUND -> {
+                payload.put("paymentId", resource).put("reason", reason).put("commandId", commandId.toString());
+                yield "payment:refund:" + orderId + ":" + resource + ":v1";
+            }
+            default -> throw new IllegalArgumentException("Action cannot create a compensation intent: " + operation);
+        };
+        return new Intent(intentId, operation, commandId, key, CanonicalJson.encode(payload),
+                CanonicalJson.sha256(preimage), "canonical-v1");
+    }
+
+    private CompensationDecision evaluateCompensation(SagaPersistenceRepository.LockedSaga saga, Facts order) {
+        String orderId = order.orderId();
         if (!("FAILURE".equals(saga.branch()) && "COMPENSATING".equals(order.status())
                 || "EXPIRY".equals(saga.branch()) && "EXPIRING".equals(order.status()))) {
             return CompensationDecision.waiting("NO_COMPENSATION_BRANCH", null);
