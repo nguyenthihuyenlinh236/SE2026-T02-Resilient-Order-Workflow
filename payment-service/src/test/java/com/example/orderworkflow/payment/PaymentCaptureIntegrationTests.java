@@ -716,14 +716,44 @@ class PaymentCaptureIntegrationTests {
         assertThat(succeeded.status()).isEqualTo("SUCCEEDED");
         assertThat(succeeded.amount()).isEqualTo("100.00");
         assertThat(succeeded.refundedAt()).isNotNull();
-        var replay = f.tx().execute(status -> service.refund(identity, retryGrant));
-        assertThat(replay).isEqualTo(succeeded);
+        var committed = refundState(f.jdbc());
+        for (int replayNumber = 1; replayNumber <= 10; replayNumber++) {
+            var grant = refundGrant(f, identity, "REFUND-REPLAY-" + replayNumber, 2 + replayNumber);
+            var replay = f.tx().execute(status -> service.refund(identity, grant));
+            assertThat(replay).as("Refund replay %d", replayNumber).isEqualTo(succeeded);
+            assertThat(refundState(f.jdbc())).as("Database after replay %d", replayNumber).isEqualTo(committed);
+        }
+
+        for (var conflicting : List.of(
+                new CanonicalRefundIdentity(identity.orderId(), identity.paymentId(),
+                        CanonicalRefundIdentity.Reason.ORDER_EXPIRED, identity.intentId(), identity.commandId()),
+                new CanonicalRefundIdentity(identity.orderId(), identity.paymentId(), identity.reason(),
+                        UUID.randomUUID(), identity.commandId()),
+                new CanonicalRefundIdentity(identity.orderId(), identity.paymentId(), identity.reason(),
+                        identity.intentId(), UUID.randomUUID()))) {
+            assertThat(conflicting.idempotencyKey()).isEqualTo(identity.idempotencyKey());
+            assertThatThrownBy(() -> f.tx().execute(status ->
+                    service.refund(conflicting, refundGrant(f, conflicting, "REFUND-CONFLICT", 13))))
+                    .isInstanceOfSatisfying(PaymentException.class, error -> {
+                        assertThat(error.status()).isEqualTo(409);
+                        assertThat(error.code()).isEqualTo("IDEMPOTENCY_KEY_CONFLICT");
+                    });
+            assertThat(refundState(f.jdbc())).isEqualTo(committed);
+        }
+        assertThat(refunds.findByRefundId(succeeded.refundId())).isEqualTo(succeeded);
         assertThat(refunds.findByKey(identity.idempotencyKey())).isEqualTo(succeeded);
         assertThat(f.jdbc().queryForObject("SELECT balance FROM mock_accounts", Integer.class)).isEqualTo(100);
         assertThat(f.jdbc().queryForList("SELECT direction FROM payment_ledger", String.class))
                 .containsExactlyInAnyOrder("DEBIT", "CREDIT");
         assertThat(f.jdbc().queryForList("SELECT operation FROM operation_journal", String.class))
                 .containsExactlyInAnyOrder("CAPTURE", "REFUND");
+    }
+
+    private static List<List<String>> refundState(JdbcTemplate jdbc) {
+        return List.of("mock_accounts", "payment_obligations", "payment_attempts",
+                "refund_obligations", "payment_ledger", "operation_journal").stream()
+                .map(table -> jdbc.queryForList("SELECT to_jsonb(t)::text FROM " + table + " t ORDER BY 1",
+                        String.class)).toList();
     }
 
     @Test
