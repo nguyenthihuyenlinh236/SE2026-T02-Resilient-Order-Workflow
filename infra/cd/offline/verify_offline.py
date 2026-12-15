@@ -64,7 +64,7 @@ def validate(data):
         if (image["reference"] != IMAGES[name]
                 or (pinned and image["digest"] != pinned)
                 or (image["digest"] is not None and not matches(image["digest"], DIGEST))
-                or not matches(image["platform"], r"linux/(?:amd64|arm64)(?:/v[0-9]+)?")):
+                or not matches(image["platform"], r"linux/(?:amd64|arm64)")):
             raise ValueError("invalid infrastructure image reference, digest or platform")
     fields(data["local"], " ".join(LOCAL))
     fields(data["cache"], "maven npm")
@@ -129,7 +129,7 @@ def docker(*args):
 
 
 def inspect_image(name, entry, record):
-    metadata = '[{{json .Id}},{{json .RepoDigests}},{{json .Os}},{{json .Architecture}},{{json .Variant}}]'
+    metadata = '[{{json .Id}},{{json .RepoDigests}},{{json .Os}},{{json .Architecture}}]'
     result = docker("image", "inspect", "--format", metadata, entry["reference"])
     if result.returncode:
         missing = "no such image" in result.stderr.lower()

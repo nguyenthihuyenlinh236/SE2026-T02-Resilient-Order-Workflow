@@ -39,7 +39,7 @@ class InventoryTests(unittest.TestCase):
             return subprocess.CompletedProcess(args, 0, "vfs", "")
         expected = next(image for image in self.data["images"].values() if image["reference"] == args[-1])
         return subprocess.CompletedProcess(args, 0, json.dumps([
-            "sha256:" + "f" * 64, ["example@" + expected["digest"]], "linux", "amd64", "",
+            "sha256:" + "f" * 64, ["example@" + expected["digest"]], "linux", "amd64",
         ]), "")
 
     def run_checks(self, with_docker=True):
@@ -115,7 +115,7 @@ class InventoryTests(unittest.TestCase):
             if args[0] == "info":
                 return self.observed_docker(*args)
             return subprocess.CompletedProcess(args, 0, json.dumps([
-                "sha256:" + "f" * 64, ["example@sha256:" + "b" * 64], "linux", "arm64", "",
+                "sha256:" + "f" * 64, ["example@sha256:" + "b" * 64], "linux", "arm64",
             ]), "")
 
         with patch.object(offline, "docker", side_effect=mismatch):
