@@ -103,6 +103,11 @@ class OrderGateAuthorityIntegrationTests {
             new java.util.concurrent.ConcurrentHashMap<>();
     private static final java.util.concurrent.ConcurrentMap<String, java.util.concurrent.CyclicBarrier> PROOF_BARRIERS =
             new java.util.concurrent.ConcurrentHashMap<>();
+    private static final java.util.concurrent.ConcurrentMap<String, java.util.concurrent.atomic.AtomicInteger>
+            DELIVERY_LOOKUPS = new java.util.concurrent.ConcurrentHashMap<>();
+    private record ProofPause(CountDownLatch entered, CountDownLatch release) { }
+    private static final java.util.concurrent.ConcurrentMap<String, ProofPause> DELIVERY_PAUSES =
+            new java.util.concurrent.ConcurrentHashMap<>();
     private static final java.util.concurrent.atomic.AtomicInteger FOLLOWED_REDIRECTS =
             new java.util.concurrent.atomic.AtomicInteger();
     private static final com.sun.net.httpserver.HttpsServer OWNER = proofServer();
@@ -152,6 +157,7 @@ class OrderGateAuthorityIntegrationTests {
     @Autowired OrderGateAuthority gate;
     @Autowired OrderEvidenceIntake evidence;
     @Autowired com.example.orderworkflow.order.service.OwnerJournalProofClient ownerProofClient;
+    @Autowired com.example.orderworkflow.order.service.OwnerJournalProofProperties proofProperties;
     @Autowired OrderStateMachine machine;
     @Autowired PlatformTransactionManager transactions;
     @Autowired ObjectMapper json;
@@ -1019,6 +1025,209 @@ class OrderGateAuthorityIntegrationTests {
         assertThat(authoritySnapshot(f, capture)).isEqualTo(authority);
     }
 
+    @ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"RESERVE", "CAPTURE", "COMMIT"})
+    void deliveryHarnessRetriesAfterDiscardingCommittedReceipt(String operation) throws Exception {
+        var f = order();
+        String id = UUID.randomUUID().toString();
+        Intent intent;
+        UUID attempt = null;
+        String resource = f.reservation();
+        String status;
+        ObjectNode result;
+        switch (operation) {
+            case "RESERVE" -> {
+                intent = canonicalIntent(f, operation, Map.of("reservationId", resource));
+                assertThat(persistence.insertIntent(f.orderId(), f.claim().token(), f.claim().generation(),
+                        intent)).isTrue();
+                status = "RESERVED";
+                result = json.createObjectNode().put("reservationId", resource).put("orderId", f.orderId())
+                        .put("status", status).put("reservedAt", "2026-12-05T06:00:00Z").putNull("reasonCode");
+            }
+            case "CAPTURE" -> {
+                var capture = capture(f, true);
+                intent = capture.intent();
+                attempt = capture.attempt();
+                resource = null;
+                status = "SUCCEEDED";
+                result = captureResult("POSTED", false);
+            }
+            case "COMMIT" -> {
+                var capture = capture(f, true);
+                send(step(capture.intent()), f.claim());
+                String captured = UUID.randomUUID().toString();
+                var successful = envelope(f, capture.intent(), captured, PAYMENT, capture.attempt(), null,
+                        "SUCCEEDED", 1);
+                assertThat(intake(successful, capture.intent(), captureResult("POSTED", false)).disposition())
+                        .isEqualTo(Disposition.ACCEPTED);
+                assertThat(persistence.applyCaptureEvidence(f.orderId(), f.claim().token(), f.claim().generation(),
+                        storedEvidenceId(PAYMENT, captured))).isTrue();
+                String commit = "delivery-commit";
+                intent = canonicalIntent(f, operation, Map.of("reservationId", resource, "commitId", commit));
+                assertThat(persistence.insertIntent(f.orderId(), f.claim().token(), f.claim().generation(),
+                        intent)).isTrue();
+                status = "COMMITTED";
+                result = json.createObjectNode().put("commitId", commit);
+            }
+            default -> throw new IllegalArgumentException(operation);
+        }
+        send(step(intent), f.claim());
+        boolean payment = "CAPTURE".equals(operation);
+        String source = payment ? PAYMENT : INVENTORY;
+        String token = payment ? PAYMENT_TOKEN : INVENTORY_TOKEN;
+        String path = proofPath(intent, 1);
+        var bytes = proof(f, intent, id, source, attempt, resource, status, 1, result);
+        var expected = json.readTree(wire(envelope(f, intent, id, source, attempt, resource, status, 1)));
+        var request = EvidenceDeliveryFixture.request(json, bytes, uri(""), token, "evidence-fixture",
+                Duration.ofSeconds(5));
+        var lookups = new java.util.concurrent.atomic.AtomicInteger();
+        DELIVERY_LOOKUPS.put(path, lookups);
+        PROOFS.put(path, new ProofReply(200, bytes, payment ? "payment" : "inventory", 0));
+        try {
+            var authority = deliveryAuthority(f);
+            assertThat(deliveryRows(source, id)).isEmpty();
+
+            // The observer checks HTTP status, but the simulated sender retains no receipt body.
+            assertThat(HTTP.send(request, HttpResponse.BodyHandlers.discarding()).statusCode()).isEqualTo(202);
+            var committed = deliveryRows(source, id);
+            assertThat(committed).hasSize(1);
+            assertThat(lookups.get()).isEqualTo(1);
+            assertThat(deliveryAuthority(f)).isEqualTo(authority);
+
+            PROOFS.remove(path);
+            var duplicate = HTTP.send(request, HttpResponse.BodyHandlers.ofString());
+            assertThat(duplicate.statusCode()).isEqualTo(202);
+            var receipt = json.readTree(duplicate.body());
+            assertThat(receipt.path("disposition").asText()).isEqualTo("DUPLICATE");
+            assertThat(receipt.path("evidenceId").asText()).isEqualTo(id);
+            var read = getEvidence(id, token);
+            assertThat(read.statusCode()).isEqualTo(200);
+            var queried = json.readTree(read.body());
+            assertThat(queried.path("evidence")).isEqualTo(expected);
+            assertThat(Instant.parse(queried.path("receivedAt").asText())).isEqualTo(
+                    ((java.sql.Timestamp) committed.get(0).get("received_at")).toInstant());
+            assertThat(queried.path("receivedAt")).isEqualTo(receipt.path("receivedAt"));
+            assertThat(deliveryRows(source, id)).isEqualTo(committed);
+            assertThat(deliveryAuthority(f)).isEqualTo(authority);
+            assertThat(lookups.get()).isEqualTo(1);
+            System.out.printf("F02-A simulated owner %s: POST=2 [202 body discarded, DUPLICATE], "
+                    + "GET=1, owner lookups=%d, committed rows=%d, authority unchanged%n",
+                    operation, lookups.get(), committed.size());
+        } finally {
+            PROOFS.remove(path);
+            DELIVERY_LOOKUPS.remove(path);
+        }
+    }
+
+    @Test
+    void deliveryHarnessKeepsOwnerCapacityIndependentAndReleasesFailedLookups() throws Exception {
+        var f = order();
+        var reserve = canonicalIntent(f, "RESERVE", Map.of("reservationId", f.reservation()));
+        assertThat(persistence.insertIntent(f.orderId(), f.claim().token(), f.claim().generation(), reserve)).isTrue();
+        send(step(reserve), f.claim());
+        String id = UUID.randomUUID().toString();
+        var result = json.createObjectNode().put("reservationId", f.reservation()).put("orderId", f.orderId())
+                .put("status", "RESERVED").put("reservedAt", "2026-12-05T06:00:00Z").putNull("reasonCode");
+        var bytes = proof(f, reserve, id, INVENTORY, null, f.reservation(), "RESERVED", 1, result);
+        var request = EvidenceDeliveryFixture.request(json, bytes, uri(""), INVENTORY_TOKEN, "evidence-fixture",
+                Duration.ofSeconds(5));
+        var inventory = new Facts(INVENTORY, f.orderId(), reserve.id(), "RESERVE", reserve.commandId(), null,
+                f.reservation(), "RESERVED", null, null, null, BigInteger.ONE, reserve.hash());
+        // A second owner fixture answers independently. No Payment business command is issued.
+        var paymentOrder = order();
+        var capture = capture(paymentOrder, true);
+        var captureIntent = capture.intent();
+        var payment = new Facts(PAYMENT, paymentOrder.orderId(), captureIntent.id(), "CAPTURE",
+                captureIntent.commandId(), capture.attempt(), null, "SUCCEEDED", null, new BigDecimal("100.00"),
+                "VND", BigInteger.ONE, captureIntent.hash());
+        var paymentProof = proof(paymentOrder, captureIntent, UUID.randomUUID().toString(), PAYMENT,
+                capture.attempt(), null, "SUCCEEDED", 1, captureResult("POSTED", false));
+        String inventoryPath = proofPath(reserve, 1);
+        String paymentPath = proofPath(captureIntent, 1);
+        int capacity = proofProperties.maxInFlightPerOwner();
+        var pause = new ProofPause(new CountDownLatch(capacity), new CountDownLatch(1));
+        var calls = new java.util.concurrent.atomic.AtomicInteger();
+        var paymentCalls = new java.util.concurrent.atomic.AtomicInteger();
+        var pool = Executors.newFixedThreadPool(capacity);
+        PROOFS.put(paymentPath, new ProofReply(200, paymentProof, "payment", 0));
+        PROOFS.put(inventoryPath, new ProofReply(503, new byte[0], "inventory", 0));
+        DELIVERY_LOOKUPS.put(inventoryPath, calls);
+        DELIVERY_LOOKUPS.put(paymentPath, paymentCalls);
+        DELIVERY_PAUSES.put(inventoryPath, pause);
+        try {
+            var post = HTTP.sendAsync(request, HttpResponse.BodyHandlers.ofString());
+            var inFlight = new java.util.ArrayList<java.util.concurrent.Future<?>>();
+            for (int i = 1; i < capacity; i++) {
+                inFlight.add(pool.submit(() -> assertProofCapacityUnavailable(inventory)));
+            }
+            assertThat(pause.entered().await(proofProperties.requestTimeout().toMillis(), TimeUnit.MILLISECONDS))
+                    .isTrue();
+            assertProofCapacityUnavailable(inventory);
+            assertThat(calls.get()).isEqualTo(capacity);
+            assertThat(ownerProofClient.read(payment, "evidence-fixture")).isEqualTo(paymentProof);
+            assertThat(paymentCalls.get()).isOne();
+            assertThat(post.isDone()).isFalse();
+            assertThat(jdbc.queryForObject("SELECT order_id FROM orders WHERE order_id=? FOR UPDATE NOWAIT",
+                    String.class, f.orderId())).isEqualTo(f.orderId());
+            assertThat(deliveryRows(INVENTORY, id)).isEmpty();
+
+            pause.release().countDown();
+            assertError(post.get(5, TimeUnit.SECONDS), 503, "SERVICE_UNAVAILABLE");
+            for (var lookup : inFlight) lookup.get(5, TimeUnit.SECONDS);
+            assertThat(deliveryRows(INVENTORY, id)).isEmpty();
+            DELIVERY_PAUSES.remove(inventoryPath);
+            PROOFS.put(inventoryPath, new ProofReply(200, bytes, "inventory", 0));
+            var accepted = HTTP.send(request, HttpResponse.BodyHandlers.ofString());
+            assertThat(accepted.statusCode()).isEqualTo(202);
+            assertThat(json.readTree(accepted.body()).path("disposition").asText()).isEqualTo("ACCEPTED");
+            assertThat(calls.get()).isEqualTo(capacity + 1);
+            assertThat(deliveryRows(INVENTORY, id)).hasSize(1);
+            System.out.printf("F02-A proof capacity: %d Inventory lookups held, overflow rejected, "
+                    + "Payment lookups=%d, Inventory retry accepted after failure%n", capacity, paymentCalls.get());
+        } finally {
+            pause.release().countDown();
+            pool.shutdownNow();
+            DELIVERY_PAUSES.remove(inventoryPath);
+            DELIVERY_LOOKUPS.remove(inventoryPath);
+            DELIVERY_LOOKUPS.remove(paymentPath);
+            PROOFS.remove(inventoryPath);
+            PROOFS.remove(paymentPath);
+        }
+    }
+
+    private void assertProofCapacityUnavailable(Facts facts) {
+        assertThatThrownBy(() -> ownerProofClient.read(facts, "evidence-fixture"))
+                .isInstanceOfSatisfying(OrderException.class, error -> assertThat(error.status()).isEqualTo(503));
+    }
+
+    private java.util.List<Map<String, Object>> deliveryRows(String source, String id) {
+        return jdbc.queryForList("""
+                SELECT * FROM verified_evidence
+                WHERE source_service=? AND payload->'_envelope'->>'evidenceId'=?
+                """, source, id);
+    }
+
+    private Map<String, Object> deliveryAuthority(Fixture f) {
+        return jdbc.queryForMap("""
+                SELECT to_jsonb(o) AS order_state, to_jsonb(s) AS saga_state,
+                  (SELECT jsonb_agg(to_jsonb(p) ORDER BY p.obligation_id) FROM payment_obligations p
+                   WHERE p.order_id=o.order_id) AS obligations,
+                  (SELECT jsonb_agg(to_jsonb(a) ORDER BY a.attempt_id)
+                   FROM payment_attempts a JOIN payment_obligations p USING(obligation_id)
+                   WHERE p.order_id=o.order_id) AS attempts,
+                  (SELECT jsonb_agg(to_jsonb(i) ORDER BY i.intent_id) FROM saga_intents i
+                   WHERE i.saga_id=s.saga_id) AS intents,
+                  (SELECT jsonb_agg(to_jsonb(st) ORDER BY st.step_id) FROM saga_steps st
+                   WHERE st.saga_id=s.saga_id) AS steps,
+                  (SELECT count(*) FROM saga_attempts a JOIN saga_steps st USING(step_id)
+                   WHERE st.saga_id=s.saga_id) AS sends_and_queries,
+                  (SELECT count(*) FROM gate_invocations g JOIN saga_intents i USING(intent_id)
+                   WHERE i.saga_id=s.saga_id) AS gate_decisions,
+                  (SELECT count(*) FROM outbox_events e WHERE e.aggregate_id=o.order_id) AS outbox
+                FROM orders o JOIN sagas s USING(order_id) WHERE o.order_id=?
+                """, f.orderId());
+    }
+
     @Test
     void evidenceHttpFailsClosedForMalformedUnavailableAndClosureProof() throws Exception {
         var f = order();
@@ -1222,7 +1431,7 @@ class OrderGateAuthorityIntegrationTests {
     }
 
     private HttpResponse<String> getEvidence(String id, String token) throws Exception {
-        return HTTP.send(HttpRequest.newBuilder(uri("/internal/v1/saga/evidence/" + id))
+        return HTTP.send(HttpRequest.newBuilder(uri("/internal/v1/saga/evidence/" + id)).timeout(Duration.ofSeconds(5))
                 .header("Authorization", "Bearer " + token).header("X-Correlation-Id", "evidence-fixture")
                 .GET().build(), HttpResponse.BodyHandlers.ofString());
     }
@@ -1243,7 +1452,10 @@ class OrderGateAuthorityIntegrationTests {
             });
             server.createContext("/internal/v1/journal-proofs/", exchange -> {
                 try (exchange) {
-                    var reply = PROOFS.get(exchange.getRequestURI().toString());
+                    String path = exchange.getRequestURI().toString();
+                    var lookups = DELIVERY_LOOKUPS.get(path);
+                    if (lookups != null) lookups.incrementAndGet();
+                    var reply = PROOFS.get(path);
                     if (reply == null) {
                         exchange.sendResponseHeaders(404, -1);
                         return;
@@ -1263,6 +1475,19 @@ class OrderGateAuthorityIntegrationTests {
                             return;
                         } catch (java.util.concurrent.TimeoutException | java.util.concurrent.BrokenBarrierException failure) {
                             exchange.sendResponseHeaders(503, -1);
+                            return;
+                        }
+                    }
+                    var pause = DELIVERY_PAUSES.get(path);
+                    if (pause != null) {
+                        pause.entered().countDown();
+                        try {
+                            if (!pause.release().await(5, TimeUnit.SECONDS)) {
+                                exchange.sendResponseHeaders(503, -1);
+                                return;
+                            }
+                        } catch (InterruptedException interrupted) {
+                            Thread.currentThread().interrupt();
                             return;
                         }
                     }
