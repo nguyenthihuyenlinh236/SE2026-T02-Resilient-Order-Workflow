@@ -36,6 +36,13 @@ import org.springframework.security.web.csrf.XorCsrfTokenRequestAttributeHandler
 @Configuration(proxyBeanMethods = false)
 @EnableConfigurationProperties(AuthSettings.class)
 class OrderSecurity {
+    private static final java.util.regex.Pattern ATTEMPT_PATH =
+            java.util.regex.Pattern.compile("/api/v1/orders/[^/]+/payment-attempts");
+
+    static boolean isAttemptPost(HttpServletRequest request) {
+        return "POST".equals(request.getMethod()) && ATTEMPT_PATH.matcher(request.getServletPath()).matches();
+    }
+
     @Bean
     PasswordEncoder orderPasswordEncoder() {
         return PasswordEncoderFactories.createDelegatingPasswordEncoder();
@@ -80,7 +87,8 @@ class OrderSecurity {
     @Bean
     SecurityFilterChain orderSecurityFilterChain(HttpSecurity http, ObjectMapper json, AuthSettings settings, Clock clock,
             HttpSessionSecurityContextRepository contexts, HttpSessionCsrfTokenRepository tokens,
-            PublicAccounts accounts) throws Exception {
+            PublicAccounts accounts, @Value("${order.payment-attempt.http-enabled:false}") boolean attemptEnabled)
+            throws Exception {
         var masking = new XorCsrfTokenRequestAttributeHandler();
         var headerOnly = new CsrfTokenRequestHandler() {
             @Override
@@ -98,21 +106,23 @@ class OrderSecurity {
                 .securityContext(context -> context.securityContextRepository(contexts))
                 .csrf(csrf -> csrf.csrfTokenRepository(tokens).csrfTokenRequestHandler(headerOnly))
                 .logout(logout -> logout.disable())
-                .addFilterBefore(new AuthRequestGuard(settings, json, clock, accounts), CsrfFilter.class)
+                .addFilterBefore(new AuthRequestGuard(settings, json, clock, accounts, attemptEnabled), CsrfFilter.class)
                 .requestCache(cache -> cache.disable())
                 .exceptionHandling(errors -> errors
                         .authenticationEntryPoint((request, response, error) ->
                                 writeError(json, response, 401, "UNAUTHENTICATED", "Authentication required"))
                         .accessDeniedHandler((request, response, error) -> {
                             var authentication = SecurityContextHolder.getContext().getAuthentication();
-                            if ("POST".equals(request.getMethod()) && "/api/v1/orders".equals(request.getServletPath())
+                            if (("POST".equals(request.getMethod()) && "/api/v1/orders".equals(request.getServletPath())
+                                    || attemptEnabled && isAttemptPost(request))
                                     && (authentication == null || authentication instanceof AnonymousAuthenticationToken)) {
                                 writeError(json, response, 401, "UNAUTHENTICATED", "Authentication required");
                                 return;
                             }
                             writeError(json, response, 403, "FORBIDDEN", "Access denied");
                         }))
-                .authorizeHttpRequests(routes -> routes
+                .authorizeHttpRequests(routes -> {
+                    routes
                         .requestMatchers(HttpMethod.GET, "/actuator/health").permitAll()
                         .requestMatchers(HttpMethod.GET, "/api/v1/auth/csrf").permitAll()
                         .requestMatchers(HttpMethod.POST, "/api/v1/auth/login", "/api/v1/auth/logout").permitAll()
@@ -121,8 +131,12 @@ class OrderSecurity {
                         .requestMatchers(HttpMethod.GET, "/api/v1/orders/{orderId}")
                             .hasAnyAuthority("PUBLIC_CUSTOMER", "PUBLIC_OPERATOR")
                         .requestMatchers(HttpMethod.POST, "/api/v1/orders").hasAuthority("PUBLIC_CUSTOMER")
-                        .requestMatchers(HttpMethod.GET, "/api/v1/catalog/items").hasAuthority("PUBLIC_CUSTOMER")
-                        .anyRequest().denyAll())
+                        .requestMatchers(HttpMethod.GET, "/api/v1/catalog/items").hasAuthority("PUBLIC_CUSTOMER");
+                    if (attemptEnabled) {
+                        routes.requestMatchers(OrderSecurity::isAttemptPost).hasAuthority("PUBLIC_CUSTOMER");
+                    }
+                    routes.anyRequest().denyAll();
+                })
                 .build();
     }
 
