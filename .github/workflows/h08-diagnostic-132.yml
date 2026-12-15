@@ -1,7 +1,7 @@
-name: H08 diagnostic 132
+name: H08 verification 132
 on:
   push:
-    branches: [diagnostic/32-h08-runtime-132]
+    branches: [diagnostic/32-h08-verification-132]
     paths: [.github/workflows/h08-diagnostic-132.yml]
 permissions:
   contents: read
@@ -11,7 +11,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 40
     env:
-      APP: 68237f910f8172cd26ad0a6f701638936ecbfadd
+      APP: cfa5428a15d719a32bfb06ccf3598c2caae39dff
     steps:
       - name: Provenance
         run: |
@@ -87,9 +87,6 @@ jobs:
               src = tmp/name
               lines = src.read_text(errors="replace").splitlines() if src.exists() else []
               safe = [s for s in lines if re.fullmatch(r"(Ran \d+ tests in [0-9.]+s|OK|FAILED \([a-z=, 0-9]+\)|\[INFO\] (BUILD (SUCCESS|FAILURE)|Tests run: \d+, Failures: \d+, Errors: \d+, Skipped: \d+))",s)]
-              for marker in ("429", "No space left on device", "Non-resolvable parent POM", "Could not transfer artifact", "COMPILATION ERROR", "There are test failures", "Docker environment", "Connection timed out"):
-                  if any(marker in line for line in lines):
-                      safe.append(marker)
               print(safe)
               (out/(name+".txt")).write_text("\n".join(safe))
           ok = True
@@ -99,7 +96,7 @@ jobs:
                   ok = False
                   continue
               d = json.loads(src.read_text())
-              keys = "issue scenario config run_id at finished status baseline sha dirty assertions timeline cleanup owner_get foreign_get hp1 hp2 stage java artifacts environment before committed after snapshots order_id correlation_id error exit".split()
+              keys = "issue scenario config run_id at finished status baseline sha dirty assertions timeline cleanup owner_get foreign_get hp1 hp2 stage java artifacts environment before committed after snapshots order_id correlation_id error exit assertion_id".split()
               data = {k:d[k] for k in keys if k in d}
               raw = json.dumps(data)
               if re.search(r"(?i)password|bearer |cookie|authorization|private key|jdbc:|https?://|token|secret|/home/",raw):
@@ -122,7 +119,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: h08-132
+          name: h08-132-correction
           path: ${{ env.OUT }}/
           if-no-files-found: error
           retention-days: 14
