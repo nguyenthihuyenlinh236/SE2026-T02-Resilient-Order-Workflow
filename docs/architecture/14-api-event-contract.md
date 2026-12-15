@@ -191,7 +191,7 @@ Gate invocation và Closure dùng schema/fencing riêng tại §13.4. Evidence i
 | Endpoint / method | Input (nguồn; kiểu; bắt buộc/null; validation) | Output 2xx | HTTP error và mã lỗi |
 |---|---|---|---|
 | `POST /api/v1/orders` | Session + CSRF; Idempotency-Key scope `principalId + key`; body không nhận customerId/amount: `storeId`, `items`, `paymentMethod`, `paymentConsent=true`. Catalog thuộc Order xác minh SKU/giá và lưu pricing snapshot, consent, principal, reservationId trước dispatch. | `202 Accepted`: snapshot tiếp nhận ban đầu gồm orderId/status/createdAt/expireAt/correlationId; replay trả đúng snapshot này. | `400/401/403`; `409 IDEMPOTENCY_KEY_CONFLICT`; timeout retry cùng key. Không gia hạn TTL, không tin X-Client-Id/customerId/amount. |
-| `GET /api/v1/orders/{orderId}` | Session bắt buộc; principal phải là owner hoặc Operator được cấp quyền. | `200`: schema mục 4.2 gồm Order/time/store/items pricing snapshot, Reservation, obligation/current Attempt, `attempts[]`, `canRetryPayment/retryReason`; không lộ token, balance hay payload nội bộ. | `401 UNAUTHENTICATED`, `403 ORDER_ACCESS_DENIED`, `404 ORDER_NOT_FOUND`; GET không tạo effect. |
+| `GET /api/v1/orders/{orderId}` | Session bắt buộc; CUSTOMER là owner hoặc OPERATOR có quyền hiện hành đúng Order (§13.1). | `200`: schema mục 4.2 gồm Order/time/store/items pricing snapshot, Reservation, obligation/current Attempt, `attempts[]`, `canRetryPayment/retryReason`; không lộ token, balance hay payload nội bộ. | `401 UNAUTHENTICATED`, `403 ORDER_ACCESS_DENIED`, `404 ORDER_NOT_FOUND`; GET không tạo effect. |
 | `POST /api/v1/orders/{orderId}/payment-attempts` | Session + CSRF + owner; Idempotency-Key scope principal+Order; body `paymentMethod` và consent reference, không nhận amount. | `202`: Attempt snapshot gồm attemptId, obligationId, commandId (UUID kỹ thuật canonical), status, reasonCode, amount/currency và acceptedAt. | `409` khi key khác payload, Attempt hiện hành UNKNOWN/IN_PROGRESS, không retryable hoặc race thua; `410 ORDER_EXPIRED`; `401/403`. |
 
 ### 3.4.2. Internal API – Inventory Service
@@ -275,7 +275,7 @@ Quy tắc:
 
 ### 4.2. Tra cứu Order
 
-**Schema request:** không có body; session bắt buộc; path `orderId` bắt buộc; principal phải là owner hoặc Operator có quyền. **Schema response:** các trường Order/time/correlation, Reservation state, Payment Obligation, currentAttemptId, `attempts[]` với status/reasonCode an toàn cho UI và `canRetryPayment/retryReason`. Các giá trị `obligationId`, `currentAttemptId` và `attempts[].attemptId` dùng UUID kỹ thuật canonical, giữ nullable của read model. Không trả claim token, generation nội bộ, ledger/balance, payload hash hoặc credential.
+**Schema request:** không có body; session bắt buộc; path `orderId` bắt buộc; CUSTOMER phải là owner, OPERATOR phải có quyền chính xác theo §13.1. **Schema response:** các trường Order/time/correlation, Reservation state, Payment Obligation, currentAttemptId, `attempts[]` với status/reasonCode an toàn cho UI và `canRetryPayment/retryReason`. Các giá trị `obligationId`, `currentAttemptId` và `attempts[].attemptId` dùng UUID kỹ thuật canonical, giữ nullable của read model. Không trả claim token, generation nội bộ, ledger/balance, payload hash hoặc credential.
 
 | Thuộc tính | Đặc tả |
 |---|---|
@@ -284,6 +284,10 @@ Quy tắc:
 | Bên gọi | Client hoặc thành phần được cấp quyền |
 | Thành công | `200 OK` |
 | Lỗi chính | `404 ORDER_NOT_FOUND` |
+
+**CR-O01-GET-01.** GET kiểm tài khoản ACTIVE, vai trò, ownership hoặc quyền chính xác, dữ liệu trả về và quyền retry trong cùng snapshot PostgreSQL read-only REPEATABLE READ. Áp dụng thu hồi đã commit trước snapshot; lượt đọc đang thực hiện có thể hoàn tất theo snapshot đã xác lập. Không dùng quyền cache khi DB lỗi. Không tạo tác dụng nghiệp vụ, trả `Cache-Control: no-store` cả khi lỗi. Không có session hợp lệ trả 401 UNAUTHENTICATED. Với danh tính hợp lệ, Order không tồn tại trả 404 ORDER_NOT_FOUND; Order tồn tại nhưng không có quyền (kể cả đã thu hồi grant) trả 403 ORDER_ACCESS_DENIED. Lỗi không chứa snapshot.
+
+Chỉ công khai `attempts[].reasonCode` thuộc danh sách ban đầu gồm `PROVIDER_DECLINED`; mã khác trả null, giữ nguyên giá trị lưu. Quyền retry theo người gọi xem §13.2.
 
 Response mẫu cho kịch bản retry Payment tại §13.2, độc lập với kịch bản Capture/Refund tại §6:
 
@@ -1171,13 +1175,17 @@ Các contract dưới đây là **mục tiêu thiết kế**. Endpoint hiện c�
 | `POST /api/v1/auth/logout` | Session + CSRF | `204`, invalidate session/cookie | Idempotent; session hết hạn vẫn không mở quyền mới |
 | `GET /api/v1/auth/me` | Session | `200 {principalId, displayName, roles}` tối thiểu | `401 UNAUTHENTICATED` |
 
-Public Create/Get/Request Attempt kiểm session và owner trước idempotency replay để không làm lộ snapshot. Key Create scope `principalId + key`; cùng key khác principal là namespace khác, nhưng mỗi principal chỉ xem Order của mình. Recovery dùng principal/consent snapshot đã commit, không phụ thuộc session còn sống. Internal API chỉ tin service identity và operation role; không chuyển cookie người dùng sang service đích.
+Public Create và Request Attempt chỉ dành cho CUSTOMER. Kiểm session và quyền trước replay; key Create theo `principalId + key`. CUSTOMER chỉ đọc và yêu cầu Attempt cho Order của mình. Ngoại lệ chỉ cho GET Order: OPERATOR phải có grant hiện hành `ORDER_READ:<orderId>` khớp chính xác theo DB15 §14.1. Vai trò OPERATOR không tự cấp quyền đọc, không cấp Create, Attempt, Capture, Refund, thay đổi trạng thái/ledger hoặc reconciliation nội bộ. `/auth/me` chỉ công khai vai trò danh tính trong roles, không trả grant.
+
+Xác minh lại tài khoản và vai trò hiện hành cho session được bảo vệ. Tài khoản mất, bị vô hiệu hóa hoặc danh tính thay đổi/không hợp lệ làm mất hiệu lực session và trả 401 UNAUTHENTICATED. Lỗi DB phải từ chối truy cập, không dùng quyền cũ. Recovery dùng principal/consent snapshot đã commit, không phụ thuộc session còn sống. Internal API chỉ tin service identity và operation role; không chuyển cookie người dùng sang service đích.
 
 Session idle/absolute timeout là cấu hình; hết hạn trả `401 UNAUTHENTICATED`, không làm hủy Order/intent đã commit. Logout idempotent xóa cookie và server session. CSRF token gắn với phiên/anonymous bootstrap, rotate sau login và không được đưa vào URL/log.
 
 Catalog tối thiểu cho UI: `GET /api/v1/catalog/items?storeId={storeId}` yêu cầu session, trả `200 {storeId,currency,priceVersion,items:[{sku,name,unitPrice,availableForOrder}]}`; `unitPrice` là decimal string. Đây là read model do Order sở hữu/đồng bộ từ nguồn giá authoritative, chỉ giúp UI hiển thị. Create vẫn đọc lại catalog hiện hành trong transaction, xác minh SKU/giá/version và lưu snapshot; client không gửi hoặc quyết định amount. `400 INVALID_STORE`, `404 CATALOG_NOT_FOUND`, `401/403`, `5xx`; cache dùng ETag nhưng Create không tin cache client.
 
 ### 13.2. Payment Attempt public contract
+
+Trong GET, `canRetryPayment` là gợi ý cho người gọi. CUSTOMER owner dùng cùng quyết định eligibility hiện hành với cấp Attempt, giữ ngữ nghĩa `retryReason` hiện có (`ATTEMPT_ALREADY_OPEN` hoặc null). OPERATOR luôn nhận false và null tương ứng. `attempts[].retryable` vẫn phản ánh kết quả nghiệp vụ đã xác minh. GET không giữ chỗ hay cấp quyền tạo Attempt; khi xử lý lệnh phải kiểm tra lại dưới khóa.
 
 Ví dụ request và response cho cùng Attempt hiện hành tại §4.2. `obligationId`, `attemptId` và `commandId` của response dùng UUID kỹ thuật canonical do Order cấp.
 

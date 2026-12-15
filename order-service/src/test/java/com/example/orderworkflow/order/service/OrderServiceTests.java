@@ -21,6 +21,7 @@ import org.junit.jupiter.api.extension.ExtendWith;
 import org.mockito.ArgumentCaptor;
 import org.mockito.Mock;
 import com.example.orderworkflow.order.security.OrderPrincipal;
+import com.example.orderworkflow.order.security.PublicAccounts;
 import org.mockito.junit.jupiter.MockitoExtension;
 
 import com.example.orderworkflow.order.api.OrderDtos.CreateOrderRequest;
@@ -39,13 +40,14 @@ class OrderServiceTests {
     @Mock SagaRepository sagaRepository;
     @Mock SagaPersistenceRepository persistence;
     @Mock OrderPrincipal principal;
+    @Mock PublicAccounts accounts;
     OrderService service;
 
     @BeforeEach
     void setUp() {
         org.mockito.Mockito.lenient().when(principal.principalId()).thenReturn("CLIENT-001");
-        when(principal.roles()).thenReturn(List.of("CUSTOMER"));
-        service = new OrderService(repository, sagaRepository, persistence,
+        org.mockito.Mockito.lenient().when(principal.roles()).thenReturn(List.of("CUSTOMER"));
+        service = new OrderService(repository, sagaRepository, persistence, accounts,
                 new ObjectMapper().registerModule(new JavaTimeModule())
                         .disable(com.fasterxml.jackson.databind.SerializationFeature.WRITE_DATES_AS_TIMESTAMPS),
                 Duration.ofMinutes(15));

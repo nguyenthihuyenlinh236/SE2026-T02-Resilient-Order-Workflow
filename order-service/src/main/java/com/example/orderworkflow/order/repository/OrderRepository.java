@@ -104,19 +104,22 @@ public class OrderRepository {
     }
 
     // The caller holds a repeatable-read snapshot across the aggregate and its collections.
-    public Optional<OrderView> findOwnedOrder(String orderId, String owner) {
+    public Optional<OrderView> findReadableOrder(String orderId, String principalId) {
         var order = jdbc.query("""
                 SELECT o.status, o.created_at, o.expire_at,
                     o.store_id, o.total_amount, o.currency, o.payment_consent_reference, o.reservation_status,
                     o.correlation_id, p.obligation_id, p.current_attempt_id
                 FROM orders o LEFT JOIN payment_obligations p USING(order_id)
-                WHERE o.order_id=? AND o.owner_principal_id=? AND o.consent_status='VERIFIED'
+                JOIN users reader ON reader.principal_id=? AND reader.status='ACTIVE'
+                WHERE o.order_id=? AND o.consent_status='VERIFIED' AND o.owner_principal_id IS NOT NULL
+                  AND (('CUSTOMER'=ANY(reader.roles) AND o.owner_principal_id=reader.principal_id)
+                    OR ('OPERATOR'=ANY(reader.roles) AND ('ORDER_READ:' || o.order_id)=ANY(reader.roles)))
                 """, (rs, row) -> new OrderView(orderId, rs.getString("status"), rs.getTimestamp("created_at").toInstant(),
                     rs.getTimestamp("expire_at").toInstant(), rs.getString("store_id"), List.of(),
                     rs.getBigDecimal("total_amount").toPlainString(), rs.getString("currency"),
                     rs.getString("payment_consent_reference"), rs.getString("reservation_status"),
                     rs.getObject("obligation_id", UUID.class), rs.getObject("current_attempt_id", UUID.class),
-                    List.of(), rs.getString("correlation_id")), orderId, owner).stream().findFirst();
+                    List.of(), rs.getString("correlation_id")), principalId, orderId).stream().findFirst();
         if (order.isEmpty() && Boolean.TRUE.equals(jdbc.queryForObject(
                 "SELECT EXISTS(SELECT 1 FROM orders WHERE order_id=?)", Boolean.class, orderId))) {
             throw new OrderException(403, "ORDER_ACCESS_DENIED", "Access denied");
