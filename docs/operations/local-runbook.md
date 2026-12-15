@@ -7,7 +7,11 @@
 3. Chạy `docker compose up -d --wait`, kiểm `docker compose ps` cho PostgreSQL, DB bootstrap Notification, RabbitMQ và topology. Sau đó khởi động Order, Inventory và Payment theo [README](../../README.md#chạy-và-kiểm-tra). Flyway dùng migration đi kèm revision của từng service.
 4. Kiểm `/actuator/health` trên 8081, 8082 và 8083. Dừng khi health khác UP hoặc Flyway báo lỗi. Lưu tên service, revision và thông báo lỗi đã loại dữ liệu nhạy cảm. Xem hướng dẫn dừng trong README để giữ dữ liệu local.
 
-Notification có database và role runtime/migration riêng. Compose gốc provision hạ tầng; [CP1](../../infra/cd/README.md) chỉ khởi động ba backend. Frontend có [hướng dẫn mock và Order HTTPS](../../frontend/README.md) riêng.
+Compose local chạy một node PostgreSQL và một node RabbitMQ. Môi trường single-node không có HA và chỉ dùng để phát triển, kiểm thử hoặc diễn tập.
+
+Notification có database và role runtime/migration riêng. Compose gốc provision hạ tầng; [CP1](../../infra/cd/README.md) kiểm image và health của Order, Inventory, Payment. Notification nằm ngoài phạm vi image/health smoke CP1.
+
+[Frontend](../../frontend/README.md) ở mock mode chỉ dùng fixture cục bộ. Ở real mode, proxy chỉ mở các route Auth và Catalog được liệt kê trong hướng dẫn frontend. Order HTTPS có [demo Create/Get riêng](../../order-service/README.md). Dùng đúng route được hỗ trợ của từng cách chạy.
 
 Trên Windows, bootstrap Notification cần script shell dùng LF. Nếu container bootstrap báo `set: Illegal option` hoặc lỗi cú pháp từ `sh`, kiểm `git ls-files --eol infra/postgres/bootstrap-notification.sh`. Nếu hiện `w/crlf`, dùng checkout mới theo lệnh clone trong README để giữ LF. Giữ nguyên checkout và volume đang có dữ liệu.
 
