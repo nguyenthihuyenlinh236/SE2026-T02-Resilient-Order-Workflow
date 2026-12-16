@@ -16,6 +16,8 @@ import sys
 import tempfile
 from threading import Barrier, Lock, Thread
 import time
+from urllib.error import HTTPError
+from urllib.request import Request, urlopen
 
 sys.dont_write_bytecode = True
 from forward_gate_https import Fixture, require, run, uid
@@ -32,6 +34,8 @@ class DeliveryFixture(Fixture):
         self.callback_barrier = None
         self.drop_post = False
         self.drop_get = False
+        self.java_options = (os.environ.get("JAVA_TOOL_OPTIONS", "")
+                             + " -XX:TieredStopAtLevel=1 -XX:ActiveProcessorCount=2").strip()
 
     def sql(self, database, query):
         result = super().sql(database, query)
@@ -40,7 +44,8 @@ class DeliveryFixture(Fixture):
         return result
 
     def boot(self, service, database, port, options):
-        options = dict(options, SPRING_DATASOURCE_HIKARI_MAXIMUM_POOL_SIZE="4", SERVER_TOMCAT_THREADS_MAX="8")
+        options = dict(options, SPRING_DATASOURCE_HIKARI_MAXIMUM_POOL_SIZE="4", SERVER_TOMCAT_THREADS_MAX="8",
+                       JAVA_TOOL_OPTIONS=self.java_options)
         if service == "order-service":
             options.update(ORDER_EVIDENCE_PROOF_INVENTORY_BASE_URL=f"https://127.0.0.1:{self.proxy.server_port}",
                            ORDER_EVIDENCE_PROOF_MAX_IN_FLIGHT_PER_OWNER="2")
@@ -121,6 +126,7 @@ class DeliveryFixture(Fixture):
                                        "items": [{"sku": "SKU", "quantity": 3}]}, key)
         status, result = self.post("/internal/v1/reservations", key, body)
         require(status == 200 and result["status"] == "RESERVED", f"Reserve seed failed: {status} {result}")
+        return body
 
     def commit(self):
         self.seed_commit_prerequisites()
@@ -146,26 +152,42 @@ class DeliveryFixture(Fixture):
                 """)
         self.reserve()
 
-    def pump(self, method):
+    def pump(self, method, previous_pid=None):
         maven = shutil.which("mvn.cmd" if os.name == "nt" else "mvn")
         require(maven is not None, "Maven is required")
         command = [maven, "-B", "-pl", "inventory-service", "-am",
                    f"-Dtest=InventoryEvidenceOrderHttpsIT#{method}", "-Dsurefire.failIfNoSpecifiedTests=false"]
         if self.args.maven_repo:
             command += ["-o", f"-Dmaven.repo.local={self.args.maven_repo}"]
+        marker = self.folder / f"{method}.pid"
         run(command + ["test"], env=dict(os.environ,
+            JAVA_TOOL_OPTIONS=self.java_options,
             INVENTORY_FIXTURE_JDBC=f"jdbc:postgresql://127.0.0.1:{self.args.pg_port}/{self.inventory_db}",
             INVENTORY_FIXTURE_USER=self.args.pg_user, ORDER_INTERNAL_INVENTORY_TOKEN=self.outbound,
             INVENTORY_DELIVERY_ORIGIN=f"https://127.0.0.1:{self.proxy.server_port}",
-            INVENTORY_DELIVERY_TRUSTSTORE=(self.folder / "trust.p12").as_uri()))
+            INVENTORY_DELIVERY_TRUSTSTORE=(self.folder / "trust.p12").as_uri(),
+            INVENTORY_SENDER_PID_MARKER=str(marker), INVENTORY_PREVIOUS_SENDER_PID=str(previous_pid or "")))
+        return int(marker.read_text(encoding="utf-8"))
 
     def verify(self):
         self.seed()
-        self.reserve()
+        reserve = self.reserve()
+        # Warm the service-authenticated read paths without inserting the evidence being tested.
+        proof = self.read_proof(reserve, "RESERVE")
+        probe = Request(f"https://127.0.0.1:{self.order_port}/internal/v1/saga/evidence/{proof['evidenceId']}",
+                        headers={"Authorization": f"Bearer {self.outbound}", "X-Correlation-Id": "trace"})
+        try:
+            with urlopen(probe, context=self.tls, timeout=5) as response:
+                require(False, f"Order already stores the seeded proof: {response.status}")
+        except HTTPError as failure:
+            require(failure.code == 404, f"Order GET warm-up failed: {failure.code}")
         before = self.snapshot()
         self.drop_post = self.drop_get = True
         start = len(self.events)
-        self.pump("replaysAfterLostPostAndGetReceipts")
+        original = self.pump("persistsGetAfterLostPostReceipt")
+        replacement = self.pump("resumesPersistedGetInNewJvm", previous_pid=original)
+        replay = self.pump("resumesPersistedPostInNewJvm", previous_pid=replacement)
+        require(len({original, replacement, replay}) == 3, "Expected three distinct sender JVMs")
         events = self.events[start:]
         submits = [event for event in events if event[0] == "POST"]
         require([(event[1], event[2].get("disposition"), event[4]) for event in submits]
@@ -178,7 +200,8 @@ class DeliveryFixture(Fixture):
         require(self.snapshot() == before, "Sender modified Inventory effect or proof")
         require(self.sql(self.order_db, "SELECT count(*) FROM verified_evidence WHERE source_service='inventory-service'")
                 == "1", "Replay created extra Order evidence")
-        print("PASS lost receipt: real committed ACCEPTED, dropped HTTP responses, exact POST DUPLICATE, one B0 lookup")
+        print(f"PASS sender restart: JVMs {original} -> {replacement} -> {replay}; persisted POST -> GET -> POST; "
+              "committed ACCEPTED and GET receipts dropped; exact POST DUPLICATE; one B0 lookup")
 
         self.commit()
         self.seed_second_order()
@@ -208,6 +231,9 @@ class DeliveryFixture(Fixture):
               f"observed concurrent POST={self.peak['POST']} B0={self.peak['B0']}; "
               f"B0 elapsed_ms={[round(event[5], 3) for event in callbacks]}; "
               f"B1 elapsed_ms={[round(event[5], 3) for event in submits]}; Order evidence=3")
+        print("DB timing scope: sender pool max=4, checkout timeout=250 ms; checkout+begin is combined; "
+              "commit measures the successful JDBC call including acknowledgment. JDBC active/pending are point samples. "
+              "Pool saturation, lost or late commit acknowledgments and a hard wall-clock deadline are NOT_VERIFIED here.")
 
 
 def main():

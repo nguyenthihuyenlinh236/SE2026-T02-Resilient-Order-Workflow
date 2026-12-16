@@ -6,6 +6,9 @@ import static org.mockito.Mockito.doAnswer;
 
 import com.example.orderworkflow.inventory.repository.InventoryEvidenceDeliveryClaims.Claim;
 import com.zaxxer.hikari.HikariDataSource;
+import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.Locale;
@@ -80,18 +83,34 @@ class InventoryEvidenceOrderHttpsIT {
     }
 
     @Test
-    void replaysAfterLostPostAndGetReceipts() {
+    void persistsGetAfterLostPostReceipt() throws IOException {
+        assertDelivery("PENDING", "POST", 0);
         assertThat(sender.runOnce()).isTrue();
         assertDelivery("PENDING", "GET", 1);
-        makeDue();
+        recordPid();
+    }
+
+    @Test
+    void resumesPersistedGetInNewJvm() throws Exception {
+        assertPreviousSenderExited();
+        assertDelivery("PENDING", "GET", 1);
+        awaitPersistedDue();
         assertThat(sender.runOnce()).isTrue();
         assertDelivery("PENDING", "POST", 2);
-        makeDue();
+        recordPid();
+    }
+
+    @Test
+    void resumesPersistedPostInNewJvm() throws Exception {
+        assertPreviousSenderExited();
+        assertDelivery("PENDING", "POST", 2);
+        awaitPersistedDue();
         assertThat(sender.runOnce()).isTrue();
         assertDelivery("DELIVERED", null, 3);
         assertThat(jdbc.queryForObject("SELECT receipt_disposition FROM inventory_evidence_delivery", String.class))
                 .isEqualTo("DUPLICATE");
         assertThat(sender.runOnce()).isFalse();
+        recordPid();
     }
 
     @Test
@@ -120,6 +139,7 @@ class InventoryEvidenceOrderHttpsIT {
                 WHERE state = 'DELIVERED' AND attempt_count = 1 AND receipt_disposition = 'ACCEPTED'
                 """, Integer.class)).isEqualTo(2);
         assertThat(sender.runOnce()).isFalse();
+        recordPid();
     }
 
     private void assertDelivery(String state, String action, long count) {
@@ -127,8 +147,24 @@ class InventoryEvidenceOrderHttpsIT {
                 .containsEntry("state", state).containsEntry("next_action", action).containsEntry("attempt_count", count);
     }
 
-    private void makeDue() {
-        jdbc.update("UPDATE inventory_evidence_delivery SET next_attempt_at = clock_timestamp() WHERE state = 'PENDING'");
+    private void awaitPersistedDue() throws InterruptedException {
+        long deadline = System.nanoTime() + Duration.ofSeconds(5).toNanos();
+        while (!Boolean.TRUE.equals(jdbc.queryForObject("""
+                SELECT next_attempt_at <= clock_timestamp() FROM inventory_evidence_delivery WHERE state = 'PENDING'
+                """, Boolean.class))) {
+            assertThat(System.nanoTime() - deadline).as("Persisted backoff reached its DB due time").isNegative();
+            Thread.sleep(25);
+        }
+    }
+
+    private static void assertPreviousSenderExited() {
+        long previous = Long.parseLong(setting("INVENTORY_PREVIOUS_SENDER_PID"));
+        assertThat(ProcessHandle.current().pid()).isNotEqualTo(previous);
+        assertThat(ProcessHandle.of(previous).filter(ProcessHandle::isAlive)).isEmpty();
+    }
+
+    private static void recordPid() throws IOException {
+        Files.writeString(Path.of(setting("INVENTORY_SENDER_PID_MARKER")), Long.toString(ProcessHandle.current().pid()));
     }
 
     private static String setting(String name) {
