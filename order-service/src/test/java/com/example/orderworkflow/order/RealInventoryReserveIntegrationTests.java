@@ -1,6 +1,7 @@
 package com.example.orderworkflow.order;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 
 import com.example.orderworkflow.order.orchestration.ForwardHttpClient;
 import com.example.orderworkflow.order.orchestration.ForwardRunner;
@@ -279,7 +280,7 @@ class RealInventoryReserveIntegrationTests {
         String expected = scenario == Scenario.REJECTED ? "REJECTED" : "RESERVED";
         assertThat(journal.path("status").asText()).isEqualTo(expected);
         assertThat(client.send(reserve, claim.token(), claim.generation()).httpStatus()).isEqualTo(200);
-        assertThat(send(proofRequest).body()).isEqualTo(proof.body());
+        assertThat(send(proofRequest).body().equals(proof.body())).as("Immutable proof replay").isTrue();
         assertThat(inventoryCount("reservations", orderId)).isOne();
         assertThat(inventoryCount("inventory_operations", orderId)).isOne();
         assertStock(scenario, available, scenario == Scenario.REJECTED ? 0 : 2);
@@ -340,7 +341,7 @@ class RealInventoryReserveIntegrationTests {
         var runner = new ForwardRunner(sagas, new ForwardSagaOrchestrator(sagas, persistence, client, null), progress);
         var driver = new ControlledForwardTestDriver(runner, sagas, order, transactions, Duration.ofMinutes(2));
         assertThat(driver.tick().slot()).isEqualTo(ControlledForwardTestDriver.Slot.CLAIMED);
-        assertThat(driver.held().orderId()).isEqualTo(id);
+        assertThat(id.equals(driver.held().orderId())).as("Claim matches order").isTrue();
         assertThat(driver.tick().action()).isEqualTo(ForwardRunner.Outcome.OBSERVED);
         assertThat(securityTrace.keySet()).containsExactlyInAnyOrder(RESERVE_PATH, GATE_PATH);
         for (String path : List.of(RESERVE_PATH, GATE_PATH)) {
@@ -354,10 +355,12 @@ class RealInventoryReserveIntegrationTests {
         var gate = securityTrace.get(GATE_PATH);
         var reserveBody = json.readTree(reserve.body());
         var gateBody = json.readTree(gate.body());
-        assertThat(reserveBody.path("orderId").asText()).isEqualTo(id);
-        assertThat(gateBody.path("orderId").asText()).isEqualTo(id);
-        assertThat(gateBody.path("commandId")).isEqualTo(reserveBody.path("commandId"));
-        assertThat(gateBody.path("payloadHash")).isEqualTo(reserveBody.path("payloadHash"));
+        assertThat(id.equals(reserveBody.path("orderId").asText())).as("reserve order identity").isTrue();
+        assertThat(id.equals(gateBody.path("orderId").asText())).as("gate order identity").isTrue();
+        assertThat(gateBody.path("commandId").equals(reserveBody.path("commandId")))
+                .as("Gate matches Reserve commandId").isTrue();
+        assertThat(gateBody.path("payloadHash").equals(reserveBody.path("payloadHash")))
+                .as("Gate matches Reserve payloadHash").isTrue();
         assertThat(inventoryCount("reservations", id)).isOne();
         assertThat(order.queryForObject("SELECT decision FROM gate_invocations WHERE invocation_id=?",
                 String.class, UUID.fromString(gateBody.path("invocationId").asText()))).isEqualTo("ACCEPTED");
@@ -391,10 +394,10 @@ class RealInventoryReserveIntegrationTests {
                 .isEqualTo(200);
         assertSecurityError(send(boundProof.header("Authorization", "Bearer " + INVENTORY_TOKEN).build()),
                 401, "UNAUTHENTICATED");
-        assertThat(securitySnapshot()).isEqualTo(before);
+        assertSnapshotUnchanged(before, securitySnapshot());
         assertSecurityError(send(proof.header("Authorization", "Bearer " + ORDER_TOKEN).build()), 400,
                 "VALIDATION_ERROR");
-        assertThat(securitySnapshot()).isEqualTo(before);
+        assertSnapshotUnchanged(before, securitySnapshot());
         assertNoCapture(id);
         assertNoOutbox(id);
         System.out.println("Order–Inventory security: Reserve/Gate 200 controls, 17 rejected requests, "
@@ -415,13 +418,24 @@ class RealInventoryReserveIntegrationTests {
             else if (replacement != null) request.header(name, replacement);
         });
         assertSecurityError(send(request.build()), status, code);
-        assertThat(securitySnapshot()).as(path + " rejected request " + code).isEqualTo(before);
+        assertSnapshotUnchanged(before, securitySnapshot());
     }
 
     private void assertSecurityError(HttpResponse<String> reply, int status, String code) throws Exception {
         assertThat(reply.statusCode()).as(code).isEqualTo(status);
-        assertThat(json.readTree(reply.body()).at("/error/code").asText()).isEqualTo(code);
-        assertThat(reply.headers().allValues("Set-Cookie")).isEmpty();
+        assertThat(code.equals(json.readTree(reply.body()).at("/error/code").asText()))
+                .as("Expected rejection code").isTrue();
+        assertNoSessionCookie(reply.headers().allValues("Set-Cookie"));
+    }
+
+    static void assertNoSessionCookie(List<String> cookies) {
+        assertThat(cookies.isEmpty()).as("Rejected response must not set cookies").isTrue();
+    }
+
+    static void assertSnapshotUnchanged(Map<String, String> before, Map<String, String> after) {
+        // Map equality includes keys and null values. Ordered JSON aggregates retain duplicate rows.
+        // Never pass either map to AssertJ, even when a comparison fails.
+        assertThat(before.equals(after)).as("All security snapshot tables unchanged").isTrue();
     }
 
     private Map<String, String> securitySnapshot() {
@@ -614,5 +628,57 @@ class RealInventoryReserveIntegrationTests {
 
     private static URI inventoryOrigin() {
         return URI.create("https://localhost:" + inventoryPort);
+    }
+}
+
+
+/** Runs in normal CI without the opt-in Boot JAR or a Spring context. */
+class InventorySecurityDiagnosticsTests {
+    @Test
+    void cookieFailureDoesNotRenderAnySetCookieValue() {
+        String canary = UUID.randomUUID().toString();
+        var failure = assertThrows(AssertionError.class, () ->
+                RealInventoryReserveIntegrationTests.assertNoSessionCookie(
+                        List.of("ROWSESSION=" + canary + "; Secure", "other=private-value")));
+        assertSafe(failure, "Rejected response must not set cookies", canary, "ROWSESSION", "private-value");
+    }
+
+    @Test
+    void snapshotFailureDoesNotRenderRowsOrTokens() {
+        String canary = UUID.randomUUID().toString();
+        String row = """
+                {"claim_token":"%s","payload":"private-order"}
+                """.formatted(canary).strip();
+        var before = new LinkedHashMap<String, String>();
+        before.put("sagas", "[" + row + "," + row + "]");
+        before.put("outbox_events", null);
+        RealInventoryReserveIntegrationTests.assertSnapshotUnchanged(before, new LinkedHashMap<>(before));
+
+        var after = new LinkedHashMap<>(before);
+        after.put("sagas", "[" + row + "]");
+        checkMismatch(before, after, canary); // Losing just one duplicate matters.
+        after.put("sagas", before.get("sagas").replace("private-order", "changed-order"));
+        checkMismatch(before, after, canary);
+        after.putAll(before);
+        after.put("outbox_events", "[]");
+        checkMismatch(before, after, canary);
+        after.remove("outbox_events");
+        after.put("orders", null);
+        checkMismatch(before, after, canary); // Same size, different null-valued key.
+    }
+
+    private static void checkMismatch(Map<String, String> before, Map<String, String> after, String canary) {
+        var failure = assertThrows(AssertionError.class, () ->
+                RealInventoryReserveIntegrationTests.assertSnapshotUnchanged(before, after));
+        assertSafe(failure, "All security snapshot tables unchanged", canary,
+                "claim_token", "payload", "private-order", "changed-order");
+    }
+
+    private static void assertSafe(AssertionError failure, String label, String... forbidden) {
+        String message = failure.getMessage();
+        assertThat(message != null && message.contains(label)).as("Expected safe diagnostic").isTrue();
+        for (String value : forbidden) {
+            assertThat(message.contains(value)).as("Sensitive diagnostic content").isFalse();
+        }
     }
 }
