@@ -51,7 +51,12 @@ public class CanonicalCaptureService {
             gate.requireAccepted(command, invocationId, targetTransactionId);
         } else {
             budget.finishPhase();
-            gate.requireAccepted(command, invocationId, targetTransactionId, budget.beginGate());
+            var gateTime = budget.beginGate();
+            try {
+                gate.requireAccepted(command, invocationId, targetTransactionId, gateTime);
+            } finally {
+                budget.reportPhase();
+            }
             budget.finishPhase();
             budget.beginEffect();
         }

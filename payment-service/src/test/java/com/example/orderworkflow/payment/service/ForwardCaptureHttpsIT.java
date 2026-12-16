@@ -7,14 +7,16 @@ import com.example.orderworkflow.payment.repository.CanonicalCaptureReplayReposi
 import com.example.orderworkflow.payment.repository.PaymentEffectRepository;
 import com.example.orderworkflow.payment.repository.PaymentWriteModeRepository;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.zaxxer.hikari.HikariConfig;
 import com.zaxxer.hikari.HikariDataSource;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.List;
-import java.util.UUID;
+import java.util.Locale;
 import org.flywaydb.core.Flyway;
 import org.springframework.aop.framework.ProxyFactory;
 import org.springframework.jdbc.datasource.DriverManagerDataSource;
@@ -111,7 +113,7 @@ class ForwardCaptureHttpsIT {
         var stale = CanonicalCaptureCommand.parse(envelope.deepCopy().put("generation", 6),
                 command.commandId().toString(), "trace", key);
         String token = env("PAYMENT_FIXTURE_TOKEN");
-        var gate = measuredGate(env("PAYMENT_FIXTURE_GATE"), token, "fault-proxy");
+        var gate = new PaymentOrderGateClient(env("PAYMENT_FIXTURE_GATE"), token, 500, 1500);
         var journal = new CanonicalCaptureReplayRepository(jdbc, json);
         var service = new CanonicalCaptureService(new PaymentEffectRepository(jdbc, mode), journal, gate);
         var authority = new PaymentAttemptAuthorityClient(env("PAYMENT_FIXTURE_AUTHORITY"), token,
@@ -142,22 +144,23 @@ class ForwardCaptureHttpsIT {
         Files.writeString(faultMode, "pass");
         String realGate = System.getenv().getOrDefault("PAYMENT_FIXTURE_REAL_GATE", "");
         boolean integrated = !realGate.isBlank();
-        var successGate = measuredGate(integrated ? realGate : env("PAYMENT_FIXTURE_AUTHORITY"), token,
-                integrated ? "integrated" : "fixture");
+        var successGate = new PaymentOrderGateClient(integrated ? realGate : env("PAYMENT_FIXTURE_AUTHORITY"),
+                token, 500, 1500);
         var successService = new CanonicalCaptureService(new PaymentEffectRepository(jdbc, mode), journal, successGate);
         var successPath = new ExperimentalCaptureAttemptAdapter(manager, journal, authority, successService);
-        long start = System.nanoTime();
-        var committed = successPath.captureAuthenticated(command);
-        long elapsed = Duration.ofNanos(System.nanoTime() - start).toMillis();
-        assertThat(elapsed).isLessThan(4250);
-        System.out.printf("Capture %s adapter_ms=%d (reply/transport reserve 750 ms)%n",
-                integrated ? "integrated" : "fixture", elapsed);
+        System.out.println("Capture budget scope: Gate connect cap_ms=500 included in Gate cap_ms=1500; "
+                + "reply/transport cap_ms=750 status=NOT_VERIFIED (Capture HTTP remains replay-only)");
+        var success = new CaptureTimings(integrated ? "integrated-success" : "fixture-success");
+        var committed = success.capture(successPath, command);
+        success.report();
+        success.assertCompletedPhases(CaptureAttemptBudget.Phase.values());
         assertThat(committed.path("status").asText()).isEqualTo("SUCCEEDED");
         assertThat(committed.path("debitEvidence").asText()).isEqualTo("POSTED");
         Files.writeString(faultMode, "authority-timeout");
-        long replayStart = System.nanoTime();
-        assertThat(successPath.captureAuthenticated(command)).isEqualTo(committed);
-        System.out.printf("Capture replay_ms=%d%n", Duration.ofNanos(System.nanoTime() - replayStart).toMillis());
+        var replay = new CaptureTimings("exact-replay");
+        assertThat(replay.capture(successPath, command)).isEqualTo(committed);
+        replay.report();
+        replay.assertCompletedPhases(CaptureAttemptBudget.Phase.REPLAY);
         Files.writeString(faultMode, "pass");
         assertThat(jdbc.queryForObject("SELECT balance FROM mock_accounts", Integer.class)).isEqualTo(75);
         assertThat(jdbc.queryForList("SELECT attempt_id FROM payment_ledger", java.util.UUID.class))
@@ -167,33 +170,65 @@ class ForwardCaptureHttpsIT {
                 .containsExactly(command.attemptId());
     }
 
-    private static PaymentOrderGateClient measuredGate(String origin, String token, String route) {
-        return new PaymentOrderGateClient(origin, token, 500, 1500) {
-            @Override
-            void requireAccepted(CanonicalCaptureCommand command, UUID invocationId, UUID targetTransactionId,
-                    Duration remaining) {
-                long start = System.nanoTime();
-                try {
-                    super.requireAccepted(command, invocationId, targetTransactionId, remaining);
-                } finally {
-                    System.out.printf("Gate %s elapsed_ms=%d cap_ms=%d%n", route,
-                            Duration.ofNanos(System.nanoTime() - start).toMillis(), remaining.toMillis());
-                }
+    private static final class CaptureTimings {
+        private final String scenario;
+        private final List<CaptureAttemptBudget.Timing> phases = new ArrayList<>();
+        private long elapsed;
+
+        CaptureTimings(String scenario) {
+            this.scenario = scenario;
+        }
+
+        JsonNode capture(ExperimentalCaptureAttemptAdapter service, CanonicalCaptureCommand command) {
+            long started = System.nanoTime();
+            try {
+                return service.captureAuthenticated(command, phases::add);
+            } finally {
+                elapsed = System.nanoTime() - started;
             }
-        };
+        }
+
+        void report() {
+            long limit = Duration.ofMillis(CaptureAttemptBudget.ADAPTER_LIMIT_MS).toNanos();
+            for (var sample : phases) {
+                System.out.printf(Locale.ROOT,
+                        "Capture scenario=%s phase=%s cap_ms=%d effective_ms=%.3f actual_ms=%.3f remaining_ms=%.3f%n",
+                        scenario, sample.phase(), sample.phase().capMillis, millis(sample.limitNanos()),
+                        millis(sample.elapsedNanos()), millis(sample.remainingNanos()));
+            }
+            System.out.printf(Locale.ROOT, "Capture scenario=%s adapter cap_ms=%d actual_ms=%.3f remaining_ms=%.3f%n",
+                    scenario, CaptureAttemptBudget.ADAPTER_LIMIT_MS, millis(elapsed), millis(limit - elapsed));
+            assertThat(elapsed).as("Adapter budget for %s", scenario).isLessThanOrEqualTo(limit);
+        }
+
+        void assertCompletedPhases(CaptureAttemptBudget.Phase... expected) {
+            assertThat(phases).extracting(CaptureAttemptBudget.Timing::phase).containsExactly(expected);
+            assertThat(phases).allSatisfy(sample -> assertThat(sample.remainingNanos())
+                    .as("Remaining time for %s in %s", sample.phase(), scenario).isPositive());
+        }
+
+        private static double millis(long nanos) {
+            return nanos / 1_000_000.0;
+        }
     }
 
     private static void assertRejected(ExperimentalCaptureAttemptAdapter service, CanonicalCaptureCommand command,
             String fault) {
-        long start = System.nanoTime();
-        assertThatThrownBy(() -> service.captureAuthenticated(command))
+        var timings = new CaptureTimings(fault);
+        assertThatThrownBy(() -> timings.capture(service, command))
                 .isInstanceOfSatisfying(PaymentException.class, error -> {
                     assertThat(error.status()).isEqualTo(503);
                     assertThat(error.code()).isEqualTo("SERVICE_UNAVAILABLE");
                 });
-        long elapsed = Duration.ofNanos(System.nanoTime() - start).toMillis();
-        System.out.printf("Capture fault=%s adapter_ms=%d%n", fault, elapsed);
-        assertThat(elapsed).as("Capture budget for %s", fault).isLessThan(4250);
+        timings.report();
+        if (fault.startsWith("gate-")) {
+            assertThat(timings.phases).extracting(CaptureAttemptBudget.Timing::phase).containsExactly(
+                    CaptureAttemptBudget.Phase.REPLAY, CaptureAttemptBudget.Phase.AUTHORITY,
+                    CaptureAttemptBudget.Phase.POOL_LOCK, CaptureAttemptBudget.Phase.GATE);
+        } else {
+            assertThat(timings.phases).extracting(CaptureAttemptBudget.Timing::phase).containsExactly(
+                    CaptureAttemptBudget.Phase.REPLAY, CaptureAttemptBudget.Phase.AUTHORITY);
+        }
     }
 
     private static void assertRejected(CanonicalCaptureService service, CanonicalCaptureCommand command,

@@ -4,6 +4,7 @@ import com.example.orderworkflow.payment.repository.CanonicalCaptureReplayReposi
 import com.example.orderworkflow.payment.repository.CaptureSqlDeadline;
 import com.fasterxml.jackson.databind.JsonNode;
 import java.util.Optional;
+import java.util.function.Consumer;
 import java.util.function.LongSupplier;
 import java.util.function.Supplier;
 import org.springframework.dao.DataAccessException;
@@ -44,21 +45,33 @@ final class ExperimentalCaptureAttemptAdapter {
     }
 
     JsonNode captureAuthenticated(CanonicalCaptureCommand command) {
+        return captureAuthenticated(command, null);
+    }
+
+    JsonNode captureAuthenticated(CanonicalCaptureCommand command, Consumer<CaptureAttemptBudget.Timing> observer) {
+        var budget = new CaptureAttemptBudget(clock, observer);
         if (TransactionSynchronizationManager.isActualTransactionActive()) {
             throw CaptureAttemptBudget.unavailable();
         }
-        var budget = new CaptureAttemptBudget(clock);
         try {
             budget.beginReplay();
             Optional<JsonNode> replay = inTransaction(read, budget, () -> journal.replayForAuthenticatedOrder(command));
             if (replay.isPresent()) return replay.orElseThrow();
 
-            var grant = authority.lookup(command, budget.beginAuthority());
+            var authorityTime = budget.beginAuthority();
+            CanonicalCaptureService.VerifiedAttempt grant;
+            try {
+                grant = authority.lookup(command, authorityTime);
+            } finally {
+                budget.reportPhase();
+            }
             budget.finishPhase();
             budget.beginLocks();
             return inTransaction(effect, budget, () -> capture.captureWithGate(command, grant, budget));
         } catch (DataAccessException | TransactionException e) {
             throw CaptureAttemptBudget.unavailable();
+        } finally {
+            budget.reportPhase();
         }
     }
 
