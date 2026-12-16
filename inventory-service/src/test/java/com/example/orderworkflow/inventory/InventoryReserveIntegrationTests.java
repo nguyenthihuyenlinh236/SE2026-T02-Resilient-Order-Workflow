@@ -72,8 +72,8 @@ class InventoryReserveIntegrationTests {
     @BeforeEach
     void seedIsolatedDatabase() {
         // Only this throwaway container is connected; never truncate the demo DB.
-        jdbc.execute("TRUNCATE inventory_journal_proof_history, inventory_operations, reservation_items,"
-                + " reservations, inventory_order_guards, inventory");
+        jdbc.execute("TRUNCATE inventory_evidence_delivery, inventory_journal_proof_history, inventory_operations,"
+                + " reservation_items, reservations, inventory_order_guards, inventory");
         stock("STORE-A", "ITEM", 8);
         stock("STORE-A", "EMPTY", 0);
         stock("STORE-B", "ITEM", 20);
