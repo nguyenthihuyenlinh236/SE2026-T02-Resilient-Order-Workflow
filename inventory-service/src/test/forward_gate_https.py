@@ -142,7 +142,7 @@ class Fixture:
                     return
                 keys = ("Authorization", "Content-Type", "Accept", "X-Command-Id", "X-Correlation-Id",
                         "Idempotency-Key")
-                connection = http.client.HTTPSConnection("localhost", fixture.order_port, context=fixture.tls, timeout=3)
+                connection = http.client.HTTPSConnection("127.0.0.1", fixture.order_port, context=fixture.tls, timeout=3)
                 try:
                     connection.request("POST", self.path, body, {key: self.headers[key] for key in keys})
                     response = connection.getresponse()
