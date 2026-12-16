@@ -203,6 +203,7 @@ class RealInventoryReserveIntegrationTests {
                 UUID.randomUUID(), claim.generation(), claim.leaseUntil()));
         assertThat(runner.runOnce(stale)).isEqualTo(ForwardRunner.Outcome.WAITING);
         assertThat(sendCount(reserve.stepId())).isZero();
+        assertNoCapture(orderId);
 
         var sent = driver.tick();
         assertThat(sendCount(reserve.stepId())).isOne();
@@ -226,6 +227,7 @@ class RealInventoryReserveIntegrationTests {
                     Integer.class, orderId)).isZero();
             assertStock(scenario, available, 0);
             assertNoCapture(orderId);
+            assertNoOutbox(orderId);
             System.out.printf("Reserve unresolved: order=%s correlation=%s proof=404, no Gate, reservation or Capture%n",
                     orderId, reserve.correlationId());
             return;
@@ -286,8 +288,7 @@ class RealInventoryReserveIntegrationTests {
             }
         }
         assertThat(sendCount(reserve.stepId())).isOne();
-        assertThat(order.queryForObject("SELECT count(*) FROM outbox_events WHERE aggregate_id=?",
-                Integer.class, orderId)).isZero();
+        assertNoOutbox(orderId);
         System.out.printf("Reserve %s: order=%s correlation=%s command=%s intent=%s key=%s hash=%s generation=%d "
                         + "Gate=ACCEPTED proof=%s/v%s Evidence=ACCEPTED,DUPLICATE stock=%d/%d reservations=1 attempts=%d%n",
                 scenario, orderId, reserve.correlationId(), reserve.commandId(), intentId,
@@ -329,6 +330,7 @@ class RealInventoryReserveIntegrationTests {
     }
 
     private void assertFirstCapture(String id) throws Exception {
+        assertCaptureCardinality(id, 1, 1);
         var capture = order.queryForMap("""
                 SELECT i.intent_id, i.command_id, i.idempotency_key, i.request_payload::text, i.payload_hash,
                     i.dispatch_generation, i.status, a.attempt_id, a.ordinal, p.obligation_id, p.current_attempt_id
@@ -352,11 +354,31 @@ class RealInventoryReserveIntegrationTests {
     }
 
     private void assertNoCapture(String id) {
-        assertThat(order.queryForObject("""
-                SELECT count(*) FROM saga_intents i JOIN sagas s USING(saga_id)
-                WHERE s.order_id=? AND i.operation='CAPTURE'
-                """, Integer.class, id)).isZero();
+        assertCaptureCardinality(id, 0, 0);
         assertThat(persistence.findCurrentAttempt(id).orElseThrow().attemptId()).isNull();
+    }
+
+    private void assertCaptureCardinality(String id, long attempts, long intents) {
+        // Each count follows its own Order relationship, independent of the current pointer and intent binding.
+        var counts = order.queryForMap("""
+                SELECT
+                    (SELECT count(*) FROM payment_attempts a JOIN payment_obligations p USING(obligation_id)
+                     WHERE p.order_id=?) AS attempts,
+                    (SELECT count(*) FROM saga_intents i JOIN sagas s USING(saga_id)
+                     WHERE s.order_id=? AND i.operation='CAPTURE') AS capture_intents,
+                    (SELECT count(*) FROM saga_attempts a JOIN saga_steps st USING(step_id)
+                     JOIN sagas s USING(saga_id)
+                     WHERE s.order_id=? AND st.operation='CAPTURE' AND a.kind='SEND') AS capture_sends
+                """, id, id, id);
+        assertThat(counts).as("whole-order Capture cardinality for %s", id)
+                .containsEntry("attempts", attempts)
+                .containsEntry("capture_intents", intents)
+                .containsEntry("capture_sends", 0L);
+    }
+
+    private void assertNoOutbox(String id) {
+        assertThat(order.queryForObject("SELECT count(*) FROM outbox_events WHERE aggregate_id=?",
+                Integer.class, id)).isZero();
     }
 
     private int sendCount(UUID step) {
