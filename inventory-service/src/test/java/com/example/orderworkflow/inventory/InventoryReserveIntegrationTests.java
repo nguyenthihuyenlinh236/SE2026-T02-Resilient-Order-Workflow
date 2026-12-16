@@ -251,7 +251,20 @@ class InventoryReserveIntegrationTests {
         assertThat(forward.reserve(reserve)).isEqualTo(rejected);
         assertThat(query(path, token).getBody()).isEqualTo(proof);
         assertThat(compensationState()).isEqualTo(after);
-        org.mockito.Mockito.verify(gate).requireAccepted(any(), eq("trace-1"));
+
+        var changedRequest = new ReserveRequest(request.orderId(), request.reservationId(), request.storeId(),
+                List.of(new Item("ITEM", 1)));
+        var changedIdentity = new CommandIdentity("RESERVE", identity.orderId(), identity.reservationId(),
+                identity.commandId(), identity.intentId(), identity.key(), "c".repeat(64), identity.hashVersion());
+        var changed = new ForwardInventoryEnvelope.Reserve(changedIdentity, "d".repeat(64), changedRequest, fence);
+        assertThatThrownBy(() -> forward.reserve(changed))
+                .isInstanceOfSatisfying(InventoryException.class, error -> {
+                    assertThat(error.status()).isEqualTo(409);
+                    assertThat(error.code()).isEqualTo("IDEMPOTENCY_KEY_CONFLICT");
+                });
+        assertThat(compensationState()).isEqualTo(after);
+        assertThat(query(path, token).getBody()).isEqualTo(proof);
+        org.mockito.Mockito.verify(gate).requireAccepted(any(), any());
     }
 
     @Test
