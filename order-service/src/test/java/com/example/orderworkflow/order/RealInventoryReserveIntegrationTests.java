@@ -11,6 +11,9 @@ import com.example.orderworkflow.order.repository.SagaPersistenceRepository;
 import com.example.orderworkflow.order.repository.SagaRepository;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.sun.net.httpserver.HttpsConfigurator;
+import com.sun.net.httpserver.HttpsServer;
+import java.net.InetSocketAddress;
 import java.net.ServerSocket;
 import java.net.URI;
 import java.net.http.HttpRequest;
@@ -19,12 +22,19 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.util.List;
+import java.util.LinkedHashMap;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import javax.net.ssl.KeyManagerFactory;
+import javax.net.ssl.SSLContext;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.TestInstance;
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledIfSystemProperty;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -57,6 +67,12 @@ class RealInventoryReserveIntegrationTests {
     private static final Duration HTTP_TIMEOUT = Duration.ofSeconds(5);
     private static final String ORDER_TOKEN = randomToken();
     private static final String INVENTORY_TOKEN = randomToken();
+    private static final String PAYMENT_TOKEN = randomToken();
+    private static final String SECURITY_TRACE = "reserve-fixture-SECURITY";
+    private static final String RESERVE_PATH = "/internal/v1/reservations";
+    private static final String GATE_PATH = "/internal/v1/saga/gate-invocations";
+    private static final List<String> SERVICE_HEADERS = List.of("Authorization", "Content-Type", "Accept",
+            "X-Correlation-Id", "X-Command-Id", "Idempotency-Key");
     @Container static final PostgreSQLContainer<?> POSTGRES = new PostgreSQLContainer<>("postgres:16-alpine");
 
     @TempDir(cleanup = org.junit.jupiter.api.io.CleanupMode.ON_SUCCESS) static Path artifacts;
@@ -72,6 +88,7 @@ class RealInventoryReserveIntegrationTests {
         registry.add("spring.datasource.username", POSTGRES::getUsername);
         registry.add("spring.datasource.password", POSTGRES::getPassword);
         registry.add("ORDER_INTERNAL_INVENTORY_TOKEN", () -> INVENTORY_TOKEN);
+        registry.add("ORDER_INTERNAL_PAYMENT_TOKEN", () -> PAYMENT_TOKEN);
         registry.add("order.evidence.proof.inventory.base-url", () -> inventoryOrigin().toString());
         registry.add("order.evidence.proof.inventory.bearer-token", () -> ORDER_TOKEN);
         OrderAuthIntegrationTests.httpsSettings((name, supplier) -> {
@@ -99,6 +116,12 @@ class RealInventoryReserveIntegrationTests {
     @LocalServerPort int orderPort;
     private Process inventoryProcess;
     private JdbcTemplate inventory;
+    private HttpsServer relay;
+    private ExecutorService relayThreads;
+    private final Map<String, CapturedCommand> securityTrace = new ConcurrentHashMap<>();
+
+    private record CapturedCommand(byte[] body, Map<String, String> tracing, boolean expectedService,
+            boolean userHeadersPresent, int destinationStatus) { }
 
     @BeforeAll
     void startRealInventory() throws Exception {
@@ -120,6 +143,12 @@ class RealInventoryReserveIntegrationTests {
         try (var output = java.nio.file.Files.newOutputStream(trustPath)) {
             trust.store(output, password.toCharArray());
         }
+        var keysForTls = KeyManagerFactory.getInstance(KeyManagerFactory.getDefaultAlgorithm());
+        keysForTls.init(keys, password.toCharArray());
+        var tls = SSLContext.getInstance("TLS");
+        tls.init(keysForTls.getKeyManagers(), null, null);
+        startRelay(tls);
+
         var log = artifacts.resolve("inventory.log");
         var launcher = new ProcessBuilder(Path.of(System.getProperty("java.home"), "bin", "java").toString(),
                 "-Djavax.net.ssl.trustStore=" + trustPath, "-Djavax.net.ssl.trustStorePassword=" + password,
@@ -138,7 +167,7 @@ class RealInventoryReserveIntegrationTests {
                 Map.entry("MANAGEMENT_HEALTH_RABBIT_ENABLED", "false"),
                 Map.entry("INVENTORY_INTERNAL_ORDER_TOKEN", ORDER_TOKEN),
                 Map.entry("ORDER_INTERNAL_INVENTORY_TOKEN", INVENTORY_TOKEN),
-                Map.entry("INVENTORY_ORDER_GATE_ORIGIN", orderOrigin().toString())));
+                Map.entry("INVENTORY_ORDER_GATE_ORIGIN", relayOrigin().toString())));
         inventoryProcess = launcher.start();
         var probe = HttpRequest.newBuilder(inventoryOrigin().resolve("/actuator/health"))
                 .timeout(Duration.ofSeconds(1)).GET().build();
@@ -162,6 +191,8 @@ class RealInventoryReserveIntegrationTests {
 
     @AfterAll
     void stopInventory() throws Exception {
+        if (relay != null) relay.stop(0);
+        if (relayThreads != null) relayThreads.shutdownNow();
         if (inventoryProcess != null && inventoryProcess.isAlive()) {
             inventoryProcess.destroy();
             if (!inventoryProcess.waitFor(5, TimeUnit.SECONDS)) {
@@ -297,9 +328,181 @@ class RealInventoryReserveIntegrationTests {
                 scenario == Scenario.RESERVED ? 1 : 0);
     }
 
+    @Test
+    void realServicePairRejectsWrongCredentialsAndTracingWithoutBusinessWrites() throws Exception {
+        String id = create("SECURITY");
+        inventory.update("""
+                INSERT INTO inventory(product_id,sku,store_id,product_name,on_hand_quantity)
+                VALUES (?, 'SKU-001', 'SECURITY', 'Fixture', 10)
+                """, UUID.randomUUID());
+        var client = new ForwardHttpClient(relayOrigin(), ORDER_TOKEN, HTTP_TIMEOUT,
+                OrderAuthIntegrationTests.HTTP.sslContext(), json);
+        var runner = new ForwardRunner(sagas, new ForwardSagaOrchestrator(sagas, persistence, client, null), progress);
+        var driver = new ControlledForwardTestDriver(runner, sagas, order, transactions, Duration.ofMinutes(2));
+        assertThat(driver.tick().slot()).isEqualTo(ControlledForwardTestDriver.Slot.CLAIMED);
+        assertThat(driver.held().orderId()).isEqualTo(id);
+        assertThat(driver.tick().action()).isEqualTo(ForwardRunner.Outcome.OBSERVED);
+        assertThat(securityTrace.keySet()).containsExactlyInAnyOrder(RESERVE_PATH, GATE_PATH);
+        for (String path : List.of(RESERVE_PATH, GATE_PATH)) {
+            var request = securityTrace.get(path);
+            assertThat(request.destinationStatus()).as(path).isEqualTo(200);
+            assertThat(request.expectedService()).as(path + " service credential").isTrue();
+            assertThat(request.userHeadersPresent()).as(path + " user credential headers").isFalse();
+        }
+
+        var reserve = securityTrace.get(RESERVE_PATH);
+        var gate = securityTrace.get(GATE_PATH);
+        var reserveBody = json.readTree(reserve.body());
+        var gateBody = json.readTree(gate.body());
+        assertThat(reserveBody.path("orderId").asText()).isEqualTo(id);
+        assertThat(gateBody.path("orderId").asText()).isEqualTo(id);
+        assertThat(gateBody.path("commandId")).isEqualTo(reserveBody.path("commandId"));
+        assertThat(gateBody.path("payloadHash")).isEqualTo(reserveBody.path("payloadHash"));
+        assertThat(inventoryCount("reservations", id)).isOne();
+        assertThat(order.queryForObject("SELECT decision FROM gate_invocations WHERE invocation_id=?",
+                String.class, UUID.fromString(gateBody.path("invocationId").asText()))).isEqualTo("ACCEPTED");
+        var before = securitySnapshot();
+        String unknown = randomToken();
+        for (String path : List.of(RESERVE_PATH, GATE_PATH)) {
+            boolean toInventory = path.equals(RESERVE_PATH);
+            URI target = toInventory ? inventoryOrigin() : orderOrigin();
+            var command = securityTrace.get(path);
+            String valid = toInventory ? ORDER_TOKEN : INVENTORY_TOKEN;
+            String swapped = toInventory ? INVENTORY_TOKEN : ORDER_TOKEN;
+            expectRejected(target, path, command, null, null, null, 401, "UNAUTHENTICATED", before);
+            expectRejected(target, path, command, unknown, null, null, 401, "UNAUTHENTICATED", before);
+            expectRejected(target, path, command, swapped, null, null, 401, "UNAUTHENTICATED", before);
+            expectRejected(target, path, command, PAYMENT_TOKEN, null, null, toInventory ? 401 : 403,
+                    toInventory ? "UNAUTHENTICATED" : "FORBIDDEN", before);
+            for (String header : List.of("X-Correlation-Id", "X-Command-Id")) {
+                expectRejected(target, path, command, valid, header, null, 400, "VALIDATION_ERROR", before);
+                if (toInventory || header.equals("X-Command-Id")) {
+                    expectRejected(target, path, command, valid, header, UUID.randomUUID().toString(), 400,
+                            "HEADER_BODY_MISMATCH", before);
+                }
+            }
+        }
+
+        var proof = HttpRequest.newBuilder(inventoryOrigin().resolve("/internal/v1/journal-proofs/"
+                + reserveBody.path("intentId").asText() + "/versions/1?operation=RESERVE&commandId="
+                + reserveBody.path("commandId").asText())).timeout(HTTP_TIMEOUT).GET();
+        var boundProof = proof.copy().header("X-Correlation-Id", SECURITY_TRACE);
+        assertThat(send(boundProof.copy().header("Authorization", "Bearer " + ORDER_TOKEN).build()).statusCode())
+                .isEqualTo(200);
+        assertSecurityError(send(boundProof.header("Authorization", "Bearer " + INVENTORY_TOKEN).build()),
+                401, "UNAUTHENTICATED");
+        assertThat(securitySnapshot()).isEqualTo(before);
+        assertSecurityError(send(proof.header("Authorization", "Bearer " + ORDER_TOKEN).build()), 400,
+                "VALIDATION_ERROR");
+        assertThat(securitySnapshot()).isEqualTo(before);
+        assertNoCapture(id);
+        assertNoOutbox(id);
+        System.out.println("Order–Inventory security: Reserve/Gate 200 controls, 17 rejected requests, "
+                + "no user credential headers or rejected-request state changes");
+    }
+
+    private void expectRejected(URI origin, String path, CapturedCommand command, String token,
+            String changedHeader, String replacement, int status, String code, Map<String, String> before)
+            throws Exception {
+        var request = HttpRequest.newBuilder(origin.resolve(path)).timeout(HTTP_TIMEOUT)
+                .header("Content-Type", "application/json")
+                // A self-declared identity never substitutes for destination authentication.
+                .header("X-Service-Id", path.equals(RESERVE_PATH) ? "order-service" : "inventory-service")
+                .POST(HttpRequest.BodyPublishers.ofByteArray(command.body()));
+        if (token != null) request.header("Authorization", "Bearer " + token);
+        command.tracing().forEach((name, value) -> {
+            if (!name.equals(changedHeader)) request.header(name, value);
+            else if (replacement != null) request.header(name, replacement);
+        });
+        assertSecurityError(send(request.build()), status, code);
+        assertThat(securitySnapshot()).as(path + " rejected request " + code).isEqualTo(before);
+    }
+
+    private void assertSecurityError(HttpResponse<String> reply, int status, String code) throws Exception {
+        assertThat(reply.statusCode()).as(code).isEqualTo(status);
+        assertThat(json.readTree(reply.body()).at("/error/code").asText()).isEqualTo(code);
+        assertThat(reply.headers().allValues("Set-Cookie")).isEmpty();
+    }
+
+    private Map<String, String> securitySnapshot() {
+        var snapshot = new LinkedHashMap<String, String>();
+        snapshotTables(snapshot, inventory, List.of("inventory", "reservations", "reservation_items",
+                "inventory_order_guards", "inventory_operations", "inventory_journal_proof_history"));
+        snapshotTables(snapshot, order, List.of("orders", "sagas", "saga_intents", "saga_steps", "saga_attempts",
+                "gate_invocations", "verified_evidence", "payment_obligations", "payment_attempts", "outbox_events"));
+        return snapshot;
+    }
+
+    private static void snapshotTables(Map<String, String> snapshot, JdbcTemplate db, List<String> tables) {
+        for (String table : tables) {
+            snapshot.put(table, db.queryForObject(
+                    "SELECT jsonb_agg(to_jsonb(t) ORDER BY to_jsonb(t))::text FROM " + table + " t", String.class));
+        }
+    }
+
+    private void startRelay(SSLContext tls) throws Exception {
+        relay = HttpsServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        relay.setHttpsConfigurator(new HttpsConfigurator(tls));
+        relayThreads = Executors.newFixedThreadPool(2); // Reserve and its nested Gate call.
+        relay.setExecutor(relayThreads);
+        relay.createContext(RESERVE_PATH, exchange -> relay(exchange, RESERVE_PATH, inventoryOrigin(), ORDER_TOKEN));
+        relay.createContext(GATE_PATH, exchange -> relay(exchange, GATE_PATH, orderOrigin(), INVENTORY_TOKEN));
+        relay.start();
+    }
+
+    private void relay(com.sun.net.httpserver.HttpExchange exchange, String path, URI destination, String token)
+            throws java.io.IOException {
+        try (exchange) {
+            if (!exchange.getRequestURI().toString().equals(path) || !exchange.getRequestMethod().equals("POST")) {
+                exchange.sendResponseHeaders(404, -1);
+                return;
+            }
+            var headers = exchange.getRequestHeaders();
+            byte[] body = exchange.getRequestBody().readNBytes(65537);
+            if (body.length > 65536) {
+                exchange.sendResponseHeaders(413, -1);
+                return;
+            }
+            var request = HttpRequest.newBuilder(destination.resolve(path)).timeout(HTTP_TIMEOUT)
+                    .POST(HttpRequest.BodyPublishers.ofByteArray(body));
+            // Observe original headers before relaying the service request. Retain only booleans for credentials.
+            boolean userHeaders = List.of("Cookie", "X-CSRF-TOKEN", "X-XSRF-TOKEN", "X-Client-Id", "Proxy-Authorization")
+                    .stream().anyMatch(headers::containsKey);
+            var tracing = new LinkedHashMap<String, String>();
+            for (String name : List.of("X-Correlation-Id", "X-Command-Id", "Idempotency-Key")) {
+                var value = headers.getFirst(name);
+                if (value != null) tracing.put(name, value);
+            }
+            for (String name : SERVICE_HEADERS) {
+                var values = headers.get(name);
+                if (values != null) values.forEach(value -> request.header(name, value));
+            }
+            var response = OrderAuthIntegrationTests.HTTP.send(request.build(), HttpResponse.BodyHandlers.ofByteArray());
+            if (SECURITY_TRACE.equals(tracing.get("X-Correlation-Id"))) {
+                securityTrace.put(path, new CapturedCommand(body, Map.copyOf(tracing),
+                        List.of("Bearer " + token).equals(headers.get("Authorization")), userHeaders,
+                        response.statusCode()));
+            }
+            response.headers().firstValue("Content-Type")
+                    .ifPresent(value -> exchange.getResponseHeaders().set("Content-Type", value));
+            exchange.sendResponseHeaders(response.statusCode(), response.body().length);
+            exchange.getResponseBody().write(response.body());
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+        }
+    }
+
+    private URI relayOrigin() {
+        return URI.create("https://localhost:" + relay.getAddress().getPort());
+    }
+
     private String create(Scenario scenario) {
+        return create(scenario.name());
+    }
+
+    private String create(String store) {
         String password = UUID.randomUUID().toString();
-        String owner = "reserve-" + scenario.name();
+        String owner = "reserve-" + store;
         order.update("""
                 INSERT INTO users(principal_id,username,password_hash,status,roles)
                 VALUES (?,?,?,'ACTIVE',ARRAY['CUSTOMER'])
@@ -307,11 +510,11 @@ class RealInventoryReserveIntegrationTests {
         order.update("""
                 INSERT INTO product_catalog(store_id,sku,product_name,unit_price,currency,active)
                 VALUES (?,'SKU-001','Fixture',100,'VND',true)
-                """, scenario.name());
+                """, store);
         var headers = OrderIntegrationTests.login(publicHttp, owner, password);
         headers.set("Idempotency-Key", UUID.randomUUID().toString());
-        headers.set("X-Correlation-Id", "reserve-fixture-" + scenario.name());
-        var body = Map.of("storeId", scenario.name(), "items", List.of(Map.of("sku", "SKU-001", "quantity", 2)),
+        headers.set("X-Correlation-Id", "reserve-fixture-" + store);
+        var body = Map.of("storeId", store, "items", List.of(Map.of("sku", "SKU-001", "quantity", 2)),
                 "paymentMethod", "MOCK_BALANCE", "paymentConsent", true);
         var noConsent = new java.util.HashMap<>(body);
         noConsent.put("paymentConsent", false);
