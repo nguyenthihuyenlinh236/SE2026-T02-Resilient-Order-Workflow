@@ -12,6 +12,10 @@ import static org.mockito.Mockito.verifyNoMoreInteractions;
 
 import com.example.orderworkflow.inventory.api.InventoryDtos.Item;
 import com.example.orderworkflow.inventory.api.InventoryDtos.ReserveRequest;
+import com.example.orderworkflow.inventory.repository.InventoryEvidenceDeliveryClaims;
+import com.example.orderworkflow.inventory.repository.InventoryEvidenceDeliveryClaims.Claim;
+import com.example.orderworkflow.inventory.repository.InventoryEvidenceDeliveryClaims.PostDisposition;
+import com.example.orderworkflow.inventory.repository.InventoryEvidenceDeliveryClaims.Queue;
 import com.example.orderworkflow.inventory.repository.InventoryOperations.CommandIdentity;
 import com.example.orderworkflow.inventory.service.ForwardInventoryEnvelope.Commit;
 import com.example.orderworkflow.inventory.service.ForwardInventoryEnvelope.Fence;
@@ -19,8 +23,14 @@ import com.example.orderworkflow.inventory.service.ForwardInventoryEnvelope.Rese
 import com.example.orderworkflow.inventory.service.InventoryException;
 import com.example.orderworkflow.inventory.service.InventoryForwardService;
 import com.example.orderworkflow.inventory.service.OrderGateClient;
+import java.sql.Timestamp;
+import java.time.Instant;
 import java.util.List;
+import java.util.Optional;
 import java.util.UUID;
+import java.util.concurrent.CyclicBarrier;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 import java.util.function.Supplier;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeEach;
@@ -67,6 +77,7 @@ class InventoryEvidenceEnqueueIntegrationTests {
 
     @Autowired InventoryForwardService forward;
     @Autowired JdbcTemplate jdbc;
+    @Autowired InventoryEvidenceDeliveryClaims claims;
     @MockitoBean OrderGateClient gate;
 
     @BeforeEach
@@ -169,6 +180,97 @@ class InventoryEvidenceEnqueueIntegrationTests {
         assertThat(snapshot()).isEqualTo(before);
         verify(gate).requireAccepted(any(), eq(CORRELATION));
         verifyNoMoreInteractions(gate);
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void onlyOneOfTwoWorkersClaimsTheSameDueOrExpiredDelivery(boolean expired) throws Exception {
+        forward.reserve(reserve(3, CORRELATION));
+        Claim prior = null;
+        if (expired) {
+            prior = claims.claimNext(Queue.DUE).orElseThrow();
+            expireLease();
+        }
+        var queue = expired ? Queue.EXPIRED : Queue.DUE;
+        var workers = Executors.newFixedThreadPool(2);
+        var start = new CyclicBarrier(2);
+        try {
+            var first = workers.submit(() -> {
+                start.await(5, TimeUnit.SECONDS);
+                return claims.claimNext(queue);
+            });
+            var second = workers.submit(() -> {
+                start.await(5, TimeUnit.SECONDS);
+                return claims.claimNext(queue);
+            });
+            var winners = List.of(first.get(5, TimeUnit.SECONDS), second.get(5, TimeUnit.SECONDS)).stream()
+                    .flatMap(Optional::stream).toList();
+            assertThat(winners).hasSize(1);
+            var winner = winners.get(0);
+            if (expired) {
+                assertThat(winner.operationId()).isEqualTo(prior.operationId());
+                assertThat(winner.token()).isNotEqualTo(prior.token());
+            }
+            assertThat(winner.correlationId()).isEqualTo(CORRELATION);
+            assertThat(winner.attemptCount()).isEqualTo(expired ? 2 : 1);
+            assertThat(jdbc.queryForMap("""
+                    SELECT state, claim_token, attempt_count, lease_until - last_attempt_at = interval '15 seconds' AS lease
+                    FROM inventory_evidence_delivery
+                    """)).containsEntry("state", "IN_FLIGHT").containsEntry("claim_token", winner.token())
+                    .containsEntry("attempt_count", winner.attemptCount()).containsEntry("lease", true);
+        } finally {
+            workers.shutdownNow();
+            assertThat(workers.awaitTermination(5, TimeUnit.SECONDS)).isTrue();
+        }
+    }
+
+    @Test
+    void expiredTokenCannotCompleteBeforeOrAfterReclaimAndCurrentGetCanComplete() {
+        forward.reserve(reserve(3, CORRELATION));
+        jdbc.update("UPDATE inventory_evidence_delivery SET next_action = 'GET'");
+        var original = claims.claimNext(Queue.DUE).orElseThrow();
+        var receivedAt = Instant.parse("2026-12-16T00:00:00Z");
+        expireLease();
+        var expired = snapshot();
+        assertThat(claims.completeGet(original, receivedAt)).isFalse();
+        assertThat(snapshot()).isEqualTo(expired);
+
+        var successor = claims.claimNext(Queue.EXPIRED).orElseThrow();
+        assertThat(successor.token()).isNotEqualTo(original.token());
+        assertThat(successor.action()).isEqualTo(original.action());
+        var reclaimed = snapshot();
+        assertThat(claims.completeGet(original, receivedAt)).isFalse();
+        assertThat(claims.completePost(successor, PostDisposition.ACCEPTED, receivedAt)).isFalse();
+        assertThat(snapshot()).isEqualTo(reclaimed);
+        assertThat(claims.completeGet(successor, receivedAt)).isTrue();
+        assertThat(claims.completeGet(successor, receivedAt)).isFalse();
+        assertThat(jdbc.queryForMap("""
+                SELECT state, next_action, confirmation_source, receipt_disposition, receipt_received_at,
+                    claim_token, lease_until, attempt_count FROM inventory_evidence_delivery
+                """)).containsEntry("state", "DELIVERED").containsEntry("confirmation_source", "GET")
+                .containsEntry("receipt_disposition", null).containsEntry("receipt_received_at", Timestamp.from(receivedAt))
+                .containsEntry("claim_token", null).containsEntry("lease_until", null)
+                .containsEntry("next_action", null).containsEntry("attempt_count", 2L);
+    }
+
+    @Test
+    void skipsFutureDeliveryAndPersistsPostDispositionOnlyOnValidCompletion() {
+        forward.reserve(reserve(3, CORRELATION));
+        jdbc.update("UPDATE inventory_evidence_delivery SET next_attempt_at = clock_timestamp() + interval '1 hour'");
+        assertThat(claims.claimNext(Queue.DUE)).isEmpty();
+        jdbc.update("UPDATE inventory_evidence_delivery SET next_attempt_at = clock_timestamp()");
+        var claim = claims.claimNext(Queue.EXPIRED).orElseThrow();
+        var receivedAt = Instant.parse("2026-12-16T00:00:00Z");
+        assertThat(claims.completePost(claim, PostDisposition.DUPLICATE, receivedAt)).isTrue();
+        assertThat(jdbc.queryForMap("""
+                SELECT confirmation_source, receipt_disposition, receipt_received_at FROM inventory_evidence_delivery
+                """)).containsEntry("confirmation_source", "POST").containsEntry("receipt_disposition", "DUPLICATE")
+                .containsEntry("receipt_received_at", Timestamp.from(receivedAt));
+        assertThat(claims.claimNext(Queue.DUE)).isEmpty();
+    }
+
+    private void expireLease() {
+        jdbc.update("UPDATE inventory_evidence_delivery SET lease_until = clock_timestamp() - interval '1 second'");
     }
 
     private Reserve reserve(int quantity, String correlation) {
