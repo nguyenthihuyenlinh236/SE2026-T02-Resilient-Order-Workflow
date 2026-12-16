@@ -15,21 +15,25 @@ import java.security.NoSuchAlgorithmException;
 import java.util.HexFormat;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import java.util.TreeMap;
 import java.util.UUID;
 
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Repository;
 import org.springframework.transaction.annotation.Propagation;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.util.StringUtils;
 
 /** Local persistence primitives for future authenticated handlers after a matching Gate decision. */
 @Repository
 public class PaymentEffectRepository {
     private static final ObjectMapper PROOF_JSON = new ObjectMapper();
     private final JdbcTemplate jdbc;
-
     private final PaymentWriteModeRepository mode;
+    private final Set<String> captureDeliveryCohort;
 
     private JdbcTemplate captureJdbc() {
         CaptureSqlDeadline.apply(jdbc);
@@ -37,8 +41,17 @@ public class PaymentEffectRepository {
     }
 
     public PaymentEffectRepository(JdbcTemplate jdbc, PaymentWriteModeRepository mode) {
+        this(jdbc, mode, false, "");
+    }
+
+    @Autowired
+    public PaymentEffectRepository(JdbcTemplate jdbc, PaymentWriteModeRepository mode,
+            @Value("${payment.evidence-delivery.fixture-enqueue-enabled:false}") boolean fixtureEnqueueEnabled,
+            @Value("${payment.evidence-delivery.fixture-capture-cohort:}") String fixtureCaptureCohort) {
         this.jdbc = jdbc;
         this.mode = mode;
+        this.captureDeliveryCohort = fixtureEnqueueEnabled
+                ? Set.copyOf(StringUtils.commaDelimitedListToSet(fixtureCaptureCohort)) : Set.of();
     }
 
     /** Refresh the current transaction limit immediately before Spring commits. */
@@ -313,6 +326,7 @@ public class PaymentEffectRepository {
                   AND final_status IN ('SUCCEEDED', 'FAILED')
                 """, command.commandId(), command.intentId(), invocation.targetTransactionId(),
                 command.idempotencyKey(), command.payloadHash(), command.attemptId().toString());
+        UUID journalId = (UUID) journal.get("journal_id");
         String evidenceId = UUID.randomUUID().toString();
         var observedAt = (java.sql.Timestamp) journal.get("completed_at");
         // This slice only records Capture's immutable final outcome. The unique stream key
@@ -333,10 +347,19 @@ public class PaymentEffectRepository {
                         (journal_id, intent_id, command_id, operation, attempt_id, resource_version,
                          evidence_id, observed_at, evidence_hash, result)
                     VALUES (?, ?, ?, 'CAPTURE', ?, ?, ?, ?, ?, CAST(? AS jsonb))
-                    """, journal.get("journal_id"), command.intentId(), command.commandId(), command.attemptId(),
+                    """, journalId, command.intentId(), command.commandId(), command.attemptId(),
                     version, evidenceId, observedAt, hash, result.toString()));
         } catch (JsonProcessingException | NoSuchAlgorithmException e) {
             throw new IllegalStateException("Cannot hash Capture proof", e);
+        }
+        // Fixture allowlist entries are exact Order/Attempt pairs in the form orderId:attemptId.
+        if (captureDeliveryCohort.contains(command.orderId() + ":" + command.attemptId())
+                && ("SUCCEEDED".equals(journal.get("final_status")) || "NO_DEBIT".equals(journal.get("debit_evidence")))) {
+            requireOne(captureJdbc().update("""
+                    INSERT INTO payment_evidence_delivery
+                        (journal_id, correlation_id, state, next_action, next_attempt_at)
+                    VALUES (?, ?, 'PENDING', 'POST', clock_timestamp())
+                    """, journalId, command.correlationId()));
         }
     }
 
