@@ -10,6 +10,7 @@ import java.util.HexFormat;
 import java.util.Optional;
 import java.util.TreeMap;
 import java.util.UUID;
+import java.util.regex.Pattern;
 
 import com.example.orderworkflow.inventory.repository.InventoryOperations.CommandIdentity;
 import com.example.orderworkflow.inventory.service.InventoryException;
@@ -18,6 +19,7 @@ import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.core.json.JsonWriteFeature;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Repository;
 import org.springframework.transaction.annotation.Propagation;
@@ -27,15 +29,25 @@ import org.springframework.transaction.annotation.Transactional;
 public class InventoryJournalProofs {
     private static final ObjectMapper CANONICAL_JSON = new ObjectMapper(JsonFactory.builder()
             .disable(JsonWriteFeature.WRITE_HEX_UPPER_CASE).build());
+    private static final Pattern DELIVERY_CORRELATION = Pattern.compile("[!-~]{1,128}");
 
     private final JdbcTemplate jdbc;
+    private final boolean fixtureEnqueueEnabled;
 
-    public InventoryJournalProofs(JdbcTemplate jdbc) {
+    public InventoryJournalProofs(JdbcTemplate jdbc,
+            @Value("${inventory.evidence-delivery.fixture-enqueue-enabled:false}") boolean fixtureEnqueueEnabled) {
         this.jdbc = jdbc;
+        this.fixtureEnqueueEnabled = fixtureEnqueueEnabled;
+    }
+
+    public void requireDeliveryCorrelation(String correlationId) {
+        if (fixtureEnqueueEnabled && !DELIVERY_CORRELATION.matcher(correlationId).matches()) {
+            throw new InventoryException(400, "VALIDATION_ERROR", "Correlation ID is outside the delivery fixture scope");
+        }
     }
 
     @Transactional(propagation = Propagation.MANDATORY)
-    public void saveNormal(CommandIdentity identity, JsonNode result) {
+    public void saveNormal(CommandIdentity identity, JsonNode result, String correlationId) {
         var intentId = UUID.fromString(identity.intentId());
         var commandId = UUID.fromString(identity.commandId());
         if (!intentId.toString().equals(identity.intentId()) || !commandId.toString().equals(identity.commandId())
@@ -74,6 +86,13 @@ public class InventoryJournalProofs {
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, CAST(? AS jsonb))
                 """, journal.get("operation_id"), intentId, commandId, identity.operation(), identity.reservationId(),
                 version, evidenceId, observedAt, evidenceHash(evidence), result.toString());
+        if (fixtureEnqueueEnabled) {
+            jdbc.update("""
+                    INSERT INTO inventory_evidence_delivery
+                        (operation_id, correlation_id, state, next_action, next_attempt_at)
+                    VALUES (?, ?, 'PENDING', 'POST', clock_timestamp())
+                    """, journal.get("operation_id"), correlationId);
+        }
     }
 
     @Transactional(readOnly = true, timeout = 2)
