@@ -1,5 +1,6 @@
 package com.example.orderworkflow.payment.repository;
 
+import com.example.orderworkflow.payment.repository.PaymentEvidenceDeliveryClaims.Claim;
 import com.example.orderworkflow.payment.service.CanonicalCaptureCommand;
 import com.example.orderworkflow.payment.service.CanonicalRefundIdentity;
 import com.example.orderworkflow.payment.service.PaymentException;
@@ -12,8 +13,10 @@ import java.math.BigInteger;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
+import java.util.HashMap;
 import java.util.HexFormat;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.TreeMap;
@@ -338,20 +341,13 @@ public class PaymentEffectRepository {
                 .put("paymentId", (String) journal.get("payment_id"))
                 .put("debitEvidence", (String) journal.get("debit_evidence"))
                 .put("retryable", (Boolean) journal.get("retryable"));
-        try {
-            var preimage = PROOF_JSON.writer().without(JsonWriteFeature.WRITE_HEX_UPPER_CASE)
-                    .writeValueAsString(fields).getBytes(StandardCharsets.UTF_8);
-            String hash = HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(preimage));
-            requireOne(captureJdbc().update("""
+        requireOne(captureJdbc().update("""
                     INSERT INTO payment_journal_proof_history
                         (journal_id, intent_id, command_id, operation, attempt_id, resource_version,
                          evidence_id, observed_at, evidence_hash, result)
                     VALUES (?, ?, ?, 'CAPTURE', ?, ?, ?, ?, ?, CAST(? AS jsonb))
                     """, journalId, command.intentId(), command.commandId(), command.attemptId(),
-                    version, evidenceId, observedAt, hash, result.toString()));
-        } catch (JsonProcessingException | NoSuchAlgorithmException e) {
-            throw new IllegalStateException("Cannot hash Capture proof", e);
-        }
+                    version, evidenceId, observedAt, captureEvidenceHash(fields), result.toString()));
         // Fixture allowlist entries are exact Order/Attempt pairs in the form orderId:attemptId.
         if (captureDeliveryCohort.contains(command.orderId() + ":" + command.attemptId())
                 && ("SUCCEEDED".equals(journal.get("final_status")) || "NO_DEBIT".equals(journal.get("debit_evidence")))) {
@@ -360,6 +356,71 @@ public class PaymentEffectRepository {
                         (journal_id, correlation_id, state, next_action, next_attempt_at)
                     VALUES (?, ?, 'PENDING', 'POST', clock_timestamp())
                     """, journalId, command.correlationId()));
+        }
+    }
+
+    @Transactional(propagation = Propagation.REQUIRES_NEW, readOnly = true, timeout = 1)
+    public Optional<JsonNode> findDeliveryEnvelope(Claim claim) {
+        var envelopes = captureJdbc().query("""
+                SELECT p.intent_id, p.command_id, p.attempt_id, p.evidence_id, p.observed_at, p.evidence_hash,
+                       j.request_hash, j.final_status, j.response_snapshot->>'orderId' AS order_id,
+                       j.response_snapshot->>'paymentId' AS payment_id, j.response_snapshot->>'reasonCode' AS reason_code,
+                       j.response_snapshot->>'amount' AS amount, j.response_snapshot->>'currency' AS currency
+                FROM payment_evidence_delivery d
+                JOIN payment_journal_proof_history p USING (journal_id)
+                JOIN operation_journal j ON j.journal_id = p.journal_id AND j.operation = p.operation
+                    AND j.intent_id = p.intent_id AND j.command_id = p.command_id
+                JOIN payment_attempts a ON a.attempt_id = p.attempt_id AND a.command_id = p.command_id
+                    AND a.intent_id = p.intent_id
+                JOIN payment_obligations o ON o.obligation_id = a.obligation_id
+                WHERE d.journal_id = ? AND d.state = 'IN_FLIGHT' AND d.claim_token = ?
+                  AND d.next_action = ? AND d.lease_until > clock_timestamp()
+                  AND p.operation = 'CAPTURE' AND p.resource_version = 1 AND p.observed_at = j.completed_at
+                  AND j.hash_schema_version = 'canonical-v1' AND j.request_hash = a.payload_hash
+                  AND j.idempotency_key = a.idempotency_key
+                  AND j.idempotency_key = 'payment:capture:' || a.obligation_id || ':' || a.attempt_id || ':v1'
+                  AND j.response_snapshot->>'attemptId' = a.attempt_id::text
+                  AND j.response_snapshot->>'obligationId' = a.obligation_id::text
+                  AND j.response_snapshot->>'orderId' = o.order_id
+                  AND j.response_snapshot->>'commandId' = j.command_id::text
+                  AND j.response_snapshot->>'idempotencyKey' = j.idempotency_key
+                  AND j.response_snapshot->>'paymentId' = a.payment_id
+                  AND j.response_snapshot->>'amount' = a.amount::text AND j.response_snapshot->>'currency' = a.currency
+                  AND j.response_snapshot->>'status' = j.final_status
+                  AND j.response_snapshot->>'debitEvidence' = a.debit_evidence
+                  AND j.response_snapshot->'retryable' = to_jsonb(a.retryable)
+                  AND j.final_status = a.status
+                  AND ((j.final_status = 'SUCCEEDED' AND j.response_snapshot->>'debitEvidence' = 'POSTED')
+                    OR (j.final_status = 'FAILED' AND j.response_snapshot->>'debitEvidence' = 'NO_DEBIT'))
+                  AND p.result = jsonb_build_object('paymentId', j.response_snapshot->'paymentId',
+                      'debitEvidence', j.response_snapshot->'debitEvidence', 'retryable', j.response_snapshot->'retryable')
+                """, (row, number) -> {
+            var journalFields = new HashMap<String, Object>();
+            for (String field : new String[] {"order_id", "payment_id", "reason_code", "amount", "currency", "final_status"}) {
+                journalFields.put(field, row.getString(field));
+            }
+            String evidenceId = row.getString("evidence_id");
+            if (!evidenceId.matches("[A-Za-z0-9][A-Za-z0-9_-]{0,127}")) return null;
+            var fields = captureEvidenceFields(journalFields, row.getObject("intent_id", UUID.class),
+                    row.getObject("command_id", UUID.class), row.getObject("attempt_id", UUID.class),
+                    evidenceId, BigInteger.ONE, row.getTimestamp("observed_at"), row.getString("request_hash"));
+            String hash = captureEvidenceHash(fields);
+            if (!hash.equals(row.getString("evidence_hash"))) return null;
+            var envelope = PROOF_JSON.createObjectNode();
+            fields.forEach((name, value) -> envelope.set(name, PROOF_JSON.valueToTree(value)));
+            return (JsonNode) envelope.put("evidenceHash", hash);
+        }, claim.journalId(), claim.token(), claim.action().name());
+        CaptureSqlDeadline.apply(jdbc);
+        return envelopes.stream().filter(Objects::nonNull).findFirst();
+    }
+
+    private static String captureEvidenceHash(TreeMap<String, Object> fields) {
+        try {
+            var preimage = PROOF_JSON.writer().without(JsonWriteFeature.WRITE_HEX_UPPER_CASE)
+                    .writeValueAsString(fields).getBytes(StandardCharsets.UTF_8);
+            return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(preimage));
+        } catch (JsonProcessingException | NoSuchAlgorithmException e) {
+            throw new IllegalStateException("Cannot hash Capture proof", e);
         }
     }
 
