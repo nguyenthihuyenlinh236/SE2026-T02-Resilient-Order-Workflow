@@ -12,6 +12,7 @@ import static org.mockito.Mockito.verifyNoInteractions;
 import com.example.orderworkflow.payment.repository.CanonicalCaptureReplayRepository;
 import com.example.orderworkflow.payment.repository.PaymentEvidenceDeliveryClaims;
 import com.example.orderworkflow.payment.repository.PaymentEvidenceDeliveryClaims.Action;
+import com.example.orderworkflow.payment.repository.PaymentEvidenceDeliveryClaims.Failure;
 import com.example.orderworkflow.payment.repository.PaymentEvidenceDeliveryClaims.PostDisposition;
 import com.example.orderworkflow.payment.repository.PaymentEvidenceDeliveryClaims.Queue;
 import com.example.orderworkflow.payment.repository.PaymentEffectRepository;
@@ -21,8 +22,11 @@ import com.example.orderworkflow.payment.service.CanonicalCaptureService;
 import com.example.orderworkflow.payment.service.PaymentException;
 import com.example.orderworkflow.payment.service.PaymentOrderGateClient;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.node.ObjectNode;
+import java.math.BigInteger;
 import java.sql.SQLException;
 import java.time.Instant;
+import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.Callable;
@@ -275,11 +279,73 @@ class PaymentEvidenceEnqueueIntegrationTests {
         assertThat(snapshot()).isEqualTo(delivered);
     }
 
+    @Test
+    void reclaimedWorkerCanRetryAndHoldWhileExpiredTokenCannotChangeDelivery() {
+        enqueueCapture();
+        var claims = deliveryClaims();
+        var first = claims.claimNext(Queue.DUE).orElseThrow();
+        jdbc.update("UPDATE payment_evidence_delivery SET lease_until = clock_timestamp() - interval '1 second'");
+        var reclaimed = claims.claimNext(Queue.EXPIRED).orElseThrow();
+        String beforeRetry = snapshot();
+
+        assertThat(claims.retry(first, Action.GET, Failure.POST_UNCERTAIN)).isFalse();
+        assertThat(claims.hold(first, Failure.POST_CONFLICT)).isFalse();
+        assertThat(snapshot()).isEqualTo(beforeRetry);
+        assertThat(claims.retry(reclaimed, Action.GET, Failure.POST_UNCERTAIN)).isTrue();
+        assertThat(jdbc.queryForMap("""
+                SELECT state, next_action, attempt_count, last_failure_code, claim_token, lease_until
+                FROM payment_evidence_delivery
+                """)).containsEntry("state", "PENDING").containsEntry("next_action", "GET")
+                .containsEntry("attempt_count", 2L).containsEntry("last_failure_code", "POST_UNCERTAIN")
+                .containsEntry("claim_token", null).containsEntry("lease_until", null);
+
+        jdbc.update("UPDATE payment_evidence_delivery SET next_attempt_at = clock_timestamp() - interval '1 second'");
+        var get = claims.claimNext(Queue.DUE).orElseThrow();
+        assertThat(get.action()).isEqualTo(Action.GET);
+        assertThat(claims.hold(get, Failure.GET_INVALID_PROOF)).isTrue();
+        assertThat(claims.claimNext(Queue.DUE)).isEmpty();
+        assertThat(jdbc.queryForMap("""
+                SELECT state, next_action, attempt_count, last_failure_code FROM payment_evidence_delivery
+                """)).containsEntry("state", "HELD").containsEntry("next_action", "GET")
+                .containsEntry("attempt_count", 3L).containsEntry("last_failure_code", "GET_INVALID_PROOF");
+    }
+
     private CanonicalCaptureCommand enqueueCapture() {
         seedAccount(175);
         var command = command();
         service(true, cohort(command)).captureWithGate(command, grant(command));
         return command;
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"evidence_hash = repeat('c', 64)", "result = '{}'::jsonb", "resource_version = 2",
+            "command_id = gen_random_uuid()"})
+    void deliveryProofReadRejectsTamperedHistory(String corruption) {
+        var command = enqueueCapture();
+        var claim = deliveryClaims().claimNext(Queue.DUE).orElseThrow();
+        var effects = transactional(new PaymentEffectRepository(jdbc, mode), PaymentEffectRepository.class);
+        var original = effects.findDeliveryEnvelope(claim).orElseThrow();
+        var ownerProof = effects.findCaptureProof(command.intentId(), BigInteger.ONE, "CAPTURE", command.commandId())
+                .orElseThrow().deepCopy();
+        ((ObjectNode) ownerProof).remove(List.of("commandKey", "result", "closure", "tombstone"));
+        assertThat(original).isEqualTo(ownerProof);
+
+        // Model corrupt persisted data in the isolated test schema.
+        jdbc.execute("ALTER TABLE payment_journal_proof_history DISABLE TRIGGER payment_journal_proof_history_append_only");
+        jdbc.update("UPDATE payment_journal_proof_history SET " + corruption);
+
+        assertThat(effects.findDeliveryEnvelope(claim)).isEmpty();
+    }
+
+    @Test
+    void deliveryProofReadRejectsJournalKeyMismatch() {
+        enqueueCapture();
+        var claim = deliveryClaims().claimNext(Queue.DUE).orElseThrow();
+        var effects = transactional(new PaymentEffectRepository(jdbc, mode), PaymentEffectRepository.class);
+        assertThat(effects.findDeliveryEnvelope(claim)).isPresent();
+        jdbc.execute("ALTER TABLE operation_journal DISABLE TRIGGER payment_operation_journal_append_only");
+        jdbc.update("UPDATE operation_journal SET idempotency_key = 'wrong-capture-key'");
+        assertThat(effects.findDeliveryEnvelope(claim)).isEmpty();
     }
 
     private PaymentEvidenceDeliveryClaims deliveryClaims() {
