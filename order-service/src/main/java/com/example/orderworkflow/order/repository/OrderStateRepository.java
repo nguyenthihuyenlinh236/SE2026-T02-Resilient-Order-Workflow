@@ -117,6 +117,54 @@ public class OrderStateRepository {
         return changed;
     }
 
+    // Called only inside durable completion. A failed post-write guard must abort the whole transaction.
+    void markDurableCompensationExhausted(String orderId, UUID token, long generation, UUID stepId,
+            UUID attemptId, long revision) {
+        var saga = persistence.lock(orderId, stepId)
+                .filter(s -> s.owns(token, generation) && "COMPENSATING".equals(s.status()))
+                .orElseThrow(() -> new IllegalStateException("Lost compensation claim"));
+        var order = facts(orderId);
+        boolean failure = "FAILURE".equals(saga.branch()) && "COMPENSATING".equals(order.status());
+        if (!failure && !("EXPIRY".equals(saga.branch()) && "EXPIRING".equals(order.status()))) {
+            throw new IllegalStateException("Invalid compensation branch");
+        }
+        var decision = evaluateCompensation(saga, order);
+        if ("CAPTURE_UNRESOLVED".equals(decision.reason()) || "REFUND_MANUAL".equals(decision.reason())
+                || "REFUND_EVIDENCE_CONFLICT".equals(decision.reason())) {
+            throw new IllegalStateException("Unsafe compensation evidence");
+        }
+        String operation = jdbc.queryForObject("""
+                SELECT st.operation FROM saga_steps st JOIN saga_attempts a USING(step_id)
+                JOIN saga_intents i ON i.intent_id=st.intent_id AND i.saga_id=st.saga_id
+                WHERE st.saga_id=? AND st.step_id=? AND st.retry_generation=? AND st.retry_revision=?
+                    AND st.retry_branch=? AND st.status='IN_PROGRESS' AND st.failure_class='TRANSIENT'
+                    AND st.retry_reason='MAIN_SEND_EXHAUSTED' AND st.last_error IS NOT NULL
+                    AND st.retry_phase IS NULL AND st.next_attempt_at IS NULL AND st.next_query_at IS NULL
+                    AND st.retry_waiter IS NULL AND st.retry_in_flight IS NULL AND st.unknown_since IS NULL
+                    AND st.attempt_count=5 AND a.sequence_no=5 AND a.kind='SEND' AND a.slot_phase='SEND'
+                    AND a.attempt_id=? AND a.finished_at IS NOT NULL AND a.slot_generation=st.retry_generation
+                    AND a.slot_revision=? AND a.outcome='TRANSIENT_RESEND_ELIGIBLE'
+                    AND ((st.operation='REFUND' AND i.payment_attempt_id=? AND i.request_payload->>'paymentId'=?
+                            AND i.idempotency_key='payment:refund:'||?||':'||?||':v1')
+                        OR (st.operation='RELEASE' AND i.request_payload->>'reservationId'=?
+                            AND i.idempotency_key='inventory:release:'||?||':'||?||':v1'))
+                """, String.class, saga.id(), stepId, generation, revision + 1, saga.branch(), attemptId, revision,
+                order.successfulAttempt(), order.paymentId(), orderId, order.paymentId(),
+                order.reservation(), orderId, order.reservation());
+        if ("RELEASE".equals(operation) && (!"RESERVED".equals(order.reservationStatus())
+                || inventoryProof(orderId, order.reservation(), "RESERVE", "RESERVED").isEmpty()
+                || inventoryProof(orderId, order.reservation(), "RESERVE", "REJECTED").isPresent()
+                || inventoryProof(orderId, order.reservation(), "COMMIT", "COMMITTED").isPresent()
+                || unresolvedCommit(saga.id()) || unresolvedDispatch(saga.id(), "COMMIT").isPresent())) {
+            throw new IllegalStateException("Unsafe Release exhaustion");
+        }
+        if (failure) requireOne(jdbc.update("""
+                UPDATE orders SET status='COMPENSATION_FAILED',updated_at=?,version=version+1
+                WHERE order_id=? AND status='COMPENSATING' AND version=?
+                """, saga.now(), orderId, order.version()));
+        updateSagaBranch(saga, "COMPENSATION_FAILED", saga.branch());
+    }
+
     public int markCompensationFailed(String orderId, UUID token, long generation) {
         return compensationPhase(orderId, token, generation, false);
     }
