@@ -7,6 +7,7 @@ Run this script with --pg-port PORT --pg-user USER, and optionally --psql,
 
 import argparse
 import hashlib
+import http.client
 import json
 import os
 from pathlib import Path
@@ -14,6 +15,9 @@ import shutil
 import ssl
 import sys
 import tempfile
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from threading import Thread
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
@@ -46,7 +50,7 @@ class CaptureFixture(Fixture):
             self.created_databases.append(database)
         cert, key = (self.folder / name for name in ("cert.pem", "key.pem"))
         run([self.args.openssl, "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
-             "-subj", "/CN=localhost", "-addext", "subjectAltName=DNS:localhost",
+             "-subj", "/CN=localhost", "-addext", "subjectAltName=DNS:localhost,IP:127.0.0.1",
              "-keyout", str(key), "-out", str(cert)], capture_output=True)
         run([self.args.openssl, "pkcs12", "-export", "-inkey", str(key), "-in", str(cert),
              "-out", str(self.folder / "server.p12"), "-passout", "pass:fixture-pass"], capture_output=True)
@@ -63,6 +67,7 @@ class CaptureFixture(Fixture):
         }
         self.boot("order-service", self.order_db, self.order_port, {
             **tls_options, "ORDER_INTERNAL_PAYMENT_TOKEN": self.outbound,
+            **({"SPRING_PROFILES_ACTIVE": "f01-experimental"} if self.args.integrated_authority else {}),
             "ORDER_INTERNAL_INVENTORY_TOKEN": "",
             "ORDER_EVIDENCE_PROOF_PAYMENT_BASE_URL": f"https://localhost:{self.payment_port}",
             "ORDER_EVIDENCE_PROOF_PAYMENT_BEARER_TOKEN": self.inbound,
@@ -103,7 +108,8 @@ class CaptureFixture(Fixture):
         require(bool(obligation), "Order did not initialize its Payment Obligation")
         fields = dict(orderId="ORD-1", obligationId=obligation, attemptId=attempt, ownerPrincipalId="owner",
                       amount="100.00", currency="VND", intentId=self.intent_id, commandId=command)
-        digest = hashlib.sha256(canonical(dict(fields, operation="CAPTURE")).encode()).hexdigest()
+        payload = dict(fields, operation="CAPTURE")
+        digest = hashlib.sha256(canonical(payload).encode()).hexdigest()
         capture_key = f"payment:capture:{obligation}:{attempt}:v1"
         self.capture_key = capture_key
         self.sql(self.order_db, f"""
@@ -112,13 +118,22 @@ class CaptureFixture(Fixture):
                 saga_payload,payload_hash,hash_schema_version,issued_generation,dispatch_generation,
                 dispatch_authorized_at,status)
             VALUES ('{self.intent_id}','{saga}','CAPTURE','{command}',{quote(capture_key)},
-                {quote(canonical(fields))}::jsonb,'{{}}','{digest}','canonical-v1',7,7,now(),'DISPATCH_AUTHORIZED');
+                {quote(canonical(payload))}::jsonb,'{{}}','{digest}','canonical-v1',7,7,now(),'DISPATCH_AUTHORIZED');
             INSERT INTO payment_attempts(attempt_id,obligation_id,ordinal,command_id,intent_id,idempotency_key,
                 payload_hash,hash_schema_version,status,amount,currency)
             VALUES ('{attempt}','{obligation}',1,'{command}','{self.intent_id}',{quote(capture_key)},
                 '{digest}','canonical-v1','NOT_STARTED',100,'VND');
             UPDATE saga_intents SET payment_attempt_id='{attempt}' WHERE intent_id='{self.intent_id}';
             UPDATE payment_obligations SET current_attempt_id='{attempt}' WHERE obligation_id='{obligation}';
+            INSERT INTO saga_steps(step_id,saga_id,operation,command_id,correlation_id,idempotency_key,
+                request_payload,saga_payload,payload_hash,status,intent_id,hash_schema_version,policy_version,
+                saga_generation,attempt_count)
+            SELECT gen_random_uuid(),saga_id,operation,command_id,'trace',idempotency_key,
+                request_payload,saga_payload,payload_hash,'IN_PROGRESS',intent_id,hash_schema_version,'canonical-v1',7,1
+            FROM saga_intents WHERE intent_id='{self.intent_id}';
+            INSERT INTO saga_attempts(attempt_id,step_id,kind,sequence_no,started_at)
+            SELECT gen_random_uuid(),s.step_id,'SEND',1,i.dispatch_authorized_at
+            FROM saga_steps s JOIN saga_intents i USING(intent_id) WHERE i.intent_id='{self.intent_id}';
             COMMIT;
             """)
         self.request = self.folder / "capture.json"
@@ -126,10 +141,155 @@ class CaptureFixture(Fixture):
                                                claimToken=claim, generation=7)), encoding="utf-8")
 
     def verify(self):
+        if not self.args.experimental_authority:
+            self.run_capture_test()
+            self.verify_decisions()
+            return
+
+        wire = json.loads(self.request.read_text(encoding="utf-8"))
+        fixture = self
+
+        class Authority(BaseHTTPRequestHandler):
+            def do_GET(self):
+                if (self.path != f'/internal/v1/saga/capture-attempt-authorities/{wire["intentId"]}'
+                        or self.headers.get_all("Authorization") != [f"Bearer {fixture.outbound}"]
+                        or self.headers.get_all("X-Command-Id") != [wire["commandId"]]
+                        or self.headers.get_all("X-Correlation-Id") != ["trace"]
+                        or self.headers.get("Idempotency-Key") is not None):
+                    self.send_error(400)
+                    return
+                fixture.authority_calls += 1
+                mode = fixture.mode
+                if mode == "authority-timeout":
+                    time.sleep(2)
+                    return
+                if fixture.args.integrated_authority:
+                    start = time.monotonic()
+                    connection = http.client.HTTPSConnection("127.0.0.1", fixture.order_port, context=fixture.tls,
+                                                            timeout=2)
+                    try:
+                        connection.request("GET", self.path, headers={name: self.headers[name] for name in
+                                           ("Authorization", "X-Command-Id", "X-Correlation-Id")})
+                        upstream = connection.getresponse()
+                        body = upstream.read()
+                        print(f"Order authority HTTPS status={upstream.status} upstream_ms="
+                              f"{(time.monotonic() - start) * 1000:.0f}", flush=True)
+                        require(upstream.status == 200, f"Unexpected Order authority status {upstream.status}")
+                        binding = json.loads(body)
+                        fixture.real_authority_reads += 1
+                    finally:
+                        connection.close()
+                else:
+                    names = ("intentId", "commandId", "obligationId", "attemptId", "orderId",
+                             "ownerPrincipalId", "payloadHash")
+                    binding = dict({name: wire[name] for name in names}, ordinal=1)
+                if mode == "authority-mismatch":
+                    binding["attemptId"] = uid()
+                payload = canonical(binding).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+
+            def do_POST(self):
+                if fixture.args.integrated_authority:
+                    self.forward_gate()
+                    return
+                if (self.path != "/internal/v1/saga/gate-invocations"
+                        or self.headers.get_all("Authorization") != [f"Bearer {fixture.outbound}"]):
+                    self.send_error(400)
+                    return
+                invocation = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                if (invocation.get("intentId") != wire["intentId"] or invocation.get("commandId") != wire["commandId"]
+                        or invocation.get("operation") != "CAPTURE"
+                        or invocation.get("payloadHash") != wire["payloadHash"]):
+                    self.send_error(400)
+                    return
+                fixture.accepted_targets.append(invocation["targetTransactionId"])
+                payload = canonical(dict(invocationId=invocation["invocationId"], decisionId=uid(),
+                                         decision="ACCEPTED", reasonCode=None, decidedAt="2026-01-01T00:00:00Z",
+                                         generation=invocation["generation"])).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+
+            def forward_gate(self):
+                mode = fixture.mode
+                if mode == "timeout":
+                    time.sleep(2)
+                    return
+                body = self.rfile.read(int(self.headers["Content-Length"]))
+                headers = ("Authorization", "Content-Type", "Accept", "X-Command-Id", "X-Correlation-Id",
+                           "Idempotency-Key")
+                connection = http.client.HTTPSConnection("127.0.0.1", fixture.order_port, context=fixture.tls,
+                                                        timeout=3)
+                started = time.monotonic()
+                try:
+                    connection.request("POST", self.path, body, {name: self.headers[name] for name in headers})
+                    upstream = connection.getresponse()
+                    payload = upstream.read()
+                    fixture.decisions.append((upstream.status, json.loads(payload)))
+                    print(f"Order Gate {mode} HTTPS status={upstream.status} upstream_ms="
+                          f"{(time.monotonic() - started) * 1000:.0f}", flush=True)
+                    if mode != "drop":
+                        self.send_response(upstream.status)
+                        self.send_header("Content-Type", "application/json")
+                        self.send_header("Content-Length", str(len(payload)))
+                        self.end_headers()
+                        self.wfile.write(payload)
+                finally:
+                    connection.close()
+
+            def log_message(self, *_):
+                pass
+
+        self.authority_calls = 0
+        self.real_authority_reads = 0
+        self.accepted_targets = []
+        with ThreadingHTTPServer(("127.0.0.1", 0), Authority) as authority:
+            context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            context.load_cert_chain(self.folder / "cert.pem", self.folder / "key.pem")
+            authority.socket = context.wrap_socket(authority.socket, server_side=True)
+            worker = Thread(target=authority.serve_forever, daemon=True)
+            worker.start()
+            try:
+                self.run_capture_test(authority.server_port)
+            finally:
+                authority.shutdown()
+                worker.join()
+
+        require(self.authority_calls == 5, "Expected five authority lookups and no GET on durable replay")
+        require([(status, body.get("decision"), body.get("reasonCode")) for status, body in self.decisions]
+                == [(200, "DENIED", "STALE_GENERATION"), (200, "ACCEPTED", None)],
+                "Expected real stale denial and real dropped ACCEPTED")
+        journal_target = self.sql(self.payment_db, "SELECT target_transaction_id FROM operation_journal")
+        if self.args.integrated_authority:
+            require(self.real_authority_reads == 4, "Expected four admitted GETs from real Order")
+            require(bool(journal_target) and self.sql(self.order_db, f"""
+                SELECT count(*) FROM gate_invocations WHERE target_transaction_id={quote(journal_target)}
+                    AND intent_id={quote(self.intent_id)} AND decision='ACCEPTED'
+                """) == "1", "Payment journal is not bound to a real ACCEPTED decision")
+            require(self.sql(self.order_db, f"""
+                SELECT count(DISTINCT target_transaction_id) FROM gate_invocations
+                WHERE intent_id={quote(self.intent_id)} AND decision='ACCEPTED'
+                """) == "2", "Expected separate lost and successful Gate transactions")
+            print("PASS D2-B INTEGRATION: real authority and Gate, rollback, replay without GET, one debit")
+        else:
+            require(self.accepted_targets == [journal_target] and bool(journal_target),
+                    "Expected one fixture Gate target bound to the committed journal")
+            print("PASS D2-B FIXTURE: authority mismatch/timeout, real Gate timeout/lost ACCEPTED, "
+                  "rollback, fixture Gate retry, replay without GET, one debit")
+
+    def run_capture_test(self, authority_port=None):
         maven = shutil.which("mvn")
         require(maven is not None, "Maven is required")
+        test = ("experimentalAdapterReplaysAndRollsBackWithHttpsFixtures" if authority_port
+                else "captureRollsBackOnRealGateDenialTimeoutAndLostAccepted")
         command = [maven, "-B", "-pl", "payment-service", "-am",
-                   "-Dtest=ForwardCaptureHttpsIT", "-Dsurefire.failIfNoSpecifiedTests=false",
+                   f"-Dtest=ForwardCaptureHttpsIT#{test}", "-Dsurefire.failIfNoSpecifiedTests=false",
                    f"-Djavax.net.ssl.trustStore={self.folder / 'trust.p12'}",
                    "-Djavax.net.ssl.trustStorePassword=fixture-pass"]
         if self.args.maven_repo:
@@ -138,8 +298,12 @@ class CaptureFixture(Fixture):
             PAYMENT_FIXTURE_JDBC=f"jdbc:postgresql://127.0.0.1:{self.args.pg_port}/{self.payment_db}",
             PAYMENT_FIXTURE_USER=self.args.pg_user, PAYMENT_FIXTURE_REQUEST=str(self.request),
             PAYMENT_FIXTURE_MODE=str(self.mode_file), PAYMENT_FIXTURE_TOKEN=self.outbound,
-            PAYMENT_FIXTURE_GATE=f"https://localhost:{self.proxy.server_port}"))
+            PAYMENT_FIXTURE_GATE=(f"https://127.0.0.1:{authority_port}" if self.args.integrated_authority
+                                  else f"https://localhost:{self.proxy.server_port}"),
+            PAYMENT_FIXTURE_REAL_GATE=f"https://127.0.0.1:{self.order_port}" if self.args.integrated_authority else "",
+            PAYMENT_FIXTURE_AUTHORITY=f"https://127.0.0.1:{authority_port}"))
 
+    def verify_decisions(self):
         require([(status, body.get("decision"), body.get("reasonCode")) for status, body in self.decisions]
                 == [(200, "DENIED", "STALE_GENERATION"), (200, "ACCEPTED", None), (200, "ACCEPTED", None)],
                 "Expected stale denial, dropped ACCEPTED, and successful fresh ACCEPTED")
@@ -173,6 +337,9 @@ class CaptureFixture(Fixture):
         preimage = {name: value for name, value in envelope.items() if name != "evidenceHash"}
         require(len(envelope) == 16 and hashlib.sha256(canonical(preimage).encode()).hexdigest()
                 == envelope["evidenceHash"], "Capture proof hash mismatch")
+        if self.args.experimental_authority and not self.args.integrated_authority:
+            print("PASS D2-B FIXTURE PROOF: Payment HTTPS owner proof and hash")
+            return
         request = Request(f"https://localhost:{self.order_port}/internal/v1/saga/evidence",
                           canonical(envelope).encode(),
                           {"Content-Type": "application/json", "Authorization": f"Bearer {self.outbound}",
@@ -200,7 +367,13 @@ def main():
     parser.add_argument("--psql", default="psql")
     parser.add_argument("--openssl", default="openssl")
     parser.add_argument("--maven-repo")
+    parser.add_argument("--experimental-authority", action="store_true",
+                        help="exercise the 5 s Payment profile with fixture authority and Gate success")
+    parser.add_argument("--integrated-authority", action="store_true",
+                        help="exercise the 5 s Payment profile with integrated Order authority and Gate")
     args = parser.parse_args()
+    if args.integrated_authority:
+        args.experimental_authority = True
     with tempfile.TemporaryDirectory(prefix="payment-forward-capture-") as folder:
         fixture = CaptureFixture(args, Path(folder))
         try:
