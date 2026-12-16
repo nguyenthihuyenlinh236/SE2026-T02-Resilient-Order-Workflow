@@ -463,17 +463,20 @@ public class OrderStateRepository {
         if (steps.size() != 1) return false;
         var stepId = steps.get(0);
         var locked = persistence.lock(orderId, stepId)
-                .filter(s -> s.claimable() && !"COMPENSATION_FAILED".equals(s.status()) && s.owns(token, generation));
+                .filter(s -> s.claimable() && s.owns(token, generation));
         if (locked.isEmpty()) return false;
         var saga = locked.get();
         var order = facts(orderId);
-        if (!("FAILURE".equals(saga.branch()) && "COMPENSATING".equals(order.status())
-                || "EXPIRY".equals(saga.branch()) && "EXPIRING".equals(order.status()))) return false;
+        if (!compensationEvidenceBranch(saga, order)) return false;
         if (!captureSafety(saga, order).safe() || unresolvedDispatch(saga.id(), "COMMIT").isPresent()) return false;
 
         var binding = inventoryBinding(saga, order, stepId, evidenceId);
         if (binding.isEmpty()) return false;
         var b = binding.get();
+        boolean restoring = "COMPENSATION_FAILED".equals(saga.status());
+        Optional<ExhaustedSend> exhausted = restoring ? exhaustedSend(saga, stepId, "RELEASE") : Optional.empty();
+        if (restoring && (exhausted.isEmpty() || unresolvedDispatch(saga.id(), null,
+                exhausted.get().intent(), evidenceId).isPresent())) return false;
         if (!inventoryOutcomeMatches(saga, order, b, evidenceId)) return false;
         boolean exact = b.verified() && order.reservationStatus().equals(b.result());
         if ("CLOSED".equals(b.status())) return exact;
@@ -487,7 +490,109 @@ public class OrderStateRepository {
                         updated_at=?,version=version+1 WHERE order_id=? AND version=?
                     """, b.result(), saga.now(), orderId, order.version()));
         }
+        exhausted.ifPresent(prior -> restoreAfterExhaustion(saga, order, prior, b.obligation(), evidenceId));
         return true;
+    }
+
+    private boolean compensationEvidenceBranch(SagaPersistenceRepository.LockedSaga saga, Facts order) {
+        String failureStatus = "COMPENSATION_FAILED".equals(saga.status()) ? "COMPENSATION_FAILED" : "COMPENSATING";
+        return "FAILURE".equals(saga.branch()) && failureStatus.equals(order.status())
+                || "EXPIRY".equals(saga.branch()) && "EXPIRING".equals(order.status());
+    }
+
+    private record ExhaustedSend(UUID step, UUID intent, UUID attempt) { }
+
+    private Optional<ExhaustedSend> exhaustedSend(SagaPersistenceRepository.LockedSaga saga, UUID step, String operation) {
+        return jdbc.query("""
+                SELECT st.step_id,i.intent_id,a.attempt_id
+                FROM saga_steps st JOIN saga_intents i USING(intent_id) JOIN saga_attempts a USING(step_id)
+                WHERE st.saga_id=? AND st.step_id=? AND st.operation=? AND st.retry_branch=?
+                  AND i.saga_id=st.saga_id AND i.operation=st.operation
+                  AND i.command_id=st.command_id AND i.idempotency_key=st.idempotency_key
+                  AND i.payload_hash=st.payload_hash AND i.request_payload=st.request_payload
+                  AND i.hash_schema_version='canonical-v1' AND st.hash_schema_version=i.hash_schema_version
+                  AND i.status='DISPATCH_AUTHORIZED' AND i.dispatch_generation=st.retry_generation
+                  AND st.saga_generation=st.retry_generation AND st.retry_generation<=?
+                  AND st.status='IN_PROGRESS' AND st.failure_class='TRANSIENT' AND st.attempt_count=5
+                  AND st.retry_reason='MAIN_SEND_EXHAUSTED' AND st.last_error='TRANSIENT_RESEND_ELIGIBLE'
+                  AND st.retry_phase IS NULL AND st.retry_waiter IS NULL AND st.retry_in_flight IS NULL
+                  AND st.next_attempt_at IS NULL AND st.next_query_at IS NULL AND st.unknown_since IS NULL
+                  AND a.kind='SEND' AND a.sequence_no=5 AND a.slot_phase='SEND'
+                  AND a.slot_revision=st.retry_revision-1 AND a.slot_generation=st.retry_generation
+                  AND a.started_at=i.dispatch_authorized_at AND a.slot_due_at<=a.started_at
+                  AND a.finished_at IS NOT NULL AND a.outcome='TRANSIENT_RESEND_ELIGIBLE'
+                  AND a.error_code=st.last_error AND a.retry_evidence_id IS NULL
+                  AND (SELECT count(DISTINCT prior.sequence_no) FROM saga_attempts prior
+                      WHERE prior.step_id=st.step_id AND prior.kind='SEND' AND prior.slot_phase='SEND'
+                        AND prior.sequence_no BETWEEN 1 AND 4 AND prior.finished_at IS NOT NULL
+                        AND prior.slot_revision<a.slot_revision)=4
+                """, (rs, row) -> new ExhaustedSend(rs.getObject(1, UUID.class), rs.getObject(2, UUID.class),
+                rs.getObject(3, UUID.class)), saga.id(), step, operation, saga.branch(), saga.claim().generation())
+                .stream().findFirst();
+    }
+
+    private void restoreAfterExhaustion(SagaPersistenceRepository.LockedSaga saga, Facts before,
+            ExhaustedSend resolved, UUID obligationId, UUID evidenceId) {
+        var order = facts(before.orderId());
+        var safety = captureSafety(saga, order);
+        if (!safety.safe() || unresolvedDispatch(saga.id(), "COMMIT").isPresent()
+                || inventoryDecision(order, saga).filter(d -> "INVENTORY_EVIDENCE_CONFLICT".equals(d.reason())
+                        || "COMMIT_UNRESOLVED".equals(d.reason())).isPresent()) return;
+        if ("FAILED".equals(order.legacyRefund())
+                || safety.posted() && refundDecision(order, saga).filter(d -> "REFUND_MANUAL".equals(d.reason())
+                        || "REFUND_EVIDENCE_CONFLICT".equals(d.reason())).isPresent()) return;
+        if (hasIndependentExhaustion(saga, order, resolved.step())) return;
+
+        boolean failure = "FAILURE".equals(saga.branch());
+        if (failure) requireOne(jdbc.update("""
+                UPDATE orders SET status='COMPENSATING',updated_at=?,version=version+1
+                WHERE order_id=? AND status='COMPENSATION_FAILED' AND version=?
+                """, saga.now(), order.orderId(), order.version()));
+        updateSagaBranch(saga, "COMPENSATING", saga.branch());
+        requireOne(jdbc.update("""
+                INSERT INTO saga_audit(audit_id,saga_id,order_id,actor_type,action,old_state,new_state,
+                    reason_code,correlation_id,happened_at,evidence_ids)
+                VALUES (?,?,?,'WORKER','COMPENSATION_RESTORED_AFTER_EXHAUSTION',
+                    jsonb_build_object('orderStatus',?::text,'sagaStatus','COMPENSATION_FAILED'),
+                    jsonb_build_object('orderStatus',?::text,'sagaStatus','COMPENSATING','branch',?::text,
+                        'generation',?::bigint,'stepId',?::text,'intentId',?::text,'sendAttemptId',?::text,
+                        'obligationId',?::text),
+                    'MAIN_SEND_EXHAUSTED',?,?,ARRAY[?::uuid])
+                """, UUID.randomUUID(), saga.id(), order.orderId(), before.status(),
+                failure ? "COMPENSATING" : "EXPIRING", saga.branch(), saga.claim().generation(),
+                resolved.step(), resolved.intent(), resolved.attempt(), obligationId,
+                order.correlationId(), saga.now(), evidenceId));
+    }
+
+    private record ExhaustionHold(UUID step, String operation) { }
+
+    private boolean hasIndependentExhaustion(SagaPersistenceRepository.LockedSaga saga, Facts order, UUID resolvedStep) {
+        var holds = jdbc.query("""
+                SELECT step_id,operation FROM saga_steps WHERE saga_id=? AND step_id<>?
+                    AND operation IN ('RELEASE','REFUND') AND retry_reason='MAIN_SEND_EXHAUSTED'
+                """, (rs, row) -> new ExhaustionHold(rs.getObject(1, UUID.class), rs.getString(2)),
+                saga.id(), resolvedStep);
+        return holds.stream().anyMatch(hold -> !exhaustionAlreadyResolved(saga, order, hold));
+    }
+
+    private boolean exhaustionAlreadyResolved(SagaPersistenceRepository.LockedSaga saga, Facts order,
+            ExhaustionHold hold) {
+        var send = exhaustedSend(saga, hold.step(), hold.operation());
+        if (send.isEmpty()) return false;
+        boolean refund = "REFUND".equals(hold.operation());
+        var proof = refund ? refundProof(order.orderId(), order)
+                : inventoryProof(order.orderId(), order.reservation(), "RELEASE", "RELEASED");
+        if (proof.isEmpty()) return false;
+        UUID evidence = proof.get().evidenceId();
+        if (unresolvedDispatch(saga.id(), null, send.get().intent(), evidence).isPresent()) return false;
+        if (refund) {
+            return refundBinding(saga, order, hold.step(), evidence).filter(b -> "CLOSED".equals(b.obligationStatus())
+                    && b.verified() && "SUCCEEDED".equals(order.legacyRefund())
+                    && b.refundId().equals(b.projectedId())).isPresent();
+        }
+        return inventoryBinding(saga, order, hold.step(), evidence).filter(b -> "CLOSED".equals(b.status())
+                && b.verified() && order.reservationStatus().equals(b.result())
+                && inventoryOutcomeMatches(saga, order, b, evidence)).isPresent();
     }
 
     private boolean compatibleProjection(Facts order, InventoryBinding b) {
@@ -720,12 +825,11 @@ public class OrderStateRepository {
         if (steps.size() != 1) return false;
         var step = steps.get(0);
         var locked = persistence.lock(orderId, step)
-                .filter(s -> s.owns(token, generation) && s.claimable() && !"COMPENSATION_FAILED".equals(s.status()));
+                .filter(s -> s.owns(token, generation) && s.claimable());
         if (locked.isEmpty()) return false;
         var saga = locked.get();
         var order = facts(orderId);
-        if (!("FAILURE".equals(saga.branch()) && "COMPENSATING".equals(order.status())
-                || "EXPIRY".equals(saga.branch()) && "EXPIRING".equals(order.status()))) return false;
+        if (!compensationEvidenceBranch(saga, order)) return false;
         if (order.attempt() == null || !order.attempt().equals(order.successfulAttempt())
                 || persistence.captureResolution(saga.id()).unresolved()
                 || captureProof(orderId, order, "SUCCEEDED", true).isEmpty()
@@ -734,6 +838,10 @@ public class OrderStateRepository {
         var binding = refundBinding(saga, order, step, evidenceId);
         if (binding.isEmpty()) return false;
         var b = binding.get();
+        boolean restoring = "COMPENSATION_FAILED".equals(saga.status());
+        Optional<ExhaustedSend> exhausted = restoring ? exhaustedSend(saga, step, "REFUND") : Optional.empty();
+        if (restoring && (exhausted.isEmpty() || unresolvedDispatch(saga.id(), null,
+                exhausted.get().intent(), evidenceId).isPresent())) return false;
         if ("CLOSED".equals(b.obligationStatus())) {
             return b.verified() && "SUCCEEDED".equals(order.legacyRefund()) && b.refundId().equals(b.projectedId());
         }
@@ -747,6 +855,7 @@ public class OrderStateRepository {
                 UPDATE orders SET refund_id=?,refund_status='SUCCEEDED',refund_verified=true,
                     updated_at=?,version=version+1 WHERE order_id=? AND version=?
                 """, b.refundId(), saga.now(), orderId, order.version()));
+        exhausted.ifPresent(prior -> restoreAfterExhaustion(saga, order, prior, b.obligation(), evidenceId));
         return true;
     }
 
@@ -1067,13 +1176,18 @@ public class OrderStateRepository {
     }
 
     private Optional<IntentIdentity> unresolvedDispatch(UUID sagaId, String operation) {
+        return unresolvedDispatch(sagaId, operation, null, null);
+    }
+
+    private Optional<IntentIdentity> unresolvedDispatch(UUID sagaId, String operation, UUID intentId, UUID evidenceId) {
         return jdbc.query("""
                 SELECT i.command_id,i.idempotency_key,i.payload_hash FROM saga_intents i JOIN sagas s USING(saga_id)
                   JOIN orders o ON o.order_id=s.order_id WHERE i.saga_id=?
-                  AND (?::text IS NULL OR i.operation=?)
+                  AND (?::text IS NULL OR i.operation=?) AND (?::uuid IS NULL OR i.intent_id=?)
                   AND (i.status IN ('DISPATCH_AUTHORIZED','LEGACY_UNVERIFIED')
                        OR i.status='CLOSED' AND i.dispatch_authorized_at IS NOT NULL)
                   AND NOT EXISTS (SELECT 1 FROM verified_evidence e WHERE e.intent_id=i.intent_id AND e.order_id=o.order_id
+                    AND (?::uuid IS NULL OR e.evidence_id=?)
                     AND e.command_id=i.command_id AND e.command_payload_hash=i.payload_hash
                     AND e.evidence_hash IS NOT NULL AND e.operation=i.operation
                     AND (e.status<>'NO_EFFECT' OR (e.closure_closed_at IS NOT NULL AND e.closure_generation>=COALESCE(i.dispatch_generation,
@@ -1092,7 +1206,7 @@ public class OrderStateRepository {
                     ))
                 ORDER BY i.created_at,i.intent_id LIMIT 1
                 """, (rs, n) -> new IntentIdentity(rs.getObject(1, UUID.class), rs.getString(2), rs.getString(3)),
-                sagaId, operation, operation).stream().findFirst();
+                sagaId, operation, operation, intentId, intentId, evidenceId, evidenceId).stream().findFirst();
     }
 
     private boolean hasOtherCaptureSuccess(Facts facts) {
