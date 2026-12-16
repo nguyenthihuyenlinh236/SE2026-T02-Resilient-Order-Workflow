@@ -231,9 +231,11 @@ class DeliveryFixture(Fixture):
               f"observed concurrent POST={self.peak['POST']} B0={self.peak['B0']}; "
               f"B0 elapsed_ms={[round(event[5], 3) for event in callbacks]}; "
               f"B1 elapsed_ms={[round(event[5], 3) for event in submits]}; Order evidence=3")
-        print("DB timing scope: sender pool max=4, checkout timeout=250 ms; checkout+begin is combined; "
-              "commit measures the successful JDBC call including acknowledgment. JDBC active/pending are point samples. "
-              "Pool saturation, lost or late commit acknowledgments and a hard wall-clock deadline are NOT_VERIFIED here.")
+        print("DB timing scope: Hikari checkout is measured separately from checkout+begin; SQL includes result "
+              "mapping and local work. Commit measures the successful JDBC call including acknowledgment. "
+              "Completion lease is the claimed DB lease_until minus persisted completed_at after the row lock. "
+              "JDBC active/pending are point samples. Pool saturation, uncertain commit acknowledgments and "
+              "a hard wall-clock deadline are NOT_VERIFIED here.")
 
 
 def main():

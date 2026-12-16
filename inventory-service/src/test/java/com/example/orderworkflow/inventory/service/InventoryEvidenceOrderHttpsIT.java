@@ -6,12 +6,16 @@ import static org.mockito.Mockito.doAnswer;
 
 import com.example.orderworkflow.inventory.repository.InventoryEvidenceDeliveryClaims.Claim;
 import com.zaxxer.hikari.HikariDataSource;
+import com.zaxxer.hikari.metrics.IMetricsTracker;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.time.Instant;
+import java.time.OffsetDateTime;
 import java.util.Locale;
+import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
@@ -20,6 +24,7 @@ import javax.sql.DataSource;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.beans.factory.config.BeanPostProcessor;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.test.context.TestConfiguration;
 import org.springframework.context.annotation.Bean;
@@ -58,11 +63,13 @@ class InventoryEvidenceOrderHttpsIT {
     @MockitoSpyBean InventoryEvidenceHttpsClient http;
     private final AtomicInteger inFlight = new AtomicInteger();
     private final AtomicInteger peak = new AtomicInteger();
+    private final ConcurrentHashMap<UUID, Instant> leaseByOperation = new ConcurrentHashMap<>();
 
     @BeforeEach
     void measureHttpsOutsideTransactions() throws Exception {
         doAnswer(call -> {
             var claim = call.<Claim>getArgument(0);
+            leaseByOperation.put(claim.operationId(), claim.leaseUntil());
             assertThat(TransactionSynchronizationManager.isActualTransactionActive()).isFalse();
             assertThat(TransactionSynchronizationManager.hasResource(pool)).isFalse();
             int concurrent = inFlight.incrementAndGet();
@@ -109,6 +116,7 @@ class InventoryEvidenceOrderHttpsIT {
         assertDelivery("DELIVERED", null, 3);
         assertThat(jdbc.queryForObject("SELECT receipt_disposition FROM inventory_evidence_delivery", String.class))
                 .isEqualTo("DUPLICATE");
+        assertCompletionLeaseMargins(1);
         assertThat(sender.runOnce()).isFalse();
         recordPid();
     }
@@ -138,8 +146,22 @@ class InventoryEvidenceOrderHttpsIT {
                 SELECT count(*) FROM inventory_evidence_delivery
                 WHERE state = 'DELIVERED' AND attempt_count = 1 AND receipt_disposition = 'ACCEPTED'
                 """, Integer.class)).isEqualTo(2);
+        assertCompletionLeaseMargins(2);
         assertThat(sender.runOnce()).isFalse();
         recordPid();
+    }
+
+    private void assertCompletionLeaseMargins(int count) {
+        assertThat(leaseByOperation).hasSize(count);
+        leaseByOperation.forEach((operation, leaseUntil) -> {
+            var completedAt = jdbc.queryForObject("""
+                    SELECT completed_at FROM inventory_evidence_delivery WHERE operation_id = ? AND state = 'DELIVERED'
+                    """, (row, index) -> row.getObject(1, OffsetDateTime.class).toInstant(), operation);
+            var margin = Duration.between(completedAt, leaseUntil);
+            assertThat(margin).isPositive();
+            System.out.printf(Locale.ROOT, "Sender completion operation_id=%s db_lease_remaining_ms=%.3f%n",
+                    operation, millis(margin.toNanos()));
+        });
     }
 
     private void assertDelivery(String state, String action, long count) {
@@ -177,6 +199,26 @@ class InventoryEvidenceOrderHttpsIT {
 
     @TestConfiguration(proxyBeanMethods = false)
     static class TimingConfiguration {
+        private static final ThreadLocal<Long> ACQUISITION_NANOS = new ThreadLocal<>();
+
+        @Bean
+        static BeanPostProcessor poolAcquisitionTiming() {
+            return new BeanPostProcessor() {
+                @Override
+                public Object postProcessBeforeInitialization(Object bean, String name) {
+                    if (bean instanceof HikariDataSource pool) {
+                        pool.setMetricsTrackerFactory((poolName, stats) -> new IMetricsTracker() {
+                            @Override
+                            public void recordConnectionAcquiredNanos(long nanos) {
+                                ACQUISITION_NANOS.set(nanos);
+                            }
+                        });
+                    }
+                    return bean;
+                }
+            };
+        }
+
         @Bean
         JdbcTransactionManager transactionManager(DataSource datasource) {
             return new JdbcTransactionManager(datasource) {
@@ -184,9 +226,14 @@ class InventoryEvidenceOrderHttpsIT {
 
                 @Override
                 protected void doBegin(Object transaction, TransactionDefinition definition) {
+                    ACQUISITION_NANOS.remove();
                     long start = System.nanoTime();
-                    super.doBegin(transaction, definition);
-                    timing.set(new Sample(definition.getName(), start, System.nanoTime()));
+                    try {
+                        super.doBegin(transaction, definition);
+                        timing.set(new Sample(definition.getName(), start, System.nanoTime(), ACQUISITION_NANOS.get()));
+                    } finally {
+                        ACQUISITION_NANOS.remove();
+                    }
                 }
 
                 @Override
@@ -194,8 +241,9 @@ class InventoryEvidenceOrderHttpsIT {
                     long before = System.nanoTime();
                     super.doCommit(status);
                     var sample = timing.get();
-                    System.out.printf(Locale.ROOT, "Sender DB %s checkout_and_begin_ms=%.3f sql_and_work_ms=%.3f commit_ms=%.3f%n",
-                            sample.name(), millis(sample.ready() - sample.start()), millis(before - sample.ready()),
+                    assertThat(sample.checkout()).as("Hikari acquisition for %s", sample.name()).isNotNull();
+                    System.out.printf(Locale.ROOT, "Sender DB %s checkout_ms=%.3f checkout_and_begin_ms=%.3f sql_and_work_ms=%.3f commit_ms=%.3f%n",
+                            sample.name(), millis(sample.checkout()), millis(sample.ready() - sample.start()), millis(before - sample.ready()),
                             millis(System.nanoTime() - before));
                 }
 
@@ -211,5 +259,5 @@ class InventoryEvidenceOrderHttpsIT {
         }
     }
 
-    private record Sample(String name, long start, long ready) {}
+    private record Sample(String name, long start, long ready, Long checkout) {}
 }
