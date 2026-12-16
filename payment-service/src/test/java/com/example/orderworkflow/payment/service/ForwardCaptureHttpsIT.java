@@ -85,7 +85,8 @@ class ForwardCaptureHttpsIT {
         config.setJdbcUrl(env("PAYMENT_FIXTURE_JDBC"));
         config.setUsername(env("PAYMENT_FIXTURE_USER"));
         config.setPassword(System.getenv().getOrDefault("PGPASSWORD", ""));
-        config.setConnectionTimeout(500);
+        // One pool serves both transactions, so use the narrower replay phase cap.
+        config.setConnectionTimeout(250);
         config.setMaximumPoolSize(2);
         config.addDataSourceProperty("socketTimeout", "5");
         try (var database = new HikariDataSource(config)) {
