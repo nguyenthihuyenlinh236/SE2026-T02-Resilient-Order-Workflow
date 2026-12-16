@@ -10,6 +10,10 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 
 import com.example.orderworkflow.payment.repository.CanonicalCaptureReplayRepository;
+import com.example.orderworkflow.payment.repository.PaymentEvidenceDeliveryClaims;
+import com.example.orderworkflow.payment.repository.PaymentEvidenceDeliveryClaims.Action;
+import com.example.orderworkflow.payment.repository.PaymentEvidenceDeliveryClaims.PostDisposition;
+import com.example.orderworkflow.payment.repository.PaymentEvidenceDeliveryClaims.Queue;
 import com.example.orderworkflow.payment.repository.PaymentEffectRepository;
 import com.example.orderworkflow.payment.repository.PaymentWriteModeRepository;
 import com.example.orderworkflow.payment.service.CanonicalCaptureCommand;
@@ -18,7 +22,13 @@ import com.example.orderworkflow.payment.service.PaymentException;
 import com.example.orderworkflow.payment.service.PaymentOrderGateClient;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import java.sql.SQLException;
+import java.time.Instant;
+import java.util.Optional;
 import java.util.UUID;
+import java.util.concurrent.Callable;
+import java.util.concurrent.CyclicBarrier;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 import org.flywaydb.core.Flyway;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.AfterEach;
@@ -179,6 +189,116 @@ class PaymentEvidenceEnqueueIntegrationTests {
         assertThat(jdbc.queryForObject("SELECT count(*) FROM payment_journal_proof_history", Integer.class)).isZero();
         assertThat(jdbc.queryForObject("SELECT count(*) FROM payment_evidence_delivery", Integer.class)).isZero();
         verifyNoInteractions(gate);
+    }
+
+    @Test
+    void onlyOneOfTwoWorkersClaimsTheDueDelivery() throws Exception {
+        enqueueCapture();
+        var firstWorker = deliveryClaims();
+        var secondWorker = deliveryClaims();
+        var ready = new CyclicBarrier(2);
+        var workers = Executors.newFixedThreadPool(2);
+        try {
+            var first = workers.submit(claimAtBarrier(firstWorker, ready));
+            var second = workers.submit(claimAtBarrier(secondWorker, ready));
+            var firstClaim = first.get(5, TimeUnit.SECONDS);
+            var secondClaim = second.get(5, TimeUnit.SECONDS);
+
+            assertThat(firstClaim.isPresent() ^ secondClaim.isPresent()).isTrue();
+            var winner = firstClaim.or(() -> secondClaim).orElseThrow();
+            assertThat(winner.attemptCount()).isOne();
+            assertThat(winner.action()).isEqualTo(Action.POST);
+            assertThat(jdbc.queryForMap("""
+                    SELECT state, claim_token, attempt_count, next_attempt_at,
+                           lease_until = last_attempt_at + interval '15 seconds' AS full_lease
+                    FROM payment_evidence_delivery
+                    """)).containsEntry("state", "IN_FLIGHT").containsEntry("claim_token", winner.token())
+                    .containsEntry("attempt_count", 1L).containsEntry("next_attempt_at", null)
+                    .containsEntry("full_lease", true);
+        } finally {
+            workers.shutdownNow();
+        }
+    }
+
+    @Test
+    void claimSkipsRowsLockedByAnotherWorker() {
+        enqueueCapture();
+        var claims = deliveryClaims();
+        new TransactionTemplate(transactions).executeWithoutResult(status -> {
+            jdbc.queryForObject("SELECT journal_id FROM payment_evidence_delivery FOR UPDATE", UUID.class);
+            assertThat(claims.claimNext(Queue.DUE)).isEmpty();
+        });
+        assertThat(claims.claimNext(Queue.DUE)).isPresent();
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"POST", "GET"})
+    void reclaimPreservesActionAndRejectsExpiredOrReplacedToken(String savedAction) {
+        var command = enqueueCapture();
+        // Seed a previously persisted action independently of the sender transitions.
+        jdbc.update("UPDATE payment_evidence_delivery SET next_action = ?", savedAction);
+        var claims = deliveryClaims();
+        var first = claims.claimNext(Queue.DUE).orElseThrow();
+        Instant receivedAt = Instant.now();
+        assertThat(claims.claimNext(Queue.EXPIRED)).isEmpty();
+        jdbc.update("UPDATE payment_evidence_delivery SET lease_until = clock_timestamp() - interval '1 second'");
+        String expired = snapshot();
+        assertThat(complete(claims, first, receivedAt)).isFalse();
+        assertThat(snapshot()).isEqualTo(expired);
+
+        var reclaimed = claims.claimNext(Queue.EXPIRED).orElseThrow();
+        assertThat(reclaimed.journalId()).isEqualTo(first.journalId());
+        assertThat(reclaimed.correlationId()).isEqualTo(command.correlationId());
+        assertThat(reclaimed.token()).isNotEqualTo(first.token());
+        assertThat(reclaimed.action()).isEqualTo(Action.valueOf(savedAction));
+        assertThat(reclaimed.attemptCount()).isEqualTo(2);
+        String beforeCompletion = snapshot();
+        assertThat(complete(claims, first, receivedAt)).isFalse();
+        if (reclaimed.action() == Action.POST) {
+            assertThat(claims.completeGet(reclaimed, receivedAt)).isFalse();
+        } else {
+            assertThat(claims.completePost(reclaimed, PostDisposition.ACCEPTED, receivedAt)).isFalse();
+        }
+        assertThat(snapshot()).isEqualTo(beforeCompletion);
+
+        assertThat(complete(claims, reclaimed, receivedAt)).isTrue();
+        assertThat(jdbc.queryForMap("""
+                SELECT state, confirmation_source, receipt_disposition, attempt_count, next_action,
+                       claim_token, lease_until, completed_at
+                FROM payment_evidence_delivery
+                """)).containsEntry("state", "DELIVERED").containsEntry("confirmation_source", savedAction)
+                .containsEntry("receipt_disposition", reclaimed.action() == Action.POST ? "DUPLICATE" : null)
+                .containsEntry("attempt_count", 2L).containsEntry("next_action", null)
+                .containsEntry("claim_token", null).containsEntry("lease_until", null);
+        String delivered = snapshot();
+        assertThat(complete(claims, reclaimed, receivedAt)).isFalse();
+        assertThat(snapshot()).isEqualTo(delivered);
+    }
+
+    private CanonicalCaptureCommand enqueueCapture() {
+        seedAccount(175);
+        var command = command();
+        service(true, cohort(command)).captureWithGate(command, grant(command));
+        return command;
+    }
+
+    private PaymentEvidenceDeliveryClaims deliveryClaims() {
+        return transactional(new PaymentEvidenceDeliveryClaims(jdbc), PaymentEvidenceDeliveryClaims.class);
+    }
+
+    private static Callable<Optional<PaymentEvidenceDeliveryClaims.Claim>> claimAtBarrier(
+            PaymentEvidenceDeliveryClaims worker, CyclicBarrier ready) {
+        return () -> {
+            ready.await(5, TimeUnit.SECONDS);
+            return worker.claimNext(Queue.DUE);
+        };
+    }
+
+    private static boolean complete(PaymentEvidenceDeliveryClaims claims,
+            PaymentEvidenceDeliveryClaims.Claim claim, Instant receivedAt) {
+        return claim.action() == Action.POST
+                ? claims.completePost(claim, PostDisposition.DUPLICATE, receivedAt)
+                : claims.completeGet(claim, receivedAt);
     }
 
     private CanonicalCaptureService service(boolean enabled, String cohort) {
