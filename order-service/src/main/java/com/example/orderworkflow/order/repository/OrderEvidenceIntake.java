@@ -401,7 +401,8 @@ public class OrderEvidenceIntake {
                         AND capture.payment_attempt_id=a.attempt_id AND capture.command_id=a.command_id
                         AND capture.command_payload_hash=a.payload_hash AND capture.operation='CAPTURE'
                         AND capture.source_service='payment-service' AND capture.status='SUCCEEDED'
-                        AND capture.entity_id=a.attempt_id::text AND capture.resource_id=a.payment_id
+                        AND capture.entity_id=a.attempt_id::text
+                        AND (capture.resource_id IS NULL OR capture.resource_id=a.payment_id)
                         AND capture.amount=a.amount AND capture.currency=a.currency
                         AND capture.payload->>'paymentId'=a.payment_id
                         AND capture.payload->>'debitEvidence'='POSTED' AND capture.evidence_hash IS NOT NULL)
