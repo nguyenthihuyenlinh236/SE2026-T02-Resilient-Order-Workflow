@@ -70,7 +70,7 @@ public class InventoryForwardService {
         operations.save(identity, command.fence().generation(), null, null, response.status(), response.reasonCode(),
                 response);
         JsonNode snapshot = json.valueToTree(response);
-        proofs.saveNormal(identity, snapshot);
+        proofs.saveNormal(identity, snapshot, command.fence().correlationId());
         return snapshot;
     }
 
@@ -87,10 +87,12 @@ public class InventoryForwardService {
                 fence.generation(), identity.hash(), identity.key());
         return commits.commitLocked(domain, command.commitId(), identity,
                 () -> authorize(identity, fence, OrderGateClient.Operation.COMMIT),
-                result -> proofs.saveNormal(identity, json.createObjectNode().put("commitId", result.commitId())));
+                result -> proofs.saveNormal(identity,
+                        json.createObjectNode().put("commitId", result.commitId()), fence.correlationId()));
     }
 
     private void authorize(CommandIdentity identity, Fence fence, OrderGateClient.Operation operation) {
+        proofs.requireDeliveryCorrelation(fence.correlationId());
         gate.requireAccepted(new OrderGateClient.Invocation(UUID.randomUUID(), identity.orderId(),
                 UUID.fromString(identity.intentId()), operation, UUID.fromString(identity.commandId()),
                 UUID.randomUUID().toString(), identity.hash(), fence.claimToken(), fence.generation()),

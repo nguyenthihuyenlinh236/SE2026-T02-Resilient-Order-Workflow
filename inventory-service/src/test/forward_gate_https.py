@@ -104,7 +104,7 @@ class Fixture:
             self.sql("postgres", f"CREATE DATABASE {database}")
         cert, key = (self.folder / name for name in ("cert.pem", "key.pem"))
         run([self.args.openssl, "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
-             "-subj", "/CN=localhost", "-addext", "subjectAltName=DNS:localhost",
+             "-subj", "/CN=localhost", "-addext", "subjectAltName=DNS:localhost,IP:127.0.0.1",
              "-keyout", str(key), "-out", str(cert)], capture_output=True)
         run([self.args.openssl, "pkcs12", "-export", "-inkey", str(key), "-in", str(cert),
              "-out", str(self.folder / "server.p12"), "-passout", "pass:fixture-pass"], capture_output=True)
