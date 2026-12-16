@@ -1,11 +1,13 @@
 package com.example.orderworkflow.inventory;
 
+import com.example.orderworkflow.inventory.service.InventoryEvidenceSender;
 import java.util.Map;
 
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.test.web.client.TestRestTemplate;
+import org.springframework.context.ApplicationContext;
 import org.springframework.http.HttpStatus;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -19,6 +21,13 @@ class InventoryServiceApplicationTests {
 
     @Autowired
     private TestRestTemplate restTemplate;
+    @Autowired
+    private ApplicationContext context;
+
+    @Test
+    void evidenceSenderIsDisabledByDefault() {
+        assertThat(context.getBeansOfType(InventoryEvidenceSender.class)).isEmpty();
+    }
 
     @Test
     void healthEndpointReportsUp() {

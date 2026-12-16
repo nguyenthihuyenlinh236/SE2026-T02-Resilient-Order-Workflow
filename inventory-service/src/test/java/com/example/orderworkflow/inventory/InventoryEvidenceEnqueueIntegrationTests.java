@@ -21,11 +21,14 @@ import com.example.orderworkflow.inventory.service.ForwardInventoryEnvelope.Comm
 import com.example.orderworkflow.inventory.service.ForwardInventoryEnvelope.Fence;
 import com.example.orderworkflow.inventory.service.ForwardInventoryEnvelope.Reserve;
 import com.example.orderworkflow.inventory.service.InventoryException;
+import com.example.orderworkflow.inventory.service.InventoryEvidenceSender;
 import com.example.orderworkflow.inventory.service.InventoryForwardService;
 import com.example.orderworkflow.inventory.service.OrderGateClient;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import java.sql.Timestamp;
 import java.time.Instant;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.CyclicBarrier;
@@ -37,6 +40,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.jdbc.core.JdbcTemplate;
@@ -46,13 +50,24 @@ import org.springframework.test.context.bean.override.mockito.MockitoBean;
 import org.testcontainers.containers.PostgreSQLContainer;
 
 @SpringBootTest(properties = {"inventory.evidence-delivery.fixture-enqueue-enabled=true",
+        "inventory.evidence-delivery.fixture-sender-enabled=true",
         "spring.sql.init.mode=never", "management.health.rabbit.enabled=false"})
 class InventoryEvidenceEnqueueIntegrationTests {
     private static final String CORRELATION = "original-trace";
+    private static final String SERVICE_TOKEN = "inventory_sender_test_credential_012345678901234";
+    private static final String RECEIVED_AT = "2026-12-16T00:00:00Z";
     private static PostgreSQLContainer<?> postgres;
+    private static EvidenceHttpsFixture https;
 
     @DynamicPropertySource
-    static void database(DynamicPropertyRegistry properties) {
+    static void database(DynamicPropertyRegistry properties) throws Exception {
+        https = new EvidenceHttpsFixture();
+        properties.add("inventory.evidence-delivery.order-origin", https::origin);
+        properties.add("inventory.evidence-delivery.ssl-bundle", () -> "evidence-fixture");
+        properties.add("ORDER_INTERNAL_INVENTORY_TOKEN", () -> SERVICE_TOKEN);
+        properties.add("spring.ssl.bundle.jks.evidence-fixture.truststore.location", () -> https.keyStore.toUri().toString());
+        properties.add("spring.ssl.bundle.jks.evidence-fixture.truststore.password", () -> EvidenceHttpsFixture.STORE_PASSWORD);
+        properties.add("spring.ssl.bundle.jks.evidence-fixture.truststore.type", () -> "PKCS12");
         String url = System.getenv("INVENTORY_FIXTURE_JDBC");
         if (url == null) {
             postgres = new PostgreSQLContainer<>("postgres:16");
@@ -71,17 +86,24 @@ class InventoryEvidenceEnqueueIntegrationTests {
     }
 
     @AfterAll
-    static void stopDatabase() {
-        if (postgres != null) postgres.stop();
+    static void stopDatabase() throws java.io.IOException {
+        try {
+            if (https != null) https.close();
+        } finally {
+            if (postgres != null) postgres.stop();
+        }
     }
 
     @Autowired InventoryForwardService forward;
     @Autowired JdbcTemplate jdbc;
     @Autowired InventoryEvidenceDeliveryClaims claims;
+    @Autowired InventoryEvidenceSender sender;
     @MockitoBean OrderGateClient gate;
 
     @BeforeEach
     void seed() {
+        https.requests.clear();
+        https.replies.clear();
         jdbc.execute("TRUNCATE inventory_evidence_delivery, inventory_journal_proof_history, inventory_operations,"
                 + " reservation_items, reservations, inventory_order_guards, inventory");
         jdbc.update("""
@@ -271,6 +293,135 @@ class InventoryEvidenceEnqueueIntegrationTests {
 
     private void expireLease() {
         jdbc.update("UPDATE inventory_evidence_delivery SET lease_until = clock_timestamp() - interval '1 second'");
+    }
+
+    @Test
+    void lostPostReceiptThenGet404RetriesExactPostWithoutImplicitRequests() {
+        var reserve = reserve(11, CORRELATION);
+        forward.reserve(reserve);
+        https.replies.add(request -> null);
+
+        assertThat(sender.runOnce()).isTrue();
+        assertThat(https.requests).hasSize(1);
+        var first = https.requests.remove();
+        assertThat(first.method()).isEqualTo("POST");
+        assertThat(first.body().size()).isEqualTo(16);
+        assertThat(first.body().path("resourceId").asText()).isEqualTo("RES-1");
+        assertThat(first.body().path("status").asText()).isEqualTo("REJECTED");
+        assertThat(first.headers().getFirst("X-Command-Id")).isEqualTo(reserve.identity().commandId());
+        assertThat(first.headers().getFirst("Authorization").equals("Bearer " + SERVICE_TOKEN)).isTrue();
+        assertThat(first.headers().getFirst("X-Correlation-Id")).isEqualTo(CORRELATION);
+        assertThat(delivery()).containsEntry("state", "PENDING").containsEntry("next_action", "GET")
+                .containsEntry("last_failure_code", "POST_UNCERTAIN").containsEntry("attempt_count", 1L);
+        assertThat(sender.runOnce()).isFalse();
+
+        makeDue();
+        https.replies.add(request -> new EvidenceHttpsFixture.Reply(404, "{}"));
+        assertThat(sender.runOnce()).isTrue();
+        assertThat(https.requests).hasSize(1);
+        var get = https.requests.remove();
+        assertThat(get.method()).isEqualTo("GET");
+        assertThat(get.path()).endsWith("/" + first.body().path("evidenceId").asText());
+        assertThat(get.headers().getFirst("Idempotency-Key")).isNull();
+        assertThat(get.headers().getFirst("X-Command-Id")).isNull();
+        assertThat(delivery()).containsEntry("state", "PENDING").containsEntry("next_action", "POST")
+                .containsEntry("last_failure_code", "GET_UNCONFIRMED").containsEntry("attempt_count", 2L);
+
+        makeDue();
+        https.replies.add(request -> postReceipt(request, "DUPLICATE"));
+        assertThat(sender.runOnce()).isTrue();
+        assertThat(https.requests).hasSize(1);
+        var replay = https.requests.remove();
+        assertThat(replay.body()).isEqualTo(first.body());
+        assertThat(replay.headers().getFirst("Idempotency-Key")).isEqualTo(first.headers().getFirst("Idempotency-Key"));
+        assertThat(replay.headers().getFirst("X-Correlation-Id")).isEqualTo(CORRELATION);
+        assertThat(delivery()).containsEntry("state", "DELIVERED").containsEntry("confirmation_source", "POST")
+                .containsEntry("receipt_disposition", "DUPLICATE").containsEntry("attempt_count", 3L);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"EXACT", "MISMATCH", "OVERSIZE"})
+    void getConfirmsOnlyExactBoundedEvidence(String response) {
+        forward.reserve(reserve(3, CORRELATION));
+        https.replies.add(request -> new EvidenceHttpsFixture.Reply(202, "{}"));
+        assertThat(sender.runOnce()).isTrue();
+        var submitted = https.requests.remove().body();
+        var envelope = submitted.<ObjectNode>deepCopy();
+        if (response.equals("MISMATCH")) envelope.put("evidenceHash", "c".repeat(64));
+        String body = response.equals("OVERSIZE") ? "x".repeat(16 * 1024 + 1)
+                : "{\"evidence\":" + envelope + ",\"receivedAt\":\"" + RECEIVED_AT + "\"}";
+        makeDue();
+        https.replies.add(request -> new EvidenceHttpsFixture.Reply(200, body));
+        assertThat(sender.runOnce()).isTrue();
+        assertThat(https.requests).hasSize(1);
+        if (response.equals("EXACT")) {
+            assertThat(delivery()).containsEntry("state", "DELIVERED").containsEntry("confirmation_source", "GET")
+                    .containsEntry("receipt_disposition", null);
+        } else {
+            assertThat(delivery()).containsEntry("state", "HELD").containsEntry("last_failure_code", "GET_INVALID_PROOF");
+        }
+    }
+
+    @ParameterizedTest
+    @CsvSource({"400, POST_INVALID_REQUEST", "401, POST_UNAUTHENTICATED", "403, POST_FORBIDDEN",
+            "404, POST_BINDING_NOT_FOUND", "409, POST_CONFLICT"})
+    void definitivePostRejectionHoldsDelivery(int status, String failure) {
+        forward.reserve(reserve(3, CORRELATION));
+        https.replies.add(request -> new EvidenceHttpsFixture.Reply(status, "{}"));
+        assertThat(sender.runOnce()).isTrue();
+        assertThat(https.requests).hasSize(1);
+        assertThat(delivery()).containsEntry("state", "HELD").containsEntry("last_failure_code", failure);
+        assertThat(sender.runOnce()).isFalse();
+    }
+
+    @Test
+    void staleReceiptIsTerminalForDeliveryOnly() {
+        forward.reserve(reserve(3, CORRELATION));
+        https.replies.add(request -> postReceipt(request, "STALE"));
+        assertThat(sender.runOnce()).isTrue();
+        assertThat(https.requests).hasSize(1);
+        assertThat(delivery()).containsEntry("state", "DELIVERED").containsEntry("receipt_disposition", "STALE");
+        assertThat(jdbc.queryForObject("SELECT status FROM reservations", String.class)).isEqualTo("RESERVED");
+    }
+
+    @Test
+    void commitUsesItsOwnImmutableEvidenceAndPost503RemainsPending() {
+        var reserve = reserve(3, CORRELATION);
+        forward.reserve(reserve);
+        var commit = commit(reserve.fence());
+        forward.commit(commit);
+        https.replies.add(request -> postReceipt(request, "ACCEPTED"));
+        https.replies.add(request -> new EvidenceHttpsFixture.Reply(503, "{}"));
+        assertThat(sender.runOnce()).isTrue();
+        assertThat(sender.runOnce()).isTrue();
+        assertThat(https.requests).hasSize(2);
+        var reservePost = https.requests.remove();
+        var commitPost = https.requests.remove();
+        assertThat(reservePost.body().path("operation").asText()).isEqualTo("RESERVE");
+        assertThat(commitPost.body().path("operation").asText()).isEqualTo("COMMIT");
+        assertThat(commitPost.body().path("evidenceId")).isNotEqualTo(reservePost.body().path("evidenceId"));
+        assertThat(commitPost.headers().getFirst("X-Command-Id")).isEqualTo(commit.identity().commandId());
+        assertThat(jdbc.queryForMap("""
+                SELECT d.state, d.next_action FROM inventory_evidence_delivery d
+                JOIN inventory_operations o USING (operation_id) WHERE o.operation = 'COMMIT'
+                """)).containsEntry("state", "PENDING").containsEntry("next_action", "GET");
+    }
+
+    private void makeDue() {
+        jdbc.update("UPDATE inventory_evidence_delivery SET next_attempt_at = clock_timestamp() WHERE state = 'PENDING'");
+    }
+
+    private Map<String, Object> delivery() {
+        return jdbc.queryForMap("""
+                SELECT state, next_action, last_failure_code, attempt_count, confirmation_source, receipt_disposition
+                FROM inventory_evidence_delivery
+                """);
+    }
+
+    private static EvidenceHttpsFixture.Reply postReceipt(EvidenceHttpsFixture.Request request, String disposition) {
+        return new EvidenceHttpsFixture.Reply(202, """
+                {"evidenceId":"%s","disposition":"%s","receivedAt":"%s"}
+                """.formatted(request.body().path("evidenceId").asText(), disposition, RECEIVED_AT));
     }
 
     private Reserve reserve(int quantity, String correlation) {
