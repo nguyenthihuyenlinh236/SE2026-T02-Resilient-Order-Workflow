@@ -1,0 +1,70 @@
+name: Issue to Project Status (P1 offline)
+on:
+  pull_request:
+    branches: [dev]
+    paths:
+      - '.github/scripts/project-sync/**'
+      - '.github/workflows/issue-project-sync.yml'
+      - 'docs/operations/issue-project-sync.md'
+  issues:
+    types: [opened, labeled, unlabeled, reopened, closed]
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: 'P1 uses synthetic data only. Live mode is unavailable.'
+        type: boolean
+        default: true
+  schedule:
+    - cron: '17 * * * *'
+
+permissions:
+  contents: read
+  issues: read
+
+concurrency:
+  group: project-sync-${{ github.event.pull_request.number || github.event.issue.number || 'reconcile' }}
+  cancel-in-progress: false
+
+jobs:
+  offline:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Offline contract tests
+        run: python3 -B -m unittest discover -s .github/scripts/project-sync -v
+      - name: Replay action on synthetic Issue only
+        if: github.event_name == 'issues'
+        env:
+          ACTION: ${{ github.event.action }}
+        run: python3 -B .github/scripts/project-sync/sync.py .github/scripts/project-sync/demo.json --action "$ACTION" >> "$GITHUB_STEP_SUMMARY"
+      - name: Synthetic reconciliation only
+        if: github.event_name != 'issues' && (github.event_name != 'workflow_dispatch' || inputs.dry_run)
+        run: python3 -B .github/scripts/project-sync/sync.py .github/scripts/project-sync/demo.json >> "$GITHUB_STEP_SUMMARY"
+      - name: Reject live request in P1
+        if: github.event_name == 'workflow_dispatch' && !inputs.dry_run
+        run: |
+          echo 'P1 offline only. Live access disabled.' >> "$GITHUB_STEP_SUMMARY"
+          exit 1
+
+  # Reserved boundary. No credential or executable live transport exists in P1.
+  project:
+    if: >-
+      ${{ false && github.event_name != 'pull_request' &&
+          github.repository == 'nguyenthihuyenlinh236/SE2026-T02-Resilient-Order-Workflow' &&
+          github.event.repository.default_branch == 'dev' && github.ref == 'refs/heads/dev' &&
+          vars.PROJECT_SYNC_ENABLED == 'true' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      issues: read
+    concurrency:
+      group: app08-status-writer
+      cancel-in-progress: false
+    steps:
+      - name: Live stages require separate authorization
+        run: exit 1
