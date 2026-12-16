@@ -46,3 +46,75 @@ def hp2(trace):
             "dedupe")
     require(trace["before"] and trace["before"] == trace["failed"] == trace["recovered"]
             and trace["outbox_count"] == 1, "Order/Outbox")
+
+
+def capture_commit_assertions(order, capture, commit, terminal):
+    """Check isolated observations only. No runtime verdict or I/O."""
+    def bind(actual, expected, fields, label):
+        require(all(expected[field] is not None and expected[field] != ""
+                    and actual[field] == expected[field] for field in fields), label)
+
+    def utc(value):
+        point = datetime.fromisoformat(value)
+        require(point.utcoffset() is not None, "timestamp requires offset")
+        return point
+
+    require(order["owner_principal_id"] and order["owner_get_status"] == 200
+            and order["foreign_get_status"] == 403
+            and order["foreign_get_code"] == "ORDER_ACCESS_DENIED"
+            and order["foreign_get_order_id"] == order["order_id"]
+            and order["foreign_principal_id"]
+            and order["foreign_principal_id"] != order["owner_principal_id"], "owner scope")
+    bind(order["owner_view"], order, ("order_id", "owner_principal_id"), "owner GET identity")
+
+    proof_fields = ("order_id", "intent_id", "command_id", "command_key", "command_payload_hash",
+                    "evidence_id", "resource_version", "evidence_hash", "status", "operation", "source_service")
+    for observed, operation, status, service in (
+            (capture, "CAPTURE", "SUCCEEDED", "payment-service"),
+            (commit, "COMMIT", "COMMITTED", "inventory-service")):
+        proof, accepted = observed["journal_proof"], observed["accepted_evidence"]
+        bind(accepted, proof, proof_fields, operation + " proof identity")
+        bind(proof, observed["send"], proof_fields[:5], operation + " committed SEND binding")
+        require(proof["order_id"] == order["order_id"] and proof["operation"] == operation
+                and proof["status"] == status and proof["source_service"] == service
+                and accepted["verified"] is True, operation + " verified owner proof")
+
+    payment = capture["journal_proof"]
+    bind(payment, order, ("obligation_id", "attempt_id", "amount", "currency"), "Capture attempt and money")
+    bind(capture["accepted_evidence"], payment,
+         ("attempt_id", "payment_id", "amount", "currency", "debit_evidence"), "accepted Capture result")
+    require(payment["debit_evidence"] == "POSTED", "Capture posted debit")
+
+    # The caller supplies every DEBIT for the obligation, including other Attempts.
+    debits = capture["obligation_debits"]
+    require(len(debits) == 1, "one debit per obligation")
+    bind(debits[0], payment, ("obligation_id", "attempt_id", "amount", "currency"), "ledger binding")
+    require(debits[0]["direction"] == "DEBIT", "ledger direction")
+
+    inventory = commit["journal_proof"]
+    bind(inventory, order, ("reservation_id",), "Commit reservation")
+    bind(inventory, commit["send"], ("commit_id",), "Commit identity")
+    bind(commit["accepted_evidence"], inventory, ("reservation_id", "commit_id"), "accepted Commit result")
+    # These are ordered read checkpoints, never timestamps compared across owner databases.
+    first, second, last = capture["verified_checkpoint"], commit["verified_checkpoint"], terminal["checkpoint"]
+    require(all(type(checkpoint) is int for checkpoint in (first, second, last))
+            and 0 <= first < second < last,
+            "Capture proof, Commit proof, then Confirm")
+    require(commit["snapshot_order_id"] == order["order_id"] and commit["order_status"] == "PENDING"
+            and type(commit["order_outbox_count"]) is int and commit["order_outbox_count"] == 0,
+            "pre-Confirm snapshot")
+
+    confirmed = terminal["order"]
+    bind(confirmed, order, ("order_id", "correlation_id", "expire_at"), "terminal Order identity")
+    require(confirmed["status"] == "CONFIRMED" and
+            utc(confirmed["confirmed_at"]) < utc(order["expire_at"]), "Confirm strictly before expiry")
+    events = terminal["outbox"]
+    require(len(events) == 1, "one terminal Outbox row")
+    event = events[0]
+    require(event["event_id"] and event["event_type"] == "OrderConfirmed"
+            and event["aggregate_id"] == order["order_id"]
+            and event["aggregate_version"] == confirmed["version"]
+            and event["correlation_id"] == order["correlation_id"]
+            and event["routing_key"] == "order.confirmed.v1"
+            and event["order_db_xmin"] == confirmed["order_db_xmin"]
+            and confirmed["order_db_xmin"], "terminal Outbox identity and transaction")
