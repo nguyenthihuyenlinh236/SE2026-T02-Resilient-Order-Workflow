@@ -337,6 +337,17 @@ public class DurableRetryRepository {
         if (observation == Observation.TRANSIENT_RESEND_ELIGIBLE && started.action() != Action.SEND) return false;
         var decision = new OrderRetryPolicy(step.config()).after(step.operation(), step.state(), observation,
                 started, step.now(), Duration.ZERO);
+        boolean exhausted = decision.slot() != null && decision.slot().action() == Action.BACKGROUND_SEND
+                && decision.reason() == Reason.MAIN_SEND_EXHAUSTED
+                && observation == Observation.TRANSIENT_RESEND_ELIGIBLE
+                && (step.operation() == Operation.RELEASE || step.operation() == Operation.REFUND)
+                && ("FAILURE".equals(step.saga().branch()) || "EXPIRY".equals(step.saga().branch()));
+        if (exhausted) {
+            // Evidence and completion serialize on the Order lock. Check before stripping the policy slot.
+            if (evidenceId != null || step.state().unknownSince() != null || step.state().sends() != 5
+                    || finalEvidence(step) || !currentCompensationSend(step, attemptId)) return false;
+            errorCode = "TRANSIENT_RESEND_ELIGIBLE";
+        }
         if (decision.slot() != null && decision.slot().action() == Action.BACKGROUND_SEND) {
             // R1 reaches background SEND only after the shared SEND budget is exhausted.
             decision = new Decision(decision.reason(), null, decision.unknownSince());
@@ -355,14 +366,45 @@ public class DurableRetryRepository {
             if (decision.unknownSince() != null) {
                 status = "UNKNOWN";
                 failure = "UNKNOWN";
-            } else if (decision.slot() != null && decision.slot().action() == Action.SEND) {
+            } else if (exhausted || decision.slot() != null && decision.slot().action() == Action.SEND) {
                 failure = "TRANSIENT";
             }
             jdbc.update("UPDATE saga_steps SET status=?,failure_class=?,last_error=? WHERE step_id=?",
                     status, failure, errorCode, step.id());
         }
         store(step, step.revision() + 1, owner.generation(), decision);
+        if (exhausted) {
+            orders.markDurableCompensationExhausted(step.orderId(), owner.token(), owner.generation(),
+                    step.id(), attemptId, step.revision());
+        }
         return true;
+    }
+
+    private boolean currentCompensationSend(Step step, UUID attemptId) {
+        return persistence.hasOpenCompensationBinding(step.saga(), step.orderId(), step.commandId(),
+                step.key(), step.hash()) && Boolean.TRUE.equals(jdbc.queryForObject("""
+                SELECT EXISTS (
+                    SELECT FROM saga_steps st JOIN saga_intents i USING(intent_id)
+                    JOIN saga_attempts a ON a.step_id=st.step_id
+                    WHERE st.step_id=? AND i.intent_id=? AND i.saga_id=st.saga_id AND i.operation=st.operation
+                      AND i.command_id=st.command_id AND i.idempotency_key=st.idempotency_key
+                      AND i.payload_hash=st.payload_hash AND i.request_payload=st.request_payload
+                      AND i.status='DISPATCH_AUTHORIZED' AND i.dispatch_generation=st.retry_generation
+                      AND st.saga_generation=st.retry_generation AND st.status='IN_PROGRESS'
+                      AND i.request_payload->>'intentId'=i.intent_id::text
+                      AND i.request_payload->>'commandId'=i.command_id::text
+                      AND i.request_payload->>'operation'=i.operation
+                      AND a.slot_phase='SEND' AND a.slot_due_at<=a.started_at
+                      AND a.attempt_id=? AND a.kind='SEND' AND a.sequence_no=st.attempt_count
+                      AND a.slot_generation=st.retry_generation AND a.slot_revision=st.retry_revision
+                      AND a.started_at=i.dispatch_authorized_at AND a.finished_at IS NULL
+                      AND (SELECT count(DISTINCT prior.sequence_no) FROM saga_attempts prior
+                          WHERE prior.step_id=st.step_id AND prior.kind='SEND' AND prior.slot_phase='SEND'
+                            AND prior.sequence_no BETWEEN 1 AND 4 AND prior.finished_at IS NOT NULL
+                            AND prior.slot_revision<a.slot_revision)=4
+                      AND NOT EXISTS (SELECT FROM verified_evidence e WHERE e.intent_id=i.intent_id
+                          OR e.command_id=i.command_id OR (e.order_id=? AND e.operation=i.operation)))
+                """, Boolean.class, step.id(), step.intentId(), attemptId, step.orderId()));
     }
 
     private void store(Step step, long revision, long generation, Decision decision) {
