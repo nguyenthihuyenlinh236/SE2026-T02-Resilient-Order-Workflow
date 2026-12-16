@@ -394,6 +394,7 @@ class InventoryReserveIntegrationTests {
         assertThat(jdbc.queryForObject("SELECT count(*) FROM inventory_journal_proof_history", Integer.class)).isZero();
         assertThat(service.stock("STORE-A", "ITEM").availableQuantity()).isEqualTo(8);
         var reserved = forward.reserve(reserve);
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM inventory_evidence_delivery", Integer.class)).isZero();
         var reserveProof = jdbc.queryForMap("""
                 SELECT evidence_id, evidence_hash, resource_version, observed_at, result::text
                 FROM inventory_journal_proof_history WHERE operation = 'RESERVE'
