@@ -59,6 +59,26 @@ class CaptureCommitAssertionsTests(unittest.TestCase):
             with self.subTest(field=field), self.assertRaises(ValueError):
                 capture_commit_assertions(self.order, capture, self.commit, self.terminal)
 
+    def test_rejects_mismatched_capture_send_identity(self):
+        for field in ("attempt_id", "obligation_id"):
+            capture = deepcopy(self.capture)
+            capture["send"][field] = "different-resource"
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                capture_commit_assertions(self.order, capture, self.commit, self.terminal)
+
+    def test_rejects_mismatched_commit_send_reservation(self):
+        self.commit["send"]["reservation_id"] = "different-reservation"
+        with self.assertRaises(ValueError):
+            capture_commit_assertions(self.order, self.capture, self.commit, self.terminal)
+
+    def test_rejects_invalid_terminal_versions(self):
+        for order_version, event_version in ((None, None), (0, 0), (True, 1), (1, True), (1, 1.0)):
+            terminal = deepcopy(self.terminal)
+            terminal["order"]["version"] = order_version
+            terminal["outbox"][0]["aggregate_version"] = event_version
+            with self.subTest(order=order_version, event=event_version), self.assertRaises(ValueError):
+                capture_commit_assertions(self.order, self.capture, self.commit, terminal)
+
     def test_rejects_confirm_without_prior_commit_or_at_ttl(self):
         with self.assertRaisesRegex(ValueError, "then Confirm"):
             capture_commit_assertions(self.order, self.capture,

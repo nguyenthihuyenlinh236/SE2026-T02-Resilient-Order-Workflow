@@ -80,6 +80,7 @@ def capture_commit_assertions(order, capture, commit, terminal):
                 and accepted["verified"] is True, operation + " verified owner proof")
 
     payment = capture["journal_proof"]
+    bind(payment, capture["send"], ("obligation_id", "attempt_id"), "Capture SEND resource identity")
     bind(payment, order, ("obligation_id", "attempt_id", "amount", "currency"), "Capture attempt and money")
     bind(capture["accepted_evidence"], payment,
          ("attempt_id", "payment_id", "amount", "currency", "debit_evidence"), "accepted Capture result")
@@ -93,7 +94,7 @@ def capture_commit_assertions(order, capture, commit, terminal):
 
     inventory = commit["journal_proof"]
     bind(inventory, order, ("reservation_id",), "Commit reservation")
-    bind(inventory, commit["send"], ("commit_id",), "Commit identity")
+    bind(inventory, commit["send"], ("reservation_id", "commit_id"), "Commit SEND resource identity")
     bind(commit["accepted_evidence"], inventory, ("reservation_id", "commit_id"), "accepted Commit result")
     # These are ordered read checkpoints, never timestamps compared across owner databases.
     first, second, last = capture["verified_checkpoint"], commit["verified_checkpoint"], terminal["checkpoint"]
@@ -111,6 +112,8 @@ def capture_commit_assertions(order, capture, commit, terminal):
     events = terminal["outbox"]
     require(len(events) == 1, "one terminal Outbox row")
     event = events[0]
+    versions = (confirmed["version"], event["aggregate_version"])
+    require(all(type(version) is int and version >= 1 for version in versions), "terminal versions")
     require(event["event_id"] and event["event_type"] == "OrderConfirmed"
             and event["aggregate_id"] == order["order_id"]
             and event["aggregate_version"] == confirmed["version"]
