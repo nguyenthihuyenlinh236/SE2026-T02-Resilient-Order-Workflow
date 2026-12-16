@@ -118,7 +118,14 @@ class RecoveryProcessRestartIntegrationTests {
                 assertThat(attempt.errorCode()).isEqualTo("TIMEOUT");
             });
             assertThat(recoveredInventory.step()).containsEntry("status", "UNKNOWN")
-                    .containsEntry("retry_phase", "QUERY_EFFECT");
+                    .containsEntry("retry_phase", "QUERY_EFFECT")
+                    // The first effect query is due at the DB-clock takeover boundary.
+                    .containsEntry("next_query_at", recoveredInventory.claim().get("claimed_at"))
+                    .containsEntry("next_attempt_at", null);
+            assertThat(recoveredInventory.counters()).containsEntry("attempt_count", 1)
+                    .containsEntry("query_count", 0).containsEntry("background_query_count", 0);
+            assertThat(recoveredInventory.journal()).singleElement()
+                    .satisfies(entry -> assertThat(entry).containsEntry("kind", "SEND"));
             assertThat(recoveredInventory.journal()).isEqualTo(inventory.journal());
             assertThat(sagas.findAttempts(inventory.stepId())).singleElement().satisfies(attempt -> {
                 assertThat(attempt.outcome()).isEqualTo("UNKNOWN");
@@ -174,7 +181,7 @@ class RecoveryProcessRestartIntegrationTests {
                 """, order);
         var step = jdbc.queryForMap("""
                 SELECT step_id,intent_id,saga_steps.status,retry_revision,retry_generation,retry_waiter,retry_in_flight,
-                    retry_phase,retry_reason,unknown_since,next_query_at
+                    retry_phase,retry_reason,unknown_since,next_attempt_at,next_query_at
                 FROM saga_steps JOIN sagas USING(saga_id) WHERE order_id=? AND operation=?
                 """,
                 order, operation);
