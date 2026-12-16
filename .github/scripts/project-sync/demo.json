@@ -1,0 +1,80 @@
+{
+  "issues": [
+    {
+      "number": 79,
+      "state": "open",
+      "repository_url": "https://api.github.com/repos/nguyenthihuyenlinh236/SE2026-T02-Resilient-Order-Workflow",
+      "labels": [
+        {
+          "name": "status:ready"
+        }
+      ]
+    }
+  ],
+  "pages": [
+    {
+      "after": null,
+      "response": {
+        "data": {
+          "projectV2": {
+            "id": "PVT_kwHOD-KHZM4BudVc",
+            "number": 2,
+            "owner": {
+              "login": "nguyenthihuyenlinh236"
+            },
+            "field": {
+              "id": "PVTSSF_lAHOD-KHZM4BudVczhshvrM",
+              "name": "Status",
+              "__typename": "ProjectV2SingleSelectField",
+              "options": [
+                {
+                  "id": "796abade"
+                },
+                {
+                  "id": "e4ed5b78"
+                },
+                {
+                  "id": "47fc9ee4"
+                },
+                {
+                  "id": "be412779"
+                },
+                {
+                  "id": "24c3b05e"
+                },
+                {
+                  "id": "6dadeb02"
+                },
+                {
+                  "id": "98236657"
+                }
+              ]
+            },
+            "items": {
+              "nodes": [
+                {
+                  "id": "mock-item",
+                  "isArchived": false,
+                  "content": {
+                    "__typename": "Issue",
+                    "number": 79,
+                    "repository": {
+                      "nameWithOwner": "nguyenthihuyenlinh236/SE2026-T02-Resilient-Order-Workflow"
+                    }
+                  },
+                  "fieldValueByName": {
+                    "optionId": "796abade"
+                  }
+                }
+              ],
+              "pageInfo": {
+                "hasNextPage": false,
+                "endCursor": null
+              }
+            }
+          }
+        }
+      }
+    }
+  ]
+}
