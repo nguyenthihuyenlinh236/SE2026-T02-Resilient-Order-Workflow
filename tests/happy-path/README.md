@@ -8,7 +8,7 @@ Không dùng bản build từ branch khác. Sau khi đổi revision, build sạc
 ```sh
 python3 -B tests/happy-path/run.py plan --seed 32
 python3 -B -m unittest discover -s tests/happy-path -v
-docker pull postgres:16-alpine
+docker pull postgres:16
 docker pull rabbitmq:4.4.1-management@sha256:096d7dbf919aa460f19c26ae553e2fd970cc3f468710402a4a980a8944de6173
 mvn -B clean verify
 python3 -B tests/happy-path/run.py smoke --timeout 90 > /tmp/h08-smoke.json
@@ -31,9 +31,15 @@ Không truyền URL, token hay thông tin DB. Chạy từ checkout tin cậy.
   HTTPS Order và Notification non-web (JVM keep-alive, Spring Started và Inbox).
   Không bật publisher, consumer, worker, retry hoặc driver #115.
 * Contract chạy cả smoke rồi kiểm login, CSRF, consent, owner, validation,
-  Create 202, GET bị chặn 403, replay và conflict. Snapshot theo từng DB
+  Create 202, GET riêng theo owner và replay/conflict. Owner 200 phải khớp
+  projection và pricing snapshot; customer khác trả 403 ORDER_ACCESS_DENIED,
+  anonymous 401 UNAUTHENTICATED, ID vắng mặt 404 ORDER_NOT_FOUND. Snapshot theo từng DB
   dùng transaction READ ONLY và tổng số dòng cùng checksum nội bộ để so sánh.
-  Chỉ fixture bootstrap ghi dữ liệu. Mỗi DB chỉ có một ca Order hợp lệ.
+  Chỉ fixture bootstrap ghi dữ liệu trực tiếp. Mỗi DB chỉ có một ca Order hợp lệ.
+  Report giữ checksum/count tại baseline, sau Create và sau từng nhóm read/replay;
+  nó không đánh giá mutation ngoài các bảng được liệt kê. `owner_get` và
+  `foreign_get` bắt đầu NOT_RUN, chỉ PASS sau HTTP, payload và snapshot tương ứng.
+  Hai field này tách khỏi `owner_poll` boolean của validator HP1; không cấp PASS cho HP1/HP2.
 * PASS (0) chỉ áp dụng cho scenario đã chạy. FAIL (1), BLOCKED (2),
   gián đoạn (130). hp1/hp2 luôn BLOCKED. evidence.py định nghĩa điều kiện
   trên dữ liệu chuẩn hóa tương lai, không nhận input để cấp PASS.
@@ -45,7 +51,7 @@ Không truyền URL, token hay thông tin DB. Chạy từ checkout tin cậy.
 ## Isolation và cleanup
 
 Dùng LocalRun, wait_for, process lifecycle và fixture_id của #33.
-Cổng loopback động, PG16 Alpine như test Order, data PG tmpfs 256 MiB.
+Cổng loopback động, PG16 như test Order, data PG tmpfs 256 MiB.
 RabbitMQ diagnostics chạy bằng user rabbitmq. Không cần Compose hoặc sửa #70.
 ExitStack dừng JVM, xóa TLS tạm và kiểm ID + label trước khi dọn container,
 volume ẩn danh và network của run. Nếu SIGKILL hoặc cleanup lỗi, đối chiếu
@@ -61,7 +67,7 @@ Không prune. Không dùng report của run gián đoạn để nghiệm thu.
 |---|---|
 | 01 | Regression Maven từng owner, smoke và contract riêng |
 | 02 | LocalRun, seed_stack, snapshot, order_service |
-| 03 | #48/#26 HTTPS → PENDING trong DB. GET owner và kiểm quyền chéo BLOCKED chờ #119 (403 cho cả hai phiên chưa chứng minh ownership). HP1 chờ #45, #49, #54/#56 và quyền chạy Gate thật |
+| 03 | #48/#26 HTTPS → PENDING trong DB. Harness dùng GET owner/foreign đã tích hợp ở #119. Số liệu 403 lịch sử cho cả hai phiên không chứng minh ownership. HP1 chờ #45, #49, #54/#56 và quyền chạy Gate thật |
 | 04 | HP2 chờ terminal thật, #63 → #64/#65, xác nhận ACK và cấp quyền |
 | 05 | Auth, owner, consent, replay/conflict. Rollback, thiếu tồn chờ adapter #58 và Reserve thật |
 | 06 | JSON theo run, chuyển cho #33/#66 |
