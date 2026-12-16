@@ -9,6 +9,7 @@ import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.verifyNoMoreInteractions;
+import static org.mockito.Mockito.when;
 
 import com.example.orderworkflow.inventory.api.InventoryDtos.Item;
 import com.example.orderworkflow.inventory.api.InventoryDtos.ReserveRequest;
@@ -21,6 +22,8 @@ import com.example.orderworkflow.inventory.service.ForwardInventoryEnvelope.Comm
 import com.example.orderworkflow.inventory.service.ForwardInventoryEnvelope.Fence;
 import com.example.orderworkflow.inventory.service.ForwardInventoryEnvelope.Reserve;
 import com.example.orderworkflow.inventory.service.InventoryException;
+import com.example.orderworkflow.inventory.service.InventoryEvidenceDeliveryResume;
+import com.example.orderworkflow.inventory.service.InventoryEvidenceDeliveryResume.Approval;
 import com.example.orderworkflow.inventory.service.InventoryEvidenceSender;
 import com.example.orderworkflow.inventory.service.InventoryForwardService;
 import com.example.orderworkflow.inventory.service.OrderGateClient;
@@ -38,17 +41,21 @@ import java.util.function.Supplier;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.extension.ExtendWith;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.boot.test.system.CapturedOutput;
+import org.springframework.boot.test.system.OutputCaptureExtension;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
 import org.springframework.test.context.bean.override.mockito.MockitoBean;
 import org.testcontainers.containers.PostgreSQLContainer;
 
+@ExtendWith(OutputCaptureExtension.class)
 @SpringBootTest(properties = {"inventory.evidence-delivery.fixture-enqueue-enabled=true",
         "inventory.evidence-delivery.fixture-sender-enabled=true",
         "spring.sql.init.mode=never", "management.health.rabbit.enabled=false"})
@@ -98,7 +105,9 @@ class InventoryEvidenceEnqueueIntegrationTests {
     @Autowired JdbcTemplate jdbc;
     @Autowired InventoryEvidenceDeliveryClaims claims;
     @Autowired InventoryEvidenceSender sender;
+    @Autowired InventoryEvidenceDeliveryResume resume;
     @MockitoBean OrderGateClient gate;
+    @MockitoBean InventoryEvidenceDeliveryResume.Authority resumeAuthority;
 
     @BeforeEach
     void seed() {
@@ -405,6 +414,49 @@ class InventoryEvidenceEnqueueIntegrationTests {
                 SELECT d.state, d.next_action FROM inventory_evidence_delivery d
                 JOIN inventory_operations o USING (operation_id) WHERE o.operation = 'COMMIT'
                 """)).containsEntry("state", "PENDING").containsEntry("next_action", "GET");
+    }
+
+    @Test
+    void resumeRequiresApprovalAndAuditsOnlyTheCommittedHeldTransition(CapturedOutput output) {
+        forward.reserve(reserve(3, CORRELATION));
+        https.replies.add(request -> new EvidenceHttpsFixture.Reply(409, "{}"));
+        assertThat(sender.runOnce()).isTrue();
+        var operation = jdbc.queryForObject("SELECT operation_id FROM inventory_evidence_delivery", UUID.class);
+        var before = snapshot();
+        var identity = deliveryIdentity();
+
+        assertThat(resume.resumeHeld(operation)).isFalse();
+        assertThat(snapshot()).isEqualTo(before);
+        assertThat(output.getAll()).doesNotContain("delivery resumed operationId=" + operation);
+
+        when(resumeAuthority.authorize(operation)).thenReturn(Optional.of(new Approval("operator-1", "remediation-54")));
+        assertThat(resume.resumeHeld(operation)).isTrue();
+        assertThat(deliveryIdentity()).isEqualTo(identity);
+        assertThat(delivery()).containsEntry("state", "PENDING").containsEntry("next_action", "POST")
+                .containsEntry("attempt_count", 1L).containsEntry("last_failure_code", "POST_CONFLICT");
+        assertThat(resume.resumeHeld(operation)).isFalse();
+        assertThat(output.getAll().lines().filter(line -> line.contains("delivery resumed operationId=" + operation)))
+                .singleElement().asString().contains("actorId=operator-1", "remediationReference=remediation-54",
+                        "attemptCount=1", "priorFailureCode=POST_CONFLICT");
+        assertThat(https.requests).hasSize(1);
+
+        https.replies.add(request -> postReceipt(request, "ACCEPTED"));
+        assertThat(sender.runOnce()).isTrue();
+        var first = https.requests.remove();
+        var replay = https.requests.remove();
+        assertThat(replay.body()).isEqualTo(first.body());
+        assertThat(replay.headers().getFirst("Idempotency-Key")).isEqualTo(first.headers().getFirst("Idempotency-Key"));
+        assertThat(delivery()).containsEntry("state", "DELIVERED").containsEntry("attempt_count", 2L);
+        assertThat(resume.resumeHeld(operation)).isFalse();
+    }
+
+    private Map<String, Object> deliveryIdentity() {
+        return jdbc.queryForMap("""
+                SELECT d.operation_id, d.correlation_id, d.created_at, d.attempt_count, d.last_attempt_at,
+                       p.evidence_id, p.evidence_hash, p.resource_version, o.idempotency_key, o.payload_hash
+                FROM inventory_evidence_delivery d JOIN inventory_journal_proof_history p USING (operation_id)
+                JOIN inventory_operations o USING (operation_id)
+                """);
     }
 
     private void makeDue() {

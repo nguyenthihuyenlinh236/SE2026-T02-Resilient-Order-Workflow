@@ -1,6 +1,7 @@
 package com.example.orderworkflow.inventory;
 
 import com.example.orderworkflow.inventory.service.InventoryEvidenceSender;
+import com.example.orderworkflow.inventory.service.InventoryEvidenceDeliveryResume;
 import java.util.Map;
 
 import org.junit.jupiter.api.Test;
@@ -27,6 +28,7 @@ class InventoryServiceApplicationTests {
     @Test
     void evidenceSenderIsDisabledByDefault() {
         assertThat(context.getBeansOfType(InventoryEvidenceSender.class)).isEmpty();
+        assertThat(context.getBeansOfType(InventoryEvidenceDeliveryResume.class)).isEmpty();
     }
 
     @Test
