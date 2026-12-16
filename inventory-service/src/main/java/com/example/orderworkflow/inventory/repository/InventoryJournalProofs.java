@@ -13,6 +13,7 @@ import java.util.UUID;
 import java.util.regex.Pattern;
 
 import com.example.orderworkflow.inventory.repository.InventoryOperations.CommandIdentity;
+import com.example.orderworkflow.inventory.repository.InventoryEvidenceDeliveryClaims.Claim;
 import com.example.orderworkflow.inventory.service.InventoryException;
 import com.fasterxml.jackson.core.JsonFactory;
 import com.fasterxml.jackson.core.JsonProcessingException;
@@ -30,6 +31,8 @@ public class InventoryJournalProofs {
     private static final ObjectMapper CANONICAL_JSON = new ObjectMapper(JsonFactory.builder()
             .disable(JsonWriteFeature.WRITE_HEX_UPPER_CASE).build());
     private static final Pattern DELIVERY_CORRELATION = Pattern.compile("[!-~]{1,128}");
+    private static final Pattern IDENTIFIER = Pattern.compile("[A-Za-z0-9][A-Za-z0-9_-]{0,127}");
+    private static final Pattern HASH = Pattern.compile("[0-9a-f]{64}");
 
     private final JdbcTemplate jdbc;
     private final boolean fixtureEnqueueEnabled;
@@ -97,26 +100,53 @@ public class InventoryJournalProofs {
 
     @Transactional(readOnly = true, timeout = 2)
     public Optional<JsonNode> findNormal(UUID intentId, BigInteger resourceVersion, String operation, UUID commandId) {
+        return readProof(" AND p.intent_id = ? AND p.resource_version = ? AND p.operation = ? AND p.command_id = ?",
+                false, intentId, new BigDecimal(resourceVersion), operation, commandId);
+    }
+
+    @Transactional(readOnly = true, timeout = 1)
+    public Optional<JsonNode> findDeliveryEnvelope(Claim claim) {
+        return readProof("""
+                AND p.operation_id = ? AND EXISTS (
+                    SELECT 1 FROM inventory_evidence_delivery d WHERE d.operation_id = p.operation_id
+                      AND d.state = 'IN_FLIGHT' AND d.claim_token = ? AND d.lease_until > clock_timestamp()
+                      AND d.next_action = ?
+                )
+                """, true, claim.operationId(), claim.token(), claim.action().name());
+    }
+
+    private Optional<JsonNode> readProof(String predicate, boolean delivery, Object... parameters) {
         return jdbc.query("""
                 SELECT p.evidence_id, p.resource_version, p.observed_at, p.evidence_hash, p.result::text,
+                       p.operation, p.command_id, p.intent_id,
                        j.order_id, j.reservation_id, j.status, j.reason_code, j.payload_hash,
                        j.idempotency_key, j.hash_schema_version
                 FROM inventory_journal_proof_history p
                 JOIN inventory_operations j ON j.operation_id = p.operation_id
                  AND j.intent_id = p.intent_id::text AND j.command_id = p.command_id::text
                  AND j.operation = p.operation AND j.reservation_id = p.reservation_id
-                WHERE p.intent_id = ? AND p.resource_version = ? AND p.operation = ? AND p.command_id = ?
-                  AND j.hash_schema_version = 'canonical-v1'
-                """, (row, number) -> {
-            var identity = new CommandIdentity(operation, row.getString("order_id"),
-                    row.getString("reservation_id"), commandId.toString(), intentId.toString(),
+                WHERE j.hash_schema_version = 'canonical-v1'
+                """ + predicate, (row, number) -> {
+            var identity = new CommandIdentity(row.getString("operation"), row.getString("order_id"),
+                    row.getString("reservation_id"), row.getString("command_id"), row.getString("intent_id"),
                     row.getString("idempotency_key"), row.getString("payload_hash"),
                     row.getString("hash_schema_version"));
             var fields = evidenceFields(identity, row.getString("status"), row.getString("reason_code"),
                     row.getString("evidence_id"), row.getBigDecimal("resource_version"), row.getTimestamp("observed_at"));
             var proof = CANONICAL_JSON.createObjectNode();
             fields.forEach((name, value) -> proof.set(name, CANONICAL_JSON.valueToTree(value)));
-            proof.put("evidenceHash", row.getString("evidence_hash"));
+            String storedHash = row.getString("evidence_hash");
+            proof.put("evidenceHash", storedHash);
+            if (delivery) {
+                String expectedKey = "RESERVE".equals(identity.operation()) ? "reserve:" + identity.orderId() + ":v1"
+                        : "inventory:commit:" + identity.orderId() + ":" + identity.reservationId() + ":v1";
+                String status = row.getString("status");
+                boolean validStatus = "RESERVE".equals(identity.operation())
+                        ? "RESERVED".equals(status) || "REJECTED".equals(status) : "COMMITTED".equals(status);
+                return validStatus && expectedKey.equals(identity.key()) && HASH.matcher(identity.hash()).matches()
+                        && IDENTIFIER.matcher(row.getString("evidence_id")).matches()
+                        && evidenceHash(fields).equals(storedHash) ? (JsonNode) proof : null;
+            }
             proof.put("commandKey", identity.key());
             try {
                 proof.set("result", CANONICAL_JSON.readTree(row.getString("result")));
@@ -126,7 +156,7 @@ public class InventoryJournalProofs {
             proof.putNull("closure");
             proof.putNull("tombstone");
             return (JsonNode) proof;
-        }, intentId, new BigDecimal(resourceVersion), operation, commandId).stream().findFirst();
+        }, parameters).stream().filter(java.util.Objects::nonNull).findFirst();
     }
 
     private static TreeMap<String, Object> evidenceFields(CommandIdentity identity, String status, String reasonCode,

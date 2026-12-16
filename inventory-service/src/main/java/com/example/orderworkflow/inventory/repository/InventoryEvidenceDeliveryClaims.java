@@ -15,6 +15,10 @@ import org.springframework.transaction.annotation.Transactional;
 public class InventoryEvidenceDeliveryClaims {
     public enum Action { POST, GET }
     public enum PostDisposition { ACCEPTED, DUPLICATE, STALE }
+    public enum Failure {
+        LOCAL_PROOF_MISMATCH, POST_INVALID_REQUEST, POST_UNAUTHENTICATED, POST_FORBIDDEN,
+        POST_BINDING_NOT_FOUND, POST_CONFLICT, POST_UNCERTAIN, GET_UNCONFIRMED, GET_INVALID_PROOF, GET_CLIENT_ERROR
+    }
 
     public enum Queue {
         DUE("""
@@ -82,11 +86,7 @@ public class InventoryEvidenceDeliveryClaims {
     }
 
     private boolean complete(Claim claim, Action action, String disposition, Instant receivedAt) {
-        if (claim.action() != action || jdbc.queryForList("""
-                SELECT operation_id FROM inventory_evidence_delivery
-                WHERE operation_id = ? AND state = 'IN_FLIGHT' AND claim_token = ? AND next_action = ?
-                FOR UPDATE
-                """, UUID.class, claim.operationId(), claim.token(), action.name()).isEmpty()) {
+        if (claim.action() != action || !lockClaim(claim)) {
             return false;
         }
         // Sample the database clock after any wait for the row lock.
@@ -101,5 +101,40 @@ public class InventoryEvidenceDeliveryClaims {
                   AND d.lease_until > t.now AND d.next_action = ?
                 """, action.name(), disposition, Timestamp.from(receivedAt), claim.operationId(), claim.token(),
                 action.name()) == 1;
+    }
+
+    @Transactional(propagation = Propagation.REQUIRES_NEW, timeout = 1)
+    public boolean retry(Claim claim, Action nextAction, Failure failure) {
+        if (!lockClaim(claim)) return false;
+        return jdbc.update("""
+                WITH time_sample AS (SELECT clock_timestamp() AS now)
+                UPDATE inventory_evidence_delivery d
+                SET state = 'PENDING', next_action = ?, claim_token = NULL, lease_until = NULL,
+                    next_attempt_at = t.now + CASE d.attempt_count
+                        WHEN 1 THEN interval '1 second' WHEN 2 THEN interval '2 seconds' ELSE interval '4 seconds' END,
+                    last_failure_code = ?
+                FROM time_sample t
+                WHERE d.operation_id = ? AND d.state = 'IN_FLIGHT' AND d.claim_token = ?
+                  AND d.lease_until > t.now AND d.next_action = ?
+                """, nextAction.name(), failure.name(), claim.operationId(), claim.token(), claim.action().name()) == 1;
+    }
+
+    @Transactional(propagation = Propagation.REQUIRES_NEW, timeout = 1)
+    public boolean hold(Claim claim, Failure failure) {
+        if (!lockClaim(claim)) return false;
+        return jdbc.update("""
+                UPDATE inventory_evidence_delivery SET state = 'HELD', claim_token = NULL, lease_until = NULL,
+                    last_failure_code = ?
+                WHERE operation_id = ? AND state = 'IN_FLIGHT' AND claim_token = ?
+                  AND lease_until > clock_timestamp() AND next_action = ?
+                """, failure.name(), claim.operationId(), claim.token(), claim.action().name()) == 1;
+    }
+
+    private boolean lockClaim(Claim claim) {
+        return !jdbc.queryForList("""
+                SELECT operation_id FROM inventory_evidence_delivery
+                WHERE operation_id = ? AND state = 'IN_FLIGHT' AND claim_token = ? AND next_action = ?
+                FOR UPDATE
+                """, UUID.class, claim.operationId(), claim.token(), claim.action().name()).isEmpty();
     }
 }
