@@ -1,13 +1,17 @@
 package com.example.orderworkflow.payment.service;
 
 import com.example.orderworkflow.payment.repository.CanonicalCaptureReplayRepository;
+import com.example.orderworkflow.payment.repository.CaptureSqlDeadline;
 import com.fasterxml.jackson.databind.JsonNode;
 import java.util.Optional;
+import java.util.function.LongSupplier;
+import java.util.function.Supplier;
 import org.springframework.dao.DataAccessException;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.TransactionDefinition;
 import org.springframework.transaction.TransactionException;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
+import org.springframework.transaction.support.TransactionSynchronization;
 import org.springframework.transaction.support.TransactionTemplate;
 
 /** Internal fixture entry point for an already authenticated and validated Capture command. */
@@ -17,13 +21,21 @@ final class ExperimentalCaptureAttemptAdapter {
     private final CanonicalCaptureReplayRepository journal;
     private final PaymentAttemptAuthorityClient authority;
     private final CanonicalCaptureService capture;
+    private final LongSupplier clock;
 
     ExperimentalCaptureAttemptAdapter(PlatformTransactionManager transactions,
             CanonicalCaptureReplayRepository journal, PaymentAttemptAuthorityClient authority,
             CanonicalCaptureService capture) {
+        this(transactions, journal, authority, capture, System::nanoTime);
+    }
+
+    ExperimentalCaptureAttemptAdapter(PlatformTransactionManager transactions,
+            CanonicalCaptureReplayRepository journal, PaymentAttemptAuthorityClient authority,
+            CanonicalCaptureService capture, LongSupplier clock) {
         this.journal = journal;
         this.authority = authority;
         this.capture = capture;
+        this.clock = clock;
         read = new TransactionTemplate(transactions);
         read.setReadOnly(true);
         read.setIsolationLevel(TransactionDefinition.ISOLATION_REPEATABLE_READ);
@@ -35,31 +47,35 @@ final class ExperimentalCaptureAttemptAdapter {
         if (TransactionSynchronizationManager.isActualTransactionActive()) {
             throw CaptureAttemptBudget.unavailable();
         }
-        var budget = new CaptureAttemptBudget(System::nanoTime);
+        var budget = new CaptureAttemptBudget(clock);
         try {
             budget.beginReplay();
-            Optional<JsonNode> replay = read.execute(status -> {
-                capture.boundStatements(budget.remainingPhase());
-                var saved = journal.replayForAuthenticatedOrder(command);
-                budget.finishPhase();
-                return saved;
-            });
-            budget.finishPhase();
+            Optional<JsonNode> replay = inTransaction(read, budget, () -> journal.replayForAuthenticatedOrder(command));
             if (replay.isPresent()) return replay.orElseThrow();
 
             var grant = authority.lookup(command, budget.beginAuthority());
             budget.finishPhase();
             budget.beginLocks();
-            var result = effect.execute(status -> {
-                capture.boundStatements(budget.remainingPhase());
-                return capture.captureWithGate(command, grant, budget);
-            });
-            // A late or failed commit response is unknown to the caller. Replay resolves it.
-            budget.finishPhase();
-            return result;
+            return inTransaction(effect, budget, () -> capture.captureWithGate(command, grant, budget));
         } catch (DataAccessException | TransactionException e) {
             throw CaptureAttemptBudget.unavailable();
         }
     }
 
+    private <T> T inTransaction(TransactionTemplate transaction, CaptureAttemptBudget budget, Supplier<T> work) {
+        T result = CaptureSqlDeadline.within(budget::remainingPhase, () -> transaction.execute(status -> {
+            // The phase started before connection checkout and transaction setup.
+            budget.finishPhase();
+            TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+                @Override
+                public void beforeCommit(boolean readOnly) {
+                    capture.boundCommit();
+                }
+            });
+            return work.get();
+        }));
+        // A late commit response is unavailable to the caller even when the debit committed.
+        budget.finishPhase();
+        return result;
+    }
 }
