@@ -8,7 +8,7 @@ import tempfile
 import unittest
 from unittest.mock import Mock, patch
 
-from sync import BACKLOG, DONE, HttpError, Memory, REPO, run
+from sync import BACKLOG, DONE, FIELD, PROJECT, HttpError, Memory, REPO, run
 
 HERE = Path(__file__).resolve().parent
 READY = "e4ed5b78"
@@ -104,6 +104,29 @@ class SyncTests(unittest.TestCase):
         self.board.pages["next"] = second
         self.project["items"]["pageInfo"].update(hasNextPage=True, endCursor="next")
         return second["data"]["projectV2"]["items"]
+
+    def test_unreachable_archived_duplicate_cannot_intercept_update(self):
+        extra = copy.deepcopy(self.response)
+        archived = extra["data"]["projectV2"]["items"]["nodes"][0]
+        archived["isArchived"] = True
+        self.board.pages = {"unreachable": extra, None: self.response}
+        self.apply()
+        self.assertEqual(archived["fieldValueByName"]["optionId"], BACKLOG)
+        self.assertEqual(self.item["fieldValueByName"]["optionId"], READY)
+        self.assertEqual(self.board.writes, [("updateProjectV2ItemFieldValue",
+                                            PROJECT, FIELD, self.item["id"], READY)])
+        self.apply("unchanged")
+        self.assertEqual(len(self.board.writes), 1)
+
+    def test_item_archived_after_planning_is_not_written_or_audited(self):
+        def archive(number):
+            self.item["isArchived"] = True
+            return self.issue
+
+        self.board.issue = archive
+        self.apply("error-stale-item")
+        self.assertEqual(self.item["fieldValueByName"]["optionId"], BACKLOG)
+        self.assertFalse(self.board.writes)
 
     def test_paginated_reconciliation(self):
         self.paginate()

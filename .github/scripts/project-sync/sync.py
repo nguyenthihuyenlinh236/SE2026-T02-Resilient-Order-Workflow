@@ -1,7 +1,7 @@
 """APP-08 P1. In-memory REST and Project V2 response fixtures only."""
 import argparse
 from collections import Counter
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import json
 import sys
 
@@ -62,6 +62,8 @@ def target(issue):
 class Item:
     id: str
     option: str | None
+    number: int
+    node: dict = field(compare=False, repr=False)
 
 
 class Memory:
@@ -82,13 +84,12 @@ class Memory:
 
     def update_status(self, item, option):
         require(option in KNOWN, "invalid-option")
-        self.writes.append(("updateProjectV2ItemFieldValue", PROJECT, FIELD, item.id, option))
-        for page in self.pages.values():
-            for node in page["data"]["projectV2"]["items"]["nodes"]:
-                if node["id"] == item.id:
-                    node["fieldValueByName"] = {"optionId": option}
-                    return {"data": {"updateProjectV2ItemFieldValue": {"projectV2Item": {"id": item.id}}}}
-        raise Stop("missing-item")
+        # Resolve against the current reachable connection, including eligibility and prior value.
+        target = index(self).get(item.number)
+        require(target == item, "stale-item")
+        target.node["fieldValueByName"] = {"optionId": option}
+        self.writes.append(("updateProjectV2ItemFieldValue", PROJECT, FIELD, target.id, option))
+        return {"data": {"updateProjectV2ItemFieldValue": {"projectV2Item": {"id": target.id}}}}
 
 
 def transient(error):
@@ -146,7 +147,7 @@ def index(board):
             value = node["fieldValueByName"]
             option = None if value is None else value["optionId"]
             require(value is None or option in KNOWN, "invalid-option")
-            items[number] = Item(item_id, option)
+            items[number] = Item(item_id, option, number, node)
         info = connection["pageInfo"]
         require(type(info["hasNextPage"]) is bool)
         if not info["hasNextPage"]:
