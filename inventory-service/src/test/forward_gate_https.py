@@ -104,7 +104,7 @@ class Fixture:
             self.sql("postgres", f"CREATE DATABASE {database}")
         cert, key = (self.folder / name for name in ("cert.pem", "key.pem"))
         run([self.args.openssl, "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
-             "-subj", "/CN=localhost", "-addext", "subjectAltName=DNS:localhost",
+             "-subj", "/CN=localhost", "-addext", "subjectAltName=DNS:localhost,IP:127.0.0.1",
              "-keyout", str(key), "-out", str(cert)], capture_output=True)
         run([self.args.openssl, "pkcs12", "-export", "-inkey", str(key), "-in", str(cert),
              "-out", str(self.folder / "server.p12"), "-passout", "pass:fixture-pass"], capture_output=True)
@@ -142,7 +142,7 @@ class Fixture:
                     return
                 keys = ("Authorization", "Content-Type", "Accept", "X-Command-Id", "X-Correlation-Id",
                         "Idempotency-Key")
-                connection = http.client.HTTPSConnection("localhost", fixture.order_port, context=fixture.tls, timeout=3)
+                connection = http.client.HTTPSConnection("127.0.0.1", fixture.order_port, context=fixture.tls, timeout=3)
                 try:
                     connection.request("POST", self.path, body, {key: self.headers[key] for key in keys})
                     response = connection.getresponse()
