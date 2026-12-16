@@ -31,6 +31,10 @@ public class CanonicalCaptureService {
     /** Forward Capture entry point for an independently verified Attempt binding. */
     @Transactional
     public JsonNode captureWithGate(CanonicalCaptureCommand command, VerifiedAttempt grant) {
+        return captureWithGate(command, grant, null);
+    }
+
+    JsonNode captureWithGate(CanonicalCaptureCommand command, VerifiedAttempt grant, CaptureAttemptBudget budget) {
         if (grant == null || grant.ordinal() < 1
                 || !command.ownerPrincipalId().equals(grant.principalId())
                 || !command.payloadHash().equals(grant.payloadHash())) {
@@ -43,12 +47,29 @@ public class CanonicalCaptureService {
         effects.lockCaptureForGate(command, grant.principalId(), grant.payloadHash(), grant.ordinal());
         UUID invocationId = UUID.randomUUID();
         UUID targetTransactionId = UUID.randomUUID();
-        gate.requireAccepted(command, invocationId, targetTransactionId);
+        if (budget == null) {
+            gate.requireAccepted(command, invocationId, targetTransactionId);
+        } else {
+            budget.finishPhase();
+            var gateTime = budget.beginGate();
+            try {
+                gate.requireAccepted(command, invocationId, targetTransactionId, gateTime);
+            } finally {
+                budget.reportPhase();
+            }
+            budget.finishPhase();
+            budget.beginEffect();
+        }
         var accepted = new Invocation(command.commandId(), command.intentId(), targetTransactionId.toString(),
                 command.generation());
         var result = applyCapture(command, grant.principalId(), grant.payloadHash(), grant.ordinal(), accepted);
         effects.saveCaptureProof(command, accepted);
+        if (budget != null) budget.finishPhase();
         return result;
+    }
+
+    void boundCommit() {
+        effects.boundCaptureCommit();
     }
 
     /** The grant and accepted invocation are supplied by trusted authority, never by the Capture body. */
