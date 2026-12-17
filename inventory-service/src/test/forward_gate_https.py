@@ -75,6 +75,8 @@ class Fixture:
             raise RuntimeError(error.stderr.strip()) from None
 
     def boot(self, service, database, port, options):
+        if service == "inventory-service":
+            self.inventory_options = options
         root = Path(__file__).resolve().parents[3]
         jars = list((root / service / "target").glob("*-SNAPSHOT.jar"))
         require(len(jars) == 1, f"Build a Boot jar for {service} first")
@@ -99,12 +101,23 @@ class Fixture:
                 time.sleep(0.2)
         raise RuntimeError(f"{service} did not start:\n" + log.read_text(encoding="utf-8", errors="replace")[-5000:])
 
+    def restart_inventory(self):
+        previous = self.processes[-1]
+        require(previous.poll() is None, "Inventory process exited before the restart point")
+        previous.kill()
+        previous.wait(timeout=10)
+        self.boot("inventory-service", self.inventory_db, self.inventory_port, self.inventory_options)
+        replacement = self.processes[-1]
+        require(replacement.pid != previous.pid and replacement.poll() is None,
+                "Expected a new, live Inventory process")
+        print(f"Inventory restarted: PID {previous.pid} exited, PID {replacement.pid} is healthy over HTTPS")
+
     def start(self):
         for database in (self.order_db, self.inventory_db):
             self.sql("postgres", f"CREATE DATABASE {database}")
         cert, key = (self.folder / name for name in ("cert.pem", "key.pem"))
         run([self.args.openssl, "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
-             "-subj", "/CN=localhost", "-addext", "subjectAltName=DNS:localhost",
+             "-subj", "/CN=localhost", "-addext", "subjectAltName=DNS:localhost,IP:127.0.0.1",
              "-keyout", str(key), "-out", str(cert)], capture_output=True)
         run([self.args.openssl, "pkcs12", "-export", "-inkey", str(key), "-in", str(cert),
              "-out", str(self.folder / "server.p12"), "-passout", "pass:fixture-pass"], capture_output=True)
@@ -142,7 +155,7 @@ class Fixture:
                     return
                 keys = ("Authorization", "Content-Type", "Accept", "X-Command-Id", "X-Correlation-Id",
                         "Idempotency-Key")
-                connection = http.client.HTTPSConnection("localhost", fixture.order_port, context=fixture.tls, timeout=3)
+                connection = http.client.HTTPSConnection("127.0.0.1", fixture.order_port, context=fixture.tls, timeout=3)
                 try:
                     connection.request("POST", self.path, body, {key: self.headers[key] for key in keys})
                     response = connection.getresponse()

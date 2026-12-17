@@ -73,7 +73,15 @@ public class PaymentOrderGateClient {
 
     /** Invocation and target transaction IDs belong to the caller's current local transaction. */
     public void requireAccepted(CanonicalCaptureCommand command, UUID invocationId, UUID targetTransactionId) {
+        requireAccepted(command, invocationId, targetTransactionId, timeout);
+    }
+
+    void requireAccepted(CanonicalCaptureCommand command, UUID invocationId, UUID targetTransactionId,
+            Duration remaining) {
         if (endpoint == null || token.isEmpty()) throw unavailable();
+        Duration limit = remaining.compareTo(timeout) < 0 ? remaining : timeout;
+        if (limit.isZero() || limit.isNegative()) throw unavailable();
+        long started = System.nanoTime();
         var body = JSON.createObjectNode()
                 .put("invocationId", invocationId.toString())
                 .put("orderId", command.orderId())
@@ -86,7 +94,7 @@ public class PaymentOrderGateClient {
                 .put("claimToken", command.claimToken().toString())
                 .put("generation", command.generation())
                 .put("destinationService", "payment-service");
-        var request = HttpRequest.newBuilder(endpoint).timeout(timeout)
+        var request = HttpRequest.newBuilder(endpoint).timeout(limit)
                 .header("Authorization", "Bearer " + token)
                 .header("Content-Type", "application/json")
                 .header("Accept", "application/json")
@@ -96,7 +104,9 @@ public class PaymentOrderGateClient {
                 .POST(HttpRequest.BodyPublishers.ofString(body.toString())).build();
         var pending = http.sendAsync(request, response -> new BoundedBody());
         try {
-            var response = pending.get(timeout.toMillis(), TimeUnit.MILLISECONDS);
+            long waitNanos = limit.toNanos() - (System.nanoTime() - started);
+            if (waitNanos <= 0) throw new TimeoutException();
+            var response = pending.get(waitNanos, TimeUnit.NANOSECONDS);
             if (response.statusCode() != 200) throw unavailable();
             verifyResponse(response.body(), invocationId, command.generation());
         } catch (InterruptedException e) {
@@ -162,7 +172,7 @@ public class PaymentOrderGateClient {
         return new PaymentException(503, "SERVICE_UNAVAILABLE", "Order Gate could not authorize this Capture transaction");
     }
 
-    private static final class BoundedBody implements HttpResponse.BodySubscriber<byte[]> {
+    static final class BoundedBody implements HttpResponse.BodySubscriber<byte[]> {
         private final ByteArrayOutputStream bytes = new ByteArrayOutputStream();
         private final CompletableFuture<byte[]> body = new CompletableFuture<>();
         private Flow.Subscription subscription;
@@ -183,7 +193,7 @@ public class PaymentOrderGateClient {
             for (var buffer : buffers) {
                 if (buffer.remaining() > MAX_RESPONSE_BYTES - bytes.size()) {
                     subscription.cancel();
-                    body.completeExceptionally(new IOException("Order Gate response is too large"));
+                    body.completeExceptionally(new IOException("Order response is too large"));
                     return;
                 }
                 byte[] chunk = new byte[buffer.remaining()];

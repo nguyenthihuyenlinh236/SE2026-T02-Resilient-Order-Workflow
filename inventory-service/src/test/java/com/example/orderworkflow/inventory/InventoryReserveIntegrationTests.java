@@ -72,8 +72,8 @@ class InventoryReserveIntegrationTests {
     @BeforeEach
     void seedIsolatedDatabase() {
         // Only this throwaway container is connected; never truncate the demo DB.
-        jdbc.execute("TRUNCATE inventory_journal_proof_history, inventory_operations, reservation_items,"
-                + " reservations, inventory_order_guards, inventory");
+        jdbc.execute("TRUNCATE inventory_evidence_delivery, inventory_journal_proof_history, inventory_operations,"
+                + " reservation_items, reservations, inventory_order_guards, inventory");
         stock("STORE-A", "ITEM", 8);
         stock("STORE-A", "EMPTY", 0);
         stock("STORE-B", "ITEM", 20);
@@ -149,6 +149,13 @@ class InventoryReserveIntegrationTests {
             assertThat(replay.getBody()).as("Internal Release replay %d body", replayNumber)
                     .isEqualTo(replayedInternal.getBody());
         }
+        assertThat(compensationState()).isEqualTo(before);
+        var changedInternal = new InternalReleaseRequest("cmd-internal-changed", internalRequest.orderId(), "trace-1");
+        var internalConflict = compensationPost(
+                "/internal/v1/reservations/" + internalRequest.reservationId() + "/release",
+                changedInternal, internalKey, token, com.fasterxml.jackson.databind.JsonNode.class);
+        assertThat(internalConflict.getStatusCode()).isEqualTo(HttpStatus.CONFLICT);
+        assertThat(internalConflict.getBody().path("error").path("code").asText()).isEqualTo("IDEMPOTENCY_KEY_CONFLICT");
         assertThat(compensationState()).isEqualTo(before);
         var conflict = compensationPost(releasePath,
                 new ReleaseRequest(request.orderId(), request.reservationId(), "EXPIRED"), releaseKey, token, ApiError.class);
@@ -251,7 +258,20 @@ class InventoryReserveIntegrationTests {
         assertThat(forward.reserve(reserve)).isEqualTo(rejected);
         assertThat(query(path, token).getBody()).isEqualTo(proof);
         assertThat(compensationState()).isEqualTo(after);
-        org.mockito.Mockito.verify(gate).requireAccepted(any(), eq("trace-1"));
+
+        var changedRequest = new ReserveRequest(request.orderId(), request.reservationId(), request.storeId(),
+                List.of(new Item("ITEM", 1)));
+        var changedIdentity = new CommandIdentity("RESERVE", identity.orderId(), identity.reservationId(),
+                identity.commandId(), identity.intentId(), identity.key(), "c".repeat(64), identity.hashVersion());
+        var changed = new ForwardInventoryEnvelope.Reserve(changedIdentity, "d".repeat(64), changedRequest, fence);
+        assertThatThrownBy(() -> forward.reserve(changed))
+                .isInstanceOfSatisfying(InventoryException.class, error -> {
+                    assertThat(error.status()).isEqualTo(409);
+                    assertThat(error.code()).isEqualTo("IDEMPOTENCY_KEY_CONFLICT");
+                });
+        assertThat(compensationState()).isEqualTo(after);
+        assertThat(query(path, token).getBody()).isEqualTo(proof);
+        org.mockito.Mockito.verify(gate).requireAccepted(any(), any());
     }
 
     @Test
@@ -394,6 +414,7 @@ class InventoryReserveIntegrationTests {
         assertThat(jdbc.queryForObject("SELECT count(*) FROM inventory_journal_proof_history", Integer.class)).isZero();
         assertThat(service.stock("STORE-A", "ITEM").availableQuantity()).isEqualTo(8);
         var reserved = forward.reserve(reserve);
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM inventory_evidence_delivery", Integer.class)).isZero();
         var reserveProof = jdbc.queryForMap("""
                 SELECT evidence_id, evidence_hash, resource_version, observed_at, result::text
                 FROM inventory_journal_proof_history WHERE operation = 'RESERVE'

@@ -1,0 +1,423 @@
+package com.example.orderworkflow.order;
+
+import static org.assertj.core.api.Assertions.assertThat;
+
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.sql.Timestamp;
+import java.time.Duration;
+import java.time.Instant;
+import java.util.List;
+import java.util.Map;
+import java.util.UUID;
+import java.util.concurrent.TimeUnit;
+
+import com.example.orderworkflow.order.recovery.OrderRetryPolicy.Observation;
+import com.example.orderworkflow.order.recovery.OrderRetryPolicyConfig;
+import com.example.orderworkflow.order.repository.CanonicalJson;
+import com.example.orderworkflow.order.repository.DurableRetryRepository;
+import com.example.orderworkflow.order.repository.DurableRetryRepository.Awaited;
+import com.example.orderworkflow.order.repository.DurableRetryRepository.Owner;
+import com.example.orderworkflow.order.repository.DurableRetryRepository.RecoveryDisposition;
+import com.example.orderworkflow.order.repository.OrderStateRepository;
+import com.example.orderworkflow.order.repository.SagaPersistenceRepository;
+import com.example.orderworkflow.order.repository.SagaPersistenceRepository.Intent;
+import com.example.orderworkflow.order.repository.SagaRepository;
+import com.example.orderworkflow.order.service.RecoveryCoordinator;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
+import org.junit.jupiter.api.io.TempDir;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.boot.WebApplicationType;
+import org.springframework.boot.autoconfigure.EnableAutoConfiguration;
+import org.springframework.boot.builder.SpringApplicationBuilder;
+import org.springframework.boot.convert.ApplicationConversionService;
+import org.springframework.boot.test.context.TestConfiguration;
+import org.springframework.context.annotation.Bean;
+import org.springframework.context.annotation.Import;
+import org.springframework.core.convert.ConversionService;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.test.context.DynamicPropertyRegistry;
+import org.springframework.test.context.DynamicPropertySource;
+import org.springframework.test.context.junit.jupiter.SpringJUnitConfig;
+import org.testcontainers.containers.PostgreSQLContainer;
+import org.testcontainers.junit.jupiter.Container;
+import org.testcontainers.junit.jupiter.Testcontainers;
+
+@Testcontainers
+@SpringJUnitConfig(RecoveryProcessRestartIntegrationTests.DatabaseConfiguration.class)
+class RecoveryProcessRestartIntegrationTests {
+    private static final Duration LEASE = Duration.ofSeconds(30);
+    private static final Duration SCAN = Duration.ofSeconds(5);
+    @Container static final PostgreSQLContainer<?> POSTGRES = new PostgreSQLContainer<>("postgres:16-alpine");
+
+    @DynamicPropertySource
+    static void database(DynamicPropertyRegistry properties) {
+        properties.add("spring.datasource.url", POSTGRES::getJdbcUrl);
+        properties.add("spring.datasource.username", POSTGRES::getUsername);
+        properties.add("spring.datasource.password", POSTGRES::getPassword);
+    }
+
+    @Autowired JdbcTemplate jdbc;
+    @Autowired ObjectMapper json;
+    @Autowired SagaPersistenceRepository persistence;
+    @Autowired SagaRepository sagas;
+    @Autowired DurableRetryRepository retry;
+    @Autowired RecoveryCoordinator coordinator;
+    @TempDir Path directory;
+
+    @Test
+    @Timeout(120)
+    void recoversCommittedWaiterAndUncertainSendAcrossJvmRestart() throws Exception {
+        Process original = launch("original");
+        Process replacement = null;
+        try {
+            awaitMarker(original, "original-ready", Duration.ofSeconds(35));
+            var payment = snapshot("ORD-1", "CAPTURE");
+            var inventory = snapshot("ORD-2", "RESERVE");
+            var effects = effectSnapshot();
+            assertThat(payment.step()).containsEntry("retry_phase", "PAYMENT_FAST_QUERY");
+            Instant anchor = instant(payment.step(), "unknown_since");
+            Instant missed = instant(payment.step(), "next_query_at");
+            assertThat(missed).isEqualTo(anchor.plusSeconds(5));
+            var staleWaiter = new Awaited(payment.stepId(), payment.revision(),
+                    id(payment.step(), "retry_waiter"), missed);
+            UUID staleAttempt = id(inventory.step(), "retry_in_flight");
+            assertThat(sagas.findAttempts(inventory.stepId())).singleElement()
+                    .satisfies(attempt -> assertThat(attempt.finishedAt()).isNull());
+
+            long stop = System.nanoTime();
+            stop(original);
+            int originalExit = original.exitValue();
+            long start = System.nanoTime();
+            replacement = launch("replacement");
+            assertThat(replacement.pid()).isNotEqualTo(original.pid());
+            assertThat(original.isAlive()).isFalse();
+
+            awaitMarker(replacement, "foreign-live", Duration.ofSeconds(25));
+            awaitMarker(replacement, "recovered", Duration.ofSeconds(45));
+            long observed = System.nanoTime();
+            assertThat(replacement.waitFor(10, TimeUnit.SECONDS)).isTrue();
+            assertThat(replacement.exitValue()).withFailMessage(() -> readLog("replacement")).isZero();
+
+            var recoveredPayment = snapshot("ORD-1", "CAPTURE");
+            var recoveredInventory = snapshot("ORD-2", "RESERVE");
+            assertSuccessor(payment, recoveredPayment);
+            assertSuccessor(inventory, recoveredInventory);
+            assertThat(recoveredPayment.step()).containsEntry("unknown_since", Timestamp.from(anchor))
+                    .containsEntry("retry_phase", "PAYMENT_FAST_QUERY");
+            Instant next = instant(recoveredPayment.step(), "next_query_at");
+            Instant recoveredAt = instant(recoveredPayment.claim(), "claimed_at");
+            assertThat(next).isAfter(missed).isAfterOrEqualTo(recoveredAt);
+            assertThat(next.minusSeconds(5)).isBefore(recoveredAt);
+            assertThat(Duration.between(anchor, next).toMillis() % SCAN.toMillis()).isZero();
+            assertThat(recoveredPayment.journal()).isEqualTo(payment.journal());
+            assertThat(sagas.findAttempts(payment.stepId())).singleElement().satisfies(attempt -> {
+                assertThat(attempt.outcome()).isEqualTo("UNKNOWN");
+                assertThat(attempt.errorCode()).isEqualTo("TIMEOUT");
+            });
+            assertThat(recoveredInventory.step()).containsEntry("status", "UNKNOWN")
+                    .containsEntry("retry_phase", "QUERY_EFFECT")
+                    // The first effect query is due at the DB-clock takeover boundary.
+                    .containsEntry("next_query_at", recoveredInventory.claim().get("claimed_at"))
+                    .containsEntry("next_attempt_at", null);
+            assertThat(recoveredInventory.counters()).containsEntry("attempt_count", 1)
+                    .containsEntry("query_count", 0).containsEntry("background_query_count", 0);
+            assertThat(recoveredInventory.journal()).singleElement()
+                    .satisfies(entry -> assertThat(entry).containsEntry("kind", "SEND"));
+            assertThat(recoveredInventory.journal()).isEqualTo(inventory.journal());
+            assertThat(sagas.findAttempts(inventory.stepId())).singleElement().satisfies(attempt -> {
+                assertThat(attempt.outcome()).isEqualTo("UNKNOWN");
+                assertThat(attempt.errorCode()).isEqualTo("DISPATCH_OUTCOME_UNKNOWN");
+                assertThat(attempt.finishedAt()).isNotNull();
+            });
+
+            assertThat(retry.consume(staleWaiter, payment.owner())).isEmpty();
+            assertThat(retry.complete(inventory.stepId(), inventory.owner(), staleAttempt,
+                    Observation.UNKNOWN, null, null)).isFalse();
+            assertThat(persistence.renewLease("ORD-1", payment.owner().token(), payment.owner().generation(), LEASE))
+                    .isEmpty();
+            assertThat(snapshot("ORD-1", "CAPTURE")).isEqualTo(recoveredPayment);
+            assertThat(snapshot("ORD-2", "RESERVE")).isEqualTo(recoveredInventory);
+            assertThat(effectSnapshot()).isEqualTo(effects);
+
+            var childEvidence = Files.readString(directory.resolve("recovered"));
+            long childMillis = Long.parseLong(childEvidence.trim());
+            System.out.printf("restart originalPid=%d exit=%d stopMs=%d replacementPid=%d exit=0 "
+                            + "launchToObservedMs=%d readyToRecoveryMs=%d liveScanDb=%s%n",
+                    original.pid(), originalExit, millis(start - stop), replacement.pid(),
+                    millis(observed - start), childMillis, Files.readString(directory.resolve("foreign-live")).trim());
+            System.out.printf("payment old=%s new=%s; inventory old=%s new=%s; effects=%s%n",
+                    payment.trace(), recoveredPayment.trace(), inventory.trace(), recoveredInventory.trace(), effects);
+            assertThat(millis(observed - stop)).isLessThanOrEqualTo(45_000);
+        } finally {
+            try {
+                if (replacement != null) stop(replacement);
+            } finally {
+                stop(original);
+            }
+        }
+    }
+
+    private void assertSuccessor(Snapshot before, Snapshot after) {
+        assertThat(after.owner().token()).isNotEqualTo(before.owner().token());
+        assertThat(after.owner().generation()).isEqualTo(before.owner().generation() + 1);
+        assertThat(after.revision()).isEqualTo(before.revision() + 1);
+        assertThat(after.step()).containsEntry("retry_generation", after.owner().generation())
+                .containsEntry("retry_waiter", null).containsEntry("retry_in_flight", null);
+        assertThat(after.counters()).isEqualTo(before.counters());
+        assertThat(after.identity()).isEqualTo(before.identity());
+        Instant boundary = instant(before.claim(), "lease_until");
+        Instant acquired = instant(after.claim(), "claimed_at");
+        assertThat(acquired).isAfterOrEqualTo(boundary);
+        assertThat(Duration.between(boundary, acquired)).isLessThanOrEqualTo(Duration.ofSeconds(30));
+        assertThat(instant(after.claim(), "lease_until")).isEqualTo(acquired.plus(LEASE));
+    }
+
+    private Snapshot snapshot(String order, String operation) {
+        var claim = jdbc.queryForMap("""
+                SELECT claim_token,generation,claimed_at,lease_until FROM sagas WHERE order_id=?
+                """, order);
+        var step = jdbc.queryForMap("""
+                SELECT step_id,intent_id,saga_steps.status,retry_revision,retry_generation,retry_waiter,retry_in_flight,
+                    retry_phase,retry_reason,unknown_since,next_attempt_at,next_query_at
+                FROM saga_steps JOIN sagas USING(saga_id) WHERE order_id=? AND operation=?
+                """,
+                order, operation);
+        UUID stepId = id(step, "step_id");
+        var counters = jdbc.queryForMap("""
+                SELECT attempt_count,query_count,fast_query_count,slow_query_count,background_query_count,
+                    payment_lookup_count,retry_config::text FROM saga_steps WHERE step_id=?
+                """, stepId);
+        var identity = jdbc.queryForMap("""
+                SELECT command_id,idempotency_key,payload_hash,hash_schema_version FROM saga_intents WHERE intent_id=?
+                """, id(step, "intent_id"));
+        var journal = jdbc.queryForList("""
+                SELECT attempt_id,kind,sequence_no,started_at,slot_revision,slot_due_at,slot_generation,
+                    slot_phase,slot_reason,retry_evidence_id FROM saga_attempts WHERE step_id=? ORDER BY sequence_no
+                """, stepId);
+        return new Snapshot(claim, step, counters, identity, journal);
+    }
+
+    private Map<String, Object> effectSnapshot() {
+        return jdbc.queryForMap("""
+                SELECT (SELECT count(*) FROM outbox_events) AS outbox,
+                    (SELECT count(*) FROM verified_evidence) AS evidence,
+                    (SELECT count(*) FROM payment_attempts) AS payment_attempts,
+                    (SELECT count(*) FROM order_payment_attempt_requests) AS payment_requests,
+                    (SELECT count(*) FROM orders WHERE status <> 'PENDING') AS non_pending
+                """);
+    }
+
+    private record Snapshot(Map<String, Object> claim, Map<String, Object> step, Map<String, Object> counters,
+            Map<String, Object> identity, List<Map<String, Object>> journal) {
+        UUID stepId() { return id(step, "step_id"); }
+        long revision() { return (Long) step.get("retry_revision"); }
+        Owner owner() { return new Owner(id(claim, "claim_token"), (Long) claim.get("generation")); }
+
+        String trace() {
+            return "generation=" + owner().generation() + ", claimedAt=" + claim.get("claimed_at")
+                    + ", leaseUntil=" + claim.get("lease_until") + ", revision=" + revision()
+                    + ", status=" + step.get("status") + ", phase=" + step.get("retry_phase")
+                    + ", anchor=" + step.get("unknown_since") + ", due=" + step.get("next_query_at")
+                    + ", sends=" + counters.get("attempt_count") + ", queries=" + counters.get("query_count")
+                    + ", journalRows=" + journal.size();
+        }
+    }
+
+    private Process launch(String mode) throws Exception {
+        var builder = new ProcessBuilder(Path.of(System.getProperty("java.home"), "bin", "java").toString(),
+                "-cp", System.getProperty("surefire.test.class.path", System.getProperty("java.class.path")),
+                Worker.class.getName(), mode, directory.toString());
+        builder.environment().put("SPRING_DATASOURCE_URL", POSTGRES.getJdbcUrl());
+        builder.environment().put("SPRING_DATASOURCE_USERNAME", POSTGRES.getUsername());
+        builder.environment().put("SPRING_DATASOURCE_PASSWORD", POSTGRES.getPassword());
+        return builder.redirectErrorStream(true).redirectOutput(directory.resolve(mode + ".log").toFile()).start();
+    }
+
+    private void awaitMarker(Process process, String marker, Duration timeout) throws Exception {
+        long deadline = System.nanoTime() + timeout.toNanos();
+        while (!Files.exists(directory.resolve(marker)) && process.isAlive() && System.nanoTime() < deadline) {
+            Thread.sleep(25);
+        }
+        String mode = marker.equals("original-ready") ? "original" : "replacement";
+        assertThat(Files.exists(directory.resolve(marker)))
+                .withFailMessage(() -> "Missing " + marker + ": " + readLog(mode)).isTrue();
+    }
+
+    private String readLog(String mode) {
+        try {
+            return Files.readString(directory.resolve(mode + ".log"));
+        } catch (java.io.IOException failure) {
+            return failure.toString();
+        }
+    }
+
+    private static void stop(Process process) throws InterruptedException {
+        if (process.isAlive()) {
+            process.destroyForcibly();
+            assertThat(process.waitFor(5, TimeUnit.SECONDS)).as("worker PID %s exited", process.pid()).isTrue();
+        }
+    }
+
+    private static void marker(Path directory, String name, String value) throws Exception {
+        Path temporary = Files.writeString(directory.resolve(name + ".tmp"), value);
+        Files.move(temporary, directory.resolve(name), java.nio.file.StandardCopyOption.ATOMIC_MOVE);
+    }
+
+    private static UUID id(Map<String, Object> row, String column) {
+        return (UUID) row.get(column);
+    }
+
+    private static Instant instant(Map<String, Object> row, String column) {
+        return ((Timestamp) row.get(column)).toInstant();
+    }
+
+    private static long millis(long nanos) {
+        return TimeUnit.NANOSECONDS.toMillis(nanos);
+    }
+
+    private Instant dbNow() {
+        return jdbc.queryForObject("SELECT clock_timestamp()", Timestamp.class).toInstant();
+    }
+
+    @TestConfiguration(proxyBeanMethods = false)
+    @EnableAutoConfiguration
+    @Import({SagaPersistenceRepository.class, OrderStateRepository.class, SagaRepository.class,
+            DurableRetryRepository.class, RecoveryCoordinator.class})
+    static class DatabaseConfiguration {
+        @Bean
+        static ConversionService conversionService() {
+            return ApplicationConversionService.getSharedInstance();
+        }
+    }
+
+    public static class Worker {
+        public static void main(String[] args) throws Exception {
+            Path directory = Path.of(args[1]);
+            try (var context = new SpringApplicationBuilder(DatabaseConfiguration.class)
+                    .web(WebApplicationType.NONE).run("--spring.flyway.enabled=false",
+                            "--order.forward-runner.enabled=false", "--order.outbox.publisher.enabled=false")) {
+                var fixture = new RecoveryProcessRestartIntegrationTests();
+                context.getAutowireCapableBeanFactory().autowireBean(fixture);
+                if ("original".equals(args[0])) {
+                    fixture.commitOriginalWork();
+                    marker(directory, "original-ready", Long.toString(ProcessHandle.current().pid()));
+                    Thread.sleep(Duration.ofSeconds(60).toMillis());
+                    throw new IllegalStateException("Original worker was never stopped");
+                }
+                fixture.recoverFromReplacement(directory);
+            }
+        }
+    }
+
+    private void commitOriginalWork() {
+        var payment = saga("1");
+        var inventory = saga("2");
+        paymentWaiter(payment);
+        UUID step = step(inventory, "uncertain", true);
+        retry.consume(retry.await(step, inventory.owner()).orElseThrow(), inventory.owner()).orElseThrow();
+        assertThat(persistence.renewLease(payment.id(), payment.owner().token(), payment.owner().generation(), LEASE))
+                .isPresent();
+        assertThat(persistence.renewLease(inventory.id(), inventory.owner().token(), inventory.owner().generation(), LEASE))
+                .isPresent();
+    }
+
+    private void recoverFromReplacement(Path directory) throws Exception {
+        long ready = System.nanoTime();
+        var beforePayment = snapshot("ORD-1", "CAPTURE");
+        var beforeInventory = snapshot("ORD-2", "RESERVE");
+        Instant liveScan = dbNow();
+        assertThat(liveScan).isBefore(instant(beforePayment.claim(), "lease_until"))
+                .isBefore(instant(beforeInventory.claim(), "lease_until"));
+        var live = coordinator.runPage(null, 2, 1, LEASE, Map.of(), Map.of());
+        assertThat(live.outcomes()).extracting(RecoveryCoordinator.Outcome::disposition)
+                .containsExactly(RecoveryDisposition.OWNERSHIP_REQUIRED, RecoveryDisposition.OWNERSHIP_REQUIRED);
+        assertThat(live.acquiredClaims()).isEmpty();
+        assertThat(snapshot("ORD-1", "CAPTURE")).isEqualTo(beforePayment);
+        assertThat(snapshot("ORD-2", "RESERVE")).isEqualTo(beforeInventory);
+        marker(directory, "foreign-live", liveScan.toString());
+
+        // Hold the stale renewal probe until both original claims actually expire.
+        Instant boundary = instant(beforeInventory.claim(), "lease_until");
+        for (int scan = 0; scan < 8; scan++) {
+            Thread.sleep(SCAN.toMillis());
+            if (dbNow().isBefore(boundary)) continue;
+
+            var expired = beforeInventory.owner();
+            assertThat(persistence.renewLease("ORD-2", expired.token(), expired.generation(), LEASE)).isEmpty();
+            assertThat(snapshot("ORD-2", "RESERVE").claim()).isEqualTo(beforeInventory.claim());
+            var page = coordinator.runPage(null, 2, 1, LEASE, Map.of(), Map.of());
+            assertThat(page.outcomes()).extracting(RecoveryCoordinator.Outcome::disposition)
+                    .containsExactly(RecoveryDisposition.RECOVERED, RecoveryDisposition.RECOVERED);
+            assertThat(page.acquiredClaims()).hasSize(2);
+            assertThat(page.next()).isNull();
+            marker(directory, "recovered", Long.toString(millis(System.nanoTime() - ready)));
+            return;
+        }
+        throw new IllegalStateException("Original leases did not expire within the polling budget");
+    }
+
+    private UUID paymentWaiter(Fixture saga) {
+        UUID reserve = step(saga, "proof", false);
+        var reserveStep = sagas.findStep(reserve).orElseThrow();
+        var reserveIntent = jdbc.queryForObject("SELECT intent_id FROM saga_steps WHERE step_id=?", UUID.class, reserve);
+        assertThat(persistence.recordVerifiedEvidence(saga.id(), new SagaPersistenceRepository.Evidence(
+                UUID.randomUUID(), reserveIntent, reserveStep.commandId(), null, "RES-1", "inventory-service",
+                "RESERVE", "RES-1", "1", "RESERVED", "{}", reserveStep.payloadHash(), "b".repeat(64),
+                "canonical-v1", null, null, null, dbNow()))).isTrue();
+        UUID obligation = persistence.findCurrentAttempt(saga.id()).orElseThrow().obligationId();
+        UUID intentId = UUID.randomUUID();
+        UUID attempt = UUID.randomUUID();
+        var payload = json.createObjectNode().put("operation", "CAPTURE").put("orderId", saga.id())
+                .put("intentId", intentId.toString()).put("attemptId", attempt.toString())
+                .put("obligationId", obligation.toString()).put("ownerPrincipalId", "principal-1")
+                .put("amount", "100.00").put("currency", "VND");
+        var intent = new Intent(intentId, "CAPTURE", UUID.randomUUID(), "capture:" + saga.id(),
+                CanonicalJson.encode(payload), CanonicalJson.sha256(payload), "canonical-v1");
+        assertThat(persistence.insertCaptureAttempt(saga.id(), saga.owner().token(), saga.owner().generation(),
+                obligation, null, attempt, intent)).isTrue();
+        UUID step = jdbc.queryForObject("SELECT step_id FROM saga_steps WHERE intent_id=?", UUID.class, intentId);
+        assertThat(retry.enroll(step, saga.owner(), OrderRetryPolicyConfig.demo())).isTrue();
+        var send = retry.consume(retry.await(step, saga.owner()).orElseThrow(), saga.owner()).orElseThrow();
+        assertThat(retry.complete(step, saga.owner(), send.attemptId(), Observation.UNKNOWN, null, "TIMEOUT")).isTrue();
+        retry.await(step, saga.owner()).orElseThrow();
+        return step;
+    }
+
+    private record Fixture(String id, UUID sagaId, Owner owner) {}
+
+    private Fixture saga(String suffix) {
+        String order = "ORD-" + suffix;
+        UUID saga = new UUID(0, Long.parseLong(suffix));
+        String principal = "principal-" + suffix;
+        jdbc.update("INSERT INTO users(principal_id,status) VALUES (?,'LEGACY_PENDING')", principal);
+        jdbc.update("""
+                INSERT INTO orders(order_id,customer_id,client_id,store_id,total_amount,currency,reservation_id,
+                    correlation_id,created_at,updated_at,expire_at,owner_principal_id,consent_status,
+                    payment_method,payment_consent_at,payment_consent_reference)
+                VALUES (?,?,?,'STORE',100,'VND',?,'corr',clock_timestamp(),clock_timestamp(),
+                    clock_timestamp()+interval '5 minutes',?,'VERIFIED','MOCK_ACCOUNT',clock_timestamp(),'consent')
+                """, order, principal, principal, "RES-" + suffix, principal);
+        jdbc.update("""
+                INSERT INTO sagas(saga_id,order_id,status,branch,current_operation,forward_dispatch_open)
+                VALUES (?,?,'RUNNING','SUCCESS','RESERVE',true)
+                """, saga, order);
+        var claim = persistence.initialClaim(order, LEASE).orElseThrow();
+        return new Fixture(order, saga, new Owner(claim.token(), claim.generation()));
+    }
+
+    private UUID step(Fixture saga, String suffix, boolean enrolled) {
+        UUID intentId = UUID.randomUUID();
+        var payload = json.createObjectNode().put("operation", "RESERVE").put("orderId", saga.id())
+                .put("reservationId", saga.id().replace("ORD-", "RES-")).put("intentId", intentId.toString());
+        var intent = new Intent(intentId, "RESERVE", UUID.randomUUID(), saga.id() + ":" + suffix,
+                CanonicalJson.encode(payload), CanonicalJson.sha256(payload), "canonical-v1");
+        assertThat(persistence.insertIntent(saga.id(), saga.owner().token(), saga.owner().generation(), intent)).isTrue();
+        UUID step = jdbc.queryForObject("SELECT step_id FROM saga_steps WHERE intent_id=?", UUID.class, intentId);
+        if (enrolled) assertThat(retry.enroll(step, saga.owner(), OrderRetryPolicyConfig.demo())).isTrue();
+        return step;
+    }
+
+}

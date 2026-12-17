@@ -6,13 +6,21 @@ import java.sql.SQLException;
 import java.sql.Timestamp;
 import java.time.Duration;
 import java.time.OffsetDateTime;
+import java.util.Comparator;
 import java.util.List;
 import java.util.Optional;
+import java.util.Set;
 import java.util.UUID;
+import java.util.stream.Stream;
 
 import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.interceptor.TransactionAspectSupport;
+
+import com.example.orderworkflow.order.repository.SagaPersistenceRepository.Intent;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.fasterxml.jackson.databind.SerializationFeature;
 import org.springframework.stereotype.Repository;
 
@@ -108,6 +116,54 @@ public class OrderStateRepository {
                 """, reasonCode, saga.now(), orderId);
         if (changed == 1) updateSagaBranch(saga, "COMPENSATING", "FAILURE");
         return changed;
+    }
+
+    // Called only inside durable completion. A failed post-write guard must abort the whole transaction.
+    void markDurableCompensationExhausted(String orderId, UUID token, long generation, UUID stepId,
+            UUID attemptId, long revision) {
+        var saga = persistence.lock(orderId, stepId)
+                .filter(s -> s.owns(token, generation) && "COMPENSATING".equals(s.status()))
+                .orElseThrow(() -> new IllegalStateException("Lost compensation claim"));
+        var order = facts(orderId);
+        boolean failure = "FAILURE".equals(saga.branch()) && "COMPENSATING".equals(order.status());
+        if (!failure && !("EXPIRY".equals(saga.branch()) && "EXPIRING".equals(order.status()))) {
+            throw new IllegalStateException("Invalid compensation branch");
+        }
+        var decision = evaluateCompensation(saga, order);
+        if ("CAPTURE_UNRESOLVED".equals(decision.reason()) || "REFUND_MANUAL".equals(decision.reason())
+                || "REFUND_EVIDENCE_CONFLICT".equals(decision.reason())) {
+            throw new IllegalStateException("Unsafe compensation evidence");
+        }
+        String operation = jdbc.queryForObject("""
+                SELECT st.operation FROM saga_steps st JOIN saga_attempts a USING(step_id)
+                JOIN saga_intents i ON i.intent_id=st.intent_id AND i.saga_id=st.saga_id
+                WHERE st.saga_id=? AND st.step_id=? AND st.retry_generation=? AND st.retry_revision=?
+                    AND st.retry_branch=? AND st.status='IN_PROGRESS' AND st.failure_class='TRANSIENT'
+                    AND st.retry_reason='MAIN_SEND_EXHAUSTED' AND st.last_error IS NOT NULL
+                    AND st.retry_phase IS NULL AND st.next_attempt_at IS NULL AND st.next_query_at IS NULL
+                    AND st.retry_waiter IS NULL AND st.retry_in_flight IS NULL AND st.unknown_since IS NULL
+                    AND st.attempt_count=5 AND a.sequence_no=5 AND a.kind='SEND' AND a.slot_phase='SEND'
+                    AND a.attempt_id=? AND a.finished_at IS NOT NULL AND a.slot_generation=st.retry_generation
+                    AND a.slot_revision=? AND a.outcome='TRANSIENT_RESEND_ELIGIBLE'
+                    AND ((st.operation='REFUND' AND i.payment_attempt_id=? AND i.request_payload->>'paymentId'=?
+                            AND i.idempotency_key='payment:refund:'||?||':'||?||':v1')
+                        OR (st.operation='RELEASE' AND i.request_payload->>'reservationId'=?
+                            AND i.idempotency_key='inventory:release:'||?||':'||?||':v1'))
+                """, String.class, saga.id(), stepId, generation, revision + 1, saga.branch(), attemptId, revision,
+                order.successfulAttempt(), order.paymentId(), orderId, order.paymentId(),
+                order.reservation(), orderId, order.reservation());
+        if ("RELEASE".equals(operation) && (!"RESERVED".equals(order.reservationStatus())
+                || inventoryProof(orderId, order.reservation(), "RESERVE", "RESERVED").isEmpty()
+                || inventoryProof(orderId, order.reservation(), "RESERVE", "REJECTED").isPresent()
+                || inventoryProof(orderId, order.reservation(), "COMMIT", "COMMITTED").isPresent()
+                || unresolvedCommit(saga.id()) || unresolvedDispatch(saga.id(), "COMMIT").isPresent())) {
+            throw new IllegalStateException("Unsafe Release exhaustion");
+        }
+        if (failure) requireOne(jdbc.update("""
+                UPDATE orders SET status='COMPENSATION_FAILED',updated_at=?,version=version+1
+                WHERE order_id=? AND status='COMPENSATING' AND version=?
+                """, saga.now(), orderId, order.version()));
+        updateSagaBranch(saga, "COMPENSATION_FAILED", saga.branch());
     }
 
     public int markCompensationFailed(String orderId, UUID token, long generation) {
@@ -242,6 +298,11 @@ public class OrderStateRepository {
     private record Proof(UUID command, String debit, String retryable, String commitId, UUID evidenceId) { }
 
     private Optional<Proof> inventoryProof(String orderId, String resource, String operation, String status) {
+        return inventoryProof(orderId, resource, operation, status, null);
+    }
+
+    private Optional<Proof> inventoryProof(String orderId, String resource, String operation, String status,
+            String excludedCommitId) {
         return jdbc.query("""
                 SELECT e.command_id,e.payload->>'commitId',e.evidence_id FROM verified_evidence e
                 JOIN saga_intents i ON i.intent_id=e.intent_id JOIN sagas s ON s.saga_id=i.saga_id
@@ -253,9 +314,10 @@ public class OrderStateRepository {
                   AND (e.operation NOT IN ('COMMIT','UNDO_COMMIT') OR (e.payload->>'commitId' IS NOT NULL
                     AND (e.operation='COMMIT' OR i.request_payload->>'commitId'=e.payload->>'commitId')))
                   AND (e.operation<>'CANCEL' OR e.payload->>'reservationStatus' IN ('RELEASED','REJECTED','NOT_CREATED'))
+                  AND (?::text IS NULL OR e.payload->>'commitId'<>?)
                 ORDER BY e.verified_at DESC,e.evidence_id LIMIT 1
                 """, (rs, n) -> new Proof(rs.getObject(1, UUID.class), null, null, rs.getString(2), rs.getObject(3, UUID.class)),
-                orderId, resource, resource, operation, status).stream().findFirst();
+                orderId, resource, resource, operation, status, excludedCommitId, excludedCommitId).stream().findFirst();
     }
 
     // Used after the canonical lock and clock by both SEND authorization and a new Gate decision.
@@ -364,6 +426,349 @@ public class OrderStateRepository {
                 payload.path("resourceId").asText()));
     }
 
+    private record CaptureSafety(boolean safe, boolean posted, IntentIdentity unresolved) { }
+
+    private CaptureSafety captureSafety(SagaPersistenceRepository.LockedSaga saga, Facts order) {
+        String orderId = order.orderId();
+        var capture = persistence.captureResolution(saga.id());
+        boolean posted = order.attempt() != null && order.attempt().equals(order.successfulAttempt())
+                && order.paymentId() != null && captureProof(orderId, order, "SUCCEEDED", true).isPresent();
+        boolean noDebit = order.successfulAttempt() == null && !"SUCCEEDED".equals(order.legacyCapture())
+                && (capture == SagaPersistenceRepository.CaptureResolution.NO_EFFECT
+                    || captureProof(orderId, order, "FAILED", true).filter(p -> "NO_DEBIT".equals(p.debit())).isPresent()
+                    || "NOT_STARTED".equals(order.legacyCapture())
+                        && (order.attempt() == null || "NOT_STARTED".equals(order.attemptStatus())));
+        var captureDispatch = unresolvedDispatch(saga.id(), "CAPTURE");
+        boolean safe = !capture.unresolved() && !hasOtherCaptureSuccess(order)
+                && !conflictingCaptureEvidence(orderId, order.attempt())
+                && (posted || noDebit) && captureDispatch.isEmpty();
+        return new CaptureSafety(safe, posted, captureDispatch.orElse(null));
+    }
+
+    private record InventoryBinding(UUID obligation, String status, boolean verified, String unknownOperation,
+            String result, String commitId, Intent intent) { }
+
+    @Transactional(timeoutString = "${order.gate.transaction-timeout-seconds:5}")
+    public boolean applyInventoryCompensation(String orderId, UUID token, long generation, UUID evidenceId,
+            Duration lockTimeout) {
+        if (!TransactionAspectSupport.currentTransactionStatus().isNewTransaction()) {
+            throw new IllegalStateException("Inventory compensation requires its own Order transaction");
+        }
+        jdbc.queryForObject("SELECT set_config('lock_timeout', ?, true)", String.class, lockTimeout.toMillis() + "ms");
+        // This lookup conveys no authority. Recheck the binding under the canonical locks including the step.
+        var steps = jdbc.queryForList("""
+                SELECT st.step_id FROM verified_evidence e JOIN saga_steps st ON st.intent_id=e.intent_id
+                WHERE e.order_id=? AND e.evidence_id=? AND e.operation IN ('CANCEL','RELEASE','UNDO_COMMIT')
+                """, UUID.class, orderId, evidenceId);
+        if (steps.size() != 1) return false;
+        var stepId = steps.get(0);
+        var locked = persistence.lock(orderId, stepId)
+                .filter(s -> s.claimable() && s.owns(token, generation));
+        if (locked.isEmpty()) return false;
+        var saga = locked.get();
+        var order = facts(orderId);
+        if (!compensationEvidenceBranch(saga, order)) return false;
+        if (!captureSafety(saga, order).safe() || unresolvedDispatch(saga.id(), "COMMIT").isPresent()) return false;
+
+        var binding = inventoryBinding(saga, order, stepId, evidenceId);
+        if (binding.isEmpty()) return false;
+        var b = binding.get();
+        boolean restoring = "COMPENSATION_FAILED".equals(saga.status());
+        Optional<ExhaustedSend> exhausted = restoring ? exhaustedSend(saga, stepId, "RELEASE") : Optional.empty();
+        if (restoring && (exhausted.isEmpty() || unresolvedDispatch(saga.id(), null,
+                exhausted.get().intent(), evidenceId).isPresent())) return false;
+        if (!inventoryOutcomeMatches(saga, order, b, evidenceId)) return false;
+        boolean exact = b.verified() && order.reservationStatus().equals(b.result());
+        if ("CLOSED".equals(b.status())) return exact;
+        if (!"OPEN".equals(b.status()) || !exact && !compatibleProjection(order, b)) return false;
+
+        // A verified Undo projection may already exist. Only close its own checklist entry.
+        if (!persistence.closeObligation(orderId, token, generation, b.obligation(), evidenceId)) return false;
+        if (!exact) {
+            requireOne(jdbc.update("""
+                    UPDATE orders SET reservation_status=?,reservation_verified=true,unknown_operation=NULL,
+                        updated_at=?,version=version+1 WHERE order_id=? AND version=?
+                    """, b.result(), saga.now(), orderId, order.version()));
+        }
+        exhausted.ifPresent(prior -> restoreAfterExhaustion(saga, order, prior, b.obligation(), evidenceId));
+        return true;
+    }
+
+    /** Recheck an already-applied exhaustion proof without replaying Evidence application. */
+    @Transactional(timeoutString = "${order.gate.transaction-timeout-seconds:5}")
+    public boolean reevaluateExhaustedCompensation(String orderId, UUID token, long generation, UUID evidenceId,
+            Duration lockTimeout) {
+        if (!TransactionAspectSupport.currentTransactionStatus().isNewTransaction()) {
+            throw new IllegalStateException("Exhaustion reevaluation requires its own Order transaction");
+        }
+        if (lockTimeout.toMillis() < 1) throw new IllegalArgumentException("Order lock timeout must be positive");
+        jdbc.queryForObject("SELECT set_config('lock_timeout', ?, true)", String.class, lockTimeout.toMillis() + "ms");
+        // The lookup identifies the step to lock. Authority and proof are checked under the aggregate lock.
+        var holds = jdbc.query("""
+                SELECT st.step_id,st.operation
+                FROM verified_evidence e JOIN saga_steps st ON st.intent_id=e.intent_id AND st.operation=e.operation
+                WHERE e.order_id=? AND e.evidence_id=?
+                    AND (e.operation='RELEASE' AND e.status='RELEASED' OR e.operation='REFUND' AND e.status='SUCCEEDED')
+                """, (rs, row) -> new ExhaustionHold(rs.getObject(1, UUID.class), rs.getString(2)),
+                orderId, evidenceId);
+        if (holds.size() != 1) return false;
+        var hold = holds.get(0);
+        var locked = persistence.lock(orderId, hold.step())
+                .filter(s -> "COMPENSATION_FAILED".equals(s.status()) && s.owns(token, generation));
+        if (locked.isEmpty()) return false;
+        var saga = locked.get();
+        var order = facts(orderId);
+        if (!compensationEvidenceBranch(saga, order)) return false;
+
+        var send = exhaustedSend(saga, hold.step(), hold.operation());
+        if (send.isEmpty()) return false;
+        if (exhaustionSuccess(order, hold).filter(proof -> evidenceId.equals(proof.evidenceId())).isEmpty()) return false;
+        var obligation = closedExhaustionObligation(saga, order, hold, send.get(), evidenceId);
+        return obligation.isPresent() && restoreAfterExhaustion(saga, order, send.get(), obligation.get(), evidenceId);
+    }
+
+    private boolean compensationEvidenceBranch(SagaPersistenceRepository.LockedSaga saga, Facts order) {
+        String failureStatus = "COMPENSATION_FAILED".equals(saga.status()) ? "COMPENSATION_FAILED" : "COMPENSATING";
+        return "FAILURE".equals(saga.branch()) && failureStatus.equals(order.status())
+                || "EXPIRY".equals(saga.branch()) && "EXPIRING".equals(order.status());
+    }
+
+    private record ExhaustedSend(UUID step, UUID intent, UUID attempt) { }
+
+    private Optional<ExhaustedSend> exhaustedSend(SagaPersistenceRepository.LockedSaga saga, UUID step, String operation) {
+        return jdbc.query("""
+                SELECT st.step_id,i.intent_id,a.attempt_id
+                FROM saga_steps st JOIN saga_intents i USING(intent_id) JOIN saga_attempts a USING(step_id)
+                WHERE st.saga_id=? AND st.step_id=? AND st.operation=? AND st.retry_branch=?
+                  AND i.saga_id=st.saga_id AND i.operation=st.operation
+                  AND i.command_id=st.command_id AND i.idempotency_key=st.idempotency_key
+                  AND i.payload_hash=st.payload_hash AND i.request_payload=st.request_payload
+                  AND i.hash_schema_version='canonical-v1' AND st.hash_schema_version=i.hash_schema_version
+                  AND i.status='DISPATCH_AUTHORIZED' AND i.dispatch_generation=st.retry_generation
+                  AND st.saga_generation=st.retry_generation AND st.retry_generation<=?
+                  AND st.status='IN_PROGRESS' AND st.failure_class='TRANSIENT' AND st.attempt_count=5
+                  AND st.retry_reason='MAIN_SEND_EXHAUSTED' AND st.last_error='TRANSIENT_RESEND_ELIGIBLE'
+                  AND st.retry_phase IS NULL AND st.retry_waiter IS NULL AND st.retry_in_flight IS NULL
+                  AND st.next_attempt_at IS NULL AND st.next_query_at IS NULL AND st.unknown_since IS NULL
+                  AND a.kind='SEND' AND a.sequence_no=5 AND a.slot_phase='SEND'
+                  AND a.slot_revision=st.retry_revision-1 AND a.slot_generation=st.retry_generation
+                  AND a.started_at=i.dispatch_authorized_at AND a.slot_due_at<=a.started_at
+                  AND a.finished_at IS NOT NULL AND a.outcome='TRANSIENT_RESEND_ELIGIBLE'
+                  AND a.error_code=st.last_error AND a.retry_evidence_id IS NULL
+                  AND (SELECT count(DISTINCT prior.sequence_no) FROM saga_attempts prior
+                      WHERE prior.step_id=st.step_id AND prior.kind='SEND' AND prior.slot_phase='SEND'
+                        AND prior.sequence_no BETWEEN 1 AND 4 AND prior.finished_at IS NOT NULL
+                        AND prior.slot_revision<a.slot_revision)=4
+                """, (rs, row) -> new ExhaustedSend(rs.getObject(1, UUID.class), rs.getObject(2, UUID.class),
+                rs.getObject(3, UUID.class)), saga.id(), step, operation, saga.branch(), saga.claim().generation())
+                .stream().findFirst();
+    }
+
+    private boolean restoreAfterExhaustion(SagaPersistenceRepository.LockedSaga saga, Facts before,
+            ExhaustedSend resolved, UUID obligationId, UUID evidenceId) {
+        var order = facts(before.orderId());
+        var safety = captureSafety(saga, order);
+        if (!safety.safe() || unresolvedDispatch(saga.id(), "COMMIT").isPresent()
+                || inventoryDecision(order, saga).filter(d -> "INVENTORY_EVIDENCE_CONFLICT".equals(d.reason())
+                        || "COMMIT_UNRESOLVED".equals(d.reason())).isPresent()) return false;
+        if ("FAILED".equals(order.legacyRefund())
+                || safety.posted() && refundDecision(order, saga).filter(d -> "REFUND_MANUAL".equals(d.reason())
+                        || "REFUND_EVIDENCE_CONFLICT".equals(d.reason())).isPresent()) return false;
+        if (hasIndependentExhaustion(saga, order, resolved.step())) return false;
+
+        boolean failure = "FAILURE".equals(saga.branch());
+        if (failure) requireOne(jdbc.update("""
+                UPDATE orders SET status='COMPENSATING',updated_at=?,version=version+1
+                WHERE order_id=? AND status='COMPENSATION_FAILED' AND version=?
+                """, saga.now(), order.orderId(), order.version()));
+        updateSagaBranch(saga, "COMPENSATING", saga.branch());
+        requireOne(jdbc.update("""
+                INSERT INTO saga_audit(audit_id,saga_id,order_id,actor_type,action,old_state,new_state,
+                    reason_code,correlation_id,happened_at,evidence_ids)
+                VALUES (?,?,?,'WORKER','COMPENSATION_RESTORED_AFTER_EXHAUSTION',
+                    jsonb_build_object('orderStatus',?::text,'sagaStatus','COMPENSATION_FAILED'),
+                    jsonb_build_object('orderStatus',?::text,'sagaStatus','COMPENSATING','branch',?::text,
+                        'generation',?::bigint,'stepId',?::text,'intentId',?::text,'sendAttemptId',?::text,
+                        'obligationId',?::text),
+                    'MAIN_SEND_EXHAUSTED',?,?,ARRAY[?::uuid])
+                """, UUID.randomUUID(), saga.id(), order.orderId(), before.status(),
+                failure ? "COMPENSATING" : "EXPIRING", saga.branch(), saga.claim().generation(),
+                resolved.step(), resolved.intent(), resolved.attempt(), obligationId,
+                order.correlationId(), saga.now(), evidenceId));
+        return true;
+    }
+
+    private record ExhaustionHold(UUID step, String operation) { }
+
+    private boolean hasIndependentExhaustion(SagaPersistenceRepository.LockedSaga saga, Facts order, UUID resolvedStep) {
+        var holds = jdbc.query("""
+                SELECT step_id,operation FROM saga_steps WHERE saga_id=? AND step_id<>?
+                    AND operation IN ('RELEASE','REFUND') AND retry_reason='MAIN_SEND_EXHAUSTED'
+                """, (rs, row) -> new ExhaustionHold(rs.getObject(1, UUID.class), rs.getString(2)),
+                saga.id(), resolvedStep);
+        return holds.stream().anyMatch(hold -> !exhaustionAlreadyResolved(saga, order, hold));
+    }
+
+    private boolean exhaustionAlreadyResolved(SagaPersistenceRepository.LockedSaga saga, Facts order,
+            ExhaustionHold hold) {
+        var send = exhaustedSend(saga, hold.step(), hold.operation());
+        if (send.isEmpty()) return false;
+        return exhaustionSuccess(order, hold).flatMap(proof ->
+                closedExhaustionObligation(saga, order, hold, send.get(), proof.evidenceId())).isPresent();
+    }
+
+    private Optional<Proof> exhaustionSuccess(Facts order, ExhaustionHold hold) {
+        return "REFUND".equals(hold.operation()) ? refundProof(order.orderId(), order)
+                : inventoryProof(order.orderId(), order.reservation(), "RELEASE", "RELEASED");
+    }
+
+    private Optional<UUID> closedExhaustionObligation(SagaPersistenceRepository.LockedSaga saga, Facts order,
+            ExhaustionHold hold, ExhaustedSend send, UUID evidenceId) {
+        if (unresolvedDispatch(saga.id(), null, send.intent(), evidenceId).isPresent()) return Optional.empty();
+        if ("REFUND".equals(hold.operation())) {
+            return refundBinding(saga, order, hold.step(), evidenceId).filter(b -> "CLOSED".equals(b.obligationStatus())
+                    && b.verified() && "SUCCEEDED".equals(order.legacyRefund())
+                    && b.refundId().equals(b.projectedId())).map(RefundBinding::obligation);
+        }
+        return inventoryBinding(saga, order, hold.step(), evidenceId).filter(b -> "CLOSED".equals(b.status())
+                && b.verified() && order.reservationStatus().equals(b.result())
+                && inventoryOutcomeMatches(saga, order, b, evidenceId)).map(InventoryBinding::obligation);
+    }
+
+    private boolean compatibleProjection(Facts order, InventoryBinding b) {
+        String from = order.reservationStatus();
+        String operation = b.intent().operation();
+        // A resolved projection cannot retain an unrelated unknown_operation. Leave both untouched.
+        if ("UNKNOWN".equals(from)) return !b.verified() && operation.equals(b.unknownOperation());
+        if (from.equals(b.result())) return true;
+        return switch (operation) {
+            case "CANCEL" -> "NOT_CREATED".equals(from) && !b.verified()
+                    || "RESERVED".equals(from) && "RELEASED".equals(b.result());
+            case "RELEASE" -> "RESERVED".equals(from);
+            case "UNDO_COMMIT" -> "COMMITTED".equals(from);
+            default -> false;
+        };
+    }
+
+    private boolean inventoryOutcomeMatches(SagaPersistenceRepository.LockedSaga saga, Facts order,
+            InventoryBinding b, UUID evidenceId) {
+        String id = order.orderId();
+        String reservation = order.reservation();
+        String operation = b.intent().operation();
+        boolean cancel = "CANCEL".equals(operation);
+        String resource = cancel ? id : reservation;
+        String status = cancel ? "CANCELLATION_RECORDED" : "RELEASED";
+        if (inventoryProof(id, resource, operation, status).filter(p -> evidenceId.equals(p.evidenceId())).isEmpty()
+                || !canonicalInventoryCommand(saga.branch(), id, resource, b)) return false;
+
+        var commit = inventoryProof(id, reservation, "COMMIT", "COMMITTED");
+        var reserved = inventoryProof(id, reservation, "RESERVE", "RESERVED");
+        var rejected = inventoryProof(id, reservation, "RESERVE", "REJECTED");
+        if (reserved.isPresent() && rejected.isPresent()) return false;
+        if ("UNDO_COMMIT".equals(operation)) {
+            return rejected.isEmpty() && commit.filter(p -> p.commitId().equals(b.commitId())).isPresent()
+                    && inventoryProof(id, reservation, "COMMIT", "COMMITTED", b.commitId()).isEmpty();
+        }
+        if (commit.isPresent() || unresolvedCommit(saga.id()) || "COMMITTED".equals(order.reservationStatus())) return false;
+        if ("RELEASE".equals(operation)) return reserved.isPresent();
+        return cancel && (reserved.isEmpty() || "RELEASED".equals(b.result()))
+                && (rejected.isEmpty() || "REJECTED".equals(b.result()));
+    }
+
+    private boolean canonicalInventoryCommand(String branch, String id, String resource, InventoryBinding b) {
+        var intent = b.intent();
+        var op = intent.operation();
+        var reason = "FAILURE".equals(branch) ? "ORDER_FAILED" : "ORDER_EXPIRED";
+        var expected = json.createObjectNode().put("operation", op).put("orderId", id)
+                .put("intentId", intent.id().toString());
+        JsonNode request;
+        try {
+            request = json.readTree(intent.payload());
+        } catch (com.fasterxml.jackson.core.JsonProcessingException invalid) {
+            return false;
+        }
+        String key;
+        JsonNode preimage;
+        if ("UNDO_COMMIT".equals(op)) {
+            // intakeHttp checked the owner's undoId. Its durable binding is the hashed intent preimage.
+            String undo = request.path("undoId").textValue();
+            if (undo == null || !undo.matches("[A-Za-z0-9][A-Za-z0-9_-]{0,127}") || b.commitId() == null) return false;
+            preimage = expected.put("reservationId", resource).put("commitId", b.commitId())
+                    .put("undoId", undo).put("reason", reason);
+            key = "inventory:undo-commit:" + id + ":" + resource + ":" + b.commitId() + ":v1";
+        } else {
+            boolean cancel = "CANCEL".equals(op);
+            String field = cancel ? reason : resource;
+            expected.put(cancel ? "reason" : "reservationId", field).put("commandId", intent.commandId().toString());
+            preimage = json.createArrayNode().add(op).add(id).add(field)
+                    .add(intent.id().toString()).add(intent.commandId().toString());
+            key = cancel ? "inventory:cancel:" + id + ":v1" : "inventory:release:" + id + ":" + resource + ":v1";
+        }
+        return expected.equals(request) && key.equals(intent.key()) && CanonicalJson.sha256(preimage).equals(intent.hash());
+    }
+
+    private Optional<InventoryBinding> inventoryBinding(SagaPersistenceRepository.LockedSaga saga, Facts order,
+            UUID stepId, UUID evidenceId) {
+        var rows = jdbc.query("""
+                SELECT b.obligation_id,b.status,o.reservation_verified,o.unknown_operation,
+                    CASE WHEN i.operation='CANCEL' THEN e.payload->>'reservationStatus' ELSE 'RELEASED' END AS result,
+                    e.payload->>'commitId' AS commit_id,i.intent_id,i.operation,i.command_id,i.idempotency_key,
+                    i.request_payload,i.payload_hash,i.hash_schema_version
+                FROM orders o JOIN sagas s USING(order_id)
+                JOIN saga_intents i ON i.saga_id=s.saga_id
+                JOIN verified_evidence e ON e.intent_id=i.intent_id AND e.order_id=o.order_id AND e.operation=i.operation
+                JOIN saga_steps st ON st.intent_id=i.intent_id AND st.saga_id=s.saga_id AND st.operation=i.operation
+                    AND st.command_id=i.command_id AND st.idempotency_key=i.idempotency_key
+                    AND st.payload_hash=i.payload_hash AND st.hash_schema_version=i.hash_schema_version
+                    AND st.request_payload=i.request_payload AND st.saga_payload=i.saga_payload
+                JOIN saga_attempts send ON send.step_id=st.step_id AND send.kind='SEND'
+                    AND send.sequence_no=st.attempt_count AND send.started_at=i.dispatch_authorized_at
+                JOIN saga_obligations b ON b.saga_id=s.saga_id AND b.order_id=o.order_id
+                    AND b.type='INVENTORY_'||i.operation AND b.owner_service='inventory-service'
+                    AND b.related_entity_id=e.resource_id
+                WHERE o.order_id=? AND s.saga_id=? AND st.step_id=? AND e.evidence_id=?
+                    AND i.operation IN ('CANCEL','RELEASE','UNDO_COMMIT')
+                    AND i.status='DISPATCH_AUTHORIZED' AND i.hash_schema_version='canonical-v1'
+                    AND i.dispatch_generation BETWEEN i.issued_generation AND s.generation
+                    AND st.saga_generation BETWEEN i.dispatch_generation AND s.generation
+                    AND i.saga_payload=i.request_payload AND i.payment_attempt_id IS NULL
+                    AND e.payment_attempt_id IS NULL AND e.amount IS NULL AND e.currency IS NULL
+                    AND e.closure_id IS NULL AND e.hash_schema_version=i.hash_schema_version
+                    AND e.payload_hash=e.evidence_hash AND e.source_service='inventory-service'
+                    AND (e.payload->'_envelope') @> jsonb_build_object(
+                        'sourceService',e.source_service,'operation',i.operation,'orderId',o.order_id,
+                        'intentId',i.intent_id,'commandId',i.command_id,'commandPayloadHash',i.payload_hash,
+                        'status',e.status,'resourceId',e.resource_id,'attemptId',NULL,'amount',NULL,'currency',NULL)
+                    AND NOT EXISTS (SELECT FROM verified_evidence x WHERE x.order_id=o.order_id
+                        AND x.operation IN ('RESERVE','COMMIT')
+                        AND x.status IN ('RESERVED','REJECTED','COMMITTED','NO_EFFECT')
+                        GROUP BY x.operation HAVING count(*)>1)
+                    AND (i.operation<>'UNDO_COMMIT' OR EXISTS (
+                        SELECT FROM verified_evidence c JOIN saga_intents original USING(intent_id)
+                        WHERE original.saga_id=s.saga_id AND original.operation='COMMIT'
+                            AND original.dispatch_generation IS NOT NULL AND c.order_id=o.order_id
+                            AND c.operation='COMMIT' AND c.status='COMMITTED'
+                            AND original.request_payload->>'orderId'=o.order_id
+                            AND original.request_payload->>'commitId'=e.payload->>'commitId'))
+                    AND (SELECT count(*) FROM saga_intents x WHERE x.saga_id=s.saga_id
+                        AND x.operation IN ('CANCEL','RELEASE','UNDO_COMMIT'))=1
+                    AND (SELECT count(*) FROM saga_obligations x WHERE (x.saga_id=s.saga_id OR x.order_id=o.order_id)
+                        AND x.type IN ('INVENTORY_CANCEL','INVENTORY_RELEASE','INVENTORY_UNDO_COMMIT'))=1
+                    AND NOT EXISTS (SELECT FROM verified_evidence x WHERE x.order_id=o.order_id
+                        AND x.operation IN ('CANCEL','RELEASE','UNDO_COMMIT') AND x.evidence_id<>e.evidence_id
+                        AND x.status NOT IN ('EFFECT_UNRESOLVED','EFFECT_FOUND'))
+                    AND NOT EXISTS (SELECT FROM verified_evidence x WHERE x.order_id=o.order_id
+                        AND x.operation='COMMIT' AND x.status=CASE WHEN i.operation='UNDO_COMMIT'
+                            THEN 'NO_EFFECT' ELSE 'COMMITTED' END)
+                """, (rs, n) -> new InventoryBinding(rs.getObject("obligation_id", UUID.class), rs.getString("status"),
+                rs.getBoolean("reservation_verified"), rs.getString("unknown_operation"), rs.getString("result"),
+                rs.getString("commit_id"), new Intent(rs.getObject("intent_id", UUID.class), rs.getString("operation"),
+                        rs.getObject("command_id", UUID.class), rs.getString("idempotency_key"),
+                        rs.getString("request_payload"), rs.getString("payload_hash"), rs.getString("hash_schema_version"))),
+                order.orderId(), saga.id(), stepId, evidenceId);
+        return rows.size() == 1 ? Optional.of(rows.get(0)) : Optional.empty();
+    }
+
     public boolean applyReservationEvidence(String orderId, UUID token, long generation, UUID evidenceId) {
         var lock = persistence.lock(orderId).filter(s -> s.claimable() && s.owns(token, generation));
         if (lock.isEmpty()) return false;
@@ -395,6 +800,10 @@ public class OrderStateRepository {
     }
 
     private Optional<Proof> captureProof(String orderId, Facts facts, String status) {
+        return captureProof(orderId, facts, status, false);
+    }
+
+    private Optional<Proof> captureProof(String orderId, Facts facts, String status, boolean exactDecisionProof) {
         return jdbc.query("""
                 SELECT e.command_id,e.payload->>'debitEvidence',e.payload->>'retryable'
                 FROM verified_evidence e JOIN payment_attempts a ON a.attempt_id=e.payment_attempt_id
@@ -406,9 +815,14 @@ public class OrderStateRepository {
                   AND (e.status='FAILED' OR (e.amount=a.amount AND e.currency=a.currency
                     AND a.payment_id IS NOT NULL AND e.payload->>'paymentId'=a.payment_id
                     AND a.debit_evidence='POSTED' AND e.payload->>'debitEvidence'='POSTED'))
+                  AND (NOT ? OR (i.operation='CAPTURE' AND i.command_id=a.command_id
+                    AND i.payload_hash=a.payload_hash AND e.amount=a.amount AND e.currency=a.currency
+                    AND (e.status='SUCCEEDED' AND (e.resource_id IS NULL OR e.resource_id=a.payment_id)
+                         OR e.status='FAILED' AND a.debit_evidence='NO_DEBIT'
+                            AND e.payload->>'debitEvidence'='NO_DEBIT')))
                 ORDER BY e.verified_at DESC,e.evidence_id LIMIT 1
                 """, (rs, n) -> new Proof(rs.getObject(1, UUID.class), rs.getString(2), rs.getString(3), null, null), orderId, facts.attempt(), status, status, facts.amount(),
-                facts.currency()).stream().findFirst();
+                facts.currency(), exactDecisionProof).stream().findFirst();
     }
 
     private Optional<Proof> refundProof(String orderId, Facts facts) {
@@ -433,6 +847,364 @@ public class OrderStateRepository {
                 "payment:refund:" + orderId + ":" + facts.paymentId() + ":v1").stream().findFirst();
     }
 
+    private record RefundBinding(UUID obligation, String obligationStatus, String refundId,
+            String projectedId, boolean verified) { }
+
+    @Transactional(timeoutString = "${order.gate.transaction-timeout-seconds:5}")
+    public boolean applyRefundEvidence(String orderId, UUID token, long generation, UUID evidenceId,
+            Duration lockTimeout) {
+        if (!TransactionAspectSupport.currentTransactionStatus().isNewTransaction()) {
+            throw new IllegalStateException("Refund progress requires its own Order transaction");
+        }
+        jdbc.queryForObject("SELECT set_config('lock_timeout', ?, true)", String.class, lockTimeout.toMillis() + "ms");
+        // Locate only. Revalidate every binding after locking the aggregate and this step, before using it.
+        var steps = jdbc.queryForList("""
+                SELECT st.step_id FROM verified_evidence e JOIN saga_steps st ON st.intent_id=e.intent_id
+                WHERE e.order_id=? AND e.evidence_id=? AND e.operation='REFUND' AND e.status='SUCCEEDED'
+                """, UUID.class, orderId, evidenceId);
+        if (steps.size() != 1) return false;
+        var step = steps.get(0);
+        var locked = persistence.lock(orderId, step)
+                .filter(s -> s.owns(token, generation) && s.claimable());
+        if (locked.isEmpty()) return false;
+        var saga = locked.get();
+        var order = facts(orderId);
+        if (!compensationEvidenceBranch(saga, order)) return false;
+        if (order.attempt() == null || !order.attempt().equals(order.successfulAttempt())
+                || persistence.captureResolution(saga.id()).unresolved()
+                || captureProof(orderId, order, "SUCCEEDED", true).isEmpty()
+                || refundProof(orderId, order).filter(p -> evidenceId.equals(p.evidenceId())).isEmpty()) return false;
+
+        var binding = refundBinding(saga, order, step, evidenceId);
+        if (binding.isEmpty()) return false;
+        var b = binding.get();
+        boolean restoring = "COMPENSATION_FAILED".equals(saga.status());
+        Optional<ExhaustedSend> exhausted = restoring ? exhaustedSend(saga, step, "REFUND") : Optional.empty();
+        if (restoring && (exhausted.isEmpty() || unresolvedDispatch(saga.id(), null,
+                exhausted.get().intent(), evidenceId).isPresent())) return false;
+        if ("CLOSED".equals(b.obligationStatus())) {
+            return b.verified() && "SUCCEEDED".equals(order.legacyRefund()) && b.refundId().equals(b.projectedId());
+        }
+        if (!"OPEN".equals(b.obligationStatus()) || b.verified()
+                || !Set.of("NOT_REQUIRED", "NOT_STARTED", "UNKNOWN", "IN_PROGRESS").contains(order.legacyRefund())
+                || b.projectedId() != null && !b.projectedId().equals(b.refundId())) return false;
+
+        // Reuse the checklist writer, including its live-claim recheck. A failed second write aborts both.
+        if (!persistence.closeObligation(orderId, token, generation, b.obligation(), evidenceId)) return false;
+        requireOne(jdbc.update("""
+                UPDATE orders SET refund_id=?,refund_status='SUCCEEDED',refund_verified=true,
+                    updated_at=?,version=version+1 WHERE order_id=? AND version=?
+                """, b.refundId(), saga.now(), orderId, order.version()));
+        exhausted.ifPresent(prior -> restoreAfterExhaustion(saga, order, prior, b.obligation(), evidenceId));
+        return true;
+    }
+
+    private Optional<RefundBinding> refundBinding(SagaPersistenceRepository.LockedSaga saga, Facts order,
+            UUID step, UUID evidenceId) {
+        long generation = saga.claim().generation();
+        return jdbc.query("""
+                SELECT b.obligation_id,b.status,e.entity_id,o.refund_id,o.refund_verified,
+                       i.intent_id,i.command_id,i.payload_hash,i.request_payload
+                FROM orders o JOIN payment_obligations p ON p.order_id=o.order_id
+                    AND p.owner_principal_id=o.owner_principal_id
+                JOIN payment_attempts a ON a.obligation_id=p.obligation_id AND a.attempt_id=p.successful_attempt_id
+                JOIN saga_intents c ON c.intent_id=a.intent_id AND c.payment_attempt_id=a.attempt_id
+                JOIN saga_intents i ON i.saga_id=c.saga_id AND i.payment_attempt_id=a.attempt_id
+                JOIN verified_evidence e ON e.intent_id=i.intent_id AND e.evidence_id=?
+                JOIN saga_steps st ON st.intent_id=i.intent_id AND st.step_id=? AND st.saga_id=i.saga_id
+                    AND st.operation=i.operation AND st.command_id=i.command_id AND st.idempotency_key=i.idempotency_key
+                    AND st.request_payload=i.request_payload AND st.payload_hash=i.payload_hash
+                    AND st.hash_schema_version=i.hash_schema_version AND st.saga_payload=i.saga_payload
+                    AND st.saga_generation BETWEEN i.dispatch_generation AND ?
+                JOIN saga_obligations b ON b.order_id=o.order_id AND b.saga_id=i.saga_id
+                    AND b.type='PAYMENT_REFUND' AND b.owner_service='payment-service' AND b.related_entity_id=a.payment_id
+                WHERE o.order_id=? AND i.saga_id=? AND i.operation='REFUND' AND i.hash_schema_version='canonical-v1'
+                  AND i.status='DISPATCH_AUTHORIZED' AND i.dispatch_authorized_at IS NOT NULL
+                  AND i.saga_payload=i.request_payload AND e.hash_schema_version=i.hash_schema_version
+                  AND e.entity_id ~ '^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$'
+                  AND e.payload_hash=e.evidence_hash
+                  AND c.hash_schema_version=a.hash_schema_version AND c.idempotency_key=a.idempotency_key
+                  AND i.dispatch_generation BETWEEN i.issued_generation AND ?
+                  AND c.status='DISPATCH_AUTHORIZED' AND c.dispatch_authorized_at IS NOT NULL
+                  AND c.dispatch_generation BETWEEN c.issued_generation AND ?
+                  AND st.attempt_count>0 AND EXISTS (SELECT FROM saga_attempts send WHERE send.step_id=st.step_id
+                      AND send.kind='SEND' AND send.sequence_no=st.attempt_count AND send.started_at=i.dispatch_authorized_at)
+                  AND (SELECT count(*) FROM saga_obligations x WHERE x.type='PAYMENT_REFUND'
+                      AND (x.order_id=o.order_id OR x.saga_id=i.saga_id))=1
+                  AND (SELECT count(*) FROM saga_intents x WHERE x.saga_id=i.saga_id AND x.operation='REFUND')=1
+                  AND NOT EXISTS (SELECT FROM verified_evidence x WHERE x.order_id=o.order_id
+                      AND ((x.operation='REFUND' AND x.status IN ('FAILED','SUCCEEDED') AND x.evidence_id<>e.evidence_id)
+                        OR (x.operation='CAPTURE' AND x.payment_attempt_id=a.attempt_id AND x.status IN ('FAILED','NO_EFFECT'))))
+                """, rs -> {
+            if (!rs.next()) return Optional.<RefundBinding>empty();
+            var expected = refundPayload(order.orderId(), order.paymentId(), saga.branch(),
+                    rs.getObject("intent_id", UUID.class), rs.getObject("command_id", UUID.class));
+            if (!CanonicalJson.sha256(expected).equals(rs.getString("payload_hash"))) return Optional.<RefundBinding>empty();
+            try {
+                if (!expected.equals(json.readTree(rs.getString("request_payload")))) return Optional.<RefundBinding>empty();
+            } catch (com.fasterxml.jackson.core.JsonProcessingException invalid) {
+                throw new IllegalStateException("Invalid persisted Refund request", invalid);
+            }
+            var binding = new RefundBinding(rs.getObject("obligation_id", UUID.class), rs.getString("status"),
+                    rs.getString("entity_id"), rs.getString("refund_id"), rs.getBoolean("refund_verified"));
+            return rs.next() ? Optional.empty() : Optional.of(binding);
+        }, evidenceId, step, generation, order.orderId(), saga.id(), generation, generation);
+    }
+
+    private ObjectNode refundPayload(String orderId, String paymentId, String branch, UUID intentId, UUID commandId) {
+        return json.createObjectNode().put("operation", "REFUND").put("orderId", orderId)
+                .put("intentId", intentId.toString()).put("paymentId", paymentId)
+                .put("reason", "FAILURE".equals(branch) ? "ORDER_FAILED" : "ORDER_EXPIRED")
+                .put("commandId", commandId.toString());
+    }
+
+    public enum CompensationAction { WAITING, CANCEL, RELEASE, UNDO_COMMIT, REFUND, TERMINAL_CHECK }
+
+    public record IntentIdentity(UUID commandId, String key, String hash) { }
+
+    public record CompensationDecision(CompensationAction action, String reason, String resourceId, String commitId,
+            UUID attemptId, BigDecimal amount, String currency, IntentIdentity existingIntent) {
+        private static CompensationDecision waiting(String reason, IntentIdentity identity) {
+            return new CompensationDecision(CompensationAction.WAITING, reason, null, null, null, null, null, identity);
+        }
+
+        private static CompensationDecision inventory(CompensationAction action, String resourceId, String commitId) {
+            return new CompensationDecision(action, null, resourceId, commitId, null, null, null, null);
+        }
+    }
+
+    public CompensationDecision evaluateCompensation(String orderId, UUID token, long generation, Duration lockTimeout) {
+        return lockCompensation(orderId, token, generation, lockTimeout)
+                .map(saga -> evaluateCompensation(saga, facts(orderId)))
+                .orElseGet(() -> CompensationDecision.waiting("NO_CURRENT_CLAIM", null));
+    }
+
+    public record CompensationMaterialization(CompensationDecision decision, Intent createdIntent) { }
+
+    @Transactional(timeoutString = "${order.gate.transaction-timeout-seconds:5}")
+    public CompensationMaterialization materializeCompensation(String orderId, UUID token, long generation,
+            Duration lockTimeout) {
+        if (!TransactionAspectSupport.currentTransactionStatus().isNewTransaction()) {
+            throw new IllegalStateException("Compensation intent requires its own Order transaction");
+        }
+        var locked = lockCompensation(orderId, token, generation, lockTimeout);
+        if (locked.isEmpty()) {
+            return new CompensationMaterialization(CompensationDecision.waiting("NO_CURRENT_CLAIM", null), null);
+        }
+        var saga = locked.get();
+        var order = facts(orderId);
+        var decision = evaluateCompensation(saga, order);
+        if (decision.action() == CompensationAction.WAITING || decision.action() == CompensationAction.TERMINAL_CHECK) {
+            if (("INVENTORY_INTENT_EXISTS".equals(decision.reason()) || "REFUND_INTENT_EXISTS".equals(decision.reason()))
+                    && !persistence.hasOpenCompensationBinding(saga, orderId, decision.existingIntent().commandId(),
+                            decision.existingIntent().key(), decision.existingIntent().hash())) {
+                decision = CompensationDecision.waiting("INCOMPLETE_COMPENSATION_BINDING", decision.existingIntent());
+            }
+            return new CompensationMaterialization(decision, null);
+        }
+        boolean refund = decision.action() == CompensationAction.REFUND;
+        String type = refund ? "PAYMENT_REFUND" : "INVENTORY_" + decision.action().name();
+        String owner = refund ? "payment-service" : "inventory-service";
+        if (!persistence.ensureOpenCompensationObligation(saga, orderId, type, owner, decision.resourceId())) {
+            return new CompensationMaterialization(CompensationDecision.waiting("COMPENSATION_OBLIGATION_CONFLICT", null), null);
+        }
+        var intent = compensationIntent(orderId, saga.branch(), decision);
+        persistence.insertIntent(saga, intent);
+        return new CompensationMaterialization(decision, intent);
+    }
+
+    private Optional<SagaPersistenceRepository.LockedSaga> lockCompensation(String orderId, UUID token, long generation,
+            Duration lockTimeout) {
+        jdbc.queryForObject("SELECT set_config('lock_timeout', ?, true)", String.class, lockTimeout.toMillis() + "ms");
+        return persistence.lock(orderId).filter(s -> s.claimable() && s.owns(token, generation));
+    }
+
+    private Intent compensationIntent(String orderId, String branch, CompensationDecision decision) {
+        var intentId = UUID.randomUUID();
+        var commandId = UUID.randomUUID();
+        String operation = decision.action().name();
+        String reason = "FAILURE".equals(branch) ? "ORDER_FAILED" : "ORDER_EXPIRED";
+        String resource = decision.resourceId();
+        var payload = json.createObjectNode().put("operation", operation).put("orderId", orderId)
+                .put("intentId", intentId.toString());
+        JsonNode preimage = payload;
+        String key = switch (decision.action()) {
+            case CANCEL, RELEASE -> {
+                var fields = json.createArrayNode().add(operation).add(orderId);
+                if (decision.action() == CompensationAction.CANCEL) {
+                    payload.put("reason", reason);
+                    fields.add(reason);
+                } else {
+                    payload.put("reservationId", resource);
+                    fields.add(resource);
+                }
+                payload.put("commandId", commandId.toString());
+                preimage = fields.add(intentId.toString()).add(commandId.toString());
+                yield decision.action() == CompensationAction.CANCEL ? "inventory:cancel:" + orderId + ":v1"
+                        : "inventory:release:" + orderId + ":" + resource + ":v1";
+            }
+            case UNDO_COMMIT -> {
+                payload.put("reservationId", resource).put("commitId", decision.commitId())
+                        .put("undoId", UUID.randomUUID().toString()).put("reason", reason);
+                yield "inventory:undo-commit:" + orderId + ":" + resource + ":" + decision.commitId() + ":v1";
+            }
+            case REFUND -> {
+                payload = refundPayload(orderId, resource, branch, intentId, commandId);
+                preimage = payload;
+                yield "payment:refund:" + orderId + ":" + resource + ":v1";
+            }
+            default -> throw new IllegalArgumentException("Action cannot create a compensation intent: " + operation);
+        };
+        return new Intent(intentId, operation, commandId, key, CanonicalJson.encode(payload),
+                CanonicalJson.sha256(preimage), "canonical-v1");
+    }
+
+    private CompensationDecision evaluateCompensation(SagaPersistenceRepository.LockedSaga saga, Facts order) {
+        String orderId = order.orderId();
+        if (!("FAILURE".equals(saga.branch()) && "COMPENSATING".equals(order.status())
+                || "EXPIRY".equals(saga.branch()) && "EXPIRING".equals(order.status()))) {
+            return CompensationDecision.waiting("NO_COMPENSATION_BRANCH", null);
+        }
+
+        var safety = captureSafety(saga, order);
+        if (!safety.safe()) return CompensationDecision.waiting("CAPTURE_UNRESOLVED", safety.unresolved());
+        boolean posted = safety.posted();
+
+        var inventory = inventoryDecision(order, saga);
+        var refund = posted ? refundDecision(order, saga) : Optional.<CompensationDecision>empty();
+        if (refund.filter(d -> "REFUND_MANUAL".equals(d.reason()) || "REFUND_EVIDENCE_CONFLICT".equals(d.reason())).isPresent()) {
+            return refund.orElseThrow();
+        }
+        // Lexical action order breaks ties between independent eligible lanes; it imposes no execution order.
+        var eligible = Stream.concat(inventory.stream(), refund.stream())
+                .filter(d -> d.action() != CompensationAction.WAITING)
+                .min(Comparator.comparing(d -> d.action().name()));
+        if (eligible.isPresent()) return eligible.get();
+        if (refund.isPresent()) return refund.get();
+        if (inventory.isPresent()) return inventory.get();
+
+        String target = "FAILURE".equals(saga.branch()) ? "FAILED" : "EXPIRED";
+        return terminalProof(orderId, saga, order, target).isPresent()
+                ? CompensationDecision.inventory(CompensationAction.TERMINAL_CHECK, orderId, null)
+                : CompensationDecision.waiting("TERMINAL_PROOF_OR_OBLIGATIONS_OPEN", unresolvedDispatch(saga.id(), null).orElse(null));
+    }
+
+    private boolean conflictingCaptureEvidence(String orderId, UUID attemptId) {
+        if (attemptId == null) return false;
+        return Boolean.TRUE.equals(jdbc.queryForObject("""
+                SELECT COUNT(DISTINCT e.status)>1
+                FROM verified_evidence e JOIN saga_intents i ON i.intent_id=e.intent_id
+                WHERE e.order_id=? AND e.payment_attempt_id=? AND i.payment_attempt_id=e.payment_attempt_id
+                  AND e.operation='CAPTURE' AND i.operation=e.operation AND e.source_service='payment-service'
+                  AND e.command_id=i.command_id AND e.command_payload_hash=i.payload_hash
+                  AND e.evidence_hash IS NOT NULL AND e.status IN ('FAILED','SUCCEEDED','NO_EFFECT')
+                """, Boolean.class, orderId, attemptId));
+    }
+
+    private Optional<CompensationDecision> inventoryDecision(Facts order, SagaPersistenceRepository.LockedSaga saga) {
+        String id = order.orderId();
+        String reservation = order.reservation();
+        var commit = inventoryProof(id, reservation, "COMMIT", "COMMITTED");
+        var undo = inventoryProof(id, reservation, "UNDO_COMMIT", "RELEASED");
+        var release = inventoryProof(id, reservation, "RELEASE", "RELEASED");
+        var cancel = inventoryProof(id, id, "CANCEL", "CANCELLATION_RECORDED");
+        var reserved = inventoryProof(id, reservation, "RESERVE", "RESERVED");
+        var rejected = inventoryProof(id, reservation, "RESERVE", "REJECTED");
+        if (reserved.isPresent() && rejected.isPresent()
+                || commit.isPresent() && (release.isPresent() || cancel.isPresent()
+                    || undo.isPresent() && !commit.get().commitId().equals(undo.get().commitId()))
+                || commit.isEmpty() && undo.isPresent()
+                || commit.filter(p -> inventoryProof(id, reservation, "COMMIT", "COMMITTED", p.commitId()).isPresent())
+                        .isPresent()) {
+            return waitingDecision("INVENTORY_EVIDENCE_CONFLICT", null);
+        }
+        var operation = commit.isPresent() ? CompensationAction.UNDO_COMMIT
+                : unresolvedDispatch(saga.id(), "RESERVE").isPresent() ? CompensationAction.CANCEL : CompensationAction.RELEASE;
+        if (commit.isPresent() && undo.isPresent() || release.isPresent() || cancel.isPresent()) {
+            // Terminal proof still checks the original Reserve dispatch independently of any Cancel.
+            return Optional.empty();
+        }
+        var existing = existingCompensation(saga.id(), false);
+        if (existing.isPresent()) return waitingDecision("INVENTORY_INTENT_EXISTS", existing.get());
+        var commitDispatch = unresolvedDispatch(saga.id(), "COMMIT");
+        if (commitDispatch.isPresent() || commit.isEmpty() && unresolvedCommit(saga.id())) {
+            return waitingDecision("COMMIT_UNRESOLVED", commitDispatch.orElse(null));
+        }
+
+        if (commit.isPresent() && "COMMITTED".equals(order.reservationStatus())) {
+            if (blocksObligation(saga.id(), "INVENTORY_%", "INVENTORY_UNDO_COMMIT", reservation)) {
+                return waitingDecision("INVENTORY_OBLIGATION_EXISTS", null);
+            }
+            return Optional.of(CompensationDecision.inventory(operation, reservation, commit.get().commitId()));
+        }
+        if (commit.isPresent() || "COMMITTED".equals(order.reservationStatus())) {
+            return waitingDecision("INVENTORY_PROJECTION_PENDING", null);
+        }
+        if (rejected.isPresent()) {
+            return "REJECTED".equals(order.reservationStatus()) ? Optional.empty()
+                    : waitingDecision("INVENTORY_PROJECTION_PENDING", null);
+        }
+        if (operation == CompensationAction.CANCEL && (Set.of("NOT_CREATED", "UNKNOWN").contains(order.reservationStatus())
+                || reserved.isPresent() && "RESERVED".equals(order.reservationStatus()))) {
+            if (blocksObligation(saga.id(), "INVENTORY_%", "INVENTORY_CANCEL", id)) {
+                return waitingDecision("INVENTORY_OBLIGATION_EXISTS", null);
+            }
+            return Optional.of(CompensationDecision.inventory(operation, id, null));
+        }
+        if (reserved.isPresent() && "RESERVED".equals(order.reservationStatus())) {
+            if (blocksObligation(saga.id(), "INVENTORY_%", "INVENTORY_RELEASE", reservation)) {
+                return waitingDecision("INVENTORY_OBLIGATION_EXISTS", null);
+            }
+            return Optional.of(CompensationDecision.inventory(CompensationAction.RELEASE, reservation, null));
+        }
+        return waitingDecision("RESERVATION_PROOF_REQUIRED", null);
+    }
+
+    private Optional<CompensationDecision> refundDecision(Facts order, SagaPersistenceRepository.LockedSaga saga) {
+        var existing = existingCompensation(saga.id(), true);
+        boolean failed = existing.isPresent() && Boolean.TRUE.equals(jdbc.queryForObject("""
+                SELECT EXISTS(SELECT 1 FROM verified_evidence e JOIN saga_intents i ON i.intent_id=e.intent_id
+                  WHERE i.saga_id=? AND i.operation='REFUND' AND e.operation=i.operation AND e.order_id=?
+                    AND i.idempotency_key=? AND e.command_id=i.command_id AND e.command_payload_hash=i.payload_hash
+                    AND e.source_service='payment-service' AND e.evidence_hash IS NOT NULL AND e.status='FAILED'
+                    AND i.payment_attempt_id=? AND e.payment_attempt_id=i.payment_attempt_id
+                    AND e.resource_id=? AND e.payload->>'paymentId'=e.resource_id
+                    AND e.payload->>'refundId'=e.entity_id AND e.amount=? AND e.currency=?)
+                """, Boolean.class, saga.id(), order.orderId(), existing.get().key(), order.successfulAttempt(),
+                order.paymentId(), order.amount(), order.currency()));
+        var refunded = refundProof(order.orderId(), order);
+        if (failed) return waitingDecision(refunded.isPresent() ? "REFUND_EVIDENCE_CONFLICT" : "REFUND_MANUAL", existing.get());
+        if (refunded.isPresent()) return Optional.empty();
+        if (existing.isPresent()) return waitingDecision("REFUND_INTENT_EXISTS", existing.get());
+        if (Set.of("IN_PROGRESS", "UNKNOWN", "FAILED", "SUCCEEDED").contains(order.legacyRefund())
+                || blocksObligation(saga.id(), "PAYMENT_REFUND", "PAYMENT_REFUND", order.paymentId())) {
+            return waitingDecision("REFUND_PROOF_REQUIRED", null);
+        }
+        return Optional.of(new CompensationDecision(CompensationAction.REFUND, null, order.paymentId(), null,
+                order.successfulAttempt(), order.amount(), order.currency(), null));
+    }
+
+    private Optional<CompensationDecision> waitingDecision(String reason, IntentIdentity identity) {
+        return Optional.of(CompensationDecision.waiting(reason, identity));
+    }
+
+    private Optional<IntentIdentity> existingCompensation(UUID sagaId, boolean refund) {
+        return jdbc.query("""
+                SELECT command_id,idempotency_key,payload_hash FROM saga_intents
+                WHERE saga_id=? AND (CASE WHEN ? THEN operation='REFUND'
+                    ELSE operation IN ('RELEASE','CANCEL','UNDO_COMMIT') END)
+                ORDER BY created_at,intent_id LIMIT 1
+                """, (rs, n) -> new IntentIdentity(rs.getObject(1, UUID.class), rs.getString(2), rs.getString(3)),
+                sagaId, refund).stream().findFirst();
+    }
+
+    private boolean blocksObligation(UUID sagaId, String scope, String type, String entity) {
+        return Boolean.TRUE.equals(jdbc.queryForObject("""
+                SELECT EXISTS(SELECT 1 FROM saga_obligations WHERE saga_id=? AND type LIKE ?
+                    AND (status='CLOSED' OR type<>? OR related_entity_id<>?))
+                """, Boolean.class, sagaId, scope, type, entity));
+    }
+
     private boolean hasOpenObligations(String orderId) {
         return Boolean.TRUE.equals(jdbc.queryForObject("""
                 SELECT EXISTS(SELECT 1 FROM saga_obligations WHERE order_id=? AND status='OPEN')
@@ -440,12 +1212,22 @@ public class OrderStateRepository {
     }
 
     private boolean hasUnresolvedDispatch(UUID sagaId) {
-        return Boolean.TRUE.equals(jdbc.queryForObject("""
-                SELECT EXISTS(SELECT 1 FROM saga_intents i JOIN sagas s ON s.saga_id=i.saga_id
+        return unresolvedDispatch(sagaId, null).isPresent();
+    }
+
+    private Optional<IntentIdentity> unresolvedDispatch(UUID sagaId, String operation) {
+        return unresolvedDispatch(sagaId, operation, null, null);
+    }
+
+    private Optional<IntentIdentity> unresolvedDispatch(UUID sagaId, String operation, UUID intentId, UUID evidenceId) {
+        return jdbc.query("""
+                SELECT i.command_id,i.idempotency_key,i.payload_hash FROM saga_intents i JOIN sagas s USING(saga_id)
                   JOIN orders o ON o.order_id=s.order_id WHERE i.saga_id=?
+                  AND (?::text IS NULL OR i.operation=?) AND (?::uuid IS NULL OR i.intent_id=?)
                   AND (i.status IN ('DISPATCH_AUTHORIZED','LEGACY_UNVERIFIED')
                        OR i.status='CLOSED' AND i.dispatch_authorized_at IS NOT NULL)
                   AND NOT EXISTS (SELECT 1 FROM verified_evidence e WHERE e.intent_id=i.intent_id AND e.order_id=o.order_id
+                    AND (?::uuid IS NULL OR e.evidence_id=?)
                     AND e.command_id=i.command_id AND e.command_payload_hash=i.payload_hash
                     AND e.evidence_hash IS NOT NULL AND e.operation=i.operation
                     AND (e.status<>'NO_EFFECT' OR (e.closure_closed_at IS NOT NULL AND e.closure_generation>=COALESCE(i.dispatch_generation,
@@ -461,8 +1243,10 @@ public class OrderStateRepository {
                       OR (i.operation='REFUND' AND e.source_service='payment-service' AND e.status='SUCCEEDED')
                       OR (i.operation='CLOSURE' AND e.status='NO_EFFECT'
                           AND e.source_service IN ('inventory-service','payment-service'))
-                    )))
-                """, Boolean.class, sagaId));
+                    ))
+                ORDER BY i.created_at,i.intent_id LIMIT 1
+                """, (rs, n) -> new IntentIdentity(rs.getObject(1, UUID.class), rs.getString(2), rs.getString(3)),
+                sagaId, operation, operation, intentId, intentId, evidenceId, evidenceId).stream().findFirst();
     }
 
     private boolean hasOtherCaptureSuccess(Facts facts) {
@@ -492,6 +1276,24 @@ public class OrderStateRepository {
         if (lock.isEmpty()) return Optional.empty();
         var saga = lock.get();
         var facts = facts(orderId);
+        var proof = terminalProof(orderId, saga, facts, target);
+        if (proof.isEmpty()) return Optional.empty();
+        String timestampColumn = switch (target) {
+            case "CONFIRMED" -> "confirmed_at";
+            case "FAILED" -> "failed_at";
+            case "EXPIRED" -> "expired_at";
+            default -> throw new IllegalArgumentException("Unsupported terminal Order status");
+        };
+        requireOne(jdbc.update("UPDATE orders SET status=?," + timestampColumn + "=?,terminal_at=?,updated_at=?,"
+                + "version=version+1 WHERE order_id=? AND version=? AND status=?",
+                target, saga.now(), saga.now(), saga.now(), orderId, facts.version(), facts.status()));
+        completeSaga(saga);
+        return Optional.of(new EventData(facts.correlationId(), facts.failureReason(), saga.now().toInstant(),
+                proof.get().command(), facts.version()+1));
+    }
+
+    private Optional<Proof> terminalProof(String orderId, SagaPersistenceRepository.LockedSaga saga, Facts facts,
+            String target) {
         var captureResolution = persistence.captureResolution(saga.id());
         if (captureResolution.unresolved() || hasOpenObligations(orderId)
                 || hasUnresolvedDispatch(saga.id()) || hasOtherCaptureSuccess(facts)) {
@@ -522,19 +1324,7 @@ public class OrderStateRepository {
             }
             proof = inventoryClosure(orderId, facts);
         }
-        if (proof.isEmpty()) return Optional.empty();
-        String timestampColumn = switch (target) {
-            case "CONFIRMED" -> "confirmed_at";
-            case "FAILED" -> "failed_at";
-            case "EXPIRED" -> "expired_at";
-            default -> throw new IllegalArgumentException("Unsupported terminal Order status");
-        };
-        requireOne(jdbc.update("UPDATE orders SET status=?," + timestampColumn + "=?,terminal_at=?,updated_at=?,"
-                + "version=version+1 WHERE order_id=? AND version=? AND status=?",
-                target, saga.now(), saga.now(), saga.now(), orderId, facts.version(), facts.status()));
-        completeSaga(saga);
-        return Optional.of(new EventData(facts.correlationId(), facts.failureReason(), saga.now().toInstant(),
-                proof.get().command(), facts.version()+1));
+        return proof;
     }
 
     private void completeSaga(SagaPersistenceRepository.LockedSaga saga) {

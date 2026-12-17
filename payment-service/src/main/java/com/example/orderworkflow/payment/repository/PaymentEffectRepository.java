@@ -1,5 +1,6 @@
 package com.example.orderworkflow.payment.repository;
 
+import com.example.orderworkflow.payment.repository.PaymentEvidenceDeliveryClaims.Claim;
 import com.example.orderworkflow.payment.service.CanonicalCaptureCommand;
 import com.example.orderworkflow.payment.service.CanonicalRefundIdentity;
 import com.example.orderworkflow.payment.service.PaymentException;
@@ -12,16 +13,22 @@ import java.math.BigInteger;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
+import java.util.HashMap;
 import java.util.HexFormat;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Optional;
+import java.util.Set;
 import java.util.TreeMap;
 import java.util.UUID;
 
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Repository;
 import org.springframework.transaction.annotation.Propagation;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.util.StringUtils;
 
 /** Local persistence primitives for future authenticated handlers after a matching Gate decision. */
 @Repository
@@ -29,10 +36,30 @@ public class PaymentEffectRepository {
     private static final ObjectMapper PROOF_JSON = new ObjectMapper();
     private final JdbcTemplate jdbc;
     private final PaymentWriteModeRepository mode;
+    private final Set<String> captureDeliveryCohort;
+
+    private JdbcTemplate captureJdbc() {
+        CaptureSqlDeadline.apply(jdbc);
+        return jdbc;
+    }
 
     public PaymentEffectRepository(JdbcTemplate jdbc, PaymentWriteModeRepository mode) {
+        this(jdbc, mode, false, "");
+    }
+
+    @Autowired
+    public PaymentEffectRepository(JdbcTemplate jdbc, PaymentWriteModeRepository mode,
+            @Value("${payment.evidence-delivery.fixture-enqueue-enabled:false}") boolean fixtureEnqueueEnabled,
+            @Value("${payment.evidence-delivery.fixture-capture-cohort:}") String fixtureCaptureCohort) {
         this.jdbc = jdbc;
         this.mode = mode;
+        this.captureDeliveryCohort = fixtureEnqueueEnabled
+                ? Set.copyOf(StringUtils.commaDelimitedListToSet(fixtureCaptureCohort)) : Set.of();
+    }
+
+    /** Refresh the current transaction limit immediately before Spring commits. */
+    public void boundCaptureCommit() {
+        CaptureSqlDeadline.apply(jdbc);
     }
 
     public record Invocation(UUID commandId, UUID intentId, String targetTransactionId, long generation) {
@@ -81,13 +108,13 @@ public class PaymentEffectRepository {
         var locked = lockEligibleCapture(command, verifiedPrincipalId, verifiedPayloadHash, verifiedOrdinal);
         if (locked.existingPaymentId() != null) return locked.existingPaymentId();
         if (locked.hydrate()) {
-            requireOne(jdbc.update("""
+            requireOne(captureJdbc().update("""
                     UPDATE payment_obligations SET status = 'ACTIVE', account_id = ?, amount = ?, currency = ?,
                         version = version + 1 WHERE obligation_id = ? AND status = 'GUARD_ONLY'
                     """, locked.account().id(), locked.amount(), locked.account().currency(), command.obligationId()));
         }
         String paymentId = UUID.randomUUID().toString();
-        requireOne(jdbc.update("""
+        requireOne(captureJdbc().update("""
                 INSERT INTO payment_attempts (attempt_id, payment_id, obligation_id, ordinal, command_id,
                     intent_id, idempotency_key, payload_hash, hash_schema_version, amount, currency)
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'canonical-v1', ?, ?) ON CONFLICT DO NOTHING
@@ -109,7 +136,7 @@ public class PaymentEffectRepository {
             throw rejected("Capture currency does not match the verified account");
         }
         insertGuardObligation(command.orderId(), command.obligationId(), verifiedPrincipalId);
-        var scope = jdbc.query("""
+        var scope = captureJdbc().query("""
                 SELECT status, account_id, amount, currency, successful_attempt_id
                 FROM payment_obligations
                 WHERE obligation_id = ? AND order_id = ? AND owner_principal_id = ? FOR UPDATE
@@ -127,7 +154,7 @@ public class PaymentEffectRepository {
             throw rejected("Obligation already has a successful Attempt");
         }
 
-        var latest = jdbc.query("""
+        var latest = captureJdbc().query("""
                 SELECT attempt_id, payment_id, ordinal, command_id, intent_id, idempotency_key, payload_hash,
                        hash_schema_version, status, debit_evidence, retryable
                 FROM payment_attempts WHERE obligation_id = ?
@@ -176,7 +203,7 @@ public class PaymentEffectRepository {
         var obligation = lockActiveObligation(identity.orderId(), obligationId, verifiedPrincipalId);
         UUID attemptId = obligation.successfulAttempt();
         lockAttempt(obligationId, attemptId);
-        var debit = jdbc.query("""
+        var debit = captureJdbc().query("""
                 SELECT l.amount, l.currency
                 FROM payment_attempts a
                 JOIN payment_ledger l ON l.obligation_id = a.obligation_id AND l.attempt_id = a.attempt_id
@@ -189,7 +216,7 @@ public class PaymentEffectRepository {
                 obligation.amount(), obligation.currency()).stream().findFirst()
                 .orElseThrow(() -> rejected("Refund requires the matching successful Capture debit"));
 
-        var existing = jdbc.query("""
+        var existing = captureJdbc().query("""
                 SELECT refund_id, idempotency_key, command_id, intent_id, payload_hash, hash_schema_version
                 FROM refund_obligations WHERE obligation_id = ? AND successful_attempt_id = ? FOR UPDATE
                 """, (rs, row) -> {
@@ -219,7 +246,7 @@ public class PaymentEffectRepository {
         }
 
         String refundId = UUID.randomUUID().toString();
-        int inserted = jdbc.update("""
+        int inserted = captureJdbc().update("""
                 INSERT INTO refund_obligations (refund_id, obligation_id, successful_attempt_id, idempotency_key,
                     payload_hash, hash_schema_version, reason, amount, currency, command_id, intent_id)
                 VALUES (?, ?, ?, ?, ?, 'canonical-v1', ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING
@@ -236,7 +263,7 @@ public class PaymentEffectRepository {
     public String postCapture(String orderId, UUID obligationId, String verifiedPrincipalId, UUID attemptId,
             Invocation invocation) {
         var obligation = lockActiveObligation(orderId, obligationId, verifiedPrincipalId);
-        String key = jdbc.queryForList("""
+        String key = captureJdbc().queryForList("""
                 SELECT idempotency_key FROM payment_attempts
                 WHERE obligation_id = ? AND attempt_id = ? AND command_id = ? AND intent_id = ?
                   AND status = 'IN_PROGRESS' FOR UPDATE
@@ -247,29 +274,29 @@ public class PaymentEffectRepository {
             throw rejected("Obligation already has a successful Attempt");
         }
         requireCaptureNotClosed(obligationId, attemptId, invocation.commandId(), invocation.generation());
-        boolean posted = jdbc.update("""
+        boolean posted = captureJdbc().update("""
                 UPDATE mock_accounts SET balance = balance - ?, version = version + 1
                 WHERE account_id = ? AND balance >= ?
                 """, obligation.amount(), obligation.accountId(), obligation.amount()) == 1;
         if (posted) {
-            jdbc.update("""
+            captureJdbc().update("""
                     INSERT INTO payment_ledger (account_id, obligation_id, attempt_id, direction, amount, currency,
                         operation_key) VALUES (?, ?, ?, 'DEBIT', ?, ?, ?)
                     """, obligation.accountId(), obligationId, attemptId, obligation.amount(), obligation.currency(), key);
         }
         String outcome = posted ? "SUCCEEDED" : "FAILED";
-        requireOne(jdbc.update("""
+        requireOne(captureJdbc().update("""
                 UPDATE payment_attempts SET status = ?, debit_evidence = ?, reason_code = ?, retryable = ?,
                     completed_at = statement_timestamp(), updated_at = statement_timestamp(), version = version + 1
                 WHERE attempt_id = ? AND status = 'IN_PROGRESS'
                 """, outcome, posted ? "POSTED" : "NO_DEBIT", posted ? null : "INSUFFICIENT_BALANCE", !posted, attemptId));
         if (posted) {
-            requireOne(jdbc.update("""
+            requireOne(captureJdbc().update("""
                     UPDATE payment_obligations SET successful_attempt_id = ?, version = version + 1
                     WHERE obligation_id = ? AND successful_attempt_id IS NULL
                     """, attemptId, obligationId));
         }
-        requireOne(jdbc.update("""
+        requireOne(captureJdbc().update("""
                 INSERT INTO operation_journal (owner_service, operation, command_id, intent_id, target_transaction_id,
                     idempotency_key, request_hash, hash_schema_version, response_snapshot, final_status, completed_at)
                 SELECT 'payment-service', 'CAPTURE', command_id, intent_id, ?, idempotency_key, payload_hash,
@@ -289,7 +316,7 @@ public class PaymentEffectRepository {
     /** Record the sole final proof for a newly journaled Capture while its Attempt lock is held. */
     @Transactional(propagation = Propagation.MANDATORY)
     public void saveCaptureProof(CanonicalCaptureCommand command, Invocation invocation) {
-        var journal = jdbc.queryForMap("""
+        var journal = captureJdbc().queryForMap("""
                 SELECT journal_id, completed_at, final_status,
                     response_snapshot->>'orderId' AS order_id, response_snapshot->>'paymentId' AS payment_id,
                     response_snapshot->>'reasonCode' AS reason_code, response_snapshot->>'amount' AS amount,
@@ -302,6 +329,7 @@ public class PaymentEffectRepository {
                   AND final_status IN ('SUCCEEDED', 'FAILED')
                 """, command.commandId(), command.intentId(), invocation.targetTransactionId(),
                 command.idempotencyKey(), command.payloadHash(), command.attemptId().toString());
+        UUID journalId = (UUID) journal.get("journal_id");
         String evidenceId = UUID.randomUUID().toString();
         var observedAt = (java.sql.Timestamp) journal.get("completed_at");
         // This slice only records Capture's immutable final outcome. The unique stream key
@@ -313,17 +341,84 @@ public class PaymentEffectRepository {
                 .put("paymentId", (String) journal.get("payment_id"))
                 .put("debitEvidence", (String) journal.get("debit_evidence"))
                 .put("retryable", (Boolean) journal.get("retryable"));
-        try {
-            var preimage = PROOF_JSON.writer().without(JsonWriteFeature.WRITE_HEX_UPPER_CASE)
-                    .writeValueAsString(fields).getBytes(StandardCharsets.UTF_8);
-            String hash = HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(preimage));
-            requireOne(jdbc.update("""
+        requireOne(captureJdbc().update("""
                     INSERT INTO payment_journal_proof_history
                         (journal_id, intent_id, command_id, operation, attempt_id, resource_version,
                          evidence_id, observed_at, evidence_hash, result)
                     VALUES (?, ?, ?, 'CAPTURE', ?, ?, ?, ?, ?, CAST(? AS jsonb))
-                    """, journal.get("journal_id"), command.intentId(), command.commandId(), command.attemptId(),
-                    version, evidenceId, observedAt, hash, result.toString()));
+                    """, journalId, command.intentId(), command.commandId(), command.attemptId(),
+                    version, evidenceId, observedAt, captureEvidenceHash(fields), result.toString()));
+        // Fixture allowlist entries are exact Order/Attempt pairs in the form orderId:attemptId.
+        if (captureDeliveryCohort.contains(command.orderId() + ":" + command.attemptId())
+                && ("SUCCEEDED".equals(journal.get("final_status")) || "NO_DEBIT".equals(journal.get("debit_evidence")))) {
+            requireOne(captureJdbc().update("""
+                    INSERT INTO payment_evidence_delivery
+                        (journal_id, correlation_id, state, next_action, next_attempt_at)
+                    VALUES (?, ?, 'PENDING', 'POST', clock_timestamp())
+                    """, journalId, command.correlationId()));
+        }
+    }
+
+    @Transactional(propagation = Propagation.REQUIRES_NEW, readOnly = true, timeout = 1)
+    public Optional<JsonNode> findDeliveryEnvelope(Claim claim) {
+        var envelopes = captureJdbc().query("""
+                SELECT p.intent_id, p.command_id, p.attempt_id, p.evidence_id, p.observed_at, p.evidence_hash,
+                       j.request_hash, j.final_status, j.response_snapshot->>'orderId' AS order_id,
+                       j.response_snapshot->>'paymentId' AS payment_id, j.response_snapshot->>'reasonCode' AS reason_code,
+                       j.response_snapshot->>'amount' AS amount, j.response_snapshot->>'currency' AS currency
+                FROM payment_evidence_delivery d
+                JOIN payment_journal_proof_history p USING (journal_id)
+                JOIN operation_journal j ON j.journal_id = p.journal_id AND j.operation = p.operation
+                    AND j.intent_id = p.intent_id AND j.command_id = p.command_id
+                JOIN payment_attempts a ON a.attempt_id = p.attempt_id AND a.command_id = p.command_id
+                    AND a.intent_id = p.intent_id
+                JOIN payment_obligations o ON o.obligation_id = a.obligation_id
+                WHERE d.journal_id = ? AND d.state = 'IN_FLIGHT' AND d.claim_token = ?
+                  AND d.next_action = ? AND d.lease_until > clock_timestamp()
+                  AND p.operation = 'CAPTURE' AND p.resource_version = 1 AND p.observed_at = j.completed_at
+                  AND j.hash_schema_version = 'canonical-v1' AND j.request_hash = a.payload_hash
+                  AND j.idempotency_key = a.idempotency_key
+                  AND j.idempotency_key = 'payment:capture:' || a.obligation_id || ':' || a.attempt_id || ':v1'
+                  AND j.response_snapshot->>'attemptId' = a.attempt_id::text
+                  AND j.response_snapshot->>'obligationId' = a.obligation_id::text
+                  AND j.response_snapshot->>'orderId' = o.order_id
+                  AND j.response_snapshot->>'commandId' = j.command_id::text
+                  AND j.response_snapshot->>'idempotencyKey' = j.idempotency_key
+                  AND j.response_snapshot->>'paymentId' = a.payment_id
+                  AND j.response_snapshot->>'amount' = a.amount::text AND j.response_snapshot->>'currency' = a.currency
+                  AND j.response_snapshot->>'status' = j.final_status
+                  AND j.response_snapshot->>'debitEvidence' = a.debit_evidence
+                  AND j.response_snapshot->'retryable' = to_jsonb(a.retryable)
+                  AND j.final_status = a.status
+                  AND ((j.final_status = 'SUCCEEDED' AND j.response_snapshot->>'debitEvidence' = 'POSTED')
+                    OR (j.final_status = 'FAILED' AND j.response_snapshot->>'debitEvidence' = 'NO_DEBIT'))
+                  AND p.result = jsonb_build_object('paymentId', j.response_snapshot->'paymentId',
+                      'debitEvidence', j.response_snapshot->'debitEvidence', 'retryable', j.response_snapshot->'retryable')
+                """, (row, number) -> {
+            var journalFields = new HashMap<String, Object>();
+            for (String field : new String[] {"order_id", "payment_id", "reason_code", "amount", "currency", "final_status"}) {
+                journalFields.put(field, row.getString(field));
+            }
+            String evidenceId = row.getString("evidence_id");
+            if (!evidenceId.matches("[A-Za-z0-9][A-Za-z0-9_-]{0,127}")) return null;
+            var fields = captureEvidenceFields(journalFields, row.getObject("intent_id", UUID.class),
+                    row.getObject("command_id", UUID.class), row.getObject("attempt_id", UUID.class),
+                    evidenceId, BigInteger.ONE, row.getTimestamp("observed_at"), row.getString("request_hash"));
+            String hash = captureEvidenceHash(fields);
+            if (!hash.equals(row.getString("evidence_hash"))) return null;
+            var envelope = PROOF_JSON.createObjectNode();
+            fields.forEach((name, value) -> envelope.set(name, PROOF_JSON.valueToTree(value)));
+            return (JsonNode) envelope.put("evidenceHash", hash);
+        }, claim.journalId(), claim.token(), claim.action().name());
+        CaptureSqlDeadline.apply(jdbc);
+        return envelopes.stream().filter(Objects::nonNull).findFirst();
+    }
+
+    private static String captureEvidenceHash(TreeMap<String, Object> fields) {
+        try {
+            var preimage = PROOF_JSON.writer().without(JsonWriteFeature.WRITE_HEX_UPPER_CASE)
+                    .writeValueAsString(fields).getBytes(StandardCharsets.UTF_8);
+            return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(preimage));
         } catch (JsonProcessingException | NoSuchAlgorithmException e) {
             throw new IllegalStateException("Cannot hash Capture proof", e);
         }
@@ -331,7 +426,7 @@ public class PaymentEffectRepository {
 
     @Transactional(readOnly = true, timeout = 2)
     public Optional<JsonNode> findCaptureProof(UUID intentId, BigInteger version, String operation, UUID commandId) {
-        var rows = jdbc.queryForList("""
+        var rows = captureJdbc().queryForList("""
                 SELECT p.attempt_id, p.evidence_id, p.resource_version, p.observed_at, p.evidence_hash, p.result::text,
                        j.idempotency_key, j.request_hash, j.final_status,
                        j.response_snapshot->>'orderId' AS order_id, j.response_snapshot->>'paymentId' AS payment_id,
@@ -390,18 +485,18 @@ public class PaymentEffectRepository {
             Invocation invocation) {
         var obligation = lockActiveObligation(orderId, obligationId, verifiedPrincipalId);
         String key = lockRefundScope(obligationId, obligation, refundId, invocation);
-        requireOne(jdbc.update("""
+        requireOne(captureJdbc().update("""
                 UPDATE mock_accounts SET balance = balance + ?, version = version + 1 WHERE account_id = ?
                 """, obligation.amount(), obligation.accountId()));
-        jdbc.update("""
+        captureJdbc().update("""
                 INSERT INTO payment_ledger (account_id, obligation_id, refund_id, direction, amount, currency,
                     operation_key) VALUES (?, ?, ?, 'CREDIT', ?, ?, ?)
                 """, obligation.accountId(), obligationId, refundId, obligation.amount(), obligation.currency(), key);
-        requireOne(jdbc.update("""
+        requireOne(captureJdbc().update("""
                 UPDATE refund_obligations SET status = 'SUCCEEDED', completed_at = statement_timestamp(),
                     updated_at = statement_timestamp() WHERE refund_id = ? AND status = 'IN_PROGRESS'
                 """, refundId));
-        requireOne(jdbc.update("""
+        requireOne(captureJdbc().update("""
                 INSERT INTO operation_journal (owner_service, operation, command_id, intent_id, target_transaction_id,
                     idempotency_key, request_hash, hash_schema_version, response_snapshot, final_status, completed_at)
                 SELECT 'payment-service', 'REFUND', r.command_id, r.intent_id, ?, r.idempotency_key, r.payload_hash,
@@ -421,20 +516,20 @@ public class PaymentEffectRepository {
     public void lockClosureScope(String orderId, UUID obligationId, String verifiedPrincipalId, UUID attemptId) {
         mode.requireCanonicalWriter(orderId);
         insertGuardObligation(orderId, obligationId, verifiedPrincipalId);
-        if (jdbc.queryForList("""
+        if (captureJdbc().queryForList("""
                 SELECT obligation_id FROM payment_obligations
                 WHERE obligation_id = ? AND order_id = ? AND owner_principal_id = ? FOR UPDATE
                 """, UUID.class, obligationId, orderId, verifiedPrincipalId).isEmpty()) {
             throw rejected("Closure does not match the verified obligation");
         }
-        jdbc.queryForList("SELECT attempt_id FROM payment_attempts WHERE obligation_id = ? AND attempt_id = ? FOR UPDATE",
+        captureJdbc().queryForList("SELECT attempt_id FROM payment_attempts WHERE obligation_id = ? AND attempt_id = ? FOR UPDATE",
                 UUID.class, obligationId, attemptId);
     }
 
     private Obligation lockActiveObligation(String orderId, UUID obligationId, String verifiedPrincipalId) {
         mode.requireCanonicalWriter(orderId);
         var account = lockAccount(verifiedPrincipalId);
-        return jdbc.query("""
+        return captureJdbc().query("""
                 SELECT account_id, amount, currency, successful_attempt_id FROM payment_obligations
                 WHERE obligation_id = ? AND order_id = ? AND owner_principal_id = ?
                   AND account_id = ? AND currency = ? AND status = 'ACTIVE' FOR UPDATE
@@ -445,20 +540,20 @@ public class PaymentEffectRepository {
     }
 
     private Account lockAccount(String verifiedPrincipalId) {
-        return jdbc.query("SELECT account_id, currency FROM mock_accounts WHERE principal_id = ? FOR UPDATE",
+        return captureJdbc().query("SELECT account_id, currency FROM mock_accounts WHERE principal_id = ? FOR UPDATE",
                 (rs, row) -> new Account(rs.getString(1), rs.getString(2)), verifiedPrincipalId)
                 .stream().findFirst().orElseThrow(() -> rejected("No account for the verified principal"));
     }
 
     private void insertGuardObligation(String orderId, UUID obligationId, String principalId) {
-        jdbc.update("""
+        captureJdbc().update("""
                 INSERT INTO payment_obligations (obligation_id, order_id, owner_principal_id, status)
                 VALUES (?, ?, ?, 'GUARD_ONLY') ON CONFLICT (order_id) DO NOTHING
                 """, obligationId, orderId, principalId);
     }
 
     private void requireCaptureNotClosed(UUID obligationId, UUID attemptId, UUID commandId, long generation) {
-        if (Boolean.TRUE.equals(jdbc.queryForObject("""
+        if (Boolean.TRUE.equals(captureJdbc().queryForObject("""
                 SELECT EXISTS (SELECT 1 FROM closure_tombstones WHERE obligation_id = ? AND operation = 'CAPTURE'
                     AND attempt_id = ? AND command_id = ? AND closed_generation >= ?)
                 """, Boolean.class, obligationId, attemptId, commandId, generation))) {
@@ -467,7 +562,7 @@ public class PaymentEffectRepository {
     }
 
     private void lockAttempt(UUID obligationId, UUID attemptId) {
-        if (attemptId == null || jdbc.queryForList("""
+        if (attemptId == null || captureJdbc().queryForList("""
                 SELECT attempt_id FROM payment_attempts WHERE obligation_id = ? AND attempt_id = ? FOR UPDATE
                 """, UUID.class, obligationId, attemptId).isEmpty()) {
             throw rejected("Attempt does not match the verified obligation");
@@ -476,7 +571,7 @@ public class PaymentEffectRepository {
 
     private String lockRefundScope(UUID obligationId, Obligation obligation, String refundId, Invocation invocation) {
         lockAttempt(obligationId, obligation.successfulAttempt());
-        return jdbc.queryForList("""
+        return captureJdbc().queryForList("""
                 SELECT idempotency_key FROM refund_obligations
                 WHERE obligation_id = ? AND successful_attempt_id = ? AND refund_id = ? AND status = 'IN_PROGRESS'
                   AND command_id = ? AND intent_id = ?

@@ -8,7 +8,7 @@ Không dùng bản build từ branch khác. Sau khi đổi revision, build sạc
 ```sh
 python3 -B tests/happy-path/run.py plan --seed 32
 python3 -B -m unittest discover -s tests/happy-path -v
-docker pull postgres:16-alpine
+docker pull postgres:16
 docker pull rabbitmq:4.4.1-management@sha256:096d7dbf919aa460f19c26ae553e2fd970cc3f468710402a4a980a8944de6173
 mvn -B clean verify
 python3 -B tests/happy-path/run.py smoke --timeout 90 > /tmp/h08-smoke.json
@@ -31,9 +31,15 @@ Không truyền URL, token hay thông tin DB. Chạy từ checkout tin cậy.
   HTTPS Order và Notification non-web (JVM keep-alive, Spring Started và Inbox).
   Không bật publisher, consumer, worker, retry hoặc driver #115.
 * Contract chạy cả smoke rồi kiểm login, CSRF, consent, owner, validation,
-  Create 202, GET bị chặn 403, replay và conflict. Snapshot theo từng DB
+  Create 202, GET riêng theo owner và replay/conflict. Owner 200 phải khớp
+  projection và pricing snapshot; customer khác trả 403 ORDER_ACCESS_DENIED,
+  anonymous 401 UNAUTHENTICATED, ID vắng mặt 404 ORDER_NOT_FOUND. Snapshot theo từng DB
   dùng transaction READ ONLY và tổng số dòng cùng checksum nội bộ để so sánh.
-  Chỉ fixture bootstrap ghi dữ liệu. Mỗi DB chỉ có một ca Order hợp lệ.
+  Chỉ fixture bootstrap ghi dữ liệu trực tiếp. Mỗi DB chỉ có một ca Order hợp lệ.
+  Report giữ checksum/count tại baseline, sau Create và sau từng nhóm read/replay;
+  nó không đánh giá mutation ngoài các bảng được liệt kê. `owner_get` và
+  `foreign_get` bắt đầu NOT_RUN, chỉ PASS sau HTTP, payload và snapshot tương ứng.
+  Hai field này tách khỏi `owner_poll` boolean của validator HP1; không cấp PASS cho HP1/HP2.
 * PASS (0) chỉ áp dụng cho scenario đã chạy. FAIL (1), BLOCKED (2),
   gián đoạn (130). hp1/hp2 luôn BLOCKED. evidence.py định nghĩa điều kiện
   trên dữ liệu chuẩn hóa tương lai, không nhận input để cấp PASS.
@@ -45,7 +51,7 @@ Không truyền URL, token hay thông tin DB. Chạy từ checkout tin cậy.
 ## Isolation và cleanup
 
 Dùng LocalRun, wait_for, process lifecycle và fixture_id của #33.
-Cổng loopback động, PG16 Alpine như test Order, data PG tmpfs 256 MiB.
+Cổng loopback động, PG16 như test Order, data PG tmpfs 256 MiB.
 RabbitMQ diagnostics chạy bằng user rabbitmq. Không cần Compose hoặc sửa #70.
 ExitStack dừng JVM, xóa TLS tạm và kiểm ID + label trước khi dọn container,
 volume ẩn danh và network của run. Nếu SIGKILL hoặc cleanup lỗi, đối chiếu
@@ -61,7 +67,7 @@ Không prune. Không dùng report của run gián đoạn để nghiệm thu.
 |---|---|
 | 01 | Regression Maven từng owner, smoke và contract riêng |
 | 02 | LocalRun, seed_stack, snapshot, order_service |
-| 03 | #48/#26 HTTPS → PENDING trong DB. GET owner và kiểm quyền chéo BLOCKED chờ #119 (403 cho cả hai phiên chưa chứng minh ownership). HP1 chờ #45, #49, #54/#56 và quyền chạy Gate thật |
+| 03 | #48/#26 HTTPS → PENDING trong DB. Harness dùng GET owner/foreign đã tích hợp ở #119. Số liệu 403 lịch sử cho cả hai phiên không chứng minh ownership. HP1 chờ #45, #49, #54/#56 và quyền chạy Gate thật |
 | 04 | HP2 chờ terminal thật, #63 → #64/#65, xác nhận ACK và cấp quyền |
 | 05 | Auth, owner, consent, replay/conflict. Rollback, thiếu tồn chờ adapter #58 và Reserve thật |
 | 06 | JSON theo run, chuyển cho #33/#66 |
@@ -79,3 +85,19 @@ Trước khi nối adapter HP phải có PARTIAL GO riêng, đủ dependency tr�
 Gate thật, proof xác minh, journal và đối chiếu identity. Không dùng event
 chèn tay, driver trong test, health hay demo thay nghiệm thu. #57 và #58
 cung cấp regression khi đã tích hợp. #62/#69 là hạ tầng, không phải HP.
+
+## Chuẩn bị evidence Capture → Commit cho HP1 (#32)
+
+[PARTIAL GO](https://github.com/nguyenthihuyenlinh236/SE2026-T02-Resilient-Order-Workflow/issues/45#issuecomment-7772485773) chỉ cho Hà chuẩn bị assertion và mapping read-only. #132 cung cấp Create/owner GET, #136 cung cấp fixture B0/B1, #142 nối Reserve thật đến Capture Intent đầu tiên với zero Capture SEND. Tái sử dụng các điểm bàn giao này. `capture_commit_assertions` chỉ nhận observations đã chuẩn hóa trong bộ nhớ. Hàm độc lập với CLI, không kết nối mạng/DB và không phát kết quả HP1. Unit tests dùng fixture tổng hợp để kiểm tra assertion.
+
+| Assertion | Nguồn read-only và cách liên kết | Evidence cần giữ |
+|---|---|---|
+| TTL và owner (AC-03.2, AC-12.1) | Hai session HTTPS tách biệt. Ghép `/me` với GET của owner và `orders.owner_principal_id`, theo đúng Order do Create trả. Fixture customer khác phải truy vấn cùng Order và nhận 403 `ORDER_ACCESS_DENIED`. Lấy `confirmed_at` và `expire_at` từ Order DB và kiểm dấu <. | HTTP status/error đã lọc, synthetic principal và Order ID, correlation ID, timestamp từ DB. `owner_view.owner_principal_id` là principal đã xác minh bằng session, không phải field trong response GET. |
+| Một debit (AC-03.1) | Từ `payment_obligations` và `payment_attempts` phía Order lấy obligation/current và successful Attempt đã xác minh. Ở Payment DB, đọc toàn bộ DEBIT từ `payment_ledger` theo obligation, không lọc riêng Attempt thành công. Đối chiếu amount/currency từ Order snapshot, journal và ledger. | Count theo obligation, Attempt ID, amount/currency và direction. Tái sử dụng baseline và snapshot sau replay để đối chiếu số debit và effect. |
+| Payment proof (API14 §13.4) | Ghép durable SEND từ `saga_intents`, `saga_steps`, `saga_attempts` với B0 đã commit của Payment theo Order/intent/command/key/hash và obligationId/attemptId của SEND. B1 phải khớp `verified_evidence` theo wire evidence ID, version và evidence hash, đúng successful Attempt, paymentId và POSTED. Dùng B0 result paymentId khi Capture resourceId là null hợp lệ. | B0 wire identity và B1 local row ID ghi riêng. Chuẩn hóa `command_key` từ intent đã bind và wire ID từ envelope, không dùng local row ID thay wire ID. Chỉ đánh dấu verified khi kiểm persisted evidence, không dựa vào HTTP 2xx. |
+| Commit trước Confirm (AC-03.1) | Sau Capture proof được xác minh, đọc Inventory journal `inventory_operations` và `reservations` để đối chiếu COMMIT/COMMITTED, đúng reservationId và commitId trong SEND/proof. Chụp Order PENDING và zero Outbox sau B1 Commit và trước Confirm. Ghi Order ID của snapshot và số thứ tự nguyên của checkpoint cùng run cho Capture B1, Commit B1 và terminal. | Identity của Commit và snapshot Inventory, B1 verified, ba checkpoint theo thứ tự. Không dùng timestamp giữa hai database để suy ra thứ tự commit. |
+| Terminal Outbox (AC-08.1, MQ16) | Trong cùng snapshot Order DB ngay sau Confirm, đọc Order và toàn bộ Outbox của aggregate. Kiểm đúng một `OrderConfirmed`, Order version và aggregate version là số nguyên ≥1 và bằng nhau, cùng với correlation và routing. So cùng `xmin::text` trên hai row vừa ghi, trước khi update Outbox hoặc sửa row trong fixture. | Order/Outbox counts, status, version, event ID, timestamps, routing và transaction marker của cùng database. `xmin` chỉ có ý nghĩa trong snapshot fixture này. Giữ envelope/hash gốc cho kiểm chứng MQ riêng. |
+
+Snapshot từng DB dùng transaction `REPEATABLE READ READ ONLY` theo helper H08 hiện có. Ghép bản ghi ở ngoài DB bằng identity đã kiểm, lưu SHA/run ID, schema, nguồn query và thời điểm chụp. Không lưu cookie, token, secret hoặc raw thông tin khách hàng. Thiếu observation thì giữ NOT_RUN/BLOCKED.
+
+Baseline chuẩn bị `fe6e032954d9deb7aa6c5d5bf91781e3f6896626`. Payment vẫn cần route effect đã được xác minh, F02 và xác nhận phạm vi riêng trước mọi Capture SEND hoặc Commit effect. H08 CLI và Reserve tests giữ nguyên. HP1/HP2 BLOCKED, CP4-B FROZEN.

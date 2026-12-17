@@ -41,6 +41,11 @@ public class CanonicalCaptureReplayRepository {
     private final JdbcTemplate jdbc;
     private final ObjectMapper json;
 
+    private JdbcTemplate captureJdbc() {
+        CaptureSqlDeadline.apply(jdbc);
+        return jdbc;
+    }
+
     public CanonicalCaptureReplayRepository(JdbcTemplate jdbc, ObjectMapper json) {
         this.jdbc = jdbc;
         this.json = json;
@@ -152,7 +157,7 @@ public class CanonicalCaptureReplayRepository {
 
     private Optional<Binding> findBinding(String predicate, Object... parameters) {
         // Predicates are fixed SQL fragments from the repository methods above.
-        return jdbc.query(BINDINGS + predicate, (rs, row) -> new Binding(rs.getString("payment_id"),
+        return captureJdbc().query(BINDINGS + predicate, (rs, row) -> new Binding(rs.getString("payment_id"),
                 rs.getString("order_id"), rs.getObject("obligation_id", UUID.class),
                 rs.getObject("attempt_id", UUID.class), rs.getObject("command_id", UUID.class),
                 rs.getObject("intent_id", UUID.class), rs.getString("idempotency_key"), rs.getString("payload_hash"),
@@ -167,7 +172,7 @@ public class CanonicalCaptureReplayRepository {
     }
 
     private JsonNode finalSnapshot(Binding binding) {
-        var snapshot = jdbc.query("""
+        var snapshot = captureJdbc().query("""
                 SELECT command_id, intent_id, request_hash, hash_schema_version, final_status, response_snapshot::text
                 FROM operation_journal
                 WHERE idempotency_key = ? AND owner_service = 'payment-service' AND operation = 'CAPTURE'
