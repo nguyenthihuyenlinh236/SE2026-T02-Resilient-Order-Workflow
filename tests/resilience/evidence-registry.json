@@ -306,5 +306,88 @@
     "config": null,
     "tested_base": "4104b25effbd58b2fcfd3ec04849528a6f4a1609",
     "tested_checkout": "dad0b17453f64d3e3e4f873c1a54283ff6d12966"
-  }
+  },
+    {
+      "id": "inventory-reserve-response-loss",
+      "requirements": [
+        "AC-11.2"
+      ],
+      "owner": "nguyenlananh290605-sudo",
+      "source": "#58/#146 integrated via a85d3eb8eb18162b23bb5b2c5f3cd4a979616a67",
+      "source_sha": "b0b90e3da3de8b3262f205b12e4f84e39eb7e4dd",
+      "scope": "fixture",
+      "provenance": "accepted-handoff",
+      "expected": "Sau mất response, lookup key gốc và exact replay giữ kết quả Reserve.",
+      "actual": "Owner báo PASS exit 0 trên 74d0419fdbefee2e33c0fa0e003c31b13dfc61fc. On-hand/reserved/sold 10/3/0, mỗi loại một reservation, journal, proof và Gate ACCEPTED. Cleanup 0 DB fixture.",
+      "status": "PASS",
+      "evidence_url": "https://github.com/nguyenthihuyenlinh236/SE2026-T02-Resilient-Order-Workflow/issues/33#issuecomment-7778261929",
+      "limitations": "Chỉ mất HTTP response sau commit. Chưa có restart. Local do owner báo, reviewer chưa chạy lại. Hosted checks SUCCESS theo metadata, chưa xác minh checkout qua raw log.",
+      "blocker": "Runtime adapter và execution evidence được duyệt cho acceptance cấp hệ thống.",
+      "test": "inventory-service/src/test/reserve_http_response_loss.py",
+      "command": "python inventory-service/src/test/reserve_http_response_loss.py --pg-port <port> --pg-user <user>",
+      "config": "HTTPS và PostgreSQL 18.6 cô lập."
+    },
+    {
+      "id": "inventory-rejected-replay-conflict",
+      "requirements": [
+        "AC-11.5"
+      ],
+      "owner": "nguyenlananh290605-sudo",
+      "source": "#57/#149 integrated via 525fe2402cfc722eff85707164e7205d4d57711b",
+      "source_sha": "0c099ca1b34f7e8770067abc045bf9367c5112f7",
+      "scope": "component",
+      "provenance": "accepted-handoff",
+      "expected": "Exact replay giữ REJECTED lịch sử. Đổi payload cùng key bị từ chối.",
+      "actual": "Owner báo 1/1 PASS trên 9c0cba9bfe76e2ca618a429ffb76b7e03214099f. HTTP 409 IDEMPOTENCY_KEY_CONFLICT, DB/proof bất biến, không allocate stock, một lần gọi Gate.",
+      "status": "PASS",
+      "evidence_url": "https://github.com/nguyenthihuyenlinh236/SE2026-T02-Resilient-Order-Workflow/issues/33#issuecomment-7780716279",
+      "limitations": "Chỉ invariant REJECTED replay/conflict của component. Chưa có fault injection, restart hoặc campaign replay. Local do owner báo, reviewer chưa chạy lại. Hosted checks SUCCESS theo metadata, chưa xác minh checkout qua raw log.",
+      "blocker": "Runtime adapter và execution evidence được duyệt cho acceptance cấp hệ thống.",
+      "test": "InventoryReserveIntegrationTests#rejectedForwardReserveKeepsHistoricalProofAndDoesNotAllocateStock",
+      "command": null,
+      "config": "Fixture PostgreSQL của InventoryReserveIntegrationTests.",
+      "tested_base": "fe6e032954d9deb7aa6c5d5bf91781e3f6896626"
+    },
+    {
+      "id": "inventory-commit-response-loss",
+      "requirements": [
+        "AC-11.2"
+      ],
+      "owner": "nguyenlananh290605-sudo",
+      "source": "#58/#150 integrated via 685e203a66890f8476c3de9c47b717ace1bbc652",
+      "source_sha": "0b27b5db35a4e6452762829a1100cb832949da61",
+      "scope": "fixture",
+      "provenance": "accepted-handoff",
+      "expected": "Sau mất response, lookup key gốc và exact replay giữ kết quả Commit.",
+      "actual": "Owner báo PASS exit 0 trên 4fd3853eb3e9f4f08d3da3e61fd9e2bcda470a0c. Stock 7/0/3, một Commit journal, proof và Gate ACCEPTED. Cleanup 0 DB fixture.",
+      "status": "PASS",
+      "evidence_url": "https://github.com/nguyenthihuyenlinh236/SE2026-T02-Resilient-Order-Workflow/issues/33#issuecomment-7781217802",
+      "limitations": "Chỉ mất response sau Commit, chưa có restart. Capture chỉ là prerequisite seed. Local do owner báo, reviewer chưa chạy lại. Hosted checks SUCCESS theo metadata, chưa xác minh checkout qua raw log.",
+      "blocker": "Runtime adapter và execution evidence được duyệt cho acceptance cấp hệ thống.",
+      "test": "inventory-service/src/test/commit_http_response_loss.py",
+      "command": "python inventory-service/src/test/commit_http_response_loss.py --pg-port <port> --pg-user <user>",
+      "config": "Order Gate và Inventory HTTPS, PG 18.6 cô lập, seed ORD-1/RES-1/SKU, Reserve 3/10, Capture prerequisite seed.",
+      "tested_base": "525fe2402cfc722eff85707164e7205d4d57711b"
+    },
+    {
+      "id": "inventory-commit-restart",
+      "requirements": [
+        "AC-09.1",
+        "AC-11.2"
+      ],
+      "owner": "nguyenlananh290605-sudo",
+      "source": "#58/#153 integrated via 3ef9e6b171c19cc4ebf132626be305ee91ddb1d4",
+      "source_sha": "95373d87c5c22fe7f0939993e2c7022b54a8f514",
+      "scope": "fixture",
+      "provenance": "accepted-handoff",
+      "expected": "Sau mất response và thay JVM Inventory, lookup/replay giữ nguyên Commit đã ghi bền vững.",
+      "actual": "Owner báo ca gốc và restart PASS trên 685e203a66890f8476c3de9c47b717ace1bbc652 với fixture 51f63e456395bbb6e94cb5d49fb2c72a572ce9a0. Stock 7/0/3, một Commit journal, proof và Gate ACCEPTED, cleanup 0 DB fixture.",
+      "status": "PASS",
+      "evidence_url": "https://github.com/nguyenthihuyenlinh236/SE2026-T02-Resilient-Order-Workflow/issues/33#issuecomment-7797425801",
+      "limitations": "Một điểm crash/restart phía Inventory. Chưa có Order worker restart, Capture E2E, SLA 30s/45s hoặc crash matrix tổng hợp. Local do owner báo, reviewer chưa chạy lại. Hosted checks SUCCESS theo metadata, chưa xác minh checkout qua raw log.",
+      "blocker": "Runtime adapter và execution evidence được duyệt cho acceptance cấp hệ thống.",
+      "test": "inventory-service/src/test/commit_http_response_loss.py --restart-inventory",
+      "command": "python -u inventory-service/src/test/commit_http_response_loss.py --pg-port <port> --pg-user <user> --restart-inventory",
+      "config": "Order Gate/Inventory HTTPS, PG 18.6. JVM Inventory mới dùng cùng DB, Order và PG tiếp tục chạy. Capture prerequisite seed."
+    }
 ]
