@@ -1,6 +1,7 @@
 """Check Commit recovery after Inventory commits but the HTTPS caller receives no response.
 
 Build Order and Inventory Boot jars and pass --pg-port and --pg-user for a test PostgreSQL server.
+Pass --restart-inventory to recover after replacing the Inventory process on the same database.
 """
 
 import argparse
@@ -16,14 +17,26 @@ from urllib.parse import quote
 from urllib.request import Request, urlopen
 
 sys.dont_write_bytecode = True
-from forward_gate_https import Fixture, canonical, require
+from forward_gate_https import Fixture, canonical, quote as sql_quote, require
 
 
 class CommitResponseLossFixture(Fixture):
     def boot(self, service, database, port, options):
         if service == "inventory-service":
             options = dict(options, INVENTORY_ORDER_GATE_ORIGIN=f"https://127.0.0.1:{self.proxy.server_port}")
+            self.inventory_options = options
         super().boot(service, database, port, options)
+
+    def restart_inventory(self):
+        previous = self.processes[-1]
+        require(previous.poll() is None, "Inventory process exited before the restart point")
+        previous.kill()
+        previous.wait(timeout=10)
+        self.boot("inventory-service", self.inventory_db, self.inventory_port, self.inventory_options)
+        replacement = self.processes[-1]
+        require(replacement.pid != previous.pid and replacement.poll() is None,
+                "Expected a new, live Inventory process")
+        print(f"Inventory restarted: PID {previous.pid} exited, PID {replacement.pid} is healthy over HTTPS")
 
     def lose_commit_response(self, path, key, command):
         upstream = []
@@ -95,6 +108,9 @@ class CommitResponseLossFixture(Fixture):
         require(proof["commandKey"] == key and proof["commandPayloadHash"] == command["payloadHash"]
                 and proof["status"] == "COMMITTED" and proof["result"] == {"commitId": original["commitId"]},
                 "Commit proof did not resolve the original command")
+        if self.args.restart_inventory:
+            self.restart_inventory()
+            require(self.snapshot() == after, "Inventory restart changed the committed snapshot")
         lookup = "/internal/v1/inventory/operations/by-idempotency-key/" + quote(key, safe="")
         request = Request(f"https://localhost:{self.inventory_port}{lookup}", headers={
             "Authorization": f"Bearer {self.inbound}", "X-Correlation-Id": command["correlationId"],
@@ -104,7 +120,8 @@ class CommitResponseLossFixture(Fixture):
         require(journal["operation"] == "COMMIT" and journal["orderId"] == command["orderId"]
                 and journal["reservationId"] == command["reservationId"]
                 and journal["intentId"] == command["intentId"] and journal["commandId"] == command["commandId"]
-                and journal["responsePayload"] == original, "Commit lookup did not return the original snapshot")
+                and journal["status"] == "COMMITTED" and journal["responsePayload"] == original,
+                "Commit lookup did not return the original snapshot")
         require(self.post(path, key, command) == (200, original), "Commit replay did not return the original snapshot")
         require(self.read_proof(command, "COMMIT") == proof and self.read_proof(reserve, "RESERVE") == reserve_proof,
                 "Commit replay changed a historical proof")
@@ -120,7 +137,13 @@ class CommitResponseLossFixture(Fixture):
             FROM inventory WHERE sku = 'SKU' AND store_id = 'STORE'
             """)
         require(counts == "7|0|3|1|1|1", f"Unexpected stock or duplicate Commit effect: {counts}")
-        print("PASS Commit response loss: original-key query and exact replay; one sale/journal/proof and one Commit Gate")
+        decisions = self.sql(self.order_db, f"""
+            SELECT count(*), count(*) FILTER (WHERE decision = 'ACCEPTED')
+            FROM gate_invocations WHERE intent_id = {sql_quote(command["intentId"])}::uuid
+            """)
+        require(decisions == "1|1", f"Expected one durable Commit Gate acceptance: {decisions}")
+        scenario = "Commit response loss + Inventory restart" if self.args.restart_inventory else "Commit response loss"
+        print(f"PASS {scenario}: original-key query and exact replay; one sale/journal/proof and one Commit Gate")
 
 
 def main():
@@ -129,6 +152,7 @@ def main():
     parser.add_argument("--pg-user", required=True)
     parser.add_argument("--psql", default="psql")
     parser.add_argument("--openssl", default="openssl")
+    parser.add_argument("--restart-inventory", action="store_true")
     with tempfile.TemporaryDirectory(prefix="commit-response-loss-") as folder:
         fixture = CommitResponseLossFixture(parser.parse_args(), Path(folder))
         try:
