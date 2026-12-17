@@ -75,6 +75,8 @@ class Fixture:
             raise RuntimeError(error.stderr.strip()) from None
 
     def boot(self, service, database, port, options):
+        if service == "inventory-service":
+            self.inventory_options = options
         root = Path(__file__).resolve().parents[3]
         jars = list((root / service / "target").glob("*-SNAPSHOT.jar"))
         require(len(jars) == 1, f"Build a Boot jar for {service} first")
@@ -98,6 +100,17 @@ class Fixture:
             except (OSError, HTTPError):
                 time.sleep(0.2)
         raise RuntimeError(f"{service} did not start:\n" + log.read_text(encoding="utf-8", errors="replace")[-5000:])
+
+    def restart_inventory(self):
+        previous = self.processes[-1]
+        require(previous.poll() is None, "Inventory process exited before the restart point")
+        previous.kill()
+        previous.wait(timeout=10)
+        self.boot("inventory-service", self.inventory_db, self.inventory_port, self.inventory_options)
+        replacement = self.processes[-1]
+        require(replacement.pid != previous.pid and replacement.poll() is None,
+                "Expected a new, live Inventory process")
+        print(f"Inventory restarted: PID {previous.pid} exited, PID {replacement.pid} is healthy over HTTPS")
 
     def start(self):
         for database in (self.order_db, self.inventory_db):
