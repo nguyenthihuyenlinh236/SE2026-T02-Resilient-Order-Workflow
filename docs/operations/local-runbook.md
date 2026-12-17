@@ -28,6 +28,26 @@ Trên Windows, bootstrap Notification cần script shell dùng LF. Nếu contain
 
 Chạy thử khi ngắt mạng **chưa được xác minh**. Khi Hà chạy rehearsal #66, ghi revision, artifact, lệnh, trạng thái health và kết quả kịch bản để bổ sung bằng chứng.
 
+### Checklist preflight trên máy demo
+
+Thực hiện checklist này trên một project Compose cô lập sau khi Hà chốt candidate và cung cấp artifact. Mỗi dòng phải có
+revision, thời gian UTC, lệnh đã chạy, expected, actual và đường dẫn log đã lọc. Không ghi credential, private key,
+session hoặc log daemon thô vào repository.
+
+| Hạng mục | Cách kiểm | Điều kiện đạt | Trạng thái hiện tại |
+|---|---|---|---|
+| Platform và artifact | Đối chiếu Linux amd64, candidate SHA, manifest, `SHA256SUMS` và 15 checksum của kit | SHA, kích thước và revision khớp artifact đã chốt | PREPARED; máy demo chưa xác minh |
+| Preload image | Đối chiếu `images.json`, reference, platform và digest bằng `docker image inspect`; dùng `--pull never` | Tất cả image được nạp sẵn đúng digest, không cần registry | NOT_RUN |
+| TLS/CA | Kiểm tra endpoint loopback, hostname trong certificate và trust store bằng CA được cấp | Handshake thành công với CA/hostname đúng; không dùng `-k` hoặc bỏ kiểm tra hostname | NOT_RUN |
+| Config và credential | Dùng env hoặc file ngoài repo, kiểm `docker compose config --quiet` sau khi nạp override | Không còn placeholder ngoài phạm vi fixture, project trỏ đúng DB/port cô lập | NOT_RUN |
+| Seed | Nạp seed thử vào DB riêng, ghi version và số dòng kiểm tra qua công cụ được cấp | Seed đúng revision, không sửa thủ công ledger, journal, stock hoặc state nghiệp vụ | NOT_RUN |
+| Health và migration | Chạy `docker compose up -d --wait --pull never --no-build`, kiểm `docker compose ps` và `/actuator/health` 8081–8083 | Ba backend trả HTTP 200/UP và Flyway không báo lỗi checksum | NOT_RUN |
+| Offline rehearsal | Tắt network sau preload, chạy đúng kịch bản đã chốt, lưu log và trạng thái cuối | Không có bước tải image/dependency; kết quả kịch bản khớp expected | NOT_RUN |
+
+Nếu một mục thiếu artifact, digest, CA, seed, credential thử hoặc health thì dừng tại mục đó và ghi `BLOCKED` hoặc
+`NOT_RUN` cùng nguyên nhân. Không suy ra runtime readiness từ checksum kit, CI xanh hoặc file inventory. Sau rehearsal,
+chỉ dọn container, network và volume thuộc project cô lập đã tạo, rồi ghi kết quả cleanup.
+
 ## Quan sát và xử lý
 
 | Tình huống | Kiểm tra và điểm dừng |
