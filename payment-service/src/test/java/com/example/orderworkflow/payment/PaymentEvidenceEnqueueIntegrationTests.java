@@ -8,6 +8,7 @@ import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
+import static org.mockito.Mockito.verifyNoMoreInteractions;
 
 import com.example.orderworkflow.payment.repository.CanonicalCaptureReplayRepository;
 import com.example.orderworkflow.payment.repository.PaymentEvidenceDeliveryClaims;
@@ -128,6 +129,35 @@ class PaymentEvidenceEnqueueIntegrationTests {
         assertThat(service.captureWithGate(command, grant(command))).isEqualTo(committed);
         assertThat(snapshot()).isEqualTo(beforeReplay);
         verify(gate).requireAccepted(eq(command), any(UUID.class), any(UUID.class));
+    }
+
+    @Test
+    void conflictingCaptureCommandPreservesExistingDelivery() {
+        seedAccount(175);
+        var command = command();
+        var service = service(true, cohort(command));
+        assertThat(service.captureWithGate(command, grant(command)).path("status").asText())
+                .isEqualTo("SUCCEEDED");
+        assertThat(jdbc.update("""
+                UPDATE payment_evidence_delivery
+                SET next_action = 'GET', attempt_count = 1, last_attempt_at = clock_timestamp(),
+                    next_attempt_at = clock_timestamp() + interval '5 minutes'
+                WHERE state = 'PENDING' AND next_action = 'POST'
+                """)).isOne();
+        String beforeConflict = snapshot();
+        var conflictingCommand = new CanonicalCaptureCommand(UUID.randomUUID(), command.correlationId(),
+                command.intentId(), command.claimToken(), command.generation(), command.payloadHash(), command.orderId(),
+                command.obligationId(), command.attemptId(), command.ownerPrincipalId(), command.amount(),
+                command.currency(), command.idempotencyKey());
+
+        assertThatThrownBy(() -> service.captureWithGate(conflictingCommand, grant(conflictingCommand)))
+                .isInstanceOfSatisfying(PaymentException.class, error -> {
+                    assertThat(error.status()).isEqualTo(409);
+                    assertThat(error.code()).isEqualTo("IDEMPOTENCY_KEY_CONFLICT");
+                });
+        assertThat(snapshot()).isEqualTo(beforeConflict);
+        verify(gate).requireAccepted(eq(command), any(UUID.class), any(UUID.class));
+        verifyNoMoreInteractions(gate);
     }
 
     @ParameterizedTest
