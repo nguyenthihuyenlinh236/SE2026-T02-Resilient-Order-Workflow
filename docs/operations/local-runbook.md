@@ -3,8 +3,8 @@
 ## Khởi động và xác minh
 
 1. Làm theo [README gốc](../../README.md#yêu-cầu) với JDK 17, Maven và Docker Compose v2. Ghi revision bằng `git rev-parse HEAD`. Dùng checkout và dữ liệu thử riêng.
-2. Tạo `.env` từ mẫu nếu chưa có. Điền thông tin thử cho PostgreSQL, RabbitMQ, Notification và capacity topology đã được duyệt. Terminal chạy Maven cần biến môi trường riêng. Kiểm `docker compose config --quiet` trước khi chạy và giữ bản cấu hình chứa credential trên máy.
-3. Chạy `docker compose up -d --wait`, kiểm `docker compose ps` cho PostgreSQL, DB bootstrap Notification, RabbitMQ và topology. Sau đó khởi động Order, Inventory và Payment theo [README](../../README.md#chạy-và-kiểm-tra). Flyway dùng migration đi kèm revision của từng service.
+2. Tạo `.env` từ mẫu nếu chưa có. Dùng credential thử mới, tổng hợp từ bên ngoài repository, cho Compose và cho từng JAR. Kiểm `docker compose config --quiet` sau khi nạp override để bắt lỗi cú pháp, rồi xác minh giá trị override thực tế qua cấu hình khởi động đã lọc mà không in credential. Không dùng fallback, giữ cấu hình chứa credential trên máy và dùng DB/port cô lập.
+3. Chạy `docker compose up -d --wait`, kiểm `docker compose ps` cho PostgreSQL, DB bootstrap Notification, RabbitMQ và topology. Compose chỉ khởi động hạ tầng. Dùng ba JAR đã kiểm của đúng revision, không rebuild hoặc tải thêm, khởi động Order, Inventory và Payment với external config đã duyệt theo [README](../../README.md#chạy-và-kiểm-tra). Flyway dùng migration đi kèm revision của từng service.
 4. Kiểm `/actuator/health` trên 8081, 8082 và 8083. Dừng khi health khác UP hoặc Flyway báo lỗi. Lưu tên service, revision và thông báo lỗi đã loại dữ liệu nhạy cảm. Xem hướng dẫn dừng trong README để giữ dữ liệu local.
 
 Compose local chạy một node PostgreSQL và một node RabbitMQ. Môi trường single-node không có HA và chỉ dùng để phát triển, kiểm thử hoặc diễn tập.
@@ -24,9 +24,29 @@ Trên Windows, bootstrap Notification cần script shell dùng LF. Nếu contain
 
 1. Chốt với Hà (#66/#69) revision và kịch bản chạy. Trên máy demo, chuẩn bị trước đúng image và artifact của revision đã chốt, gồm image hạ tầng, JAR backend và frontend nếu dùng. Đối chiếu digest hoặc checksum với bằng chứng phát hành có sẵn. Nếu kịch bản cần build hoặc chạy test tại chỗ, nạp sẵn dependencies Maven/npm và kiểm lệnh offline trước buổi demo.
 2. Chuẩn bị project Compose riêng, cấu hình cổng và credential thử, chứng chỉ TLS và CA đã được máy demo tin cậy, cùng seed cục bộ cho kịch bản đã chọn. Giữ khóa và credential ngoài repo. Kiểm tra khởi động và health trước khi tập ngắt mạng.
-3. Khi demo, dùng artifact đã nạp và endpoint loopback. Với Compose, dùng `docker compose up -d --wait --pull never --no-build` trên đúng project và env đã chuẩn bị. Không chạy bước cần registry, tải dependency hoặc truy cập Internet. Dừng nếu thiếu artifact, TLS hoặc seed.
+3. Khi demo, dùng artifact đã nạp và endpoint loopback. Với Compose, dùng `docker compose up -d --wait --pull never --no-build` trên đúng project và env đã chuẩn bị, sau đó khởi động riêng ba JAR đã kiểm bằng external config. Không rebuild, tải artifact/dependency hoặc chạy bước cần registry/Internet. Dừng nếu thiếu artifact, TLS, seed hoặc credential thử mới.
 
 Chạy thử khi ngắt mạng **chưa được xác minh**. Khi Hà chạy rehearsal #66, ghi revision, artifact, lệnh, trạng thái health và kết quả kịch bản để bổ sung bằng chứng.
+
+### Checklist preflight trên máy demo
+
+Thực hiện checklist này trên một project Compose cô lập sau khi Hà chốt candidate và cung cấp artifact. Mỗi dòng phải có
+revision, thời gian UTC, lệnh đã chạy, expected, actual và đường dẫn log đã lọc. Không ghi credential, private key,
+session hoặc log daemon thô vào repository.
+
+| Hạng mục | Cách kiểm | Điều kiện đạt | Trạng thái hiện tại |
+|---|---|---|---|
+| Platform và artifact | Đối chiếu Linux amd64, candidate SHA, manifest, `SHA256SUMS` và 15 checksum của kit | SHA, kích thước và revision khớp artifact đã chốt | PREPARED; máy demo chưa xác minh |
+| Preload image | Đối chiếu `images.json`, reference, platform và digest bằng `docker image inspect`; dùng `--pull never` | Tất cả image được nạp sẵn đúng digest, không cần registry | NOT_RUN |
+| TLS/CA | Kiểm tra endpoint loopback, hostname trong certificate và trust store bằng CA được cấp | Handshake thành công với CA/hostname đúng; không dùng `-k` hoặc bỏ kiểm tra hostname | NOT_RUN |
+| Config và credential | Dùng credential thử mới qua env/file ngoài repo cho Compose và từng JAR. `docker compose config --quiet` chỉ kiểm cú pháp. Xác minh override hiệu lực qua log/cấu hình đã lọc | Không còn fallback hoặc placeholder ngoài phạm vi fixture, project trỏ đúng DB/port cô lập, không lộ giá trị | NOT_RUN |
+| Seed | Nạp seed thử vào DB riêng, ghi version và số dòng kiểm tra qua công cụ được cấp | Seed đúng revision, không sửa thủ công ledger, journal, stock hoặc state nghiệp vụ | NOT_RUN |
+| Health và migration | Chạy Compose hạ tầng với `--pull never --no-build`, rồi khởi động ba JAR đã kiểm bằng external config. Kiểm `docker compose ps` và `/actuator/health` 8081–8083 | Ba backend trả HTTP 200/UP và Flyway không báo lỗi checksum | NOT_RUN |
+| Offline rehearsal | Tắt network sau preload, chạy đúng kịch bản đã chốt, lưu log và trạng thái cuối | Không có bước tải image/dependency; kết quả kịch bản khớp expected | NOT_RUN |
+
+Nếu một mục thiếu artifact, digest, CA, seed, credential thử hoặc health thì dừng tại mục đó và ghi `BLOCKED` hoặc
+`NOT_RUN` cùng nguyên nhân. Không suy ra runtime readiness từ checksum kit, CI xanh hoặc file inventory. Sau rehearsal,
+chỉ dọn container, network và volume thuộc project cô lập đã tạo, rồi ghi kết quả cleanup.
 
 ## Quan sát và xử lý
 
