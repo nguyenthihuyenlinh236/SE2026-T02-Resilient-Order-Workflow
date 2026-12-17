@@ -24,19 +24,7 @@ class CommitResponseLossFixture(Fixture):
     def boot(self, service, database, port, options):
         if service == "inventory-service":
             options = dict(options, INVENTORY_ORDER_GATE_ORIGIN=f"https://127.0.0.1:{self.proxy.server_port}")
-            self.inventory_options = options
         super().boot(service, database, port, options)
-
-    def restart_inventory(self):
-        previous = self.processes[-1]
-        require(previous.poll() is None, "Inventory process exited before the restart point")
-        previous.kill()
-        previous.wait(timeout=10)
-        self.boot("inventory-service", self.inventory_db, self.inventory_port, self.inventory_options)
-        replacement = self.processes[-1]
-        require(replacement.pid != previous.pid and replacement.poll() is None,
-                "Expected a new, live Inventory process")
-        print(f"Inventory restarted: PID {previous.pid} exited, PID {replacement.pid} is healthy over HTTPS")
 
     def lose_commit_response(self, path, key, command):
         upstream = []

@@ -2,6 +2,7 @@
 
 Build with mvn -pl order-service,inventory-service -am -DskipTests package.
 Pass --pg-port and --pg-user for an isolated test server, plus --psql/--openssl if needed.
+Pass --restart-inventory to recover after replacing the Inventory process on the same database.
 """
 
 import argparse
@@ -99,6 +100,9 @@ class ReserveResponseLossFixture(Fixture):
         committed = self.snapshot()
         require(len(self.decisions) == 1 and self.decisions[0][0] == 200
                 and self.decisions[0][1]["decision"] == "ACCEPTED", "Expected one real Gate acceptance")
+        if self.args.restart_inventory:
+            self.restart_inventory()
+            require(self.snapshot() == committed, "Inventory restart changed the committed snapshot")
         path = "/internal/v1/inventory/operations/by-idempotency-key/" + quote(key, safe="")
         request = Request(f"https://localhost:{self.inventory_port}{path}", headers={
             "Authorization": f"Bearer {self.inbound}", "X-Correlation-Id": command["correlationId"],
@@ -124,7 +128,13 @@ class ReserveResponseLossFixture(Fixture):
             FROM inventory WHERE sku = 'SKU' AND store_id = 'STORE'
             """)
         require(counts == "10|3|0|1|1|1", f"Reserve effect occurred more or less than once: {counts}")
-        print("PASS Reserve response loss: committed before HTTP disconnect; original-key query and exact replay; "
+        decisions = self.sql(self.order_db, f"""
+            SELECT count(*), count(*) FILTER (WHERE decision = 'ACCEPTED')
+            FROM gate_invocations WHERE intent_id = {sql_quote(command["intentId"])}::uuid
+            """)
+        require(decisions == "1|1", f"Expected one durable Reserve Gate acceptance: {decisions}")
+        scenario = "Reserve response loss + Inventory restart" if self.args.restart_inventory else "Reserve response loss"
+        print(f"PASS {scenario}: committed before HTTP disconnect; original-key query and exact replay; "
               "reserved=3/10, one Reservation/journal/proof, one Gate acceptance")
 
 
@@ -134,6 +144,7 @@ def main():
     parser.add_argument("--pg-user", required=True)
     parser.add_argument("--psql", default="psql")
     parser.add_argument("--openssl", default="openssl")
+    parser.add_argument("--restart-inventory", action="store_true")
     with tempfile.TemporaryDirectory(prefix="reserve-response-loss-") as folder:
         fixture = ReserveResponseLossFixture(parser.parse_args(), Path(folder))
         try:
