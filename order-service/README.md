@@ -88,6 +88,74 @@ request -X POST -H @"$tmp/csrf" "$api/auth/logout"
 - GET trả 200, `Cache-Control: no-store`, trạng thái hiện tại, thời gian, correlationId, store, snapshot giá từng item và tổng tiền dạng chuỗi thập phân, currency, consentReference, reservationStatus, obligationId, currentAttemptId và attempts. Owner nhận gợi ý retry hiện hành. OPERATOR có grant đúng đơn chỉ được đọc, luôn nhận canRetryPayment=false và retryReason=null. attempts[].retryable mô tả kết quả nghiệp vụ.
 - GET trả 400 INVALID_IDENTIFIER nếu ID sai, 401 UNAUTHENTICATED nếu phiên không hợp lệ, 403 ORDER_ACCESS_DENIED nếu thiếu quyền hoặc 404 ORDER_NOT_FOUND nếu không có đơn.
 
+## Cấu hình xác thực Order
+
+### Credential theo chiều gọi
+
+Cấp bí mật độc lập cho từng dòng qua kho bí mật của môi trường. Chỉ chia sẻ giá trị giữa bên gọi và bên xác minh cùng dòng. Không ghi giá trị vào Git, URL, log hay tham số dòng lệnh.
+
+| Chiều HTTPS | Biến phía gọi | Biến phía nhận |
+|---|---|---|
+| Inventory → Order | `ORDER_INTERNAL_INVENTORY_TOKEN` | `ORDER_INTERNAL_INVENTORY_TOKEN` |
+| Payment → Order | `ORDER_INTERNAL_PAYMENT_TOKEN` | `ORDER_INTERNAL_PAYMENT_TOKEN` |
+| Order → Inventory (đọc proof) | `ORDER_EVIDENCE_INVENTORY_PROOF_TOKEN` | `INVENTORY_INTERNAL_ORDER_TOKEN` |
+| Order → Payment (đọc proof) | `ORDER_EVIDENCE_PAYMENT_PROOF_TOKEN` | `PAYMENT_INTERNAL_ORDER_TOKEN` |
+
+Order mặc định đọc hai token inbound là chuỗi rỗng. Bỏ trống một bên sẽ vô hiệu xác thực bên đó. Có thể bỏ trống cả hai. Giá trị khác rỗng phải khớp `[A-Za-z0-9_-]{43,128}`, không kèm tiền tố Bearer. Sai định dạng hoặc trùng giá trị giữa hai bên khiến việc tạo `ServiceCredentials` thất bại. Order xác định principal từ credential, kiểm quyền theo operation và tài nguyên. Chỉ Payment có quyền đọc Capture authority.
+
+Đặt `ORDER_EVIDENCE_INVENTORY_PROOF_URL` và `ORDER_EVIDENCE_PAYMENT_PROOF_URL` theo owner cần tra cứu. Mỗi URL là origin HTTPS có host, path rỗng hoặc `/`, không có userinfo, query hay fragment. Khi đặt URL phải cấp token tương ứng. Client dùng TLS mặc định của JVM hoặc tên Spring SSL bundle đã cấu hình qua `ORDER_EVIDENCE_PROOF_SSL_BUNDLE`. Tin cậy CA của owner và giữ kiểm tra hostname. Thiếu đích thì không thể xác minh proof. Không chuyển tiếp cookie, CSRF hay Authorization của người dùng.
+
+### Phiên trình duyệt và ví dụ API14
+
+| Biến | Mặc định | Ý nghĩa |
+|---|---|---|
+| `ORDER_AUTH_SECURE_COOKIES` | `false` | Đặt `true` khi phục vụ qua HTTPS như demo |
+| `ORDER_AUTH_IDLE_TIMEOUT` | `15m` | Thời gian không hoạt động |
+| `ORDER_AUTH_ABSOLUTE_TIMEOUT` | `8h` | Tuổi tối đa của phiên |
+| `ORDER_AUTH_RATE_WINDOW` | `1m` | Cửa sổ giới hạn |
+| `ORDER_AUTH_LOGIN_LIMIT` | `10` | Giới hạn login |
+| `ORDER_AUTH_CSRF_LIMIT` | `60` | Giới hạn bootstrap CSRF |
+| `ORDER_AUTH_RATE_SOURCES` | `4096` | Số nguồn theo dõi |
+
+Ví dụ public cùng origin trong khối Bash đầu trang dùng `GET /api/v1/auth/csrf`, gửi `X-CSRF-TOKEN` cùng JSON đăng nhập tới `POST /api/v1/auth/login`, giữ phiên mới và lấy lại CSRF. Dùng `GET /api/v1/auth/me` để đọc principal rồi `POST /api/v1/auth/logout` với CSRF mới. Không in cookie hay token.
+
+Hai mẫu GET độc lập dưới đây dùng HTTPS trực tiếp đến Order, không dùng helper trình duyệt. Thay các trường trong ngoặc bằng dữ liệu tương ứng trong bộ nhớ client. Mỗi header chỉ xuất hiện một lần. Đọc Evidence cần đúng service nguồn, không có body hay mutation key. Đọc Capture authority cần command của intent cùng correlation tương ứng.
+
+```http
+GET /internal/v1/saga/evidence/{evidenceId} HTTP/1.1
+Host: <order-host>
+Authorization: Bearer <source-credential>
+X-Correlation-Id: <correlation-id>
+```
+
+```http
+GET /internal/v1/saga/capture-attempt-authorities/{intentId} HTTP/1.1
+Host: <order-host>
+Authorization: Bearer <payment-credential>
+X-Correlation-Id: <correlation-id>
+X-Command-Id: <command-id>
+```
+
+Thiếu hoặc sai credential trả 401. Service thiếu quyền thao tác trả 403. Kết quả tra cứu 404 không chứng minh `NO_EFFECT`.
+
+### Bằng chứng kiểm thử
+
+| Yêu cầu | Kiểm thử |
+|---|---|
+| FR-16, BR-19, AC-12.1 | `OrderGateAuthorityIntegrationTests.attemptHttpChecksSessionCsrfCurrentRoleAndOwnerBeforeReplay` kiểm quyền trước replay. `SessionIndependentRecoveryIntegrationTests.expiredCustomerCannotReplayButSuccessorRecoversTheCommittedReserve` (#139) kiểm recovery sau khi phiên hết hạn. |
+| NFR-08, API14 §13.1 | `OrderAuthIntegrationTests` kiểm phiên, CSRF, same-origin và giới hạn đăng nhập. |
+| NFR-08, API14 §13.2 | `ServiceCredentialsTests` kiểm constructor, principal, tập quyền và thông báo lỗi an toàn. Phạm vi unit test không bao gồm toàn bộ quá trình khởi động Spring. |
+| Cách ly credential qua HTTPS | `RealInventoryReserveIntegrationTests` (#145) và `RealPaymentSecurityIntegrationTests` (#148) dùng Boot JAR riêng khi chạy opt-in. |
+
+Tại baseline `3ef9e6b`, #139, #145 và #148 đã tích hợp. Kiểm thử biên cửa sổ rate limit và chẩn đoán bổ sung của #155 còn chờ merge tại thời điểm đối chiếu.
+
+Chạy từ gốc repository với JDK 17 và Maven. Lệnh thứ hai cần Docker để chạy PostgreSQL qua Testcontainers.
+
+```bash
+mvn -B -pl order-service -am -Dsurefire.failIfNoSpecifiedTests=false -Dtest=ServiceCredentialsTests test
+mvn -B -pl order-service -am -Dsurefire.failIfNoSpecifiedTests=false -Dtest=ServiceCredentialsTests,OrderAuthIntegrationTests,OrderGateAuthorityIntegrationTests,SessionIndependentRecoveryIntegrationTests test
+```
+
 ## CR-O01-GET-01 — Quản trị Operator đọc đơn
 
 Ở profile `demo`, cung cấp đồng thời `ORDER_DEMO_OPERATOR_PRINCIPAL_ID`, `ORDER_DEMO_OPERATOR_USERNAME` và `ORDER_DEMO_OPERATOR_PASSWORD` qua kho bí mật lúc chạy. Bỏ trống cả ba để không tạo tài khoản. Seed chỉ thêm OPERATOR chưa có quyền, không ghi đè tài khoản hay phục hồi quyền khi restart.
