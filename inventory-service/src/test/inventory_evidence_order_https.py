@@ -5,6 +5,8 @@ Build Order and Inventory Boot jars first. This fixture needs psql, OpenSSL, Jav
 
 import argparse
 from collections import Counter
+from datetime import datetime
+import hashlib
 import http.client
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
@@ -20,7 +22,7 @@ from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
 sys.dont_write_bytecode = True
-from forward_gate_https import Fixture, require, run, uid
+from forward_gate_https import Fixture, canonical, require, run, uid
 
 
 class DeliveryFixture(Fixture):
@@ -169,6 +171,49 @@ class DeliveryFixture(Fixture):
             INVENTORY_SENDER_PID_MARKER=str(marker), INVENTORY_PREVIOUS_SENDER_PID=str(previous_pid or "")))
         return int(marker.read_text(encoding="utf-8"))
 
+    def order_authority_snapshot(self):
+        tables = ("orders", "sagas", "saga_intents", "saga_steps", "saga_attempts", "gate_invocations",
+                  "payment_obligations", "payment_attempts", "outbox_events")
+        rows = [f"(SELECT jsonb_agg(to_jsonb(t) ORDER BY to_jsonb(t)::text) FROM {table} t)" for table in tables]
+        return self.sql(self.order_db, "SELECT jsonb_build_array(" + ", ".join(rows) + ")")
+
+    def verify_restart_confirmed_by_get(self):
+        self.seed()
+        reserve = self.reserve()
+        proof = self.read_proof(reserve, "RESERVE")
+        envelope = {key: value for key, value in proof.items()
+                    if key not in {"result", "commandKey", "closure", "tombstone"}}
+        require(len(envelope) == 16, "Expected the exact owner evidence fields")
+        preimage = {key: value for key, value in envelope.items() if key != "evidenceHash"}
+        require(hashlib.sha256(canonical(preimage).encode()).hexdigest() == envelope["evidenceHash"],
+                "Owner evidence hash mismatch")
+        inventory_before = self.snapshot()
+        order_before = self.order_authority_snapshot()
+        start = len(self.events)
+        self.drop_post = True
+        original = self.pump("persistsGetAfterLostPostReceipt")
+        replacement = self.pump("completesPersistedGetInNewJvm", previous_pid=original)
+        require(replacement != original, "Expected a replacement JVM")
+        events = self.events[start:]
+        require([(kind, status, dropped) for kind, status, _, _, dropped, _ in events]
+                == [("B0", 200, False), ("POST", 202, True), ("GET", 200, False)],
+                "Expected one B0, one dropped POST receipt and one delivered GET")
+        callback, post, lookup = events
+        require(callback[2] == proof and json.loads(post[3]) == envelope and lookup[2]["evidence"] == envelope,
+                "B0, POST and GET did not preserve the exact proof or envelope")
+        receipt = post[2]
+        received = lookup[2]["receivedAt"]
+        require(receipt["disposition"] == "ACCEPTED" and receipt["evidenceId"] == envelope["evidenceId"]
+                and received == receipt["receivedAt"], "GET did not return the committed receipt identity/time")
+        stored = self.sql(self.inventory_db, "SELECT receipt_received_at FROM inventory_evidence_delivery")
+        require(datetime.fromisoformat(stored) == datetime.fromisoformat(received), "Persisted receipt time differed")
+        require(self.sql(self.order_db, "SELECT count(*) FROM verified_evidence WHERE source_service='inventory-service'")
+                == "1", "Expected exactly one durable Inventory Evidence")
+        require(self.snapshot() == inventory_before, "Delivery modified Inventory effect or owner proof")
+        require(self.order_authority_snapshot() == order_before, "Delivery changed Order authority or effects")
+        print(f"PASS F02-A2-GET: JVM {original} -> {replacement}; exact GET 200, DELIVERED after 2 attempts; "
+              "one Evidence and one B0; no follow-up request")
+
     def verify(self):
         self.seed()
         reserve = self.reserve()
@@ -246,18 +291,19 @@ def main():
     parser.add_argument("--openssl", default="openssl")
     parser.add_argument("--maven-repo")
     args = parser.parse_args()
-    with tempfile.TemporaryDirectory(prefix="inventory-evidence-order-") as folder:
-        fixture = DeliveryFixture(args, Path(folder))
-        try:
-            fixture.start()
-            fixture.verify()
-        except Exception:
-            with fixture.lock:
-                print("Relay events:", [(kind, status, dropped, round(elapsed, 3))
-                                        for kind, status, _, _, dropped, elapsed in fixture.events])
-            raise
-        finally:
-            fixture.close()
+    for scenario in (DeliveryFixture.verify_restart_confirmed_by_get, DeliveryFixture.verify):
+        with tempfile.TemporaryDirectory(prefix="inventory-evidence-order-") as folder:
+            fixture = DeliveryFixture(args, Path(folder))
+            try:
+                fixture.start()
+                scenario(fixture)
+            except Exception:
+                with fixture.lock:
+                    print("Relay events:", [(kind, status, dropped, round(elapsed, 3))
+                                            for kind, status, _, _, dropped, elapsed in fixture.events])
+                raise
+            finally:
+                fixture.close()
 
 
 if __name__ == "__main__":
