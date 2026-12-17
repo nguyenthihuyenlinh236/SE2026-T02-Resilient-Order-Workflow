@@ -98,6 +98,24 @@ class InventoryEvidenceOrderHttpsIT {
     }
 
     @Test
+    void completesPersistedGetInNewJvm() throws Exception {
+        assertPreviousSenderExited();
+        assertDelivery("PENDING", "GET", 1);
+        awaitPersistedDue();
+        assertThat(sender.runOnce()).isTrue();
+        assertDelivery("DELIVERED", null, 2);
+        assertThat(jdbc.queryForMap("""
+                SELECT confirmation_source, claim_token, lease_until, next_attempt_at, receipt_disposition
+                FROM inventory_evidence_delivery
+                """)).containsEntry("confirmation_source", "GET").containsEntry("claim_token", null)
+                .containsEntry("lease_until", null).containsEntry("next_attempt_at", null)
+                .containsEntry("receipt_disposition", null);
+        assertCompletionLeaseMargins(1);
+        assertThat(sender.runOnce()).isFalse();
+        recordPid();
+    }
+
+    @Test
     void resumesPersistedGetInNewJvm() throws Exception {
         assertPreviousSenderExited();
         assertDelivery("PENDING", "GET", 1);
