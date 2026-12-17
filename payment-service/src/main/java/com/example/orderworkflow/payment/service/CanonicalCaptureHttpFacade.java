@@ -26,7 +26,7 @@ public final class CanonicalCaptureHttpFacade {
             CanonicalCaptureReplayRepository replay, CanonicalCaptureService capture,
             @Value("${payment.capture.http.fixture-cohort:}") String configuredCohort,
             @Value("${payment.capture.http.authority-origin:}") String authorityOrigin,
-            @Value("${PAYMENT_INTERNAL_ORDER_TOKEN:}") String authorityToken,
+            @Value("${ORDER_INTERNAL_PAYMENT_TOKEN:}") String authorityToken,
             @Value("${payment.capture.http.authority-connect-timeout-ms:500}") long connectTimeoutMs) {
         this.replay = replay;
         this.cohort = parseCohort(configuredCohort);
@@ -43,12 +43,11 @@ public final class CanonicalCaptureHttpFacade {
     }
 
     public JsonNode capture(CanonicalCaptureCommand command) {
-        var existing = replay.replayForAuthenticatedOrder(command);
-        if (existing.isPresent()) return existing.orElseThrow();
         if (adapter == null || !cohort.contains(cohortKey(command))) {
-            throw new PaymentException(503, "SERVICE_UNAVAILABLE",
-                    "Canonical Capture authority is unavailable");
+            return replay.replayForAuthenticatedOrder(command).orElseThrow(() ->
+                    new PaymentException(503, "SERVICE_UNAVAILABLE", "Canonical Capture authority is unavailable"));
         }
+        // The adapter includes authenticated replay in its monotonic budget.
         return adapter.captureAuthenticated(command);
     }
 

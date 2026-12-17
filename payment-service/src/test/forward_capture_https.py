@@ -72,9 +72,11 @@ class CaptureFixture(Fixture):
             "ORDER_EVIDENCE_PROOF_PAYMENT_BASE_URL": f"https://localhost:{self.payment_port}",
             "ORDER_EVIDENCE_PROOF_PAYMENT_BEARER_TOKEN": self.inbound,
         })
-        self.boot("payment-service", self.payment_db, self.payment_port, {
+        self.payment_options = {
             **tls_options, "PAYMENT_INTERNAL_ORDER_TOKEN": self.inbound,
-        })
+            "PAYMENT_CAPTURE_HTTP_FIXTURE_COHORT": "",
+        }
+        self.boot("payment-service", self.payment_db, self.payment_port, self.payment_options)
 
     def seed_capture(self, number=1):
         order, reservation = f"ORD-{number}", f"RES-{number}"
@@ -161,6 +163,8 @@ class CaptureFixture(Fixture):
                     return
                 fixture.authority_calls += 1
                 mode = fixture.mode
+                if mode == "race":
+                    fixture.overlap.wait(timeout=0.5)
                 if mode == "authority-timeout":
                     time.sleep(2)
                     return
@@ -173,6 +177,9 @@ class CaptureFixture(Fixture):
                                            ("Authorization", "X-Command-Id", "X-Correlation-Id")})
                         upstream = connection.getresponse()
                         body = upstream.read()
+                        if fixture.args.canonical_http and upstream.status in (404, 409):
+                            self.send_error(upstream.status)
+                            return
                         print(f"Order authority HTTPS status={upstream.status} upstream_ms="
                               f"{(time.monotonic() - start) * 1000:.0f}", flush=True)
                         require(upstream.status == 200, f"Unexpected Order authority status {upstream.status}")
@@ -218,6 +225,7 @@ class CaptureFixture(Fixture):
                 self.wfile.write(payload)
 
             def forward_gate(self):
+                fixture.gate_calls += 1
                 mode = fixture.mode
                 if mode == "timeout":
                     time.sleep(2)
@@ -248,6 +256,7 @@ class CaptureFixture(Fixture):
                 pass
 
         self.authority_calls = 0
+        self.gate_calls = 0
         self.real_authority_reads = 0
         self.accepted_targets = []
         with ThreadingHTTPServer(("127.0.0.1", 0), Authority) as authority:
@@ -257,6 +266,10 @@ class CaptureFixture(Fixture):
             worker = Thread(target=authority.serve_forever, daemon=True)
             worker.start()
             try:
+                if self.args.canonical_http:
+                    from canonical_capture_http import verify_http
+                    verify_http(self, authority.server_port, wire)
+                    return
                 self.run_capture_test(authority.server_port)
             finally:
                 authority.shutdown()
@@ -372,7 +385,10 @@ def main():
                         help="exercise the 5 s Payment profile with fixture authority and Gate success")
     parser.add_argument("--integrated-authority", action="store_true",
                         help="exercise the 5 s Payment profile with integrated Order authority and Gate")
+    parser.add_argument("--canonical-http", action="store_true", help="exercise Payment HTTPS with real Order")
     args = parser.parse_args()
+    if args.canonical_http:
+        args.integrated_authority = True
     if args.integrated_authority:
         args.experimental_authority = True
     with tempfile.TemporaryDirectory(prefix="payment-forward-capture-") as folder:
