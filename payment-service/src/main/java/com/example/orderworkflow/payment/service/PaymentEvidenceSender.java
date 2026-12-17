@@ -15,11 +15,13 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
+import java.security.cert.CertificateException;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.format.DateTimeParseException;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.atomic.AtomicInteger;
+import javax.net.ssl.SSLPeerUnverifiedException;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
@@ -93,11 +95,24 @@ public class PaymentEvidenceSender {
         try {
             reply = client.exchange(claim, evidence);
         } catch (IOException unavailable) {
-            retryUnconfirmed(claim);
+            if (isPeerVerificationFailure(unavailable)) {
+                hold(claim, claim.action() == Action.POST ? Failure.POST_UNAUTHENTICATED : Failure.GET_CLIENT_ERROR);
+            } else {
+                retryUnconfirmed(claim);
+            }
             return;
         }
         if (claim.action() == Action.POST) handlePost(claim, evidence, reply);
         else handleGet(claim, evidence, reply);
+    }
+
+    private static boolean isPeerVerificationFailure(IOException failure) {
+        for (Throwable cause = failure; cause != null; cause = cause.getCause()) {
+            if (cause instanceof CertificateException || cause instanceof SSLPeerUnverifiedException) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private static Duration proofTimeRemaining(long deadline) {

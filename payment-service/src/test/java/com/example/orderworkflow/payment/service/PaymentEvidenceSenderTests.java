@@ -19,14 +19,18 @@ import com.example.orderworkflow.payment.service.PaymentEvidenceHttpsClient.Repl
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import java.io.IOException;
+import java.net.SocketTimeoutException;
 import java.math.BigInteger;
 import java.nio.charset.StandardCharsets;
 import java.time.Instant;
 import java.util.Optional;
 import java.util.UUID;
+import javax.net.ssl.SSLException;
+import javax.net.ssl.SSLPeerUnverifiedException;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.boot.test.context.runner.ApplicationContextRunner;
 import org.springframework.transaction.TransactionSystemException;
@@ -42,6 +46,56 @@ class PaymentEvidenceSenderTests {
     private final JsonNode envelope = json.createObjectNode()
             .put("evidenceId", "evidence-1").put("operation", "CAPTURE").put("commandId", UUID.randomUUID().toString())
             .put("resourceVersion", BigInteger.ONE);
+
+    @ParameterizedTest
+    @EnumSource(Action.class)
+    void untrustedCaHoldsWithoutSendingAnHttpRequest(Action action) throws Exception {
+        try (var https = new EvidenceHttpsFixture()) {
+            var realClient = new PaymentEvidenceHttpsClient(https.origin(), TOKEN, null);
+            try {
+                var claim = prepare(action);
+                var actualSender = new PaymentEvidenceSender(claims, proofs, realClient);
+                assertThat(actualSender.runOnce()).isTrue();
+                verifyTlsHoldAndNoRetry(claim);
+                verify(claims).claimNext(any(Queue.class));
+                when(claims.claimNext(any(Queue.class))).thenReturn(Optional.empty());
+                assertThat(actualSender.runOnce()).isFalse();
+                assertThat(https.requests).isEmpty();
+            } finally {
+                realClient.close();
+            }
+        }
+    }
+
+    @ParameterizedTest
+    @EnumSource(Action.class)
+    void wrappedHostnameVerificationFailureHolds(Action action) throws Exception {
+        var claim = prepare(action);
+        when(client.exchange(claim, envelope))
+                .thenThrow(new IOException("transport wrapper", new SSLPeerUnverifiedException("fixture mismatch")));
+        assertThat(sender.runOnce()).isTrue();
+        verifyTlsHoldAndNoRetry(claim);
+        verify(client).exchange(claim, envelope);
+        verifyNoMoreInteractions(client);
+    }
+
+    @ParameterizedTest
+    @EnumSource(Action.class)
+    void wrappedTlsTimeoutStillRetries(Action action) throws Exception {
+        var claim = prepare(action);
+        when(client.exchange(claim, envelope))
+                .thenThrow(new SSLException("fixture timeout", new SocketTimeoutException()));
+        assertThat(sender.runOnce()).isTrue();
+        verify(claims).retry(claim, action == Action.POST ? Action.GET : Action.POST,
+                action == Action.POST ? Failure.POST_UNCERTAIN : Failure.GET_UNCONFIRMED);
+        verify(client).exchange(claim, envelope);
+        verifyNoMoreInteractions(client);
+    }
+
+    private void verifyTlsHoldAndNoRetry(Claim claim) {
+        verify(claims).hold(claim, claim.action() == Action.POST ? Failure.POST_UNAUTHENTICATED : Failure.GET_CLIENT_ERROR);
+        verify(claims, org.mockito.Mockito.never()).retry(any(), any(), any());
+    }
 
     @Test
     void senderAndClientAreAbsentByDefault() {
