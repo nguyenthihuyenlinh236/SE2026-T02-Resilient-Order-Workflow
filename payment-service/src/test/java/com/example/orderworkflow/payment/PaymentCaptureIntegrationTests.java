@@ -831,17 +831,39 @@ class PaymentCaptureIntegrationTests {
     }
 
     @Test
+    void refundRejectsInProgressCaptureWithoutChangingPaymentState() {
+        var f = effectFixture("refund_in_progress_capture", 100);
+        UUID attempt = insertAttempt(f.jdbc(), f.obligation(), 1, false);
+        var paymentId = f.jdbc().queryForObject("""
+                SELECT payment_id FROM payment_attempts
+                WHERE attempt_id = ? AND status = 'IN_PROGRESS' AND debit_evidence IS NULL
+                """, String.class, attempt);
+        var identity = new CanonicalRefundIdentity("ORDER-1", paymentId,
+                CanonicalRefundIdentity.Reason.ORDER_FAILED, UUID.randomUUID(), UUID.randomUUID());
+        var grant = refundGrant(f, identity, "REFUND-IN-PROGRESS-CAPTURE", 1);
+        var service = new CanonicalRefundService(f.effects(), new RefundQueryRepository(f.jdbc()));
+        var before = refundState(f.jdbc());
+
+        assertThatThrownBy(() -> f.tx().execute(status -> service.refund(identity, grant)))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("Attempt does not match the verified obligation");
+        assertThat(refundState(f.jdbc())).isEqualTo(before);
+    }
+
+    @Test
     void refundRejectsCaptureBoundToAnotherOrderBeforeWritingCredit() {
         var f = effectFixture("refund_wrong_order_binding", 100);
         var verified = captureForRefund(f);
         var wrongOrder = new CanonicalRefundIdentity("ORDER-OTHER", verified.paymentId(), verified.reason(),
                 verified.intentId(), verified.commandId());
+        var before = refundState(f.jdbc());
 
         assertThatThrownBy(() -> f.tx().execute(status ->
                 new CanonicalRefundService(f.effects(), new RefundQueryRepository(f.jdbc()))
                         .refund(wrongOrder, refundGrant(f, wrongOrder, "REFUND-WRONG-ORDER", 1))))
                 .isInstanceOf(IllegalStateException.class)
                 .hasMessageContaining("Active obligation does not match the verified account");
+        assertThat(refundState(f.jdbc())).isEqualTo(before);
         assertThat(f.jdbc().queryForObject("SELECT count(*) FROM refund_obligations", Integer.class)).isZero();
         assertThat(f.jdbc().queryForObject("SELECT count(*) FROM payment_ledger WHERE direction = 'CREDIT'",
                 Integer.class)).isZero();
