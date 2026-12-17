@@ -3,6 +3,7 @@ package com.example.orderworkflow.order;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+import java.math.BigDecimal;
 import java.sql.Timestamp;
 import java.time.Duration;
 import java.time.Instant;
@@ -21,10 +22,17 @@ import com.example.orderworkflow.order.repository.DurableRetryRepository.Owner;
 import com.example.orderworkflow.order.repository.DurableRetryRepository.RecoveryCandidate;
 import com.example.orderworkflow.order.repository.DurableRetryRepository.RecoveryDisposition;
 import com.example.orderworkflow.order.repository.DurableRetryRepository.StoppedExecution;
+import com.example.orderworkflow.order.repository.OrderStateRepository;
 import com.example.orderworkflow.order.repository.SagaPersistenceRepository;
+import com.example.orderworkflow.order.repository.SagaPersistenceRepository.ClosureJournal;
+import com.example.orderworkflow.order.repository.SagaPersistenceRepository.Evidence;
 import com.example.orderworkflow.order.repository.SagaPersistenceRepository.Intent;
 import com.example.orderworkflow.order.repository.SagaRepository;
+import com.example.orderworkflow.order.service.CompensationIntentCoordinator;
+import com.example.orderworkflow.order.service.OrderStateMachine;
+import com.example.orderworkflow.order.service.RefundEvidenceProgress;
 import com.example.orderworkflow.order.service.RecoveryCoordinator;
+import com.example.orderworkflow.order.service.RecoveryCoordinator.ExhaustionDisposition;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -62,6 +70,10 @@ class RecoveryCoordinatorIntegrationTests {
     @Autowired SagaRepository sagas;
     @Autowired DurableRetryRepository retry;
     @Autowired RecoveryCoordinator coordinator;
+    @Autowired OrderStateRepository orders;
+    @Autowired CompensationIntentCoordinator compensation;
+    @Autowired RefundEvidenceProgress refunds;
+    @Autowired OrderStateMachine machine;
     @Autowired PlatformTransactionManager transactions;
 
     @BeforeEach
@@ -318,6 +330,301 @@ class RecoveryCoordinatorIntegrationTests {
         assertThat(coordinator.runPage(null, 2, 1, LEASE, Map.of(), Map.of()).outcomes()).isEmpty();
         assertThat(sagas.findAttempts(step)).hasSize(1);
         assertThat(snapshotClaim(saga)).containsEntry("claim_token", saga.owner().token());
+    }
+
+    private static final Duration LOCK_TIMEOUT = Duration.ofSeconds(1);
+    private static final String HASH = "a".repeat(64);
+    private static final BigDecimal TOTAL = new BigDecimal("100.00");
+
+    private record Exhausted(Fixture saga, UUID step, UUID proof, Intent commit) {}
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void proofPageRestoresAfterCommittedClosureWithoutChangingRetryHistory(boolean failure) {
+        var work = exhausted("1", failure);
+        var f = work.saga();
+        var held = snapshotClaim(f);
+        assertThat(page(Map.of(f.sagaId(), f.owner())).outcomes()).extracting(RecoveryCoordinator.ExhaustionOutcome::disposition)
+                .containsExactly(ExhaustionDisposition.SKIPPED);
+        assertThat(snapshotClaim(f)).isEqualTo(held);
+        closeCommit(work, work.commit());
+        assertThat(retry.scanRecovery(null, 10)).isEmpty();
+        var business = businessSnapshot(f);
+
+        var recovered = page(Map.of(f.sagaId(), f.owner()));
+        assertThat(recovered.outcomes()).extracting(RecoveryCoordinator.ExhaustionOutcome::disposition)
+                .containsExactly(ExhaustionDisposition.RESTORED);
+        assertThat(recovered.acquiredClaims()).isEmpty();
+        assertThat(businessSnapshot(f)).isEqualTo(business);
+        assertThat(jdbc.queryForMap("SELECT status FROM orders WHERE order_id=?", f.id()))
+                .containsEntry("status", failure ? "COMPENSATING" : "EXPIRING");
+        assertThat(audits(f)).isOne();
+        var restored = snapshotClaim(f);
+        assertThat(page(Map.of()).outcomes()).isEmpty();
+        assertThat(orders.reevaluateExhaustedCompensation(f.id(), f.owner().token(), f.owner().generation(),
+                work.proof(), LOCK_TIMEOUT)).isFalse();
+        assertThat(snapshotClaim(f)).isEqualTo(restored);
+        if (!failure) {
+            assertThat(machine.expire(f.id(), f.owner().token(), f.owner().generation()))
+                    .isEqualTo(OrderStateMachine.Transition.APPLIED);
+            var terminal = businessSnapshot(f);
+            assertThat(page(Map.of()).outcomes()).isEmpty();
+            assertThat(businessSnapshot(f)).isEqualTo(terminal);
+            assertThat(audits(f)).isOne();
+        }
+    }
+
+    @Test
+    void restartAfterClosureAndClaimFencesStaleCandidateAndRestoresOnceAcrossTwoCallers() throws Exception {
+        var work = exhausted("1", false);
+        var f = work.saga();
+        closeCommit(work, work.commit());
+        var stale = orders.scanExhaustionRecovery(null, 1).get(0);
+        assertThat(page(Map.of()).outcomes()).extracting(RecoveryCoordinator.ExhaustionOutcome::disposition)
+                .containsExactly(ExhaustionDisposition.SKIPPED);
+        clock(START.plus(LEASE));
+        var abandoned = orders.prepareExhaustionRecovery(stale, null, stale.generation(), LEASE, LOCK_TIMEOUT)
+                .orElseThrow();
+        assertThat(abandoned.generation()).isEqualTo(f.owner().generation() + 1);
+        assertThat(orders.prepareExhaustionRecovery(stale, null, stale.generation(), LEASE, LOCK_TIMEOUT)).isEmpty();
+        // The claim committed before the simulated process stop. A different caller has no token.
+        assertThat(page(Map.of()).outcomes()).extracting(RecoveryCoordinator.ExhaustionOutcome::disposition)
+                .containsExactly(ExhaustionDisposition.SKIPPED);
+        clock(START.plus(LEASE.multipliedBy(2)));
+        var unchanged = businessSnapshot(f);
+        var pool = Executors.newFixedThreadPool(2);
+        try {
+            var start = new CountDownLatch(1);
+            java.util.concurrent.Callable<RecoveryCoordinator.ExhaustionPage> sweep = () -> {
+                start.await();
+                return page(Map.of());
+            };
+            var first = pool.submit(sweep);
+            var second = pool.submit(sweep);
+            start.countDown();
+            var results = List.of(first.get(10, TimeUnit.SECONDS), second.get(10, TimeUnit.SECONDS));
+            assertThat(results.stream().flatMap(result -> result.outcomes().stream())
+                    .filter(result -> result.disposition() == ExhaustionDisposition.RESTORED)).hasSize(1);
+        } finally {
+            pool.shutdownNow();
+        }
+        assertThat(snapshotClaim(f)).containsEntry("generation", f.owner().generation() + 2);
+        assertThat(jdbc.queryForObject("SELECT retry_generation FROM saga_steps WHERE step_id=?", Long.class, work.step()))
+                .isEqualTo(f.owner().generation());
+        assertThat(orders.reevaluateExhaustedCompensation(f.id(), abandoned.token(), abandoned.generation(),
+                work.proof(), LOCK_TIMEOUT)).isFalse();
+        assertThat(audits(f)).isOne();
+        assertThat(businessSnapshot(f)).isEqualTo(unchanged);
+    }
+
+    @Test
+    void boundedCursorPassesBlockedAndForeignRowsAndPreservesOrdinaryLane() {
+        var blocked = exhausted("1", false);
+        var foreign = exhausted("2", false);
+        var ready = exhausted("3", false);
+        closeCommit(foreign, foreign.commit());
+        var secondHold = dispatchedCommit(ready.saga());
+        closeCommit(ready, ready.commit());
+        var ordinary = saga("4");
+        UUID ordinaryStep = step(ordinary, "ordinary", true);
+        clock(START.plus(LEASE).plusSeconds(1));
+        extendLease(foreign.saga(), 60);
+        var blockedClaim = snapshotClaim(blocked.saga());
+        var foreignClaim = snapshotClaim(foreign.saga());
+        var readyClaim = snapshotClaim(ready.saga());
+
+        assertThatThrownBy(() -> coordinator.runExhaustionPage(null, 100, 1, LEASE, LOCK_TIMEOUT, Map.of()))
+                .isInstanceOf(IllegalArgumentException.class);
+        var first = coordinator.runExhaustionPage(null, 2, 1, LEASE, LOCK_TIMEOUT, Map.of());
+        assertThat(first.outcomes()).extracting(RecoveryCoordinator.ExhaustionOutcome::disposition)
+                .containsExactly(ExhaustionDisposition.SKIPPED, ExhaustionDisposition.SKIPPED);
+        assertThat(first.next()).isEqualTo(first.outcomes().get(1).candidate().cursor());
+        var second = coordinator.runExhaustionPage(first.next(), 2, 1, LEASE, LOCK_TIMEOUT, Map.of());
+        assertThat(second.outcomes()).extracting(RecoveryCoordinator.ExhaustionOutcome::disposition)
+                .containsExactly(ExhaustionDisposition.SKIPPED);
+        assertThat(second.next()).isNull();
+        assertThat(snapshotClaim(blocked.saga())).isEqualTo(blockedClaim);
+        assertThat(snapshotClaim(foreign.saga())).isEqualTo(foreignClaim);
+        assertThat(snapshotClaim(ready.saga())).isEqualTo(readyClaim);
+        closeCommit(ready, secondHold);
+        assertThat(page(Map.of()).outcomes()).extracting(RecoveryCoordinator.ExhaustionOutcome::disposition)
+                .containsExactly(ExhaustionDisposition.SKIPPED, ExhaustionDisposition.SKIPPED, ExhaustionDisposition.RESTORED);
+        assertThat(coordinator.runPage(null, 2, 1, LEASE, Map.of(), Map.of()).outcomes())
+                .singleElement().satisfies(result -> {
+                    assertThat(result.candidate().cursor().stepId()).isEqualTo(ordinaryStep);
+                    assertThat(result.disposition()).isEqualTo(RecoveryDisposition.RECOVERED);
+                });
+    }
+
+    @Test
+    void perSagaCursorAdvancesPastConflictingProofRowsWithoutClaimChurn() {
+        var blocked = exhausted("1", false);
+        var ready = exhausted("2", false);
+        closeCommit(ready, ready.commit());
+        // Two successful observations for the same exhausted command are a deliberately conflicting fixture.
+        jdbc.update("""
+                INSERT INTO verified_evidence(evidence_id,order_id,source_service,operation,entity_id,resource_id,
+                    evidence_version,intent_id,payment_attempt_id,status,payload,payload_hash,hash_schema_version,
+                    command_id,command_payload_hash,evidence_hash,amount,currency,observed_at,received_at)
+                SELECT gen_random_uuid(),order_id,source_service,operation,entity_id,resource_id,
+                    'extra-proof',intent_id,payment_attempt_id,status,payload,payload_hash,hash_schema_version,
+                    command_id,command_payload_hash,evidence_hash,amount,currency,observed_at,received_at
+                FROM verified_evidence WHERE evidence_id=?
+                """, blocked.proof());
+        clock(START.plus(LEASE));
+        var prior = snapshotClaim(blocked.saga());
+        var first = coordinator.runExhaustionPage(null, 4, 1, LEASE, LOCK_TIMEOUT, Map.of());
+        assertThat(first.outcomes()).hasSize(1);
+        assertThat(first.next()).isNotNull();
+        var second = coordinator.runExhaustionPage(first.next(), 4, 1, LEASE, LOCK_TIMEOUT, Map.of());
+        assertThat(second.outcomes()).extracting(RecoveryCoordinator.ExhaustionOutcome::disposition)
+                .containsExactly(ExhaustionDisposition.SKIPPED, ExhaustionDisposition.RESTORED);
+        assertThat(second.next()).isNull();
+        assertThat(snapshotClaim(blocked.saga())).isEqualTo(prior);
+    }
+
+    @Test
+    void auditFailureRollsBackRestorationAndKeepsCommittedProofAndClaim() {
+        var work = exhausted("1", true);
+        var f = work.saga();
+        closeCommit(work, work.commit());
+        clock(START.plus(LEASE));
+        var business = businessSnapshot(f);
+        jdbc.execute("""
+                ALTER TABLE saga_audit ADD CONSTRAINT reject_exhaustion_recovery
+                CHECK (action<>'COMPENSATION_RESTORED_AFTER_EXHAUSTION') NOT VALID
+                """);
+        RecoveryCoordinator.ExhaustionPage result;
+        try {
+            result = page(Map.of());
+            assertThat(result.outcomes()).extracting(RecoveryCoordinator.ExhaustionOutcome::disposition)
+                    .containsExactly(ExhaustionDisposition.DATABASE_REJECTED);
+            assertThat(result.acquiredClaims()).containsOnlyKeys(f.sagaId());
+            assertThat(audits(f)).isZero();
+            assertThat(jdbc.queryForObject("SELECT status FROM orders WHERE order_id=?", String.class, f.id()))
+                    .isEqualTo("COMPENSATION_FAILED");
+            assertThat(businessSnapshot(f)).isEqualTo(business);
+        } finally {
+            jdbc.execute("ALTER TABLE saga_audit DROP CONSTRAINT reject_exhaustion_recovery");
+        }
+        assertThat(page(result.acquiredClaims()).outcomes()).extracting(RecoveryCoordinator.ExhaustionOutcome::disposition)
+                .containsExactly(ExhaustionDisposition.RESTORED);
+        assertThat(audits(f)).isOne();
+        assertThat(businessSnapshot(f)).isEqualTo(business);
+    }
+
+    private RecoveryCoordinator.ExhaustionPage page(Map<UUID, Owner> claims) {
+        return coordinator.runExhaustionPage(null, 10, 1, LEASE, LOCK_TIMEOUT, claims);
+    }
+
+    private Exhausted exhausted(String suffix, boolean failure) {
+        clock(START);
+        var f = saga(suffix);
+        var owner = f.owner();
+        String payment = "PAY-" + suffix;
+        String reservation = "RES-" + suffix;
+        UUID attempt = UUID.randomUUID();
+        UUID capture = UUID.randomUUID();
+        UUID command = UUID.randomUUID();
+        String key = "capture:" + f.id();
+        jdbc.update("""
+                INSERT INTO saga_intents(intent_id,saga_id,operation,command_id,idempotency_key,request_payload,
+                    saga_payload,payload_hash,hash_schema_version,issued_generation,status,dispatch_authorized_at,dispatch_generation)
+                VALUES (?,?,'CAPTURE',?,?,'{}','{}',?,'canonical-v1',?,'DISPATCH_AUTHORIZED',clock_timestamp(),?)
+                """, capture, f.sagaId(), command, key, HASH, owner.generation(), owner.generation());
+        jdbc.update("""
+                INSERT INTO payment_attempts(attempt_id,obligation_id,ordinal,command_id,intent_id,idempotency_key,
+                    payload_hash,hash_schema_version,amount,currency,payment_id,status,debit_evidence,final_at)
+                SELECT ?,obligation_id,1,?,?,?,?,'canonical-v1',100,'VND',?,'SUCCEEDED','POSTED',clock_timestamp()
+                FROM payment_obligations WHERE order_id=?
+                """, attempt, command, capture, key, HASH, payment, f.id());
+        jdbc.update("UPDATE saga_intents SET payment_attempt_id=? WHERE intent_id=?", attempt, capture);
+        jdbc.update("UPDATE payment_obligations SET current_attempt_id=?,successful_attempt_id=? WHERE order_id=?",
+                attempt, attempt, f.id());
+        var captureProof = new Evidence(UUID.randomUUID(), capture, command, attempt, payment, "payment-service",
+                "CAPTURE", attempt.toString(), "1", "SUCCEEDED",
+                json.createObjectNode().put("paymentId", payment).put("debitEvidence", "POSTED").toString(),
+                HASH, HASH, "canonical-v1", null, TOTAL, "VND", START);
+        assertThat(persistence.recordVerifiedEvidence(f.id(), captureProof)).isTrue();
+        UUID reserveStep = step(f, "reserve-proof", false);
+        var reserve = sagas.findStep(reserveStep).orElseThrow();
+        UUID reserveIntent = jdbc.queryForObject("SELECT intent_id FROM saga_steps WHERE step_id=?", UUID.class, reserveStep);
+        assertThat(persistence.recordVerifiedEvidence(f.id(), new Evidence(UUID.randomUUID(), reserveIntent,
+                reserve.commandId(), null, reservation, "inventory-service", "RESERVE", reservation, "1", "REJECTED",
+                "{}", reserve.payloadHash(), HASH, "canonical-v1", null, null, null, START))).isTrue();
+        jdbc.update("UPDATE orders SET status=?,reservation_status='REJECTED',reservation_verified=true WHERE order_id=?",
+                failure ? "COMPENSATING" : "EXPIRING", f.id());
+        jdbc.update("UPDATE sagas SET status='COMPENSATING',branch=?,forward_dispatch_open=false WHERE saga_id=?",
+                failure ? "FAILURE" : "EXPIRY", f.sagaId());
+        var refund = compensation.materialize(f.id(), owner.token(), owner.generation()).createdIntent();
+        assertThat(refund.operation()).isEqualTo("REFUND");
+        UUID stepId = jdbc.queryForObject("SELECT step_id FROM saga_steps WHERE intent_id=?", UUID.class, refund.id());
+        var tick = Duration.ofNanos(1000);
+        var config = new OrderRetryPolicyConfig("proof-scan", java.util.Collections.nCopies(4, tick), Duration.ZERO,
+                tick, tick, tick, Duration.ofSeconds(5), Duration.ofSeconds(30), tick);
+        assertThat(retry.enroll(stepId, owner, config)).isTrue();
+        for (int i = 0; i < 5; i++) {
+            clock(START.plusNanos(i * 1000L));
+            var send = retry.consume(retry.await(stepId, owner).orElseThrow(), owner).orElseThrow();
+            assertThat(retry.complete(stepId, owner, send.attemptId(), Observation.TRANSIENT_RESEND_ELIGIBLE,
+                    null, "FIXTURE_TRANSIENT")).isTrue();
+        }
+        // The old dispatch remains independent of the exact successful exhausted Refund.
+        var commit = dispatchedCommit(f);
+        String refundId = "REF-" + suffix;
+        var proof = new Evidence(UUID.randomUUID(), refund.id(), refund.commandId(), attempt, payment, "payment-service",
+                "REFUND", refundId, "1", "SUCCEEDED",
+                json.createObjectNode().put("paymentId", payment).put("refundId", refundId).toString(),
+                refund.hash(), HASH, "canonical-v1", null, TOTAL, "VND", START);
+        assertThat(persistence.recordVerifiedEvidence(f.id(), proof)).isTrue();
+        assertThat(refunds.advance(f.id(), owner.token(), owner.generation(), proof.id())).isTrue();
+        assertThat(audits(f)).isZero();
+        return new Exhausted(f, stepId, proof.id(), commit);
+    }
+
+    private Intent dispatchedCommit(Fixture f) {
+        UUID intentId = UUID.randomUUID();
+        String reservation = f.id().replace("ORD-", "RES-");
+        var intent = new Intent(intentId, "COMMIT", UUID.randomUUID(), "commit:" + intentId,
+                json.createObjectNode().put("reservationId", reservation).toString(), HASH, "canonical-v1");
+        jdbc.update("""
+                INSERT INTO saga_intents(intent_id,saga_id,operation,command_id,idempotency_key,request_payload,
+                    saga_payload,payload_hash,hash_schema_version,issued_generation,status,dispatch_authorized_at,dispatch_generation)
+                VALUES (?,?,'COMMIT',?,?,?::jsonb,?::jsonb,?,'canonical-v1',?,'DISPATCH_AUTHORIZED',clock_timestamp(),?)
+                """, intent.id(), f.sagaId(), intent.commandId(), intent.key(), intent.payload(), intent.payload(),
+                intent.hash(), f.owner().generation(), f.owner().generation());
+        return intent;
+    }
+
+    private void closeCommit(Exhausted work, Intent commit) {
+        var f = work.saga();
+        String reservation = f.id().replace("ORD-", "RES-");
+        Instant at = jdbc.queryForObject("SELECT clock_timestamp()", Timestamp.class).toInstant();
+        var proof = new Evidence(UUID.randomUUID(), commit.id(), commit.commandId(), null, reservation,
+                "inventory-service", "COMMIT", reservation, commit.id().toString(), "NO_EFFECT", "{}", commit.hash(),
+                HASH, "canonical-v1", null, null, null, at);
+        assertThat(persistence.recordClosureEvidence(f.id(), proof, new ClosureJournal("closure-" + commit.id(),
+                "closure:inventory-service:COMMIT:" + commit.commandId() + ":" + reservation + ":v1",
+                f.owner().generation(), at, null))).isTrue();
+    }
+
+    private long audits(Fixture f) {
+        return jdbc.queryForObject("""
+                SELECT count(*) FROM saga_audit WHERE saga_id=? AND action='COMPENSATION_RESTORED_AFTER_EXHAUSTION'
+                """, Long.class, f.sagaId());
+    }
+
+    private List<String> businessSnapshot(Fixture f) {
+        return jdbc.queryForList("""
+                SELECT to_jsonb(st)::text FROM saga_steps st WHERE saga_id=?
+                UNION ALL SELECT to_jsonb(i)::text FROM saga_intents i WHERE saga_id=?
+                UNION ALL SELECT to_jsonb(a)::text FROM saga_attempts a JOIN saga_steps USING(step_id) WHERE saga_id=?
+                UNION ALL SELECT to_jsonb(b)::text FROM saga_obligations b WHERE saga_id=?
+                UNION ALL SELECT to_jsonb(a)::text FROM payment_attempts a JOIN payment_obligations p USING(obligation_id)
+                    WHERE p.order_id=?
+                UNION ALL SELECT to_jsonb(e)::text FROM verified_evidence e WHERE order_id=?
+                UNION ALL SELECT to_jsonb(o)::text FROM outbox_events o WHERE order_id=? ORDER BY 1
+                """, String.class, f.sagaId(), f.sagaId(), f.sagaId(), f.sagaId(), f.id(), f.id(), f.id());
     }
 
     private record Fixture(String id, UUID sagaId, Owner owner) {}
