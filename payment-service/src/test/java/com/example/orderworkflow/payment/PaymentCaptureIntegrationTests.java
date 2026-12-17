@@ -831,6 +831,24 @@ class PaymentCaptureIntegrationTests {
     }
 
     @Test
+    void refundRejectsCaptureBoundToAnotherOrderBeforeWritingCredit() {
+        var f = effectFixture("refund_wrong_order_binding", 100);
+        var verified = captureForRefund(f);
+        var wrongOrder = new CanonicalRefundIdentity("ORDER-OTHER", verified.paymentId(), verified.reason(),
+                verified.intentId(), verified.commandId());
+
+        assertThatThrownBy(() -> f.tx().execute(status ->
+                new CanonicalRefundService(f.effects(), new RefundQueryRepository(f.jdbc()))
+                        .refund(wrongOrder, refundGrant(f, wrongOrder, "REFUND-WRONG-ORDER", 1))))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("Active obligation does not match the verified account");
+        assertThat(f.jdbc().queryForObject("SELECT count(*) FROM refund_obligations", Integer.class)).isZero();
+        assertThat(f.jdbc().queryForObject("SELECT count(*) FROM payment_ledger WHERE direction = 'CREDIT'",
+                Integer.class)).isZero();
+        assertThat(f.jdbc().queryForObject("SELECT balance FROM mock_accounts", Integer.class)).isZero();
+    }
+
+    @Test
     void finalFailedRefundIsReadOnlyAndCannotPostCreditOnReplay() {
         var f = effectFixture("refund_final_failed", 100);
         var identity = captureForRefund(f);
