@@ -76,37 +76,38 @@ class CaptureFixture(Fixture):
             **tls_options, "PAYMENT_INTERNAL_ORDER_TOKEN": self.inbound,
         })
 
-    def seed_capture(self):
+    def seed_capture(self, number=1):
+        order, reservation = f"ORD-{number}", f"RES-{number}"
         saga, claim, reserve, reserve_command = (uid() for _ in range(4))
         self.intent_id, command, attempt = (uid() for _ in range(3))
         self.sql(self.order_db, f"""
             BEGIN;
             INSERT INTO users(principal_id,username,password_hash,status)
-            VALUES ('owner','owner','fixture-hash','ACTIVE');
+            VALUES ('owner','owner','fixture-hash','ACTIVE') ON CONFLICT (principal_id) DO NOTHING;
             INSERT INTO orders(order_id,customer_id,client_id,store_id,total_amount,currency,reservation_id,
                 correlation_id,created_at,updated_at,expire_at,owner_principal_id,consent_status,
                 payment_method,payment_consent_at,payment_consent_reference)
-            VALUES ('ORD-1','owner','owner','STORE',100,'VND','RES-1','trace',now(),now(),
+            VALUES ('{order}','owner','owner','STORE',100,'VND','{reservation}','trace',now(),now(),
                 now()+interval '10 minutes','owner','VERIFIED','MOCK_ACCOUNT',now(),'consent');
             INSERT INTO sagas(saga_id,order_id,status,branch,current_operation,generation,claim_token,claimed_at,
                 lease_until,forward_dispatch_open)
-            VALUES ('{saga}','ORD-1','RUNNING','SUCCESS','CAPTURE',7,'{claim}',now(),
+            VALUES ('{saga}','{order}','RUNNING','SUCCESS','CAPTURE',7,'{claim}',now(),
                 now()+interval '10 minutes',true);
             INSERT INTO saga_intents(intent_id,saga_id,operation,command_id,idempotency_key,request_payload,
                 saga_payload,payload_hash,hash_schema_version,issued_generation)
-            VALUES ('{reserve}','{saga}','RESERVE','{reserve_command}','reserve:ORD-1:v1',
-                '{{"orderId":"ORD-1","reservationId":"RES-1"}}','{{}}',repeat('a',64),'canonical-v1',7);
+            VALUES ('{reserve}','{saga}','RESERVE','{reserve_command}','reserve:{order}:v1',
+                '{{"orderId":"{order}","reservationId":"{reservation}"}}','{{}}',repeat('a',64),'canonical-v1',7);
             INSERT INTO verified_evidence(evidence_id,order_id,source_service,operation,entity_id,evidence_version,
                 intent_id,status,payload,payload_hash,hash_schema_version,observed_at,command_id,resource_id,
                 command_payload_hash,evidence_hash,received_at)
-            VALUES (gen_random_uuid(),'ORD-1','inventory-service','RESERVE','RES-1','1',
+            VALUES (gen_random_uuid(),'{order}','inventory-service','RESERVE','{reservation}','1',
                 '{reserve}','RESERVED','{{}}',repeat('a',64),'canonical-v1',now(),
-                '{reserve_command}','RES-1',repeat('a',64),repeat('b',64),now());
+                '{reserve_command}','{reservation}',repeat('a',64),repeat('b',64),now());
             COMMIT;
             """)
-        obligation = self.sql(self.order_db, "SELECT obligation_id FROM payment_obligations WHERE order_id='ORD-1'")
+        obligation = self.sql(self.order_db, f"SELECT obligation_id FROM payment_obligations WHERE order_id='{order}'")
         require(bool(obligation), "Order did not initialize its Payment Obligation")
-        fields = dict(orderId="ORD-1", obligationId=obligation, attemptId=attempt, ownerPrincipalId="owner",
+        fields = dict(orderId=order, obligationId=obligation, attemptId=attempt, ownerPrincipalId="owner",
                       amount="100.00", currency="VND", intentId=self.intent_id, commandId=command)
         payload = dict(fields, operation="CAPTURE")
         digest = hashlib.sha256(canonical(payload).encode()).hexdigest()
@@ -136,7 +137,7 @@ class CaptureFixture(Fixture):
             FROM saga_steps s JOIN saga_intents i USING(intent_id) WHERE i.intent_id='{self.intent_id}';
             COMMIT;
             """)
-        self.request = self.folder / "capture.json"
+        self.request = self.folder / f"capture-{number}.json"
         self.request.write_text(canonical(dict(fields, payloadHash=digest, correlationId="trace",
                                                claimToken=claim, generation=7)), encoding="utf-8")
 
