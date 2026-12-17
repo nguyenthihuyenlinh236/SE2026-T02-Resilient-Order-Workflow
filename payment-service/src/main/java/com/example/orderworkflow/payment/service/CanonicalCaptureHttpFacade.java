@@ -18,6 +18,7 @@ import org.springframework.transaction.PlatformTransactionManager;
  */
 @Component
 public final class CanonicalCaptureHttpFacade {
+    private static final org.slf4j.Logger TIMINGS = org.slf4j.LoggerFactory.getLogger("payment.fixture.timings");
     private final CanonicalCaptureReplayRepository replay;
     private final Set<String> cohort;
     private final ExperimentalCaptureAttemptAdapter adapter;
@@ -48,7 +49,18 @@ public final class CanonicalCaptureHttpFacade {
                     new PaymentException(503, "SERVICE_UNAVAILABLE", "Canonical Capture authority is unavailable"));
         }
         // The adapter includes authenticated replay in its monotonic budget.
-        return adapter.captureAuthenticated(command);
+        if (!TIMINGS.isDebugEnabled()) return adapter.captureAuthenticated(command);
+        var phases = new java.util.ArrayList<CaptureAttemptBudget.Timing>();
+        long start = System.nanoTime();
+        try {
+            return adapter.captureAuthenticated(command, phases::add);
+        } finally {
+            long elapsed = System.nanoTime() - start;
+            // Emit durations only, after the transaction and outside the measured interval.
+            TIMINGS.debug("fixture_adapter_ns={} phases_ns={}", elapsed,
+                    phases.stream().map(t -> t.phase() + "=" + t.elapsedNanos())
+                            .collect(Collectors.joining(",")));
+        }
     }
 
     private static String cohortKey(CanonicalCaptureCommand command) {

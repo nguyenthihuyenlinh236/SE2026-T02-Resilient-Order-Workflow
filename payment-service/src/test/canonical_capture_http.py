@@ -34,6 +34,7 @@ def verify_http(f, port, wire):
         previous.wait(timeout=15)
         f.boot("payment-service", f.payment_db, f.payment_port, {
             **f.payment_options, "PAYMENT_CAPTURE_HTTP_FIXTURE_COHORT": allowed,
+            "LOGGING_LEVEL_PAYMENT_FIXTURE_TIMINGS": "DEBUG",
             "PAYMENT_ATTEMPT_AUTHORITY_ORIGIN": origin, "ORDER_INTERNAL_PAYMENT_TOKEN": f.outbound,
             "PAYMENT_ORDER_GATE_ORIGIN": origin, "SPRING_DATASOURCE_HIKARI_CONNECTION_TIMEOUT": "250",
             "PAYMENT_EVIDENCE_DELIVERY_FIXTURE_ENQUEUE_ENABLED": "true",
@@ -51,11 +52,20 @@ def verify_http(f, port, wire):
             first = monotonic()
             raw = response.read()
             end = monotonic()
-            if f.args.retry_http and start < getattr(f, "authority_started", 0) < getattr(f, "gate_return", 0) < end:
-                tail = (end - f.gate_return) * 1000
-                outer = tail + (f.authority_started - start) * 1000
-                print(f"post_gate_to_body_ms={tail:.3f} outer_upper_bound_ms={outer:.3f} "
-                      f"budget_ms=750 observed_within={outer <= 750}")
+            if f.args.retry_http and not path and start < getattr(f, "authority_started", 0) < getattr(f, "gate_return", 0) < end:
+                # Only one effect request at a time. The overlapping replay has already returned.
+                lines = (f.folder / "payment-service.log").read_text(encoding="utf-8", errors="replace").splitlines()
+                records = [line.split("fixture_adapter_ns=")[1] for line in lines
+                           if "fixture_adapter_ns=" in line and "EFFECT_COMMIT=" in line]
+                require(len(records) == (1 if f.mode == "pass" else 2), "Missing unique effect timing")
+                elapsed, phases = records[-1].split(" phases_ns=")
+                caps = dict(REPLAY=250, AUTHORITY=750, POOL_LOCK=500, GATE=1500, EFFECT_COMMIT=1250)
+                actual = {k: int(v)/1e6 for k, v in (pair.split("=") for pair in phases.split(","))}
+                adapter = int(elapsed)/1e6
+                outside = (end-start)*1000 - adapter
+                print(f"phase_ms={actual} adapter_ms={adapter:.3f} non_adapter_http_ms={outside:.3f}")
+                require(actual.keys() == caps.keys() and all(0 < actual[k] <= caps[k] for k in caps)
+                        and 0 < adapter <= 4250 and 0 <= outside <= 750, "Observed fixture budget exceeded")
             print(f"HTTP {f.mode} status={response.status} total_ms={(end-start)*1000:.3f} "
                   f"tcp_tls_ms={(connected-start)*1000:.3f} "
                   f"headers_to_body_ms={(end-first)*1000:.3f}")
