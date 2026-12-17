@@ -494,6 +494,105 @@ public class OrderStateRepository {
         return true;
     }
 
+    public record ExhaustionCursor(UUID sagaId, UUID stepId, UUID evidenceId) { }
+
+    public record ExhaustionCandidate(ExhaustionCursor cursor, String orderId, String branch, long generation) { }
+
+    /** Discovery returns proof identifiers and an observed generation, never a claim token. */
+    public List<ExhaustionCandidate> scanExhaustionRecovery(ExhaustionCursor after, int limit) {
+        if (limit < 1 || limit > 100) throw new IllegalArgumentException("Invalid exhaustion recovery scan limit");
+        return jdbc.query("""
+                SELECT s.saga_id,st.step_id,e.evidence_id,o.order_id,s.branch,s.generation
+                FROM sagas s JOIN orders o USING(order_id)
+                JOIN saga_steps st ON st.saga_id=s.saga_id
+                JOIN saga_intents i ON i.intent_id=st.intent_id AND i.saga_id=s.saga_id
+                  AND i.operation=st.operation AND i.command_id=st.command_id
+                  AND i.idempotency_key=st.idempotency_key AND i.payload_hash=st.payload_hash
+                  AND i.request_payload=st.request_payload AND i.hash_schema_version='canonical-v1'
+                  AND st.hash_schema_version=i.hash_schema_version
+                JOIN saga_attempts a ON a.step_id=st.step_id AND a.kind='SEND' AND a.sequence_no=5
+                  AND a.slot_phase='SEND' AND a.slot_revision=st.retry_revision-1
+                  AND a.slot_generation=st.retry_generation AND a.started_at=i.dispatch_authorized_at
+                  AND a.slot_due_at<=a.started_at AND a.finished_at IS NOT NULL
+                  AND a.outcome='TRANSIENT_RESEND_ELIGIBLE' AND a.error_code=st.last_error
+                  AND a.retry_evidence_id IS NULL
+                JOIN verified_evidence e ON e.intent_id=i.intent_id AND e.order_id=o.order_id
+                  AND e.operation=i.operation AND e.command_id=i.command_id
+                  AND e.command_payload_hash=i.payload_hash AND e.hash_schema_version=i.hash_schema_version
+                  AND e.evidence_hash IS NOT NULL
+                JOIN saga_obligations b ON b.saga_id=s.saga_id AND b.order_id=o.order_id
+                  AND b.status='CLOSED' AND b.owner_service=e.source_service AND b.related_entity_id=e.resource_id
+                WHERE s.status='COMPENSATION_FAILED' AND o.terminal_at IS NULL
+                  AND (s.branch='FAILURE' AND o.status='COMPENSATION_FAILED'
+                       OR s.branch='EXPIRY' AND o.status='EXPIRING')
+                  AND st.retry_branch=s.branch AND st.retry_reason='MAIN_SEND_EXHAUSTED'
+                  AND st.status='IN_PROGRESS' AND st.failure_class='TRANSIENT'
+                  AND st.last_error='TRANSIENT_RESEND_ELIGIBLE' AND st.attempt_count=5
+                  AND st.retry_phase IS NULL AND st.retry_waiter IS NULL AND st.retry_in_flight IS NULL
+                  AND st.next_attempt_at IS NULL AND st.next_query_at IS NULL AND st.unknown_since IS NULL
+                  AND i.status='DISPATCH_AUTHORIZED' AND i.dispatch_generation=st.retry_generation
+                  AND st.saga_generation=st.retry_generation AND st.retry_generation<=s.generation
+                  AND (SELECT count(*) FROM saga_attempts prior WHERE prior.step_id=st.step_id
+                       AND prior.kind='SEND' AND prior.slot_phase='SEND' AND prior.sequence_no BETWEEN 1 AND 4
+                       AND prior.finished_at IS NOT NULL AND prior.slot_revision<a.slot_revision)=4
+                  AND (i.operation='RELEASE' AND b.type='INVENTORY_RELEASE' AND e.source_service='inventory-service'
+                         AND e.status='RELEASED' AND e.resource_id=o.reservation_id AND e.entity_id=e.resource_id
+                         AND i.request_payload->>'reservationId'=e.resource_id
+                         AND i.idempotency_key='inventory:release:'||o.order_id||':'||e.resource_id||':v1'
+                       OR i.operation='REFUND' AND b.type='PAYMENT_REFUND' AND e.source_service='payment-service'
+                         AND e.status='SUCCEEDED' AND e.payment_attempt_id=i.payment_attempt_id
+                         AND i.request_payload->>'paymentId'=e.resource_id AND e.payload->>'refundId'=e.entity_id
+                         AND e.payload->>'paymentId'=e.resource_id
+                         AND i.idempotency_key='payment:refund:'||o.order_id||':'||e.resource_id||':v1')
+                  AND (?::uuid IS NULL OR (s.saga_id,st.step_id,e.evidence_id)>(?::uuid,?::uuid,?::uuid))
+                ORDER BY s.saga_id,st.step_id,e.evidence_id LIMIT ?
+                """, (rs, row) -> new ExhaustionCandidate(new ExhaustionCursor(rs.getObject(1, UUID.class),
+                rs.getObject(2, UUID.class), rs.getObject(3, UUID.class)), rs.getString(4), rs.getString(5),
+                rs.getLong(6)), after == null ? null : after.sagaId(), after == null ? null : after.sagaId(),
+                after == null ? null : after.stepId(), after == null ? null : after.evidenceId(), limit);
+    }
+
+    /** Prepare a claim without touching dispatch state. The caller must commit before reevaluation. */
+    @Transactional(timeoutString = "${order.gate.transaction-timeout-seconds:5}")
+    public Optional<SagaPersistenceRepository.Claim> prepareExhaustionRecovery(ExhaustionCandidate candidate,
+            UUID token, long generation, Duration lease, Duration lockTimeout) {
+        if (!TransactionAspectSupport.currentTransactionStatus().isNewTransaction()) {
+            throw new IllegalStateException("Exhaustion claim preparation requires its own Order transaction");
+        }
+        if (lease.toMillis() < 1 || lockTimeout.toMillis() < 1) {
+            throw new IllegalArgumentException("Lease and lock timeout must be positive");
+        }
+        jdbc.queryForObject("SELECT set_config('lock_timeout', ?, true)", String.class, lockTimeout.toMillis() + "ms");
+        var cursor = candidate.cursor();
+        var locked = persistence.lock(candidate.orderId(), cursor.stepId());
+        if (locked.isEmpty()) return Optional.empty();
+        var saga = locked.get();
+        if (!saga.id().equals(cursor.sagaId()) || !saga.branch().equals(candidate.branch())
+                || !"COMPENSATION_FAILED".equals(saga.status())
+                || saga.claim().generation() != candidate.generation()) return Optional.empty();
+        boolean current = token != null && saga.owns(token, generation);
+        if (!current && (token != null || saga.claim().token() != null
+                && saga.claim().leaseUntil().isAfter(saga.now().toInstant()))) return Optional.empty();
+        var order = facts(candidate.orderId());
+        if (!compensationEvidenceBranch(saga, order)) return Optional.empty();
+
+        var holds = jdbc.query("""
+                SELECT st.step_id,st.operation FROM saga_steps st JOIN verified_evidence e USING(intent_id)
+                WHERE st.step_id=? AND e.evidence_id=? AND e.order_id=? AND e.operation=st.operation
+                    AND (st.operation='RELEASE' AND e.status='RELEASED'
+                         OR st.operation='REFUND' AND e.status='SUCCEEDED')
+                """, (rs, row) -> new ExhaustionHold(rs.getObject(1, UUID.class), rs.getString(2)),
+                cursor.stepId(), cursor.evidenceId(), candidate.orderId());
+        if (holds.size() != 1) return Optional.empty();
+        var hold = holds.get(0);
+        var send = exhaustedSend(saga, hold.step(), hold.operation());
+        if (send.isEmpty() || exhaustionSuccess(order, hold)
+                .filter(proof -> cursor.evidenceId().equals(proof.evidenceId())).isEmpty()
+                || closedExhaustionObligation(saga, order, hold, send.get(), cursor.evidenceId()).isEmpty()
+                || !canRestoreAfterExhaustion(saga, order, hold.step())) return Optional.empty();
+        return Optional.of(current ? saga.claim() : persistence.replaceClaim(saga, UUID.randomUUID(), lease));
+    }
+
     /** Recheck an already-applied exhaustion proof without replaying Evidence application. */
     @Transactional(timeoutString = "${order.gate.transaction-timeout-seconds:5}")
     public boolean reevaluateExhaustedCompensation(String orderId, UUID token, long generation, UUID evidenceId,
@@ -567,14 +666,7 @@ public class OrderStateRepository {
     private boolean restoreAfterExhaustion(SagaPersistenceRepository.LockedSaga saga, Facts before,
             ExhaustedSend resolved, UUID obligationId, UUID evidenceId) {
         var order = facts(before.orderId());
-        var safety = captureSafety(saga, order);
-        if (!safety.safe() || unresolvedDispatch(saga.id(), "COMMIT").isPresent()
-                || inventoryDecision(order, saga).filter(d -> "INVENTORY_EVIDENCE_CONFLICT".equals(d.reason())
-                        || "COMMIT_UNRESOLVED".equals(d.reason())).isPresent()) return false;
-        if ("FAILED".equals(order.legacyRefund())
-                || safety.posted() && refundDecision(order, saga).filter(d -> "REFUND_MANUAL".equals(d.reason())
-                        || "REFUND_EVIDENCE_CONFLICT".equals(d.reason())).isPresent()) return false;
-        if (hasIndependentExhaustion(saga, order, resolved.step())) return false;
+        if (!canRestoreAfterExhaustion(saga, order, resolved.step())) return false;
 
         boolean failure = "FAILURE".equals(saga.branch());
         if (failure) requireOne(jdbc.update("""
@@ -596,6 +688,18 @@ public class OrderStateRepository {
                 resolved.step(), resolved.intent(), resolved.attempt(), obligationId,
                 order.correlationId(), saga.now(), evidenceId));
         return true;
+    }
+
+    private boolean canRestoreAfterExhaustion(SagaPersistenceRepository.LockedSaga saga, Facts order,
+            UUID resolvedStep) {
+        var safety = captureSafety(saga, order);
+        if (!safety.safe() || unresolvedDispatch(saga.id(), "COMMIT").isPresent()
+                || inventoryDecision(order, saga).filter(d -> "INVENTORY_EVIDENCE_CONFLICT".equals(d.reason())
+                        || "COMMIT_UNRESOLVED".equals(d.reason())).isPresent()) return false;
+        if ("FAILED".equals(order.legacyRefund())
+                || safety.posted() && refundDecision(order, saga).filter(d -> "REFUND_MANUAL".equals(d.reason())
+                        || "REFUND_EVIDENCE_CONFLICT".equals(d.reason())).isPresent()) return false;
+        return !hasIndependentExhaustion(saga, order, resolvedStep);
     }
 
     private record ExhaustionHold(UUID step, String operation) { }
