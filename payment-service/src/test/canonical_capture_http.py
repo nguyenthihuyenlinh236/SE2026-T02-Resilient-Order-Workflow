@@ -43,6 +43,8 @@ def verify_http(f, port, wire):
         conn = HTTPSConnection("127.0.0.1", target or f.payment_port, context=f.tls, timeout=7)
         start = monotonic()
         try:
+            conn.connect()
+            connected = monotonic()
             conn.request("GET" if path else "POST", root + (path or "/captures"),
                          None if path else canonical(body).encode(), headers if path else auth)
             response = conn.getresponse()
@@ -55,6 +57,7 @@ def verify_http(f, port, wire):
                 print(f"post_gate_to_body_ms={tail:.3f} outer_upper_bound_ms={outer:.3f} "
                       f"budget_ms=750 observed_within={outer <= 750}")
             print(f"HTTP {f.mode} status={response.status} total_ms={(end-start)*1000:.3f} "
+                  f"tcp_tls_ms={(connected-start)*1000:.3f} "
                   f"headers_to_body_ms={(end-first)*1000:.3f}")
             require(response.status == expected, f"Expected {expected}, got {response.status}")
             result = json.loads(raw)
@@ -189,17 +192,31 @@ def verify_retry(f, first, post, sql, state, restart, request):
                 and result["retryable"] is (not success)
                 and result["reasonCode"] == (None if success else "INSUFFICIENT_BALANCE")
                 and (bool(result["capturedAt"]) if success else result["capturedAt"] is None), "Final result")
-        stored = sql(f"""SELECT j.response_snapshot FROM operation_journal j
+        stored = sql(f"""SELECT jsonb_build_array(j.response_snapshot,j.target_transaction_id,p.result)
+            FROM operation_journal j
             JOIN payment_journal_proof_history p USING(journal_id)
             JOIN payment_evidence_delivery d USING(journal_id)
             WHERE j.idempotency_key={quote(key)} AND p.attempt_id={quote(command['attemptId'])}
             AND p.command_id=j.command_id AND p.intent_id=j.intent_id AND d.state='PENDING'
+            AND j.command_id={quote(command['commandId'])} AND j.intent_id={quote(command['intentId'])}
+            AND j.request_hash={quote(command['payloadHash'])} AND j.final_status={quote(result['status'])}
             AND p.result->>'debitEvidence'=j.response_snapshot->>'debitEvidence'""")
-        require(json.loads(stored) == result, "Journal/proof/delivery mismatch")
+        snapshot, target, proof = json.loads(stored)
+        require(snapshot == result and proof == {k: result[k] for k in
+                ("paymentId", "debitEvidence", "retryable")}, "Journal/proof/delivery mismatch")
+        require(f.sql(f.order_db, f"""SELECT count(*) FROM gate_invocations
+            WHERE intent_id={quote(command['intentId'])} AND target_transaction_id={quote(target)}
+            AND generation={command['generation']} AND decision='ACCEPTED'""") == "1", "Gate binding")
         for path in ("/by-idempotency-key/" + key, "/" + result["paymentId"]):
             require(request(200, path=path) == result, "Authoritative query mismatch")
 
     check(failed, first, first_key, False)
+    initial = json.loads(state())
+    require([len(rows or []) for rows in initial] == [1, 1, 1, 0, 1, 1, 1] and
+            initial[1][0]["owner_principal_id"] == first["ownerPrincipalId"] and
+            initial[1][0]["obligation_id"] == first["obligationId"] and
+            initial[2][0]["status"] == "FAILED" and initial[2][0]["debit_evidence"] == "NO_DEBIT",
+            "Unexpected Payment rows before retry")
     require(sql("SELECT balance::int FROM mock_accounts") == "50" and
             sql("SELECT count(*) FROM payment_ledger") == "0" and
             sql("SELECT count(*) FROM payment_obligations WHERE successful_attempt_id IS NULL") == "1",
