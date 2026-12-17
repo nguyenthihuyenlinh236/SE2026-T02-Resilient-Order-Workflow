@@ -1086,14 +1086,14 @@ class OrderGateAuthorityIntegrationTests {
         PROOFS.put(path, new ProofReply(200, bytes, payment ? "payment" : "inventory", 0));
         try {
             var authority = deliveryAuthority(f);
-            assertThat(deliveryRows(source, id)).isEmpty();
+            assertThat(deliveryRows(source, id).isEmpty()).as("initial evidence").isTrue();
 
             // The observer checks HTTP status, but the simulated sender retains no receipt body.
             assertThat(HTTP.send(request, HttpResponse.BodyHandlers.discarding()).statusCode()).isEqualTo(202);
             var committed = deliveryRows(source, id);
-            assertThat(committed).hasSize(1);
+            assertThat(committed.size()).as("committed evidence count").isOne();
             assertThat(lookups.get()).isEqualTo(1);
-            assertThat(deliveryAuthority(f)).isEqualTo(authority);
+            assertThat(authority.equals(deliveryAuthority(f))).as("authority after initial POST").isTrue();
 
             PROOFS.remove(path);
             var duplicate = HTTP.send(request, HttpResponse.BodyHandlers.ofString());
@@ -1101,15 +1101,16 @@ class OrderGateAuthorityIntegrationTests {
             var receipt = json.readTree(duplicate.body());
             assertThat(receipt.path("disposition").asText()).isEqualTo("DUPLICATE");
             assertThat(receipt.path("evidenceId").asText()).isEqualTo(id);
+            assertThat(authority.equals(deliveryAuthority(f))).as("authority after duplicate POST").isTrue();
             var read = getEvidence(id, token);
             assertThat(read.statusCode()).isEqualTo(200);
             var queried = json.readTree(read.body());
-            assertThat(queried.path("evidence")).isEqualTo(expected);
+            assertThat(expected.equals(queried.path("evidence"))).as("exact evidence envelope").isTrue();
             assertThat(Instant.parse(queried.path("receivedAt").asText())).isEqualTo(
                     ((java.sql.Timestamp) committed.get(0).get("received_at")).toInstant());
             assertThat(queried.path("receivedAt")).isEqualTo(receipt.path("receivedAt"));
-            assertThat(deliveryRows(source, id)).isEqualTo(committed);
-            assertThat(deliveryAuthority(f)).isEqualTo(authority);
+            assertThat(committed.equals(deliveryRows(source, id))).as("immutable evidence rows").isTrue();
+            assertThat(authority.equals(deliveryAuthority(f))).as("authority after same-source GET").isTrue();
             assertThat(lookups.get()).isEqualTo(1);
             System.out.printf("F02-A simulated owner %s: POST=2 [202 body discarded, DUPLICATE], "
                     + "GET=1, owner lookups=%d, committed rows=%d, authority unchanged%n",
@@ -1149,6 +1150,7 @@ class OrderGateAuthorityIntegrationTests {
         var pause = new ProofPause(new CountDownLatch(capacity), new CountDownLatch(1));
         var calls = new java.util.concurrent.atomic.AtomicInteger();
         var paymentCalls = new java.util.concurrent.atomic.AtomicInteger();
+        var authority = deliveryAuthority(f);
         var pool = Executors.newFixedThreadPool(capacity);
         PROOFS.put(paymentPath, new ProofReply(200, paymentProof, "payment", 0));
         PROOFS.put(inventoryPath, new ProofReply(503, new byte[0], "inventory", 0));
@@ -1165,24 +1167,27 @@ class OrderGateAuthorityIntegrationTests {
                     .isTrue();
             assertProofCapacityUnavailable(inventory);
             assertThat(calls.get()).isEqualTo(capacity);
-            assertThat(ownerProofClient.read(payment, "evidence-fixture")).isEqualTo(paymentProof);
+            assertThat(java.util.Arrays.equals(ownerProofClient.read(payment, "evidence-fixture"), paymentProof))
+                    .as("independent Payment proof").isTrue();
             assertThat(paymentCalls.get()).isOne();
             assertThat(post.isDone()).isFalse();
             assertThat(jdbc.queryForObject("SELECT order_id FROM orders WHERE order_id=? FOR UPDATE NOWAIT",
                     String.class, f.orderId())).isEqualTo(f.orderId());
-            assertThat(deliveryRows(INVENTORY, id)).isEmpty();
+            assertThat(deliveryRows(INVENTORY, id).isEmpty()).as("pending evidence").isTrue();
 
             pause.release().countDown();
             assertError(post.get(5, TimeUnit.SECONDS), 503, "SERVICE_UNAVAILABLE");
             for (var lookup : inFlight) lookup.get(5, TimeUnit.SECONDS);
-            assertThat(deliveryRows(INVENTORY, id)).isEmpty();
+            assertThat(deliveryRows(INVENTORY, id).isEmpty()).as("failed lookup evidence").isTrue();
+            assertThat(authority.equals(deliveryAuthority(f))).as("authority after B0 failure").isTrue();
             DELIVERY_PAUSES.remove(inventoryPath);
             PROOFS.put(inventoryPath, new ProofReply(200, bytes, "inventory", 0));
             var accepted = HTTP.send(request, HttpResponse.BodyHandlers.ofString());
             assertThat(accepted.statusCode()).isEqualTo(202);
             assertThat(json.readTree(accepted.body()).path("disposition").asText()).isEqualTo("ACCEPTED");
             assertThat(calls.get()).isEqualTo(capacity + 1);
-            assertThat(deliveryRows(INVENTORY, id)).hasSize(1);
+            assertThat(deliveryRows(INVENTORY, id).size()).as("committed evidence count").isOne();
+            assertThat(authority.equals(deliveryAuthority(f))).as("authority after B0 retry").isTrue();
             System.out.printf("F02-A proof capacity: %d Inventory lookups held, overflow rejected, "
                     + "Payment lookups=%d, Inventory retry accepted after failure%n", capacity, paymentCalls.get());
         } finally {
@@ -1220,11 +1225,14 @@ class OrderGateAuthorityIntegrationTests {
                    WHERE i.saga_id=s.saga_id) AS intents,
                   (SELECT jsonb_agg(to_jsonb(st) ORDER BY st.step_id) FROM saga_steps st
                    WHERE st.saga_id=s.saga_id) AS steps,
-                  (SELECT count(*) FROM saga_attempts a JOIN saga_steps st USING(step_id)
+                  (SELECT jsonb_agg(to_jsonb(a) ORDER BY a.attempt_id)
+                   FROM saga_attempts a JOIN saga_steps st USING(step_id)
                    WHERE st.saga_id=s.saga_id) AS sends_and_queries,
-                  (SELECT count(*) FROM gate_invocations g JOIN saga_intents i USING(intent_id)
+                  (SELECT jsonb_agg(to_jsonb(g) ORDER BY g.invocation_id)
+                   FROM gate_invocations g JOIN saga_intents i USING(intent_id)
                    WHERE i.saga_id=s.saga_id) AS gate_decisions,
-                  (SELECT count(*) FROM outbox_events e WHERE e.aggregate_id=o.order_id) AS outbox
+                  (SELECT jsonb_agg(to_jsonb(e) ORDER BY e.event_id)
+                   FROM outbox_events e WHERE e.aggregate_id=o.order_id) AS outbox
                 FROM orders o JOIN sagas s USING(order_id) WHERE o.order_id=?
                 """, f.orderId());
     }
