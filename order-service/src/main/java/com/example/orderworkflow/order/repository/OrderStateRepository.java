@@ -494,6 +494,39 @@ public class OrderStateRepository {
         return true;
     }
 
+    /** Recheck an already-applied exhaustion proof without replaying Evidence application. */
+    @Transactional(timeoutString = "${order.gate.transaction-timeout-seconds:5}")
+    public boolean reevaluateExhaustedCompensation(String orderId, UUID token, long generation, UUID evidenceId,
+            Duration lockTimeout) {
+        if (!TransactionAspectSupport.currentTransactionStatus().isNewTransaction()) {
+            throw new IllegalStateException("Exhaustion reevaluation requires its own Order transaction");
+        }
+        if (lockTimeout.toMillis() < 1) throw new IllegalArgumentException("Order lock timeout must be positive");
+        jdbc.queryForObject("SELECT set_config('lock_timeout', ?, true)", String.class, lockTimeout.toMillis() + "ms");
+        // The lookup identifies the step to lock. Authority and proof are checked under the aggregate lock.
+        var holds = jdbc.query("""
+                SELECT st.step_id,st.operation
+                FROM verified_evidence e JOIN saga_steps st ON st.intent_id=e.intent_id AND st.operation=e.operation
+                WHERE e.order_id=? AND e.evidence_id=?
+                    AND (e.operation='RELEASE' AND e.status='RELEASED' OR e.operation='REFUND' AND e.status='SUCCEEDED')
+                """, (rs, row) -> new ExhaustionHold(rs.getObject(1, UUID.class), rs.getString(2)),
+                orderId, evidenceId);
+        if (holds.size() != 1) return false;
+        var hold = holds.get(0);
+        var locked = persistence.lock(orderId, hold.step())
+                .filter(s -> "COMPENSATION_FAILED".equals(s.status()) && s.owns(token, generation));
+        if (locked.isEmpty()) return false;
+        var saga = locked.get();
+        var order = facts(orderId);
+        if (!compensationEvidenceBranch(saga, order)) return false;
+
+        var send = exhaustedSend(saga, hold.step(), hold.operation());
+        if (send.isEmpty()) return false;
+        if (exhaustionSuccess(order, hold).filter(proof -> evidenceId.equals(proof.evidenceId())).isEmpty()) return false;
+        var obligation = closedExhaustionObligation(saga, order, hold, send.get(), evidenceId);
+        return obligation.isPresent() && restoreAfterExhaustion(saga, order, send.get(), obligation.get(), evidenceId);
+    }
+
     private boolean compensationEvidenceBranch(SagaPersistenceRepository.LockedSaga saga, Facts order) {
         String failureStatus = "COMPENSATION_FAILED".equals(saga.status()) ? "COMPENSATION_FAILED" : "COMPENSATING";
         return "FAILURE".equals(saga.branch()) && failureStatus.equals(order.status())
@@ -531,17 +564,17 @@ public class OrderStateRepository {
                 .stream().findFirst();
     }
 
-    private void restoreAfterExhaustion(SagaPersistenceRepository.LockedSaga saga, Facts before,
+    private boolean restoreAfterExhaustion(SagaPersistenceRepository.LockedSaga saga, Facts before,
             ExhaustedSend resolved, UUID obligationId, UUID evidenceId) {
         var order = facts(before.orderId());
         var safety = captureSafety(saga, order);
         if (!safety.safe() || unresolvedDispatch(saga.id(), "COMMIT").isPresent()
                 || inventoryDecision(order, saga).filter(d -> "INVENTORY_EVIDENCE_CONFLICT".equals(d.reason())
-                        || "COMMIT_UNRESOLVED".equals(d.reason())).isPresent()) return;
+                        || "COMMIT_UNRESOLVED".equals(d.reason())).isPresent()) return false;
         if ("FAILED".equals(order.legacyRefund())
                 || safety.posted() && refundDecision(order, saga).filter(d -> "REFUND_MANUAL".equals(d.reason())
-                        || "REFUND_EVIDENCE_CONFLICT".equals(d.reason())).isPresent()) return;
-        if (hasIndependentExhaustion(saga, order, resolved.step())) return;
+                        || "REFUND_EVIDENCE_CONFLICT".equals(d.reason())).isPresent()) return false;
+        if (hasIndependentExhaustion(saga, order, resolved.step())) return false;
 
         boolean failure = "FAILURE".equals(saga.branch());
         if (failure) requireOne(jdbc.update("""
@@ -562,6 +595,7 @@ public class OrderStateRepository {
                 failure ? "COMPENSATING" : "EXPIRING", saga.branch(), saga.claim().generation(),
                 resolved.step(), resolved.intent(), resolved.attempt(), obligationId,
                 order.correlationId(), saga.now(), evidenceId));
+        return true;
     }
 
     private record ExhaustionHold(UUID step, String operation) { }
@@ -579,20 +613,26 @@ public class OrderStateRepository {
             ExhaustionHold hold) {
         var send = exhaustedSend(saga, hold.step(), hold.operation());
         if (send.isEmpty()) return false;
-        boolean refund = "REFUND".equals(hold.operation());
-        var proof = refund ? refundProof(order.orderId(), order)
+        return exhaustionSuccess(order, hold).flatMap(proof ->
+                closedExhaustionObligation(saga, order, hold, send.get(), proof.evidenceId())).isPresent();
+    }
+
+    private Optional<Proof> exhaustionSuccess(Facts order, ExhaustionHold hold) {
+        return "REFUND".equals(hold.operation()) ? refundProof(order.orderId(), order)
                 : inventoryProof(order.orderId(), order.reservation(), "RELEASE", "RELEASED");
-        if (proof.isEmpty()) return false;
-        UUID evidence = proof.get().evidenceId();
-        if (unresolvedDispatch(saga.id(), null, send.get().intent(), evidence).isPresent()) return false;
-        if (refund) {
-            return refundBinding(saga, order, hold.step(), evidence).filter(b -> "CLOSED".equals(b.obligationStatus())
+    }
+
+    private Optional<UUID> closedExhaustionObligation(SagaPersistenceRepository.LockedSaga saga, Facts order,
+            ExhaustionHold hold, ExhaustedSend send, UUID evidenceId) {
+        if (unresolvedDispatch(saga.id(), null, send.intent(), evidenceId).isPresent()) return Optional.empty();
+        if ("REFUND".equals(hold.operation())) {
+            return refundBinding(saga, order, hold.step(), evidenceId).filter(b -> "CLOSED".equals(b.obligationStatus())
                     && b.verified() && "SUCCEEDED".equals(order.legacyRefund())
-                    && b.refundId().equals(b.projectedId())).isPresent();
+                    && b.refundId().equals(b.projectedId())).map(RefundBinding::obligation);
         }
-        return inventoryBinding(saga, order, hold.step(), evidence).filter(b -> "CLOSED".equals(b.status())
+        return inventoryBinding(saga, order, hold.step(), evidenceId).filter(b -> "CLOSED".equals(b.status())
                 && b.verified() && order.reservationStatus().equals(b.result())
-                && inventoryOutcomeMatches(saga, order, b, evidence)).isPresent();
+                && inventoryOutcomeMatches(saga, order, b, evidenceId)).map(InventoryBinding::obligation);
     }
 
     private boolean compatibleProjection(Facts order, InventoryBinding b) {

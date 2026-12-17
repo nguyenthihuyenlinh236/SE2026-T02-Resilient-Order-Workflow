@@ -5,6 +5,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import java.math.BigDecimal;
 import java.time.Duration;
+import java.time.Instant;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
@@ -15,6 +16,9 @@ import com.example.orderworkflow.order.recovery.OrderRetryPolicy.Observation;
 import com.example.orderworkflow.order.recovery.OrderRetryPolicyConfig;
 import com.example.orderworkflow.order.repository.DurableRetryRepository.Owner;
 import com.example.orderworkflow.order.repository.DurableRetryRepository;
+import com.example.orderworkflow.order.repository.OrderStateRepository;
+import com.example.orderworkflow.order.repository.SagaPersistenceRepository.ClosureJournal;
+import com.example.orderworkflow.order.repository.SagaPersistenceRepository.Evidence;
 import com.example.orderworkflow.order.repository.SagaPersistenceRepository.Claim;
 import com.example.orderworkflow.order.repository.SagaPersistenceRepository.Intent;
 import com.example.orderworkflow.order.repository.SagaPersistenceRepository;
@@ -56,6 +60,7 @@ class CompensationRetryExhaustionIntegrationTests {
 
     @Autowired JdbcTemplate jdbc;
     @Autowired OrderStateMachine machine;
+    @Autowired OrderStateRepository orders;
     @Autowired InventoryCompensationProgress inventory;
     @Autowired RefundEvidenceProgress refunds;
     @Autowired ObjectMapper json;
@@ -437,8 +442,9 @@ class CompensationRetryExhaustionIntegrationTests {
         assertThat(retry.await(step, owner)).isEmpty();
     }
 
-    @Test
-    void separateExhaustionRequiresItsOwnEvidenceAndRestoresOnlyOnce() {
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void separateExhaustionRequiresItsOwnEvidenceAndRestoresOnlyOnce(boolean additionalCommitHold) {
         fifth("RELEASE", false, true);
         // Finish the sibling's remaining sends first, then seed a second failed hold using the real exhaustion writer.
         var release = command;
@@ -465,8 +471,16 @@ class CompensationRetryExhaustionIntegrationTests {
         var after = snapshot();
         assertThat(apply(release, releaseProof)).isTrue();
         assertThat(snapshot()).isEqualTo(after);
+        assertThat(reevaluate(releaseProof)).isFalse();
 
+        var commit = additionalCommitHold ? dispatchedCommit() : null;
         assertThat(apply(refund, refundEvidence(refund, "SUCCEEDED"))).isTrue();
+        if (commit != null) {
+            assertSagaState("EXPIRING", "COMPENSATION_FAILED");
+            assertThat(reevaluate(releaseProof)).isFalse();
+            recordCommitClosure(commit, owner.generation());
+            assertThat(reevaluate(releaseProof)).isTrue();
+        }
         assertSagaState("EXPIRING", "COMPENSATING");
         assertThat(openObligations()).isEmpty();
         assertThat(restorationAudits()).isEqualTo(1);
@@ -592,6 +606,204 @@ class CompensationRetryExhaustionIntegrationTests {
         }
         assertThat(restorationAudits()).isEqualTo(1);
         assertSagaState("EXPIRING", "COMPENSATING");
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void reevaluatesOnlyAfterVerifiedCommitClosureWithoutChangingReplay(boolean failure) {
+        fifth("REFUND", failure, true);
+        assertThat(complete()).isTrue();
+        var commit = dispatchedCommit();
+        UUID evidence = closeExhaustedRefundWhileHeld();
+        assertThat(reevaluate(evidence)).isFalse();
+        recordCommitClosure(commit, owner.generation());
+        var closed = snapshot();
+        var business = businessState();
+        var dispatch = dispatchState();
+
+        assertThat(apply(command, evidence)).isTrue();
+        assertThat(snapshot()).isEqualTo(closed);
+        assertThat(businessState()).isEqualTo(business);
+        assertThat(restorationAudits()).isZero();
+        assertThat(reevaluate(evidence)).isTrue();
+        assertSagaState(failure ? "COMPENSATING" : "EXPIRING", "COMPENSATING");
+        assertThat(openObligations()).containsExactly("INVENTORY_RELEASE");
+        assertThat(snapshot()).containsEntry("step", closed.get("step")).containsEntry("attempt", closed.get("attempt"));
+        assertThat(businessState()).isEqualTo(business);
+        assertThat(dispatchState()).isEqualTo(dispatch);
+        assertThat(retry.await(step, owner)).isEmpty();
+        var restored = snapshot();
+        assertThat(reevaluate(evidence)).isFalse();
+        assertThat(apply(command, evidence)).isTrue();
+        assertThat(snapshot()).isEqualTo(restored);
+        assertThat(restorationAudits()).isEqualTo(1);
+
+        if (!failure) {
+            assertThat(apply(sibling, releaseEvidence(sibling))).isTrue();
+            assertThat(machine.expire(fixture.order(), owner.token(), owner.generation()))
+                    .isEqualTo(OrderStateMachine.Transition.APPLIED);
+            var terminal = snapshot();
+            var terminalBusiness = businessState();
+            assertThat(reevaluate(evidence)).isFalse();
+            assertThat(snapshot()).isEqualTo(terminal);
+            assertThat(businessState()).isEqualTo(terminalBusiness);
+        }
+    }
+
+    @Test
+    void reevaluationWaitsForEveryCommitAndRejectsUnderGenerationAndUnrelatedEvidence() {
+        fifth("REFUND", false, true);
+        assertThat(complete()).isTrue();
+        owner = takeover();
+        var first = dispatchedCommit();
+        var second = dispatchedCommit();
+        UUID evidence = closeExhaustedRefundWhileHeld();
+        var held = snapshot();
+        assertThatThrownBy(() -> recordCommitClosure(first, owner.generation() - 1))
+                .hasMessageContaining("original dispatch identity");
+        assertThat(reevaluate(evidence)).isFalse();
+        UUID firstProof = recordCommitClosure(first, owner.generation());
+        assertThat(reevaluate(firstProof)).isFalse();
+        assertThat(reevaluate(releaseEvidence(sibling))).isFalse();
+        assertThat(reevaluate(evidence)).isFalse();
+        assertThat(snapshot()).isEqualTo(held);
+        recordCommitClosure(second, owner.generation());
+        assertThat(reevaluate(evidence)).isTrue();
+        assertThat(restorationAudits()).isEqualTo(1);
+    }
+
+    @Test
+    void validClosedProofStillRequiresAnExactHistoricalSendAndCurrentClaim() {
+        fifth("REFUND", false, true);
+        assertThat(complete()).isTrue();
+        var commit = dispatchedCommit();
+        UUID evidence = closeExhaustedRefundWhileHeld();
+        recordCommitClosure(commit, owner.generation());
+
+        jdbc.update("UPDATE saga_attempts SET slot_generation=slot_generation+1 WHERE attempt_id=?", send);
+        var invalid = snapshot();
+        assertThat(reevaluate(evidence)).isFalse();
+        assertThat(snapshot()).isEqualTo(invalid);
+        jdbc.update("UPDATE saga_attempts SET slot_generation=slot_generation-1 WHERE attempt_id=?", send);
+
+        var stale = owner;
+        expireLease(fixture);
+        assertThat(reevaluate(evidence)).isFalse();
+        owner = newOwnerAfterExpiry();
+        assertThat(orders.reevaluateExhaustedCompensation(fixture.order(), stale.token(), stale.generation(),
+                evidence, Duration.ofSeconds(1))).isFalse();
+        var before = dispatchState();
+        assertThat(reevaluate(evidence)).isTrue();
+        assertThat(dispatchState()).isEqualTo(before);
+        assertThat(restorationAudits()).isEqualTo(1);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"CAPTURE", "FAILED", "CONFLICT"})
+    void closedProofDoesNotBypassAnIndependentCaptureOrManualRefundHold(String hold) {
+        UUID evidence;
+        if ("CAPTURE".equals(hold)) {
+            fifth("REFUND", false, true);
+            assertThat(complete()).isTrue();
+            var commit = dispatchedCommit();
+            evidence = closeExhaustedRefundWhileHeld();
+            recordCommitClosure(commit, owner.generation());
+            jdbc.update("UPDATE payment_obligations SET successful_attempt_id=NULL WHERE order_id=?", fixture.order());
+        } else {
+            fifth("RELEASE", false, true);
+            assertThat(complete()).isTrue();
+            refundEvidence(sibling, "FAILED");
+            if ("CONFLICT".equals(hold)) refundEvidence(sibling, "SUCCEEDED");
+            evidence = releaseEvidence(command);
+            assertThat(apply(command, evidence)).isTrue();
+        }
+        var before = snapshot();
+        assertThat(reevaluate(evidence)).isFalse();
+        assertThat(snapshot()).isEqualTo(before);
+        assertThat(restorationAudits()).isZero();
+        assertSagaState("EXPIRING", "COMPENSATION_FAILED");
+    }
+
+    @Test
+    void reevaluationAuditFailurePreservesEarlierClosureAndConcurrentCallersRestoreOnce() throws Exception {
+        fifth("REFUND", true, true);
+        assertThat(complete()).isTrue();
+        var commit = dispatchedCommit();
+        UUID evidence = closeExhaustedRefundWhileHeld();
+        recordCommitClosure(commit, owner.generation());
+        var before = snapshot();
+        var closed = businessState();
+        jdbc.execute("""
+                ALTER TABLE saga_audit ADD CONSTRAINT reject_reevaluation
+                CHECK (action<>'COMPENSATION_RESTORED_AFTER_EXHAUSTION') NOT VALID
+                """);
+        try {
+            assertThatThrownBy(() -> reevaluate(evidence)).hasMessageContaining("reject_reevaluation");
+            assertThat(snapshot()).isEqualTo(before);
+            assertThat(businessState()).isEqualTo(closed);
+            assertThat(openObligations()).containsExactly("INVENTORY_RELEASE");
+        } finally {
+            jdbc.execute("ALTER TABLE saga_audit DROP CONSTRAINT reject_reevaluation");
+        }
+        var pool = Executors.newFixedThreadPool(2);
+        var start = new CountDownLatch(1);
+        try {
+            java.util.concurrent.Callable<Boolean> task = () -> {
+                start.await();
+                return reevaluate(evidence);
+            };
+            var first = pool.submit(task);
+            var second = pool.submit(task);
+            start.countDown();
+            assertThat(first.get(10, TimeUnit.SECONDS)).isNotEqualTo(second.get(10, TimeUnit.SECONDS));
+        } finally {
+            pool.shutdownNow();
+        }
+        assertSagaState("COMPENSATING", "COMPENSATING");
+        assertThat(restorationAudits()).isEqualTo(1);
+        assertThat(businessState()).isEqualTo(closed);
+    }
+
+    private boolean reevaluate(UUID proof) {
+        return orders.reevaluateExhaustedCompensation(fixture.order(), owner.token(), owner.generation(),
+                proof, Duration.ofSeconds(1));
+    }
+
+    private Owner takeover() {
+        expireLease(fixture);
+        return newOwnerAfterExpiry();
+    }
+
+    private Owner newOwnerAfterExpiry() {
+        var next = persistence.takeoverExpiredLease(fixture.order(), owner.generation(), Duration.ofSeconds(30))
+                .orElseThrow();
+        return new Owner(next.token(), next.generation());
+    }
+
+    private StoredIntent dispatchedCommit() {
+        return intent(fixture, "COMMIT", fixture.reservation(), "commit-" + UUID.randomUUID(), null, true);
+    }
+
+    private UUID recordCommitClosure(StoredIntent commit, long generation) {
+        Instant at = Instant.now().truncatedTo(java.time.temporal.ChronoUnit.MICROS);
+        String resource = fixture.reservation();
+        UUID id = UUID.randomUUID();
+        var evidence = new Evidence(id, commit.id(), commit.command(), null, resource, "inventory-service",
+                "COMMIT", resource, id.toString(), "NO_EFFECT", "{}", HASH, "e".repeat(64),
+                "canonical-v1", null, null, null, at);
+        String key = "closure:inventory-service:COMMIT:" + commit.command() + ":" + resource + ":v1";
+        assertThat(persistence.recordClosureEvidence(fixture.order(), evidence,
+                new ClosureJournal("closure-" + commit.id(), key, generation, at, null))).isTrue();
+        return id;
+    }
+
+    private UUID closeExhaustedRefundWhileHeld() {
+        UUID evidence = refundEvidence("SUCCEEDED");
+        assertThat(reevaluate(evidence)).isFalse();
+        assertThat(apply(command, evidence)).isTrue();
+        assertThat(openObligations()).containsExactly("INVENTORY_RELEASE");
+        assertThat(restorationAudits()).isZero();
+        return evidence;
     }
 
     private void assertSagaState(String orderStatus, String sagaStatus) {
