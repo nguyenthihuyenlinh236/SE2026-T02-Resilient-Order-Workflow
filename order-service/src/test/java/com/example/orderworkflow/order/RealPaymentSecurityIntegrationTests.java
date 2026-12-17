@@ -1,7 +1,13 @@
 package com.example.orderworkflow.order;
 
+import static com.example.orderworkflow.order.SecurityChecks.same;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.mockito.Mockito.doThrow;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.mockStatic;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
 
 import com.example.orderworkflow.order.repository.OrderEvidenceIntake.Facts;
 import com.example.orderworkflow.order.service.OrderException;
@@ -217,8 +223,8 @@ class RealPaymentSecurityIntegrationTests {
         var response = send(request.build());
         assertThat(state().equals(before)).as("Order and Payment unchanged for %s", code).isTrue();
         assertThat(response.statusCode()).isEqualTo(status);
-        assertThat(json.readTree(response.body()).at("/error/code").asText()).isEqualTo(code);
-        assertThat(response.headers().allValues("Set-Cookie").isEmpty()).isTrue();
+        same(code, json.readTree(response.body()).at("/error/code").asText());
+        assertThat(response.headers().allValues("Set-Cookie").isEmpty()).as("No session issued").isTrue();
     }
 
     @Test
@@ -272,51 +278,52 @@ class RealPaymentSecurityIntegrationTests {
         verifyRelay(TO_PAYMENT, 404, "INTENT_OR_RESOURCE_NOT_FOUND");
     }
 
-    private void verifyRelay(String credential, int expectedStatus, String expectedCode) throws Exception {
-        var relay = HttpsServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
-        relay.setHttpsConfigurator(new HttpsConfigurator(bundles.getBundle("payment-wire").createSslContext()));
-        var seen = new CompletableFuture<Integer>();
-        relay.createContext("/", exchange -> {
-            try (exchange) {
-                var headers = exchange.getRequestHeaders();
-                // Observe before forwarding. Do not propagate arbitrary browser headers to Payment.
-                boolean isolated = exchange.getRequestMethod().equals("GET")
-                        && exchange.getRequestURI().toString().equals(PROOF)
-                        && List.of("Bearer " + credential).equals(headers.get("Authorization"))
-                        && List.of("trace-1").equals(headers.get("X-Correlation-Id"))
-                        && List.of("Cookie", "X-CSRF-TOKEN", "X-XSRF-TOKEN", "Idempotency-Key", "X-Command-Id")
-                                .stream().noneMatch(headers::containsKey)
-                        && headers.values().stream().flatMap(List::stream)
-                                .noneMatch(v -> v.contains(SESSION) || v.contains(CSRF) || v.contains(PASSWORD))
-                        && exchange.getRequestBody().read() == -1;
-                if (!isolated) throw new AssertionError("Unexpected outbound proof request");
-                var upstream = send(HttpRequest.newBuilder(origin.resolve(PROOF)).timeout(TIMEOUT)
-                        .header("Authorization", headers.getFirst("Authorization"))
-                        .header("X-Correlation-Id", headers.getFirst("X-Correlation-Id")).GET().build());
-                assertThat(json.readTree(upstream.body()).at("/error/code").asText()).isEqualTo(expectedCode);
-                exchange.sendResponseHeaders(upstream.statusCode(), -1);
-                seen.complete(upstream.statusCode());
-            } catch (Throwable failure) {
-                seen.completeExceptionally(failure);
+    void verifyRelay(String credential, int expectedStatus, String expectedCode) throws Exception {
+        var relay = HttpsServer.create();
+        // Close in reverse order. A cleanup failure is suppressed on the original failure.
+        try (AutoCloseable stop = () -> relay.stop(0)) {
+            relay.setHttpsConfigurator(new HttpsConfigurator(bundles.getBundle("payment-wire").createSslContext()));
+            var seen = new CompletableFuture<Integer>();
+            relay.createContext("/", exchange -> {
+                try (exchange) {
+                    var headers = exchange.getRequestHeaders();
+                    // Observe before forwarding. Do not propagate arbitrary browser headers to Payment.
+                    boolean isolated = exchange.getRequestMethod().equals("GET")
+                            && exchange.getRequestURI().toString().equals(PROOF)
+                            && List.of("Bearer " + credential).equals(headers.get("Authorization"))
+                            && List.of("trace-1").equals(headers.get("X-Correlation-Id"))
+                            && List.of("Cookie", "X-CSRF-TOKEN", "X-XSRF-TOKEN", "Idempotency-Key", "X-Command-Id")
+                                    .stream().noneMatch(headers::containsKey)
+                            && headers.values().stream().flatMap(List::stream)
+                                    .noneMatch(v -> v.contains(SESSION) || v.contains(CSRF) || v.contains(PASSWORD))
+                            && exchange.getRequestBody().read() == -1;
+                    if (!isolated) throw new AssertionError("Unexpected outbound proof request");
+                    var upstream = send(HttpRequest.newBuilder(origin.resolve(PROOF)).timeout(TIMEOUT)
+                            .header("Authorization", headers.getFirst("Authorization"))
+                            .header("X-Correlation-Id", headers.getFirst("X-Correlation-Id")).GET().build());
+                    same(expectedCode, json.readTree(upstream.body()).at("/error/code").asText());
+                    exchange.sendResponseHeaders(upstream.statusCode(), -1);
+                    seen.complete(upstream.statusCode());
+                } catch (Throwable failure) {
+                    seen.completeExceptionally(failure);
+                }
+            });
+            var previous = RequestContextHolder.getRequestAttributes();
+            var browser = new MockHttpServletRequest();
+            browser.addHeader("Cookie", "ROWSESSION=" + SESSION);
+            browser.addHeader("X-CSRF-TOKEN", CSRF);
+            browser.addHeader("Authorization", "Bearer " + PASSWORD);
+            browser.setCookies(new jakarta.servlet.http.Cookie("ROWSESSION", SESSION));
+            browser.setSession(new org.springframework.mock.web.MockHttpSession(null, SESSION));
+            var context = new ServletRequestAttributes(browser);
+            try (AutoCloseable complete = context::requestCompleted;
+                    AutoCloseable restore = () -> RequestContextHolder.setRequestAttributes(previous)) {
+                relay.bind(new InetSocketAddress("127.0.0.1", 0), 0);
+                relay.start();
+                RequestContextHolder.setRequestAttributes(context);
+                unavailable(URI.create("https://localhost:" + relay.getAddress().getPort()), credential);
+                assertThat(seen.get(5, TimeUnit.SECONDS)).isEqualTo(expectedStatus);
             }
-        });
-        var previous = RequestContextHolder.getRequestAttributes();
-        var browser = new MockHttpServletRequest();
-        browser.addHeader("Cookie", "ROWSESSION=" + SESSION);
-        browser.addHeader("X-CSRF-TOKEN", CSRF);
-        browser.addHeader("Authorization", "Bearer " + PASSWORD);
-        browser.setCookies(new jakarta.servlet.http.Cookie("ROWSESSION", SESSION));
-        browser.setSession(new org.springframework.mock.web.MockHttpSession(null, SESSION));
-        var context = new ServletRequestAttributes(browser);
-        try {
-            relay.start();
-            RequestContextHolder.setRequestAttributes(context);
-            unavailable(URI.create("https://localhost:" + relay.getAddress().getPort()), credential);
-            assertThat(seen.get(5, TimeUnit.SECONDS)).isEqualTo(expectedStatus);
-        } finally {
-            RequestContextHolder.setRequestAttributes(previous);
-            context.requestCompleted();
-            relay.stop(0);
         }
     }
 
@@ -330,7 +337,59 @@ class RealPaymentSecurityIntegrationTests {
         var failure = assertThrows(OrderException.class, () -> client.read(facts, "trace-1"));
         clean(failure.getMessage());
         assertThat(failure.status()).isEqualTo(503);
-        assertThat(failure.code()).isEqualTo("SERVICE_UNAVAILABLE");
+        same("SERVICE_UNAVAILABLE", failure.code());
         assertThat(state().equals(before)).as("Failed proof must not change either database").isTrue();
+    }
+}
+
+/** Exercise cleanup before opening a real listener, independently of the opt-in JAR. */
+class PaymentRelayLifecycleTests {
+    @Test
+    void tlsSetupFailureStillStopsServerAndRetainsOriginalException() {
+        var fixture = new RealPaymentSecurityIntegrationTests();
+        fixture.bundles = mock(SslBundles.class);
+        var relay = mock(HttpsServer.class);
+        var setup = new IllegalStateException("TLS setup");
+        var stop = new IllegalStateException("stop");
+        when(fixture.bundles.getBundle("payment-wire")).thenThrow(setup);
+        doThrow(stop).when(relay).stop(0);
+        try (var servers = mockStatic(HttpsServer.class)) {
+            servers.when(HttpsServer::create).thenReturn(relay);
+            var failure = assertThrows(IllegalStateException.class, () -> fixture.verifyRelay("synthetic", 401, "unused"));
+            assertThat(failure == setup).as("TLS error preserved").isTrue();
+            assertThat(List.of(failure.getSuppressed()).equals(List.of(stop))).as("Stop error suppressed").isTrue();
+            verify(relay).stop(0);
+        }
+    }
+
+    @Test
+    void failedRestorationAndCompletionCannotPreventStopOrReplacePrimaryFailure() throws Exception {
+        var fixture = new RealPaymentSecurityIntegrationTests();
+        fixture.bundles = mock(SslBundles.class);
+        var bundle = mock(org.springframework.boot.ssl.SslBundle.class);
+        when(fixture.bundles.getBundle("payment-wire")).thenReturn(bundle);
+        when(bundle.createSslContext()).thenReturn(javax.net.ssl.SSLContext.getDefault());
+        var relay = mock(HttpsServer.class);
+        var primary = new IllegalStateException("request");
+        var restore = new IllegalStateException("restore");
+        var complete = new IllegalStateException("complete");
+        when(relay.getAddress()).thenThrow(primary);
+        var previous = new ServletRequestAttributes(new MockHttpServletRequest());
+        try (var servers = mockStatic(HttpsServer.class); var holder = mockStatic(RequestContextHolder.class)) {
+            servers.when(HttpsServer::create).thenReturn(relay);
+            holder.when(RequestContextHolder::getRequestAttributes).thenReturn(previous);
+            holder.when(() -> RequestContextHolder.setRequestAttributes(
+                    org.mockito.ArgumentMatchers.any(ServletRequestAttributes.class))).thenAnswer(call -> {
+                ServletRequestAttributes current = call.getArgument(0);
+                if (current == previous) throw restore;
+                current.registerDestructionCallback("test", () -> { throw complete; }, ServletRequestAttributes.SCOPE_REQUEST);
+                return null;
+            });
+            var failure = assertThrows(IllegalStateException.class, () -> fixture.verifyRelay("synthetic", 401, "unused"));
+            assertThat(failure == primary).as("Request error preserved").isTrue();
+            assertThat(List.of(failure.getSuppressed()).equals(List.of(restore, complete)))
+                    .as("Both context cleanups attempted").isTrue();
+            verify(relay).stop(0);
+        }
     }
 }
