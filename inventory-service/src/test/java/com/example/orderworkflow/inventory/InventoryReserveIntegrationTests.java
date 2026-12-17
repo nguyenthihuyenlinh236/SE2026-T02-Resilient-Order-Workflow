@@ -150,6 +150,13 @@ class InventoryReserveIntegrationTests {
                     .isEqualTo(replayedInternal.getBody());
         }
         assertThat(compensationState()).isEqualTo(before);
+        var changedInternal = new InternalReleaseRequest("cmd-internal-changed", internalRequest.orderId(), "trace-1");
+        var internalConflict = compensationPost(
+                "/internal/v1/reservations/" + internalRequest.reservationId() + "/release",
+                changedInternal, internalKey, token, com.fasterxml.jackson.databind.JsonNode.class);
+        assertThat(internalConflict.getStatusCode()).isEqualTo(HttpStatus.CONFLICT);
+        assertThat(internalConflict.getBody().path("error").path("code").asText()).isEqualTo("IDEMPOTENCY_KEY_CONFLICT");
+        assertThat(compensationState()).isEqualTo(before);
         var conflict = compensationPost(releasePath,
                 new ReleaseRequest(request.orderId(), request.reservationId(), "EXPIRED"), releaseKey, token, ApiError.class);
         assertThat(conflict.getStatusCode()).isEqualTo(HttpStatus.CONFLICT);
