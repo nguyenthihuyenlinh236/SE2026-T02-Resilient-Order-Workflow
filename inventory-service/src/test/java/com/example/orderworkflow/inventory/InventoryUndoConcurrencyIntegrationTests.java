@@ -53,8 +53,7 @@ class InventoryUndoConcurrencyIntegrationTests {
     @ParameterizedTest
     @ValueSource(strings = {"expiry", "different reason"})
     void waitingUndoReplaysOrConflictsWithoutReturningStockTwice(String secondReason) throws Exception {
-        jdbc.execute("TRUNCATE inventory_evidence_delivery, inventory_journal_proof_history, inventory_operations,"
-                + " reservation_items, reservations, inventory_order_guards, inventory");
+        resetFixture();
         jdbc.update("INSERT INTO inventory(product_id, sku, store_id, product_name, on_hand_quantity)"
                 + " VALUES (?, 'A', 'STORE', 'A', 10)", UUID.randomUUID());
         inventory.reserve(new ReserveRequest("ORD-53", "RES-53", "STORE", List.of(new Item("A", 3))),
@@ -106,6 +105,16 @@ class InventoryUndoConcurrencyIntegrationTests {
         verify(authority).require("COMMIT", commit);
         verify(authority).require("UNDO_COMMIT", first);
         verifyNoMoreInteractions(authority);
+    }
+
+    private void resetFixture() {
+        // V011 adds two mutually referencing tables, with the journal also referencing the Order guard.
+        boolean hasClosure = Boolean.TRUE.equals(jdbc.queryForObject(
+                "SELECT to_regclass('inventory_closure_journal') IS NOT NULL", Boolean.class));
+        String closureTables = hasClosure ? "inventory_closure_tombstones, inventory_closure_journal, " : "";
+        jdbc.execute("TRUNCATE " + closureTables
+                + "inventory_evidence_delivery, inventory_journal_proof_history, inventory_operations,"
+                + " reservation_items, reservations, inventory_order_guards, inventory");
     }
 
     private String snapshot() {
