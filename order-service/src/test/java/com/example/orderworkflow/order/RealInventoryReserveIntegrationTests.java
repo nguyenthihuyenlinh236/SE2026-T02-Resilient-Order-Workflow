@@ -121,6 +121,35 @@ class RealInventoryReserveIntegrationTests {
     private ExecutorService relayThreads;
     private final Map<String, CapturedCommand> securityTrace = new ConcurrentHashMap<>();
 
+    // ForwardRunner hides the cause. Decode only on assertion failure, outside the relay deadline.
+    private final Map<String, java.util.function.Supplier<String>> controlSignals = new ConcurrentHashMap<>();
+
+    private String controlDiagnostic() {
+        return "Security control, cause UNKNOWN, relay observations: RESERVE="
+                + controlSignals.getOrDefault(RESERVE_PATH, () -> "NOT_OBSERVED").get()
+                + ", GATE=" + controlSignals.getOrDefault(GATE_PATH, () -> "NOT_OBSERVED").get();
+    }
+
+    static String responseSignal(ObjectMapper mapper, boolean gate, int status, byte[] body) {
+        String http = "HTTP_" + status;
+        if (status != 200) return http;
+        try {
+            var result = CanonicalJson.object(mapper, body);
+            if (gate && "DENIED".equals(result.path("decision").textValue())) return http + "_GATE_DENIED";
+            if (gate && "ACCEPTED".equals(result.path("decision").textValue())) return http + "_GATE_ACCEPTED";
+            return http;
+        } catch (java.io.IOException | RuntimeException invalid) {
+            return http + "_OBJECT_DECODE_FAILED";
+        }
+    }
+
+    static String transportSignal(java.io.IOException failure) {
+        if (failure instanceof java.net.http.HttpTimeoutException
+                || failure instanceof java.net.SocketTimeoutException) return "TIMEOUT";
+        if (failure instanceof java.net.ConnectException) return "CONNECTION_FAILED";
+        return "IO_UNKNOWN";
+    }
+
     private record CapturedCommand(byte[] body, Map<String, String> tracing, boolean expectedService,
             boolean userHeadersPresent, int destinationStatus) { }
 
@@ -342,7 +371,8 @@ class RealInventoryReserveIntegrationTests {
         var driver = new ControlledForwardTestDriver(runner, sagas, order, transactions, Duration.ofMinutes(2));
         assertThat(driver.tick().slot()).isEqualTo(ControlledForwardTestDriver.Slot.CLAIMED);
         assertThat(id.equals(driver.held().orderId())).as("Claim matches order").isTrue();
-        assertThat(driver.tick().action()).isEqualTo(ForwardRunner.Outcome.OBSERVED);
+        assertThat(driver.tick().action()).as(this::controlDiagnostic)
+                .isEqualTo(ForwardRunner.Outcome.OBSERVED);
         assertThat(securityTrace.keySet()).containsExactlyInAnyOrder(RESERVE_PATH, GATE_PATH);
         for (String path : List.of(RESERVE_PATH, GATE_PATH)) {
             var request = securityTrace.get(path);
@@ -491,8 +521,25 @@ class RealInventoryReserveIntegrationTests {
                 var values = headers.get(name);
                 if (values != null) values.forEach(value -> request.header(name, value));
             }
-            var response = OrderAuthIntegrationTests.HTTP.send(request.build(), HttpResponse.BodyHandlers.ofByteArray());
-            if (SECURITY_TRACE.equals(tracing.get("X-Correlation-Id"))) {
+            boolean control = SECURITY_TRACE.equals(tracing.get("X-Correlation-Id"));
+            if (control) controlSignals.put(path, () -> "FORWARD_STARTED");
+            HttpResponse<byte[]> response;
+            try {
+                response = OrderAuthIntegrationTests.HTTP.send(request.build(), HttpResponse.BodyHandlers.ofByteArray());
+            } catch (java.io.IOException failure) {
+                if (control) {
+                    String signal = transportSignal(failure);
+                    controlSignals.put(path, () -> signal);
+                }
+                throw failure;
+            } catch (InterruptedException interrupted) {
+                if (control) controlSignals.put(path, () -> "INTERRUPTED");
+                throw interrupted;
+            }
+            if (control) {
+                int status = response.statusCode();
+                byte[] reply = response.body();
+                controlSignals.put(path, () -> responseSignal(json, GATE_PATH.equals(path), status, reply));
                 securityTrace.put(path, new CapturedCommand(body, Map.copyOf(tracing),
                         List.of("Bearer " + token).equals(headers.get("Authorization")), userHeaders,
                         response.statusCode()));
@@ -634,6 +681,26 @@ class RealInventoryReserveIntegrationTests {
 
 /** Runs in normal CI without the opt-in Boot JAR or a Spring context. */
 class InventorySecurityDiagnosticsTests {
+    @Test
+    void positiveControlSignalsExposeOnlyObservedCategories() {
+        String canary = UUID.randomUUID().toString();
+        var mapper = new ObjectMapper();
+        byte[] denied = ("{\"decision\":\"DENIED\",\"reasonCode\":\"" + canary + "\"}").getBytes(StandardCharsets.UTF_8);
+        byte[] malformed = canary.getBytes(StandardCharsets.UTF_8);
+        assertThat("HTTP_200_GATE_DENIED".equals(RealInventoryReserveIntegrationTests.responseSignal(
+                mapper, true, 200, denied))).as("explicit Gate denial").isTrue();
+        assertThat("HTTP_503".equals(RealInventoryReserveIntegrationTests.responseSignal(
+                mapper, true, 503, denied))).as("no decision inferred from HTTP failure").isTrue();
+        assertThat("HTTP_200_OBJECT_DECODE_FAILED".equals(RealInventoryReserveIntegrationTests.responseSignal(
+                mapper, false, 200, malformed))).as("unreadable response").isTrue();
+        assertThat("TIMEOUT".equals(RealInventoryReserveIntegrationTests.transportSignal(
+                new java.net.http.HttpTimeoutException(canary)))).as("timeout").isTrue();
+        assertThat("CONNECTION_FAILED".equals(RealInventoryReserveIntegrationTests.transportSignal(
+                new java.net.ConnectException(canary)))).as("connect failure").isTrue();
+        assertThat("IO_UNKNOWN".equals(RealInventoryReserveIntegrationTests.transportSignal(
+                new java.io.IOException(canary)))).as("unspecified transport error").isTrue();
+    }
+
     @Test
     void cookieFailureDoesNotRenderAnySetCookieValue() {
         String canary = UUID.randomUUID().toString();
