@@ -25,6 +25,7 @@ import java.time.Duration;
 import java.util.List;
 import java.util.LinkedHashMap;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import javax.net.ssl.KeyManagerFactory;
@@ -121,6 +122,59 @@ class RealInventoryReserveIntegrationTests {
     private ExecutorService relayThreads;
     private final Map<String, CapturedCommand> securityTrace = new ConcurrentHashMap<>();
 
+    // ForwardRunner hides the cause. Decode only on assertion failure, outside the relay deadline.
+    private final Map<String, java.util.function.Supplier<String>> controlSignals = new ConcurrentHashMap<>();
+
+    // Count handler entries independently of the correlation filter. A late request or a TLS
+    // failure before HTTP dispatch cannot be distinguished from no call by this counter.
+    private final AtomicInteger gateEntries = new AtomicInteger();
+
+    private String controlDiagnostic(int priorEntries) {
+        return "Security control, cause UNKNOWN, relay observations: RESERVE="
+                + controlSignals.getOrDefault(RESERVE_PATH, () -> "NOT_OBSERVED").get()
+                + ", GATE=" + controlSignals.getOrDefault(GATE_PATH, () -> "NOT_OBSERVED").get()
+                + ", gateHandlerEntries=" + (gateEntries.get() - priorEntries);
+    }
+
+    static String responseSignal(ObjectMapper mapper, boolean gate, int status, byte[] body) {
+        String http = "HTTP_" + status;
+        if (!gate && status == 503) return reserveUnavailable(mapper, body);
+        if (status != 200) return http;
+        try {
+            var result = CanonicalJson.object(mapper, body);
+            if (gate && "DENIED".equals(result.path("decision").textValue())) return http + "_GATE_DENIED";
+            if (gate && "ACCEPTED".equals(result.path("decision").textValue())) return http + "_GATE_ACCEPTED";
+            return http;
+        } catch (java.io.IOException | RuntimeException invalid) {
+            return http + "_OBJECT_DECODE_FAILED";
+        }
+    }
+
+    // These Inventory errors share a code. Match only known templates, never echo peer text.
+    // Gate unavailability does not identify which transport or validation step failed.
+    private static String reserveUnavailable(ObjectMapper mapper, byte[] body) {
+        try {
+            var error = CanonicalJson.object(mapper, body).path("error");
+            if (!"SERVICE_UNAVAILABLE".equals(error.path("code").textValue())) return "HTTP_503";
+            return switch (error.path("message").asText("")) {
+                case "Order Gate could not authorize this Inventory transaction" -> "HTTP_503_GATE_UNAVAILABLE";
+                case "Forward Reserve is unavailable" -> "HTTP_503_FORWARD_UNAVAILABLE";
+                case "Inventory could not complete the request; query the operation before retrying with the same key"
+                        -> "HTTP_503_INFRASTRUCTURE";
+                default -> "HTTP_503";
+            };
+        } catch (java.io.IOException | RuntimeException invalid) {
+            return "HTTP_503_OBJECT_DECODE_FAILED";
+        }
+    }
+
+    static String transportSignal(java.io.IOException failure) {
+        if (failure instanceof java.net.http.HttpTimeoutException
+                || failure instanceof java.net.SocketTimeoutException) return "TIMEOUT";
+        if (failure instanceof java.net.ConnectException) return "CONNECTION_FAILED";
+        return "IO_UNKNOWN";
+    }
+
     private record CapturedCommand(byte[] body, Map<String, String> tracing, boolean expectedService,
             boolean userHeadersPresent, int destinationStatus) { }
 
@@ -151,7 +205,10 @@ class RealInventoryReserveIntegrationTests {
         startRelay(tls);
 
         var log = artifacts.resolve("inventory.log");
+        // Match the isolated Inventory delivery fixture on constrained runners. Cold TLS
+        // competes with tiered compilation inside the unchanged Gate connect budget.
         var launcher = new ProcessBuilder(Path.of(System.getProperty("java.home"), "bin", "java").toString(),
+                "-XX:TieredStopAtLevel=1", "-XX:ActiveProcessorCount=2",
                 "-Djavax.net.ssl.trustStore=" + trustPath, "-Djavax.net.ssl.trustStorePassword=" + password,
                 "-jar", jar.toString())
                 .redirectErrorStream(true).redirectOutput(log.toFile());
@@ -342,7 +399,9 @@ class RealInventoryReserveIntegrationTests {
         var driver = new ControlledForwardTestDriver(runner, sagas, order, transactions, Duration.ofMinutes(2));
         assertThat(driver.tick().slot()).isEqualTo(ControlledForwardTestDriver.Slot.CLAIMED);
         assertThat(id.equals(driver.held().orderId())).as("Claim matches order").isTrue();
-        assertThat(driver.tick().action()).isEqualTo(ForwardRunner.Outcome.OBSERVED);
+        int priorEntries = gateEntries.get();
+        assertThat(driver.tick().action()).as(() -> controlDiagnostic(priorEntries))
+                .isEqualTo(ForwardRunner.Outcome.OBSERVED);
         assertThat(securityTrace.keySet()).containsExactlyInAnyOrder(RESERVE_PATH, GATE_PATH);
         for (String path : List.of(RESERVE_PATH, GATE_PATH)) {
             var request = securityTrace.get(path);
@@ -460,7 +519,10 @@ class RealInventoryReserveIntegrationTests {
         relayThreads = Executors.newFixedThreadPool(2); // Reserve and its nested Gate call.
         relay.setExecutor(relayThreads);
         relay.createContext(RESERVE_PATH, exchange -> relay(exchange, RESERVE_PATH, inventoryOrigin(), ORDER_TOKEN));
-        relay.createContext(GATE_PATH, exchange -> relay(exchange, GATE_PATH, orderOrigin(), INVENTORY_TOKEN));
+        relay.createContext(GATE_PATH, exchange -> {
+            gateEntries.incrementAndGet();
+            relay(exchange, GATE_PATH, orderOrigin(), INVENTORY_TOKEN);
+        });
         relay.start();
     }
 
@@ -491,8 +553,25 @@ class RealInventoryReserveIntegrationTests {
                 var values = headers.get(name);
                 if (values != null) values.forEach(value -> request.header(name, value));
             }
-            var response = OrderAuthIntegrationTests.HTTP.send(request.build(), HttpResponse.BodyHandlers.ofByteArray());
-            if (SECURITY_TRACE.equals(tracing.get("X-Correlation-Id"))) {
+            boolean control = SECURITY_TRACE.equals(tracing.get("X-Correlation-Id"));
+            if (control) controlSignals.put(path, () -> "FORWARD_STARTED");
+            HttpResponse<byte[]> response;
+            try {
+                response = OrderAuthIntegrationTests.HTTP.send(request.build(), HttpResponse.BodyHandlers.ofByteArray());
+            } catch (java.io.IOException failure) {
+                if (control) {
+                    String signal = transportSignal(failure);
+                    controlSignals.put(path, () -> signal);
+                }
+                throw failure;
+            } catch (InterruptedException interrupted) {
+                if (control) controlSignals.put(path, () -> "INTERRUPTED");
+                throw interrupted;
+            }
+            if (control) {
+                int status = response.statusCode();
+                byte[] reply = response.body();
+                controlSignals.put(path, () -> responseSignal(json, GATE_PATH.equals(path), status, reply));
                 securityTrace.put(path, new CapturedCommand(body, Map.copyOf(tracing),
                         List.of("Bearer " + token).equals(headers.get("Authorization")), userHeaders,
                         response.statusCode()));
@@ -634,6 +713,49 @@ class RealInventoryReserveIntegrationTests {
 
 /** Runs in normal CI without the opt-in Boot JAR or a Spring context. */
 class InventorySecurityDiagnosticsTests {
+    @Test
+    void positiveControlSignalsExposeOnlyObservedCategories() {
+        String canary = UUID.randomUUID().toString();
+        var mapper = new ObjectMapper();
+        byte[] denied = ("{\"decision\":\"DENIED\",\"reasonCode\":\"" + canary + "\"}").getBytes(StandardCharsets.UTF_8);
+        byte[] malformed = canary.getBytes(StandardCharsets.UTF_8);
+        assertThat("HTTP_200_GATE_DENIED".equals(RealInventoryReserveIntegrationTests.responseSignal(
+                mapper, true, 200, denied))).as("explicit Gate denial").isTrue();
+        assertThat("HTTP_503".equals(RealInventoryReserveIntegrationTests.responseSignal(
+                mapper, true, 503, denied))).as("no decision inferred from HTTP failure").isTrue();
+        assertThat("HTTP_200_OBJECT_DECODE_FAILED".equals(RealInventoryReserveIntegrationTests.responseSignal(
+                mapper, false, 200, malformed))).as("unreadable response").isTrue();
+        assertThat("TIMEOUT".equals(RealInventoryReserveIntegrationTests.transportSignal(
+                new java.net.http.HttpTimeoutException(canary)))).as("timeout").isTrue();
+        assertThat("CONNECTION_FAILED".equals(RealInventoryReserveIntegrationTests.transportSignal(
+                new java.net.ConnectException(canary)))).as("connect failure").isTrue();
+        assertThat("IO_UNKNOWN".equals(RealInventoryReserveIntegrationTests.transportSignal(
+                new java.io.IOException(canary)))).as("unspecified transport error").isTrue();
+    }
+
+    @Test
+    void reserve503OnlyReportsRecognizedErrorCategories() throws Exception {
+        var mapper = new ObjectMapper();
+        var error = mapper.createObjectNode().put("code", "SERVICE_UNAVAILABLE");
+        var body = mapper.createObjectNode().set("error", error);
+        var cases = Map.of(
+                "Order Gate could not authorize this Inventory transaction", "HTTP_503_GATE_UNAVAILABLE",
+                "Forward Reserve is unavailable", "HTTP_503_FORWARD_UNAVAILABLE",
+                "Inventory could not complete the request; query the operation before retrying with the same key",
+                "HTTP_503_INFRASTRUCTURE",
+                "Order Gate could not authorize this Inventory transaction " + UUID.randomUUID(), "HTTP_503");
+        for (var entry : cases.entrySet()) {
+            error.put("message", entry.getKey());
+            byte[] wire = mapper.writeValueAsBytes(body);
+            assertThat(entry.getValue().equals(RealInventoryReserveIntegrationTests.responseSignal(
+                    mapper, false, 503, wire))).as("allowlisted Reserve failure").isTrue();
+            assertThat("HTTP_503".equals(RealInventoryReserveIntegrationTests.responseSignal(
+                    mapper, true, 503, wire))).as("Gate is not the Reserve endpoint").isTrue();
+        }
+        assertThat("HTTP_503_OBJECT_DECODE_FAILED".equals(RealInventoryReserveIntegrationTests.responseSignal(
+                mapper, false, 503, new byte[0]))).as("malformed Reserve error").isTrue();
+    }
+
     @Test
     void cookieFailureDoesNotRenderAnySetCookieValue() {
         String canary = UUID.randomUUID().toString();
