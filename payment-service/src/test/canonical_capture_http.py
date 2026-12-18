@@ -4,6 +4,7 @@ from hashlib import sha256
 from http.client import HTTPSConnection, RemoteDisconnected
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
+import socket
 from threading import Barrier, Event
 from time import monotonic
 
@@ -44,12 +45,15 @@ def verify_http(f, port, wire):
         conn = HTTPSConnection("127.0.0.1", target or f.payment_port, context=f.tls, timeout=7)
         start = monotonic()
         try:
-            conn.connect()
-            connected = monotonic()
+            plain = socket.create_connection((conn.host, conn.port), timeout=conn.timeout)
+            tcp_connected = monotonic()
+            conn.sock = conn._context.wrap_socket(plain, server_hostname=conn.host)
+            tls_connected = monotonic()
             conn.request("GET" if path else "POST", root + (path or "/captures"),
                          None if path else canonical(body).encode(), headers if path else auth)
+            request_written = monotonic()
             response = conn.getresponse()
-            first = monotonic()
+            headers_received = monotonic()
             raw = response.read()
             end = monotonic()
             if f.args.retry_http and not path and start < getattr(f, "authority_started", 0) < getattr(f, "gate_return", 0) < end:
@@ -67,8 +71,11 @@ def verify_http(f, port, wire):
                 require(actual.keys() == caps.keys() and all(0 < actual[k] <= caps[k] for k in caps)
                         and 0 < adapter <= 4250 and 0 <= outside <= 750, "Observed fixture budget exceeded")
             print(f"HTTP {f.mode} status={response.status} total_ms={(end-start)*1000:.3f} "
-                  f"tcp_tls_ms={(connected-start)*1000:.3f} "
-                  f"headers_to_body_ms={(end-first)*1000:.3f}")
+                  f"tcp_ms={(tcp_connected-start)*1000:.3f} "
+                  f"tls_ms={(tls_connected-tcp_connected)*1000:.3f} "
+                  f"request_write_ms={(request_written-tls_connected)*1000:.3f} "
+                  f"server_to_headers_ms={(headers_received-request_written)*1000:.3f} "
+                  f"headers_to_body_ms={(end-headers_received)*1000:.3f}")
             require(response.status == expected, f"Expected {expected}, got {response.status}")
             result = json.loads(raw)
             if expected != 200:

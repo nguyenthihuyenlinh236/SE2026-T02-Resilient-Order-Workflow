@@ -137,6 +137,9 @@ class RealPaymentSecurityIntegrationTests {
                 "-jar", jar.toString()).directory(artifacts.toFile()).redirectErrorStream(true).redirectOutput(log.toFile());
         var env = launcher.environment();
         env.clear();
+        env.put("TEMP", artifacts.toString());
+        env.put("TMP", artifacts.toString());
+        env.put("SystemRoot", System.getenv("SystemRoot"));
         env.put("SPRING_DATASOURCE_URL", url);
         env.put("SPRING_DATASOURCE_USERNAME", POSTGRES.getUsername());
         env.put("SPRING_DATASOURCE_PASSWORD", POSTGRES.getPassword());
