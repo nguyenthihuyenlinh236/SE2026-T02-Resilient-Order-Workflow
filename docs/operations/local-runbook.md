@@ -56,9 +56,93 @@ chỉ dọn container, network và volume thuộc project cô lập đã tạo, 
 | Mất phản hồi sau Commit/Capture | Đối chiếu correlation ID, command ID, intent ID, key và journal/proof qua giao diện đã xác thực hoặc test fixture. Kết quả chưa rõ cần giữ nguyên identity để đối soát. Dừng nếu evidence lệch hoặc thiếu. |
 | Outbox tồn đọng | Khi publisher đã được bật trong môi trường được duyệt, source đăng ký `order.outbox.pending`, `order.outbox.oldest.seconds`, `order.outbox.publish.attempts` (tag `outcome`), cùng counter `order.outbox.publish.stale` và `order.outbox.publish.retry`. Dùng collector đã cấu hình hoặc log đã lọc; health riêng không xác minh đã publish. |
 
-Các ca restart thật, runtime compensation, HP1/HP2 và ngưỡng cảnh báo chờ bằng chứng tích hợp và quyết định của owner tương ứng. Giữ ledger, journal, Outbox và dữ liệu volume để phục vụ đối soát.
+### Phân biệt môi trường và kiểm tra kết nối
+
+Baseline cho các lệnh dưới đây là `dev` tại `399d8e5`. JDK 17, Maven 3.9+ và Docker chạy được Linux containers là đủ cho các ca Maven ở phần diễn tập. Fixture HTTPS bằng Python bên dưới cần thêm Python 3, `psql`, OpenSSL, `keytool` từ JDK và PostgreSQL thử riêng. Trên máy offline, chuẩn bị image, dependencies và JAR đúng revision theo [hướng dẫn kit](../../infra/cd/offline/README.md).
+
+Chạy PowerShell từ thư mục gốc. Sau khi cấu hình môi trường ngoài repo theo README, kiểm tra trước khi cho client kết nối:
+
+```powershell
+git rev-parse HEAD
+docker compose config --quiet
+docker compose ps -a
+```
+
+`config --quiet` phải thoát 0. Trong `ps -a`, kiểm từng service bootstrap và topology bên cạnh hai service DB/broker. Khi PostgreSQL unavailable, kiểm project, cổng, DB đích, role và lỗi Flyway đầu tiên. Dùng `docker compose exec -T postgres pg_isready` để kiểm server nhận kết nối. Readiness của role ứng dụng còn cần Flyway thành công và health của chính service. Nếu nhầm volume, sai checksum hoặc credential chưa khớp, dừng trước khi retry.
+
+Với ba JAR đã build của cùng revision, mỗi terminal giữ đúng external config của một service. Có thể lấy đường dẫn JAR như sau (ví dụ Payment):
+
+```powershell
+$paymentJar = @(Get-ChildItem payment-service/target -Filter '*-SNAPSHOT.jar' -File)
+if ($paymentJar.Count -ne 1) { throw 'Cần đúng một Payment JAR tại revision đang kiểm' }
+java -jar $paymentJar[0].FullName
+```
+
+Cho phép Flyway của từng service hoàn tất. Dùng scheme, hostname và port thực tế của profile. Với TLS, CA phải thuộc fixture/candidate đã cấp, hostname phải khớp SAN. Ví dụ health Payment trong profile HTTPS, sau khi đặt `$paymentOrigin` và `$caFile` trỏ đến môi trường thử:
+
+```powershell
+curl.exe --fail --silent --show-error --noproxy "*" --cacert "$caFile" "$paymentOrigin/actuator/health"
+```
+
+Kỳ vọng HTTP 200 và `status=UP`. Lỗi trust/hostname cần sửa CA, tên máy hoặc cấu hình chứng chỉ trước khi gửi request nghiệp vụ. Dừng JAR bằng Ctrl+C ở từng terminal, rồi `docker compose stop` trong đúng project. Khởi động lại với cùng cấu hình, revision và volume. Giữ nguyên hai cờ `fixture-enqueue-enabled` và `fixture-sender-enabled` mặc định tắt trong namespace `inventory.evidence-delivery` và `payment.evidence-delivery`. Chỉ fixture được duyệt tự cấu hình cờ.
+
+### Quyết định khi có sự cố
+
+| Dấu hiệu | Đọc gì và kỳ vọng gì | Xử lý hoặc chuyển người phụ trách |
+|---|---|---|
+| Timeout, mất phản hồi hoặc lookup 404 sau dispatch | Ghép Order intent với journal của service đích theo operation, key, commandId và intentId. Đọc snapshot theo ID/key. Một lần Gate ACCEPTED xác minh quyền của invocation, chưa xác minh transaction đã commit. | Giữ nguyên identity và Reservation khi Capture còn UNKNOWN/IN_PROGRESS. Linh đối chiếu bằng chứng, lease, generation, TTL và lịch query bền trước quyết định tiếp theo. Dừng nếu bằng chứng thiếu hoặc mâu thuẫn. |
+| Capture FAILED hoặc đề nghị Refund | Kiểm kết quả cuối, reason, retryable và debitEvidence. Chỉ FAILED/NO_DEBIT retryable mới là ứng viên cho Attempt mới sau đầy đủ guard Order. Refund cần khớp successful debit, Order, owner, amount và currency. | Lan Anh kiểm ledger và query domain. Refund FAILED cuối cần manual intervention có audit. Giữ key và bản ghi gốc. Ở baseline này test dùng grant fixture. Refund Gate/Payment Closure và kích hoạt xuyên service còn chờ GO. |
+| Reserve/Commit trùng, đến muộn hoặc yêu cầu bù | So snapshot gốc với key/hash/identity. Reserve/Commit có forward Gate. Stock sau Commit phải giữ nguyên available. COMMITTED cần Undo đúng Commit và branch khi có authority. | Giữ dữ liệu khi gặp conflict, stale generation hoặc GATE_DENIED. Lan Anh đối chiếu journal, Linh xác minh branch. Dừng Release/Cancel/Undo mới khi thiếu compensation authority. 404 không đủ để lập tombstone NO_EFFECT. |
+| Worker dừng hoặc mất lease | Ghi thời điểm DB, intent, generation, trạng thái UNKNOWN và lịch retry/query đã lưu. Worker kế tiếp cần claim hợp lệ. | Dùng fixture takeover bên dưới để kiểm trên DB thử. Nếu lịch bị reset, evidence muộn lệch identity hoặc worker cũ còn ghi effect, dừng dispatch và chuyển Linh. |
+| Broker unavailable hoặc duplicate/out-of-order event | Kiểm broker và topology healthy. Theo dõi backlog Outbox, tuổi bản ghi pending, số lần retry. Đối chiếu eventId, Order terminal và bản ghi Inbox/Task trước khi quyết định replay. | Hà kiểm queue, dedupe và quarantine, Linh kiểm Outbox. Giữ event ID khi cơ chế replay được duyệt. Event mâu thuẫn cần giữ quarantine, dừng replay thủ công. Notification lỗi không hoàn tác giao dịch Order. |
+| Cần backup/restore | Chốt candidate, bản backup được duyệt, thời điểm DB và broker, danh sách volume, version Flyway. Đối chiếu ledger, journal, guard, Outbox, Inbox, Task và bản ghi đang hold sau restore. | Hà và từng DB owner diễn tập trên bản sao cô lập, giữ ingress/worker tắt đến khi đối soát xong. Dừng nếu thiếu snapshot đồng bộ hoặc mất dữ liệu dedupe. Quyền restore, thời gian retention, RPO/RTO cần xác nhận riêng theo [policy](../quality/issue-67/retention-policy.md). |
+
+**Tra cứu khi mất phản hồi.** Qua client Order được ủy quyền, dùng `GET /internal/v1/inventory/operations/by-idempotency-key/{key}` cho journal Inventory hoặc `GET /internal/v1/payments/by-idempotency-key/{key}` cho Capture có định danh tương ứng. Mã hóa key đúng một lần trong path, gửi correlation của lượt tra cứu và dùng TLS đã xác minh. Đối chiếu identity với snapshot gốc. Nếu bị 401/403, dừng và kiểm service identity cùng owner. Với 503, giữ lịch đối soát hiện có. Đọc [API14](../architecture/14-api-event-contract.md) §§5–6, 13 và [recovery](../architecture/17-saga-persistence-and-recovery.md) trước khi phân loại kết quả.
+
+**Đọc DB khi cần khoanh vùng.** Chỉ DB owner dùng role đọc trên đúng DB được bàn giao. Trên `payment_db`, nhóm số lượng theo trạng thái để tìm hồ sơ cần đối soát. Đối chiếu kết quả với cùng revision và thời điểm ghi nhận của Order. Số lượng UNKNOWN riêng lẻ không chứng minh double debit hoặc cấp quyền bù trừ.
+
+```sql
+BEGIN READ ONLY;
+SELECT status, count(*) FROM payment_attempts GROUP BY status ORDER BY status;
+SELECT status, manual_intervention, count(*) FROM refund_obligations
+GROUP BY status, manual_intervention ORDER BY status, manual_intervention;
+ROLLBACK;
+```
+
+### Ba ca diễn tập component
+
+Chạy tại gốc repo với Docker hoạt động và Maven cache đã có dependencies cho `-o`. Các lớp sau tự tạo tài nguyên thử. Ca broker chủ động ngắt rồi khởi động lại RabbitMQ **của Testcontainers**. Không tiêm lỗi trên Compose của nhóm.
+
+```powershell
+mvn -o -B -pl order-service,payment-service -am "-Dtest=RecoveryCoordinatorIntegrationTests#successorRecoversInFlightAsUnknownWithoutRewritingCountersOrIdentity,RabbitOutboxIntegrationTests#brokerOutageAndRestartRecoverSameEvent,PaymentCaptureIntegrationTests#finalFailedRefundIsReadOnlyAndCannotPostCreditOnReplay" "-Dsurefire.failIfNoSpecifiedTests=false" test
+```
+
+| Ca | Expected trong Surefire |
+|---|---|
+| Order takeover khi command đang bay | Worker kế tiếp giữ identity và counters, phục hồi trạng thái UNKNOWN. |
+| Outbox khi broker ngắt kết nối | Outbox giữ pending qua lỗi kết nối, phục hồi cùng event sau khi broker trở lại. |
+| Refund đã có FAILED cuối được xác minh | Query theo ID và key trả cùng snapshot, refundedAt null. Replay giữ nguyên bản ghi manual và ledger chỉ có debit ban đầu. Fixture seed kết quả cuối. |
+
+Đếm đủ ba method đã chạy trong `order-service/target/surefire-reports` và `payment-service/target/surefire-reports`. Trong báo cáo ghi riêng failures/errors/skips, revision, UTC, module, expected/actual và liên kết log đã lọc.
+
+Để kiểm mất phản hồi thật sau Reserve đã commit, dùng [fixture Reserve restart](../../inventory-service/src/test/reserve_http_response_loss.py) đã merge. Trên PostgreSQL riêng cho test, role cần tạo và dọn hai database tạm. Cung cấp credential qua môi trường riêng của tiến trình. Sau khi khai báo `$pgPort`, `$pgUser`, `$psqlExe`, `$opensslExe`:
+
+```powershell
+mvn -o -B -pl order-service,inventory-service -am -DskipTests package
+python -B -u inventory-service/src/test/reserve_http_response_loss.py --restart-inventory --pg-port $pgPort --pg-user $pgUser --psql "$psqlExe" --openssl "$opensslExe"
+```
+
+Kỳ vọng JVM mới healthy, query và replay cùng key trả snapshot ban đầu, giữ hàng một lần và Gate chỉ ACCEPTED một lần. Kiểm tiến trình fixture đã dừng và hai DB tạm đã dọn. [Bằng chứng Reserve restart](https://github.com/nguyenthihuyenlinh236/SE2026-T02-Resilient-Order-Workflow/pull/158).
+
+### Bàn giao evidence và điều kiện dừng
+
+Lưu revision/artifact digest, config profile đã lọc, UTC, operation, correlationId, commandId/intentId hoặc eventId, expected/actual, số lần retry và kết quả cleanup. Đối với UNKNOWN, Outbox, lease và Task, ghi tuổi theo timestamp DB và số bản ghi theo trạng thái tại thời điểm đo, nêu rõ nguồn, đơn vị và owner. Ngưỡng alert, uptime và MTTR giữ TBD cho đến khi có quyết định và log thực đo. Chỉ xuất ID thử cần cho đối soát. Loại Authorization, cookie, claimToken, mật khẩu, khóa TLS và payload cá nhân trước khi chia sẻ.
+
+Lan Anh bàn giao evidence component, Linh đối chiếu [registry O08](../../tests/resilience/evidence-registry.json), Hà ghi kết quả rehearsal từ máy demo. Kit revision `29249311` đã [PASS checksum 15/15](https://github.com/nguyenthihuyenlinh236/SE2026-T02-Resilient-Order-Workflow/issues/52#issuecomment-7797546185). Kiểm trên máy demo, cảnh báo thực tế, restore và nghiệm thu xuyên service giữ NOT_VERIFIED cho đến khi có log của đúng candidate. Dùng SHA thuộc dev để chọn fixture. Các Draft #165–#168 cần evidence riêng và chỉ dùng sau khi xác minh merge vào candidate.
 
 ## Kết quả kiểm tra runbook
+
+Trên Windows với source `399d8e5`, lệnh Maven ở mục ba ca diễn tập chạy PASS 3/3 (Order 2, Payment 1), không failure/error/skip. Khi Docker Desktop tắt, Testcontainers dừng ở khởi tạo. Sau khi Docker Linux Engine sẵn sàng, cả ba method chạy thành công. Compose config với giá trị thử riêng và các liên kết nội bộ đã được kiểm. Kết quả này thuộc component trên máy phát triển. Bằng chứng rehearsal trên máy demo do Hà bổ sung ở #66.
 
 Ngày 14/12/2026, kiểm hạ tầng từ source commit `da257d9` trên Windows với Docker Engine 29.9.2 và Compose v5.6.1. Sau khi xuất source giữ LF, `docker compose up -d --wait` báo cả bốn container healthy. Truy vấn `pg_database` trả `order_db`, `inventory_db`, `payment_db` và `notification_db`. Project kiểm thử dùng cổng và credentials riêng, rồi chạy `docker compose down`. Kiểm frontend bằng `npm --prefix frontend run lint` và `npm --prefix frontend run build`, cả hai đạt trên Node 24.16.0.
 
