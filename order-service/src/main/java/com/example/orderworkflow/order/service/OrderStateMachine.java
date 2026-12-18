@@ -5,13 +5,17 @@ import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.time.Duration;
 import java.util.HexFormat;
+import java.util.Optional;
 import java.util.TreeMap;
 import java.util.UUID;
 
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.interceptor.TransactionAspectSupport;
 
 import com.example.orderworkflow.order.repository.OrderStateRepository;
+import com.example.orderworkflow.order.repository.OrderStateRepository.ContinuationBranch;
+import com.example.orderworkflow.order.repository.OrderStateRepository.EventData;
 import com.example.orderworkflow.order.repository.SagaPersistenceRepository.Claim;
 import com.fasterxml.jackson.databind.ObjectMapper;
 
@@ -132,9 +136,28 @@ public class OrderStateMachine {
         return repository.completeLateRefund(orderId, token, generation);
     }
 
+    @Transactional(timeoutString = "${order.gate.transaction-timeout-seconds:5}")
+    public Transition finishCompensationContinuation(String orderId, UUID token, long generation,
+            ContinuationBranch branch, Duration lockTimeout) {
+        if (!TransactionAspectSupport.currentTransactionStatus().isNewTransaction()) {
+            throw new IllegalStateException("Compensation terminal requires its own Order transaction");
+        }
+        if (lockTimeout.toMillis() < 1) throw new IllegalArgumentException("Order lock timeout must be positive");
+        var result = repository.terminalContinuation(orderId, token, generation, branch, lockTimeout);
+        return switch (branch) {
+            case FAILURE -> terminalOutbox(orderId, result, "FAILED", "OrderFailed", "failedAt", "order.failed.v1");
+            case EXPIRY -> terminalOutbox(orderId, result, "EXPIRED", "OrderExpired", "expiredAt", "order.expired.v1");
+        };
+    }
+
     private Transition terminal(String orderId, UUID token, long generation, String status,
             String eventType, String timestampField, String routing) {
-        var result = repository.terminal(orderId, token, generation, status);
+        return terminalOutbox(orderId, repository.terminal(orderId, token, generation, status),
+                status, eventType, timestampField, routing);
+    }
+
+    private Transition terminalOutbox(String orderId, Optional<EventData> result, String status,
+            String eventType, String timestampField, String routing) {
         if (result.isEmpty()) return rejected(orderId);
         var event = result.get();
         var id = UUID.randomUUID();
