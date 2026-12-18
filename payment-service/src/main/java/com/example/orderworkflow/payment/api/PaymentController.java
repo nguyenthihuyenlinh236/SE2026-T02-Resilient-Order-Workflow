@@ -4,6 +4,7 @@ import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import jakarta.validation.ConstraintViolationException;
 import jakarta.validation.Validator;
+import org.springframework.beans.factory.annotation.Autowired;
 import java.util.Set;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
@@ -16,6 +17,7 @@ import org.springframework.web.bind.annotation.RestController;
 import com.example.orderworkflow.payment.api.PaymentDtos.CaptureRequest;
 import com.example.orderworkflow.payment.repository.CanonicalCaptureReplayRepository;
 import com.example.orderworkflow.payment.service.CanonicalCaptureCommand;
+import com.example.orderworkflow.payment.service.CanonicalCaptureHttpFacade;
 import com.example.orderworkflow.payment.service.PaymentCaptureService;
 import com.example.orderworkflow.payment.service.PaymentException;
 
@@ -29,13 +31,22 @@ public class PaymentController {
     private final CanonicalCaptureReplayRepository replay;
     private final ObjectMapper json;
     private final Validator validator;
+    private final CanonicalCaptureHttpFacade canonicalHttp;
 
+    @Autowired
     public PaymentController(PaymentCaptureService service, CanonicalCaptureReplayRepository replay,
-            ObjectMapper json, Validator validator) {
+            ObjectMapper json, Validator validator, CanonicalCaptureHttpFacade canonicalHttp) {
         this.service = service;
         this.replay = replay;
         this.json = json;
         this.validator = validator;
+        this.canonicalHttp = canonicalHttp;
+    }
+
+    /** Test-only legacy constructor; production wiring uses the facade-aware constructor. */
+    public PaymentController(PaymentCaptureService service, CanonicalCaptureReplayRepository replay,
+            ObjectMapper json, Validator validator) {
+        this(service, replay, json, validator, null);
     }
 
     @PostMapping("/captures")
@@ -47,8 +58,11 @@ public class PaymentController {
         if (body.size() != LEGACY_CAPTURE_FIELDS.size()
                 || LEGACY_CAPTURE_FIELDS.stream().anyMatch(field -> !body.has(field))) {
             var capture = CanonicalCaptureCommand.parse(body, command, correlation, key);
-            return replay.replayForAuthenticatedOrder(capture).orElseThrow(() ->
-                    new PaymentException(503, "SERVICE_UNAVAILABLE", "Canonical Capture authority is unavailable"));
+            return canonicalHttp == null
+                    ? replay.replayForAuthenticatedOrder(capture).orElseThrow(() ->
+                            new PaymentException(503, "SERVICE_UNAVAILABLE",
+                                    "Canonical Capture authority is unavailable"))
+                    : canonicalHttp.capture(capture);
         }
         var request = json.treeToValue(body, CaptureRequest.class);
         var violations = validator.validate(request);
