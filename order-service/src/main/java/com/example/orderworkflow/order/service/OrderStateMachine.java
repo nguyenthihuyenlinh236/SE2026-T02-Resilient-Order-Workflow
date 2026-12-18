@@ -105,8 +105,21 @@ public class OrderStateMachine {
 
     @Transactional
     public UUID claimExpired(String orderId) {
-        var claim = repository.claimExpired(orderId, null, null, Duration.ofSeconds(30));
+        var claim = initialExpiryClaim(orderId);
         return claim == null ? null : claim.token();
+    }
+
+    /** Returns the initial expiry authority after the enclosing Spring proxy commits it. */
+    @Transactional
+    public Claim claimExpiredWithAuthority(String orderId) {
+        if (!TransactionAspectSupport.currentTransactionStatus().isNewTransaction()) {
+            throw new IllegalStateException("Full TTL claim requires its own Order transaction");
+        }
+        return initialExpiryClaim(orderId);
+    }
+
+    private Claim initialExpiryClaim(String orderId) {
+        return repository.claimExpired(orderId, null, null, Duration.ofSeconds(30));
     }
 
     /** Switches a live holder to expiry and returns its replacement authority, or null on denial. */

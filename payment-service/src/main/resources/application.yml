@@ -17,9 +17,18 @@ spring:
     username: ${RABBITMQ_USER:workflow}
     password: ${RABBITMQ_PASSWORD:workflow_local}
 
+# Real canonical Capture HTTP remains replay-only unless a finite fixture cohort
+# and the trusted Order Attempt authority are explicitly configured. The
+# environment variables back distinct application properties; they must not
+# resolve themselves.
 payment:
   mock:
     outcome: ${PAYMENT_MOCK_OUTCOME:IN_PROGRESS}
+  capture:
+    http:
+      fixture-cohort: ${PAYMENT_CAPTURE_HTTP_FIXTURE_COHORT:}
+      authority-origin: ${PAYMENT_ATTEMPT_AUTHORITY_ORIGIN:}
+      authority-connect-timeout-ms: ${PAYMENT_ATTEMPT_AUTHORITY_CONNECT_TIMEOUT_MS:500}
 
 management:
   endpoints:
