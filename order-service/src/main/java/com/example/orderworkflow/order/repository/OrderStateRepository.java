@@ -499,6 +499,7 @@ public class OrderStateRepository {
     public record ExhaustionCandidate(ExhaustionCursor cursor, String orderId, String branch, long generation) { }
 
     /** Discovery returns proof identifiers and an observed generation, never a claim token. */
+    @Transactional(readOnly = true, timeoutString = "${order.gate.transaction-timeout-seconds:5}")
     public List<ExhaustionCandidate> scanExhaustionRecovery(ExhaustionCursor after, int limit) {
         if (limit < 1 || limit > 100) throw new IllegalArgumentException("Invalid exhaustion recovery scan limit");
         return jdbc.query("""
