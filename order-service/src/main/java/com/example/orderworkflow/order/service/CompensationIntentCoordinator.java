@@ -5,6 +5,7 @@ import java.util.UUID;
 
 import com.example.orderworkflow.order.repository.OrderStateRepository;
 import com.example.orderworkflow.order.repository.OrderStateRepository.CompensationMaterialization;
+import com.example.orderworkflow.order.repository.OrderStateRepository.ContinuationBranch;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Component;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
@@ -27,5 +28,13 @@ public class CompensationIntentCoordinator {
             throw new IllegalStateException("Compensation intent requires no ambient transaction");
         }
         return orders.materializeCompensation(orderId, token, generation, lockTimeout);
+    }
+
+    public CompensationMaterialization materializeContinuation(String orderId, UUID token, long generation,
+            ContinuationBranch branch) {
+        if (TransactionSynchronizationManager.isActualTransactionActive()) {
+            throw new IllegalStateException("Compensation intent requires no ambient transaction");
+        }
+        return orders.materializeContinuation(orderId, token, generation, lockTimeout, branch);
     }
 }
