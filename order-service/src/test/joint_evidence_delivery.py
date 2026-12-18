@@ -7,6 +7,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import xml.etree.ElementTree as ET
 from threading import Barrier
 from types import SimpleNamespace
 from urllib.error import HTTPError
@@ -14,13 +15,33 @@ from urllib.request import Request, urlopen
 
 ROOT = Path(__file__).resolve().parents[3]
 sys.path[:0] = [str(ROOT / service / "src/test") for service in ("inventory-service", "payment-service")]
-from forward_gate_https import canonical, require
+from forward_gate_https import Fixture, canonical, require
 from inventory_evidence_order_https import DeliveryFixture
 from payment_evidence_order_https import PaymentDeliveryFixture
 
 
+def report(*parts):
+    with open(sys.argv[4], "a", encoding="utf-8") as output:
+        print(*parts, file=output)
+
+
 class ContainerSql:
     """Only the test driver can inspect all databases. Keep SQL and snapshots off the command line."""
+    def pump(self, method, previous=None):
+        # Each owner invocation must execute its selected method, never a skipped profile.
+        service = "payment" if isinstance(self, Payment) else "inventory"
+        suite = service.capitalize() + "EvidenceOrderHttpsIT"
+        directory = ROOT / (service + "-service") / "target/surefire-reports"
+        xml = directory / f"TEST-com.example.orderworkflow.{service}.service.{suite}.xml"
+        prior = xml.stat().st_mtime_ns if xml.exists() else None
+        pid = super().pump(method, previous)
+        require(xml.stat().st_mtime_ns != prior, "Missing fresh owner report")
+        result = ET.parse(xml).getroot()
+        require([result.get(k) for k in ("tests", "failures", "errors", "skipped")] == ["1", "0", "0", "0"]
+                and result.find("testcase").get("name") == method, "Missing owner execution")
+        report("PASS", suite, method)
+        return pid
+
     def sql(self, database, query):
         result = subprocess.run(["docker", "exec", "-i", self.args.container, "psql", "-XqAt",
                                  "-v", "ON_ERROR_STOP=1", "-U", self.args.pg_user, "-d", database],
@@ -48,7 +69,26 @@ class Inventory(ContainerSql, DeliveryFixture):
                            ORDER_INTERNAL_PAYMENT_TOKEN=pay.outbound,
                            ORDER_EVIDENCE_PAYMENT_PROOF_URL=f"https://127.0.0.1:{pay.proxy.server_port}",
                            ORDER_EVIDENCE_PAYMENT_PROOF_TOKEN=pay.inbound)
-        super().boot(service, database, port, options)
+            super().boot(service, database, port, options)
+            return
+
+        # #160 normally routes Gate and B0 through the same proxy. Use the original
+        # forward fixture's fault relay for Gate only, preserving #160's boot options.
+        delivery_proxy = self.proxy
+        self.gate = Fixture.proxy_server(self, self.folder / "cert.pem", self.folder / "key.pem")
+        try:
+            self.proxy = self.gate
+            super().boot(service, database, port, options)
+        finally:
+            self.proxy = delivery_proxy
+
+    def close(self):
+        try:
+            if hasattr(self, "gate"):
+                self.gate.shutdown()
+                self.gate.server_close()
+        finally:
+            super().close()
 
 
 def envelope(owner, command, operation, key, port):
@@ -124,14 +164,52 @@ def concurrent_intake(inv, pay, reserve, capture):
     return responses[0][1]["receivedAt"], receipt["receivedAt"]
 
 
+def reserve_after_lost_gate(inv, pay):
+    key = f"reserve:{inv.order}:v1"
+    command = inv.intent("RESERVE", {"reservationId": inv.reservation, "storeId": "STORE",
+                                     "items": [{"sku": "SKU", "quantity": 3}]}, key)
+    before = inv.snapshot()
+    inv.mode = "drop"
+    status, _ = inv.post("/internal/v1/reservations", key, command)
+    inv.mode = "pass"
+    require(status == 503 and len(inv.decisions) == 1, "Expected one lost Gate decision")
+    code, decision = inv.decisions[0]
+    require(code == 200 and decision["decision"] == "ACCEPTED", "Missing durable acceptance")
+    authority = inv.order_authority_snapshot()
+    url = f'https://localhost:{inv.order_port}/internal/v1/saga/gate-invocations/{decision["invocationId"]}'
+    for caller, expected in ((inv, 200), (pay, 404)):
+        request = Request(url, headers={"Authorization": f"Bearer {caller.outbound}", "X-Correlation-Id": "trace"})
+        try:
+            with urlopen(request, context=inv.tls, timeout=5) as response:
+                require(expected == response.status and json.load(response) == decision, "Decision changed")
+        except HTTPError as error:
+            with error:
+                require(expected == 404 and error.code == 404, "Wrong Gate visibility")
+    require(inv.order_authority_snapshot() == authority and inv.snapshot() == before
+            and inv.sql(inv.inventory_db, "SELECT count(*) FROM inventory_evidence_delivery") == "0",
+            "Query or lost Gate changed state")
+    status, result = inv.post("/internal/v1/reservations", key, command)
+    require(status == 200 and result["status"] == "RESERVED" and len(inv.decisions) == 2,
+            "Reserve retry missing")
+    second = inv.decisions[1][1]
+    require(second["decision"] == "ACCEPTED" and second["generation"] == decision["generation"]
+            and second["invocationId"] != decision["invocationId"] and second["decisionId"] != decision["decisionId"]
+            and inv.sql(inv.order_db, "SELECT count(DISTINCT target_transaction_id) FROM gate_invocations "
+                        "WHERE decision='ACCEPTED'") == "2"
+            and inv.sql(inv.inventory_db, "SELECT count(*) FROM inventory_evidence_delivery") == "1",
+            "Retry must use a fresh invocation and enqueue once")
+    report("PASS lost ACCEPTED, rollback, exact GET, peer 404, fresh transaction and one delivery")
+    return command
+
+
 def verify(inv, pay):
     inv.seed()
-    command = inv.reserve()
+    command = reserve_after_lost_gate(inv, pay)
     pay.seed_delivery(2)  # #152's isolated ORD-2 with seeded Reserve prerequisite
     capture_command = json.loads(pay.request.read_text(encoding="utf-8"))
     reserve = envelope(inv, command, "RESERVE", "reserve:ORD-1:v1", inv.inventory_port)
     capture = envelope(pay, capture_command, "CAPTURE", pay.capture_key, pay.payment_port)
-    print("PASS real Reserve and isolated Capture adapter, immutable proof projections", flush=True)
+    report("PASS real Reserve and isolated Capture adapter, immutable proof projections")
 
     def authority():
         return inv.order_authority_snapshot(), inv.snapshot(), pay.capture_snapshot()
@@ -146,7 +224,7 @@ def verify(inv, pay):
     rows = json.loads(committed)
     require(len(rows) == len(seed) + 2 and all(row in rows for row in seed), "Unexpected Evidence mutation")
     require(authority() == original, "Authority changed on intake")
-    print("PASS two Inventory B0 held, overflow 503, Payment accepted, one Inventory duplicate", flush=True)
+    report("PASS two Inventory B0 held, overflow 503, Payment accepted, one Inventory duplicate")
 
     for owner, peer, body, received in ((inv, pay, reserve, itime), (pay, inv, capture, ptime)):
         status, response = intake(owner, body, False)
@@ -174,7 +252,7 @@ def verify(inv, pay):
             else:
                 require(code == 200 and reply["evidence"] == body, "GET confirmation mismatch")
     require(evidence() == committed and authority() == original, "Restart changed immutable state")
-    print("PASS mixed restart Inventory GET / Payment POST, no extra B0, exact state", flush=True)
+    report("PASS mixed restart Inventory GET / Payment POST, no extra B0, exact state")
 
 
 def main():
@@ -194,7 +272,7 @@ def main():
                 inv.close()
         require(inv.sql("postgres", "SELECT count(*) FROM pg_database WHERE datname LIKE 'gate_%'") == "0",
                 "Fixture databases remain")
-        print("PASS databases removed", flush=True)
+        report("PASS databases removed")
 
 
 if __name__ == "__main__":
@@ -204,6 +282,6 @@ if __name__ == "__main__":
         import traceback
         # SQL, request and owner exceptions may include credentials. Report locations only.
         for frame in traceback.extract_tb(error.__traceback__):
-            print(Path(frame.filename).name, frame.name, frame.lineno, flush=True)
-        print("Joint fixture failure", type(error).__name__, flush=True)
+            report(Path(frame.filename).name, frame.name, frame.lineno)
+        report("Joint fixture failure", type(error).__name__)
         sys.exit(1)
