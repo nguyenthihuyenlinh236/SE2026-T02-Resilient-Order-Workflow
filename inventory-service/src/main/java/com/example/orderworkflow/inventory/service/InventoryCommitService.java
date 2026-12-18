@@ -10,6 +10,7 @@ import java.util.Optional;
 import java.util.TreeMap;
 import java.util.function.Consumer;
 
+import com.example.orderworkflow.inventory.repository.InventoryClosures;
 import com.example.orderworkflow.inventory.repository.InventoryOperations;
 import com.example.orderworkflow.inventory.repository.InventoryOperations.CommandIdentity;
 import com.example.orderworkflow.inventory.repository.InventoryRepository;
@@ -46,11 +47,13 @@ public class InventoryCommitService {
 
     private final InventoryRepository repository;
     private final InventoryOperations operations;
+    private final InventoryClosures closures;
     private final Optional<EffectAuthority> authority;
 
     public InventoryCommitService(InventoryRepository repository, InventoryOperations operations,
-            Optional<EffectAuthority> authority) {
+            Optional<EffectAuthority> authority, InventoryClosures closures) {
         this.repository = repository;
+        this.closures = closures;
         this.operations = operations;
         this.authority = authority;
     }
@@ -68,6 +71,7 @@ public class InventoryCommitService {
         if (replay.isPresent()) {
             return replay.get();
         }
+        closures.requireOpen(identity, command.generation());
         var reservation = lockReservation(command);
         if (!"RESERVED".equals(reservation.status()) || repository.cancelled(command.orderId())) {
             throw new InventoryException(409, "RESERVATION_NOT_RESERVED", "Only an active reservation can be committed");
