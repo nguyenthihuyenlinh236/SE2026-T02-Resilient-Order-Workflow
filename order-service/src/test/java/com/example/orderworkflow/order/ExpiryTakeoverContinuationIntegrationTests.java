@@ -1,0 +1,413 @@
+package com.example.orderworkflow.order;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.verifyNoInteractions;
+import static org.mockito.Mockito.verify;
+
+import java.time.Duration;
+import java.time.Instant;
+import java.time.OffsetDateTime;
+import java.util.Optional;
+import java.util.UUID;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
+
+import com.example.orderworkflow.order.repository.CanonicalJson;
+import com.example.orderworkflow.order.repository.OrderEvidenceIntake;
+import com.example.orderworkflow.order.repository.OrderStateRepository.ContinuationBranch;
+import com.example.orderworkflow.order.repository.OrderStateRepository;
+import com.example.orderworkflow.order.repository.SagaPersistenceRepository;
+import com.example.orderworkflow.order.repository.SagaPersistenceRepository.Claim;
+import com.example.orderworkflow.order.repository.SagaPersistenceRepository.Intent;
+import com.example.orderworkflow.order.service.CompensationContinuationCoordinator;
+import com.example.orderworkflow.order.service.CompensationContinuationCoordinator.Outcome;
+import com.example.orderworkflow.order.service.ExpiryTakeoverContinuation;
+import com.example.orderworkflow.order.service.OrderStateMachine;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.test.context.DynamicPropertyRegistry;
+import org.springframework.test.context.DynamicPropertySource;
+import org.springframework.test.context.bean.override.mockito.MockitoSpyBean;
+import org.springframework.transaction.IllegalTransactionStateException;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
+import org.springframework.transaction.support.TransactionTemplate;
+import org.testcontainers.containers.PostgreSQLContainer;
+import org.testcontainers.junit.jupiter.Container;
+import org.testcontainers.junit.jupiter.Testcontainers;
+
+@Testcontainers
+@SpringBootTest(properties = {"spring.flyway.enabled=true", "spring.sql.init.mode=never",
+        "management.health.rabbit.enabled=false"})
+class ExpiryTakeoverContinuationIntegrationTests {
+    @Container static final PostgreSQLContainer<?> POSTGRES = new PostgreSQLContainer<>("postgres:16-alpine");
+
+    @DynamicPropertySource
+    static void database(DynamicPropertyRegistry properties) {
+        properties.add("spring.datasource.url", POSTGRES::getJdbcUrl);
+        properties.add("spring.datasource.username", POSTGRES::getUsername);
+        properties.add("spring.datasource.password", POSTGRES::getPassword);
+    }
+
+    @Autowired JdbcTemplate jdbc;
+    @Autowired OrderStateMachine machine;
+    @Autowired SagaPersistenceRepository persistence;
+    @Autowired OrderStateRepository orders;
+    @Autowired ExpiryTakeoverContinuation adapter;
+    @Autowired PlatformTransactionManager transactions;
+    @Autowired OrderEvidenceIntake intake;
+    @Autowired ObjectMapper json;
+    @MockitoSpyBean CompensationContinuationCoordinator continuation;
+
+    @Test
+    void passesExactCommittedReplacementAuthorityToOneTickAndDoesNotDuplicateIntent() {
+        var f = order();
+        var holder = persistence.initialClaim(f.id(), Duration.ofSeconds(30)).orElseThrow();
+        historicalInventory(f, holder, "RESERVE");
+        var previous = enterExpiry(f, holder);
+        doAnswer(invocation -> {
+            assertThat(TransactionSynchronizationManager.isActualTransactionActive()).isFalse();
+            assertThat(invocation.<Claim>getArgument(1)).isEqualTo(currentClaim(f));
+            assertThat(status(f)).isEqualTo("EXPIRING");
+            assertThat(persistedBranch(f)).isEqualTo("EXPIRY");
+            assertThat(invocation.<Optional<?>>getArgument(3)).isEmpty();
+            return invocation.callRealMethod();
+        }).when(continuation).tick(eq(f.id()), any(), eq(ContinuationBranch.EXPIRY), any());
+
+        var claimed = run(f, previous).orElseThrow();
+        assertThat(claimed.claim()).isEqualTo(currentClaim(f));
+        assertThat(claimed.claim().token()).isNotEqualTo(previous.token());
+        assertThat(claimed.claim().generation()).isEqualTo(previous.generation() + 1);
+        assertThat(claimed.continuation().outcome()).isEqualTo(Outcome.INTENT_CREATED);
+        assertThat(claimed.continuation().materialization().createdIntent().operation()).isEqualTo("CANCEL");
+        assertThat(run(f, previous)).isEmpty();
+        assertThat(run(f, claimed.claim())).isEmpty();
+        verify(continuation).tick(f.id(), claimed.claim(), ContinuationBranch.EXPIRY, Optional.empty());
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM saga_intents WHERE saga_id=? AND operation='CANCEL'",
+                Integer.class, f.saga())).isOne();
+        assertThat(outbox(f)).isZero();
+    }
+
+    @Test
+    void samplesDatabaseClockAfterTheOrderLockAndGrantsExactlyOneNewLease() throws Exception {
+        var f = order();
+        var previous = enterExpiry(f);
+        jdbc.update("UPDATE sagas SET lease_until=clock_timestamp()+interval '1 hour' WHERE saga_id=?", f.saga());
+        var worker = Executors.newSingleThreadExecutor();
+        try {
+            var takeover = new TransactionTemplate(transactions).execute(tx -> {
+                jdbc.queryForObject("SELECT order_id FROM orders WHERE order_id=? FOR UPDATE", String.class, f.id());
+                var waiting = worker.submit(() -> machine.takeOverExpiredWithAuthority(
+                        f.id(), previous.token(), previous.generation()));
+                // Observe the competing session blocked on our row instead of sleeping until the lease expires.
+                org.awaitility.Awaitility.await().pollInSameThread().atMost(Duration.ofSeconds(5)).until(() -> {
+                    jdbc.execute("SELECT pg_stat_clear_snapshot()");
+                    return jdbc.queryForObject("""
+                            SELECT EXISTS (SELECT 1 FROM pg_stat_activity
+                                WHERE pg_backend_pid()=ANY(pg_blocking_pids(pid))
+                                  AND query LIKE 'SELECT order_id FROM orders WHERE order_id=%FOR UPDATE')
+                            """, Boolean.class);
+                });
+                jdbc.update("UPDATE sagas SET lease_until=clock_timestamp() WHERE saga_id=?", f.saga());
+                return waiting;
+            });
+            var winner = takeover.get(10, TimeUnit.SECONDS);
+            assertThat(winner).isEqualTo(currentClaim(f));
+            assertThat(winner.generation()).isEqualTo(previous.generation() + 1);
+            Instant claimedAt = jdbc.queryForObject("SELECT claimed_at FROM sagas WHERE saga_id=?",
+                    OffsetDateTime.class, f.saga()).toInstant();
+            assertThat(winner.leaseUntil()).isEqualTo(claimedAt.plusSeconds(30));
+        } finally {
+            worker.shutdownNow();
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"LIVE", "STALE_TOKEN", "STALE_GENERATION", "TERMINAL", "NON_EXPIRING",
+            "NON_EXPIRY", "NON_CLAIMABLE"})
+    void denialPreservesDatabaseAuthorityAndNeverCallsContinuation(String reason) {
+        var f = order();
+        var previous = enterExpiry(f);
+        switch (reason) {
+            case "LIVE" -> jdbc.update("UPDATE sagas SET lease_until=clock_timestamp()+interval '1 hour' WHERE saga_id=?",
+                    f.saga());
+            case "TERMINAL" -> jdbc.update("UPDATE orders SET status='EXPIRED' WHERE order_id=?", f.id());
+            case "NON_EXPIRING" -> jdbc.update("UPDATE orders SET status='PENDING' WHERE order_id=?", f.id());
+            case "NON_EXPIRY" -> jdbc.update("UPDATE sagas SET branch='FAILURE' WHERE saga_id=?", f.saga());
+            case "NON_CLAIMABLE" -> jdbc.update("UPDATE sagas SET status='COMPLETED' WHERE saga_id=?", f.saga());
+            default -> { }
+        }
+        var before = currentClaim(f);
+        var orderStatus = status(f);
+        var branch = persistedBranch(f);
+        assertThat(adapter.run(f.id(), "STALE_TOKEN".equals(reason) ? UUID.randomUUID() : previous.token(),
+                "STALE_GENERATION".equals(reason) ? previous.generation() - 1 : previous.generation())).isEmpty();
+        assertThat(currentClaim(f)).isEqualTo(before);
+        assertThat(status(f)).isEqualTo(orderStatus);
+        assertThat(persistedBranch(f)).isEqualTo(branch);
+        assertThat(outbox(f)).isZero();
+        verifyNoInteractions(continuation);
+    }
+
+    @Test
+    void concurrentTakeoversProduceOneWinnerAndFenceTheFormerHolder() throws Exception {
+        var f = order();
+        var previous = enterExpiry(f);
+        var pool = Executors.newFixedThreadPool(2);
+        var ready = new CountDownLatch(2);
+        var start = new CountDownLatch(1);
+        java.util.concurrent.Callable<Optional<ExpiryTakeoverContinuation.ClaimedTick>> task = () -> {
+            ready.countDown();
+            if (!start.await(5, TimeUnit.SECONDS)) throw new AssertionError("No concurrent start");
+            return run(f, previous);
+        };
+        try {
+            var first = pool.submit(task);
+            var second = pool.submit(task);
+            assertThat(ready.await(5, TimeUnit.SECONDS)).isTrue();
+            start.countDown();
+            assertThat(java.util.stream.Stream.of(first.get(10, TimeUnit.SECONDS), second.get(10, TimeUnit.SECONDS))
+                    .flatMap(Optional::stream).map(ExpiryTakeoverContinuation.ClaimedTick::claim).toList())
+                    .containsExactly(currentClaim(f));
+        } finally {
+            start.countDown();
+            pool.shutdownNow();
+        }
+        assertThat(currentClaim(f).generation()).isEqualTo(previous.generation() + 1);
+        assertThatThrownBy(() -> machine.recordRefund(f.id(), previous.token(), previous.generation(),
+                "stale", "SUCCEEDED", true)).hasMessage("Refund result is stale");
+        assertThat(machine.expire(f.id(), previous.token(), previous.generation()))
+                .isEqualTo(OrderStateMachine.Transition.REJECTED);
+        assertThat(outbox(f)).isZero();
+    }
+
+    @Test
+    void rejectsAmbientTransactionsAndPreservesBothLegacyApis() {
+        var f = order();
+        var previous = enterExpiry(f);
+        var tx = new TransactionTemplate(transactions);
+        tx.executeWithoutResult(status ->
+                assertThatThrownBy(() -> run(f, previous)).isInstanceOf(IllegalTransactionStateException.class));
+        assertThatThrownBy(() -> tx.executeWithoutResult(status ->
+                machine.takeOverExpiredWithAuthority(f.id(), previous.token(), previous.generation())))
+                .isInstanceOf(IllegalStateException.class).hasMessageContaining("requires its own");
+        assertThat(currentClaim(f)).isEqualTo(previous);
+        verifyNoInteractions(continuation);
+
+        assertThat(machine.takeOverExpired(f.id(), previous.token(), previous.generation()))
+                .isNotNull().isEqualTo(currentClaim(f).token());
+        assertThat(machine.takeOverExpired(f.id(), previous.token(), previous.generation())).isNull();
+        expireLease(f);
+        var observed = currentClaim(f);
+        var next = UUID.randomUUID();
+        tx.executeWithoutResult(status -> {
+            assertThat(orders.takeOverExpired(f.id(), observed.token(), observed.generation(), next,
+                    Duration.ofSeconds(30))).isOne();
+            assertThat(orders.takeOverExpired(f.id(), observed.token(), observed.generation(), UUID.randomUUID(),
+                    Duration.ofSeconds(30))).isZero();
+        });
+        assertThat(currentClaim(f).token()).isEqualTo(next);
+        assertThat(currentClaim(f).generation()).isEqualTo(observed.generation() + 1);
+    }
+
+    @Test
+    void unresolvedCommitSurvivesTakeoverAndBlocksTerminal() {
+        var f = order();
+        var holder = persistence.initialClaim(f.id(), Duration.ofSeconds(30)).orElseThrow();
+        var commit = historicalInventory(f, holder, "COMMIT");
+        var previous = enterExpiry(f, holder);
+        var result = run(f, previous).orElseThrow().continuation();
+        assertThat(result.outcome()).isEqualTo(Outcome.WAITING);
+        assertThat(result.materialization().decision().reason()).isEqualTo("COMMIT_UNRESOLVED");
+        assertThat(jdbc.queryForObject("SELECT status FROM saga_intents WHERE intent_id=?", String.class, commit.id()))
+                .isEqualTo("DISPATCH_AUTHORIZED");
+        assertThat(status(f)).isEqualTo("EXPIRING");
+        assertThat(outbox(f)).isZero();
+    }
+
+    @Test
+    void inProgressCaptureRemainsUnresolvedAfterTakeover() {
+        var f = order();
+        jdbc.update("UPDATE orders SET capture_status='IN_PROGRESS' WHERE order_id=?", f.id());
+        var previous = enterExpiry(f);
+        var result = run(f, previous).orElseThrow().continuation();
+        assertThat(result.outcome()).isEqualTo(Outcome.WAITING);
+        assertThat(result.materialization().decision().reason()).isEqualTo("CAPTURE_UNRESOLVED");
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM saga_intents WHERE saga_id=?", Integer.class, f.saga()))
+                .isZero();
+        assertThat(outbox(f)).isZero();
+    }
+
+    @Test
+    void exhaustionHoldBlocksEvenAnOtherwiseTerminalEligibleOrder() throws Exception {
+        var f = order();
+        var previous = readyForTerminal(f);
+        // Persist the historical exhaustion state produced by the existing retry checkpoint.
+        jdbc.update("UPDATE sagas SET status='COMPENSATION_FAILED' WHERE saga_id=?", f.saga());
+        var result = run(f, previous).orElseThrow().continuation();
+        assertThat(result.outcome()).isEqualTo(Outcome.WAITING);
+        assertThat(result.materialization().decision().reason()).isEqualTo("COMPENSATION_EXHAUSTED");
+        assertThat(jdbc.queryForObject("SELECT status FROM sagas WHERE saga_id=?", String.class, f.saga()))
+                .isEqualTo("COMPENSATION_FAILED");
+        assertThat(status(f)).isEqualTo("EXPIRING");
+        assertThat(outbox(f)).isZero();
+    }
+
+    @Test
+    void eligibleTakeoverCommitsTerminalAndOneOutboxDespiteReplay() throws Exception {
+        var f = order();
+        var previous = readyForTerminal(f);
+        var result = run(f, previous).orElseThrow();
+        assertThat(result.continuation().outcome()).isEqualTo(Outcome.TERMINAL_APPLIED);
+        assertThat(result.claim().generation()).isEqualTo(previous.generation() + 1);
+        assertThat(run(f, previous)).isEmpty();
+        assertThat(run(f, result.claim())).isEmpty();
+        assertThat(status(f)).isEqualTo("EXPIRED");
+        assertThat(jdbc.queryForList("SELECT event_type FROM outbox_events WHERE order_id=?", String.class, f.id()))
+                .containsExactly("OrderExpired");
+        assertThat(jdbc.queryForObject("""
+                SELECT o.xmin=event.xmin AND s.xmin=event.xmin FROM orders o
+                JOIN sagas s ON s.order_id=o.order_id JOIN outbox_events event ON event.order_id=o.order_id
+                WHERE o.order_id=?
+                """, Boolean.class, f.id())).isTrue();
+    }
+
+    @Test
+    void terminalOutboxFailureRollsBackOnlyContinuationAndReplayCannotTakeOverAgain() throws Exception {
+        var f = order();
+        var previous = readyForTerminal(f);
+        jdbc.execute("ALTER TABLE outbox_events ADD CONSTRAINT test_takeover_outbox_failure CHECK (false) NOT VALID");
+        try {
+            assertThatThrownBy(() -> run(f, previous)).hasStackTraceContaining("test_takeover_outbox_failure");
+            assertThat(status(f)).isEqualTo("EXPIRING");
+            assertThat(persistedBranch(f)).isEqualTo("EXPIRY");
+            var committed = currentClaim(f);
+            assertThat(committed.token()).isNotEqualTo(previous.token());
+            assertThat(committed.generation()).isEqualTo(previous.generation() + 1);
+            assertThat(outbox(f)).isZero();
+            assertThat(run(f, previous)).isEmpty();
+            assertThat(currentClaim(f)).isEqualTo(committed);
+        } finally {
+            jdbc.execute("ALTER TABLE outbox_events DROP CONSTRAINT test_takeover_outbox_failure");
+        }
+        assertThat(continuation.tick(f.id(), currentClaim(f), ContinuationBranch.EXPIRY, Optional.empty()).outcome())
+                .isEqualTo(Outcome.TERMINAL_APPLIED);
+        assertThat(outbox(f)).isOne();
+    }
+
+    private Optional<ExpiryTakeoverContinuation.ClaimedTick> run(Fixture f, Claim previous) {
+        return adapter.run(f.id(), previous.token(), previous.generation());
+    }
+
+    private Claim readyForTerminal(Fixture f) throws Exception {
+        var holder = persistence.initialClaim(f.id(), Duration.ofSeconds(30)).orElseThrow();
+        var reserve = historicalInventory(f, holder, "RESERVE");
+        acceptRejectedReserve(f, reserve);
+        machine.recordReservation(f.id(), holder.token(), holder.generation(), "REJECTED", true, null);
+        return enterExpiry(f, holder);
+    }
+
+    private Claim enterExpiry(Fixture f) {
+        assertThat(machine.claimExpired(f.id())).isNotNull();
+        expireLease(f);
+        return currentClaim(f);
+    }
+
+    private Claim enterExpiry(Fixture f, Claim holder) {
+        assertThat(machine.claimExpired(f.id(), holder.token(), holder.generation())).isNotNull();
+        expireLease(f);
+        return currentClaim(f);
+    }
+
+    private record Fixture(String id, String reservation, UUID saga) { }
+
+    private Fixture order() {
+        String id = "ord-" + UUID.randomUUID();
+        String reservation = "res-" + id;
+        UUID saga = UUID.randomUUID();
+        jdbc.update("""
+                INSERT INTO orders(order_id,customer_id,client_id,store_id,total_amount,currency,reservation_id,
+                    correlation_id,created_at,updated_at,expire_at)
+                VALUES (?,'customer','client','store',100.00,'VND',?,?,clock_timestamp()-interval '15 minutes',
+                    clock_timestamp(),clock_timestamp()-interval '1 second')
+                """, id, reservation, id);
+        jdbc.update("INSERT INTO sagas(saga_id,order_id,status,branch) VALUES (?,?,'RUNNING','SUCCESS')", saga, id);
+        return new Fixture(id, reservation, saga);
+    }
+
+    private Intent historicalInventory(Fixture f, Claim holder, String operation) {
+        UUID id = UUID.randomUUID();
+        var payload = json.createObjectNode().put("operation", operation).put("orderId", f.id())
+                .put("reservationId", f.reservation()).put("intentId", id.toString());
+        String key;
+        if ("RESERVE".equals(operation)) {
+            payload.put("storeId", "store").putArray("items").addObject().put("sku", "SKU").put("quantity", 1);
+            key = "reserve:" + f.id() + ":v1";
+        } else {
+            payload.put("commitId", "commit-" + f.id());
+            key = "inventory:commit:" + f.id() + ":" + f.reservation() + ":v1";
+        }
+        var intent = new Intent(id, operation, UUID.randomUUID(), key, CanonicalJson.encode(payload),
+                CanonicalJson.sha256(payload), "canonical-v1");
+        assertThat(persistence.insertIntent(f.id(), holder.token(), holder.generation(), intent)).isTrue();
+        // Restore only the fixture's historical authorization. The adapter never authorizes SEND.
+        jdbc.update("""
+                UPDATE saga_intents SET status='DISPATCH_AUTHORIZED',dispatch_generation=issued_generation,
+                    dispatch_authorized_at=clock_timestamp() WHERE intent_id=?
+                """, intent.id());
+        return intent;
+    }
+
+    private void acceptRejectedReserve(Fixture f, Intent reserve) throws Exception {
+        String wireId = UUID.randomUUID().toString();
+        var envelope = json.createObjectNode().put("sourceService", "inventory-service").put("operation", "RESERVE")
+                .put("orderId", f.id()).put("commandId", reserve.commandId().toString())
+                .put("intentId", reserve.id().toString()).putNull("attemptId").put("resourceId", f.reservation())
+                .put("resourceVersion", 1).put("evidenceId", wireId).put("observedAt", "2026-12-18T00:00:00Z")
+                .put("commandPayloadHash", reserve.hash()).putNull("amount").putNull("currency")
+                .put("reasonCode", "INSUFFICIENT_STOCK").put("status", "REJECTED");
+        envelope.put("evidenceHash", CanonicalJson.sha256(envelope));
+        // Simulated Inventory owner journal, validated by real Evidence intake.
+        var journal = envelope.deepCopy().put("commandKey", reserve.key()).putNull("closure").putNull("tombstone");
+        journal.set("result", json.createObjectNode().putNull("reservationId").put("orderId", f.id())
+                .put("status", "REJECTED").putNull("reservedAt").put("reasonCode", "INSUFFICIENT_STOCK"));
+        byte[] ownerProof = json.writeValueAsBytes(journal);
+        var receipt = intake.intakeHttp("inventory-service", "evidence:inventory-service:RESERVE:" + wireId + ":v1",
+                reserve.commandId().toString(), json.writeValueAsBytes(envelope), ignored -> ownerProof);
+        assertThat(receipt.disposition()).isEqualTo(OrderEvidenceIntake.Disposition.ACCEPTED);
+    }
+
+    private void expireLease(Fixture f) {
+        jdbc.update("""
+                UPDATE sagas SET claimed_at=clock_timestamp()-interval '2 seconds',
+                    lease_until=clock_timestamp()-interval '1 second' WHERE saga_id=?
+                """, f.saga());
+    }
+
+    private Claim currentClaim(Fixture f) {
+        return jdbc.queryForObject("SELECT claim_token,generation,lease_until FROM sagas WHERE saga_id=?",
+                (rs, row) -> new Claim(rs.getObject(1, UUID.class), rs.getLong(2), rs.getTimestamp(3).toInstant()), f.saga());
+    }
+
+    private String status(Fixture f) {
+        return jdbc.queryForObject("SELECT status FROM orders WHERE order_id=?", String.class, f.id());
+    }
+
+    private String persistedBranch(Fixture f) {
+        return jdbc.queryForObject("SELECT branch FROM sagas WHERE saga_id=?", String.class, f.saga());
+    }
+
+    private int outbox(Fixture f) {
+        return jdbc.queryForObject("SELECT count(*) FROM outbox_events WHERE order_id=?", Integer.class, f.id());
+    }
+}

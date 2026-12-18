@@ -117,8 +117,22 @@ public class OrderStateMachine {
 
     @Transactional
     public UUID takeOverExpired(String orderId, UUID oldToken, long observedGeneration) {
-        UUID token = UUID.randomUUID();
-        return repository.takeOverExpired(orderId, oldToken, observedGeneration, token, Duration.ofSeconds(30)) == 1 ? token : null;
+        var claim = replaceExpiredClaim(orderId, oldToken, observedGeneration);
+        return claim == null ? null : claim.token();
+    }
+
+    /** Returns replacement authority after the Spring proxy commits the takeover. */
+    @Transactional
+    public Claim takeOverExpiredWithAuthority(String orderId, UUID oldToken, long observedGeneration) {
+        if (!TransactionAspectSupport.currentTransactionStatus().isNewTransaction()) {
+            throw new IllegalStateException("Full expiry takeover requires its own Order transaction");
+        }
+        return replaceExpiredClaim(orderId, oldToken, observedGeneration);
+    }
+
+    private Claim replaceExpiredClaim(String orderId, UUID oldToken, long observedGeneration) {
+        return repository.takeOverExpiredWithAuthority(
+                orderId, oldToken, observedGeneration, UUID.randomUUID(), Duration.ofSeconds(30));
     }
 
     @Transactional
