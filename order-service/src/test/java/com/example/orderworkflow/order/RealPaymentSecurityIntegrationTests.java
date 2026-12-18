@@ -139,7 +139,10 @@ class RealPaymentSecurityIntegrationTests {
         env.clear();
         env.put("TEMP", artifacts.toString());
         env.put("TMP", artifacts.toString());
-        env.put("SystemRoot", System.getenv("SystemRoot"));
+        String systemRoot = System.getenv("SystemRoot");
+        if (systemRoot != null && !systemRoot.isBlank()) {
+            env.put("SystemRoot", systemRoot);
+        }
         env.put("SPRING_DATASOURCE_URL", url);
         env.put("SPRING_DATASOURCE_USERNAME", POSTGRES.getUsername());
         env.put("SPRING_DATASOURCE_PASSWORD", POSTGRES.getPassword());
