@@ -3,7 +3,6 @@ package com.example.orderworkflow.inventory.repository;
 import com.example.orderworkflow.inventory.repository.InventoryOperations.CommandIdentity;
 import com.example.orderworkflow.inventory.service.InventoryException;
 import java.time.Instant;
-import java.time.OffsetDateTime;
 import java.util.Optional;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Repository;
@@ -32,11 +31,12 @@ public class InventoryClosures {
     @Transactional(propagation = Propagation.MANDATORY)
     public void requireOpen(CommandIdentity command, long generation) {
         jdbc.query("""
-                SELECT j.intent_id::text, j.command_payload_hash, t.closed_generation
+                SELECT j.intent_id::text, j.command_payload_hash, t.closed_generation, j.hash_schema_version
                 FROM inventory_closure_tombstones t JOIN inventory_closure_journal j USING (closure_id)
                 WHERE t.order_id = ? AND t.operation = ? AND t.command_id::text = ? AND t.resource_id = ?
                 """, rs -> {
-            if (!rs.getString(1).equals(command.intentId()) || !rs.getString(2).equals(command.hash())) {
+            if (!rs.getString(1).equals(command.intentId()) || !rs.getString(2).equals(command.hash())
+                    || !"canonical-v1".equals(rs.getString(4)) || !rs.getString(4).equals(command.hashVersion())) {
                 throw conflict();
             }
             if (generation <= rs.getLong(3)) {
@@ -46,19 +46,27 @@ public class InventoryClosures {
     }
 
     /** An unresolved observation is queryable, but never a final replay or a grant. */
-    public Optional<Observation> find(String closureId, String key, String requestHash) {
+    public Optional<Observation> find(String closureId, CommandIdentity original, String requestHash) {
+        String resourceId = "CANCEL".equals(original.operation()) ? original.orderId() : original.reservationId();
+        String key = "closure:inventory-service:" + original.operation() + ":" + original.commandId()
+                + ":" + resourceId + ":v1";
         return jdbc.query("""
-                SELECT j.*, t.closed_generation
+                SELECT j.*, t.closed_generation, j.response_snapshot->>'closedAt' AS snapshot_closed_at
                 FROM inventory_closure_journal j LEFT JOIN inventory_closure_tombstones t USING (closure_id)
                 WHERE j.closure_id = ? OR j.idempotency_key = ?
                 """, (rs, row) -> {
             if (!rs.getString("closure_id").equals(closureId) || !rs.getString("idempotency_key").equals(key)
-                    || !rs.getString("closure_request_hash").equals(requestHash)) {
+                    || !rs.getString("closure_request_hash").equals(requestHash)
+                    || !rs.getString("order_id").equals(original.orderId())
+                    || !rs.getString("intent_id").equals(original.intentId())
+                    || !rs.getString("command_payload_hash").equals(original.hash())
+                    || !"canonical-v1".equals(rs.getString("hash_schema_version"))
+                    || !"canonical-v1".equals(original.hashVersion())) {
                 throw conflict();
             }
-            var closed = rs.getObject("closed_at", OffsetDateTime.class);
+            String closed = rs.getString("snapshot_closed_at");
             var snapshot = new Snapshot(closureId, rs.getString("status"), rs.getString("effect_id"),
-                    rs.getString("reason_code"), closed == null ? null : closed.toInstant());
+                    rs.getString("reason_code"), closed == null ? null : Instant.parse(closed));
             var closure = new Closure(closureId, key, requestHash, rs.getLong("generation"),
                     snapshot.closedAt(), snapshot.effectId());
             String intent = rs.getString("intent_id");

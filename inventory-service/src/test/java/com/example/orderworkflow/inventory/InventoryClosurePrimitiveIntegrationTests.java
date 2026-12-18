@@ -108,18 +108,20 @@ class InventoryClosurePrimitiveIntegrationTests {
     private void journal(CommandIdentity id, String status, String effect) {
         jdbc.update("""
                 INSERT INTO inventory_closure_journal(closure_id,idempotency_key,order_id,operation,resource_id,
-                    command_id,intent_id,command_payload_hash,closure_request_hash,generation,status,effect_id,closed_at)
+                    command_id,intent_id,command_payload_hash,closure_request_hash,generation,status,effect_id,closed_at,
+                    hash_schema_version)
                 VALUES ('C1',?,'ORD',?,'RES',?::uuid,?::uuid,?,?,2,?,?,
-                    CASE WHEN ? = 'EFFECT_UNRESOLVED' THEN NULL ELSE clock_timestamp() END)
+                    CASE WHEN ? = 'EFFECT_UNRESOLVED' THEN NULL ELSE clock_timestamp() END, 'canonical-v1')
                 """, key(id), id.operation(), id.commandId(), id.intentId(), id.hash(), K, status, effect, status);
     }
 
     private void tombstone(CommandIdentity id, long generation) {
         jdbc.update("""
                 INSERT INTO inventory_closure_tombstones
-                    (closure_id,order_id,operation,command_id,resource_id,closed_generation)
-                VALUES ('C1','ORD',?,?::uuid,'RES',?)
-                """, id.operation(), id.commandId(), generation);
+                    (closure_id,order_id,operation,command_id,resource_id,closed_generation,
+                        intent_id,command_payload_hash,closure_request_hash)
+                VALUES ('C1','ORD',?,?::uuid,'RES',?,?::uuid,?,?)
+                """, id.operation(), id.commandId(), generation, id.intentId(), id.hash(), K);
     }
 
     private List<String> snapshot() {
@@ -172,13 +174,13 @@ class InventoryClosurePrimitiveIntegrationTests {
             executor.shutdownNow();
         }
         var before = snapshot();
-        var observation = closures.find("C1", key(id), K).orElseThrow();
+        var observation = closures.find("C1", id, K).orElseThrow();
         assertThat(observation.closure().closureRequestHash()).isEqualTo(K);
         assertThat(observation.tombstone()).isEqualTo(new InventoryClosures.Tombstone(
                 id.intentId(), id.commandId(), null, "RES", id.hash(), 2));
         assertThat(observation.snapshot().closedAt()).isNotNull();
-        assertThat(closures.find("C1", key(id), K)).contains(observation);
-        assertThatThrownBy(() -> closures.find("C1", key(id), "d".repeat(64)))
+        assertThat(closures.find("C1", id, K)).contains(observation);
+        assertThatThrownBy(() -> closures.find("C1", id, "d".repeat(64)))
                 .isInstanceOfSatisfying(InventoryException.class, e -> assertThat(e.status()).isEqualTo(409));
         assertThatThrownBy(() -> send(id, 1)).isInstanceOf(InventoryException.class);
         var changedHash = new CommandIdentity(id.operation(), id.orderId(), id.reservationId(),
@@ -223,7 +225,7 @@ class InventoryClosurePrimitiveIntegrationTests {
             }).when(gate).requireAccepted(any(), any());
             var result = send(id, 1);
             waiter.get().get(10, TimeUnit.SECONDS);
-            var found = closures.find("C1", key(id), K).orElseThrow();
+            var found = closures.find("C1", id, K).orElseThrow();
             assertThat(found.snapshot().status()).isEqualTo("EFFECT_FOUND");
             assertThat(found.snapshot().effectId()).isEqualTo(committing ? "COM-1" : "RES");
             assertThat(found.tombstone()).isNull();
@@ -243,18 +245,20 @@ class InventoryClosurePrimitiveIntegrationTests {
         underGuard(() -> {
             jdbc.update("""
                     INSERT INTO inventory_closure_journal(closure_id,idempotency_key,order_id,operation,resource_id,
-                        command_id,intent_id,command_payload_hash,closure_request_hash,generation,status,closed_at)
-                    VALUES ('C1',?,'ORD','CANCEL','ORD',?::uuid,?::uuid,?,?,1,'NO_EFFECT',clock_timestamp())
+                        command_id,intent_id,command_payload_hash,closure_request_hash,generation,status,closed_at,hash_schema_version)
+                    VALUES ('C1',?,'ORD','CANCEL','ORD',?::uuid,?::uuid,?,?,1,'NO_EFFECT',clock_timestamp(),'canonical-v1')
                     """, "closure:inventory-service:CANCEL:" + reserve.commandId() + ":ORD:v1",
                     reserve.commandId(), reserve.intentId(), reserve.hash(), K);
             jdbc.update("""
                     INSERT INTO inventory_closure_tombstones
-                        (closure_id,order_id,operation,command_id,resource_id,closed_generation)
-                    VALUES ('C1','ORD','CANCEL',?::uuid,'ORD',1)
-                    """, reserve.commandId());
+                        (closure_id,order_id,operation,command_id,resource_id,closed_generation,
+                        intent_id,command_payload_hash,closure_request_hash)
+                    VALUES ('C1','ORD','CANCEL',?::uuid,'ORD',1,?::uuid,?,?)
+                    """, reserve.commandId(), reserve.intentId(), reserve.hash(), K);
         });
-        var observed = closures.find("C1", "closure:inventory-service:CANCEL:" + reserve.commandId() + ":ORD:v1", K)
-                .orElseThrow();
+        var cancel = new CommandIdentity("CANCEL", "ORD", null, reserve.commandId(), reserve.intentId(),
+                "inventory:cancel:ORD:v1", reserve.hash(), "canonical-v1");
+        var observed = closures.find("C1", cancel, K).orElseThrow();
         assertThat(observed.resourceId()).isEqualTo("ORD");
         assertThat(observed.tombstone().attemptId()).isNull();
         assertThat(repository.cancelled("ORD")).isFalse();
@@ -265,12 +269,14 @@ class InventoryClosurePrimitiveIntegrationTests {
 
     @Test
     void unresolvedRemainsQueryableUntilExplicitFinalDecisionUnderGuard() {
-        assertThat(closures.find("C1", key(reserve), K)).isEmpty();
+        assertThat(closures.find("C1", reserve, K)).isEmpty();
         underGuard(() -> journal(reserve, "EFFECT_UNRESOLVED", null));
-        var pending = closures.find("C1", key(reserve), K).orElseThrow();
+        var pending = closures.find("C1", reserve, K).orElseThrow();
         assertThat(pending.snapshot().status()).isEqualTo("EFFECT_UNRESOLVED");
         assertThat(pending.snapshot().closedAt()).isNull();
         assertThat(pending.tombstone()).isNull();
+        var created = jdbc.queryForObject("SELECT created_at FROM inventory_closure_journal", java.sql.Timestamp.class);
+        assertThat(created).isNotNull();
         underGuard(() -> closures.requireOpen(reserve, 1));
         assertSqlFailure("23503", () -> underGuard(() -> tombstone(reserve, 2)));
         assertSqlFailure("P0001", () -> jdbc.update("""
@@ -283,11 +289,48 @@ class InventoryClosurePrimitiveIntegrationTests {
         });
         assertThat(jdbc.queryForObject("SELECT prior_unresolved->>'status' FROM inventory_closure_journal",
                 String.class)).isEqualTo("EFFECT_UNRESOLVED");
-        var saved = closures.find("C1", key(reserve), K).orElseThrow();
+        var saved = closures.find("C1", reserve, K).orElseThrow();
+        assertThat(jdbc.queryForObject("""
+                SELECT created_at=? AND updated_at>=created_at AND hash_schema_version='canonical-v1'
+                  AND prior_unresolved->'response_snapshot'->>'status'='EFFECT_UNRESOLVED'
+                  AND response_snapshot->>'status'='NO_EFFECT'
+                  AND response_snapshot->>'closureId'='C1'
+                  AND response_snapshot->'effectId'='null'::jsonb
+                  AND response_snapshot->'reasonCode'='null'::jsonb
+                  AND (response_snapshot->>'closedAt')::timestamptz=closed_at
+                FROM inventory_closure_journal
+                """, Boolean.class, created)).isTrue();
         assertThat(saved.tombstone().closedGeneration()).isEqualTo(3);
         assertSqlFailure("P0001", () -> jdbc.update("UPDATE inventory_closure_journal SET generation=4"));
         assertSqlFailure("P0001", () -> jdbc.update("DELETE FROM inventory_closure_tombstones"));
-        assertThat(closures.find("C1", key(reserve), K)).contains(saved);
+        assertThat(closures.find("C1", reserve, K)).contains(saved);
+    }
+
+    @Test
+    void tombstoneAndReplayRequireExactOriginalIntentAndHash() {
+        var wrongIntent = new CommandIdentity("RESERVE", "ORD", "RES", reserve.commandId(),
+                UUID.randomUUID().toString(), reserve.key(), reserve.hash(), reserve.hashVersion());
+        var wrongHash = new CommandIdentity("RESERVE", "ORD", "RES", reserve.commandId(),
+                reserve.intentId(), reserve.key(), "d".repeat(64), reserve.hashVersion());
+        var before = snapshot();
+        for (var wrong : List.of(wrongIntent, wrongHash)) {
+            assertSqlFailure("23503", () -> underGuard(() -> {
+                journal(reserve, "NO_EFFECT", null);
+                tombstone(wrong, 2);
+            }));
+            assertThat(snapshot()).isEqualTo(before);
+        }
+        underGuard(() -> {
+            journal(reserve, "NO_EFFECT", null);
+            tombstone(reserve, 2);
+        });
+        var committed = snapshot();
+        for (var wrong : List.of(wrongIntent, wrongHash)) {
+            assertThatThrownBy(() -> closures.find("C1", wrong, K))
+                    .isInstanceOfSatisfying(InventoryException.class, e -> assertThat(e.status()).isEqualTo(409));
+        }
+        assertThat(snapshot()).isEqualTo(committed);
+        verifyNoInteractions(gate);
     }
 
     @Test
@@ -307,7 +350,7 @@ class InventoryClosurePrimitiveIntegrationTests {
             tombstone(reserve, 2);
         }));
         assertThat(snapshot()).isEqualTo(before);
-        assertThat(closures.find("C1", key(reserve), K)).isEmpty();
+        assertThat(closures.find("C1", reserve, K)).isEmpty();
         verifyNoInteractions(gate);
     }
 
