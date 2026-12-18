@@ -141,10 +141,15 @@ class ExpiryTakeoverContinuationIntegrationTests {
         switch (reason) {
             case "LIVE" -> jdbc.update("UPDATE sagas SET lease_until=clock_timestamp()+interval '1 hour' WHERE saga_id=?",
                     f.saga());
-            case "TERMINAL" -> jdbc.update("UPDATE orders SET status='EXPIRED' WHERE order_id=?", f.id());
+            case "TERMINAL" -> jdbc.update("""
+                    UPDATE orders SET status='EXPIRED', expired_at=clock_timestamp(), terminal_at=clock_timestamp()
+                    WHERE order_id=?
+                    """, f.id());
             case "NON_EXPIRING" -> jdbc.update("UPDATE orders SET status='PENDING' WHERE order_id=?", f.id());
             case "NON_EXPIRY" -> jdbc.update("UPDATE sagas SET branch='FAILURE' WHERE saga_id=?", f.saga());
-            case "NON_CLAIMABLE" -> jdbc.update("UPDATE sagas SET status='COMPLETED' WHERE saga_id=?", f.saga());
+            case "NON_CLAIMABLE" -> jdbc.update("""
+                    UPDATE sagas SET status='COMPLETED', completed_at=clock_timestamp() WHERE saga_id=?
+                    """, f.saga());
             default -> { }
         }
         var before = currentClaim(f);
