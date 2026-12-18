@@ -8,6 +8,7 @@ import org.springframework.transaction.IllegalTransactionStateException;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
 
 import com.example.orderworkflow.order.repository.OrderStateRepository.ExpiryCandidate;
+import com.example.orderworkflow.order.repository.SagaPersistenceRepository.Claim;
 
 @Component
 public class TtlClaimCoordinator {
@@ -22,9 +23,18 @@ public class TtlClaimCoordinator {
      * before returning the token. A denied or stale candidate returns empty.
      */
     public Optional<UUID> claim(ExpiryCandidate candidate) {
+        requireNoAmbientTransaction();
+        return Optional.ofNullable(machine.claimExpired(candidate.orderId()));
+    }
+
+    public Optional<Claim> claimWithAuthority(ExpiryCandidate candidate) {
+        requireNoAmbientTransaction();
+        return Optional.ofNullable(machine.claimExpiredWithAuthority(candidate.orderId()));
+    }
+
+    private void requireNoAmbientTransaction() {
         if (TransactionSynchronizationManager.isActualTransactionActive()) {
             throw new IllegalTransactionStateException("TTL claim requires no ambient transaction");
         }
-        return Optional.ofNullable(machine.claimExpired(candidate.orderId()));
     }
 }
