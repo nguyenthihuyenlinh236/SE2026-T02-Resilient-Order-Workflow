@@ -6,6 +6,7 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doThrow;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.verifyNoMoreInteractions;
@@ -393,14 +394,17 @@ class InventoryEvidenceEnqueueIntegrationTests {
         assertThat(jdbc.queryForObject("SELECT status FROM reservations", String.class)).isEqualTo("RESERVED");
     }
 
-    @Test
-    void commitUsesItsOwnImmutableEvidenceAndPost503RemainsPending() {
+    @ParameterizedTest
+    @CsvSource({"503, PENDING, GET", "409, HELD, POST", "202, DELIVERED,"})
+    void commitReplayAndConflictPreserveEvidenceAndDelivery(int postStatus, String state, String nextAction) {
         var reserve = reserve(3, CORRELATION);
         forward.reserve(reserve);
         var commit = commit(reserve.fence());
-        forward.commit(commit);
+        var saved = forward.commit(commit);
+        assertThat(saved.status()).isEqualTo("COMMITTED");
         https.replies.add(request -> postReceipt(request, "ACCEPTED"));
-        https.replies.add(request -> new EvidenceHttpsFixture.Reply(503, "{}"));
+        https.replies.add(request -> postStatus == 202
+                ? postReceipt(request, "ACCEPTED") : new EvidenceHttpsFixture.Reply(postStatus, "{}"));
         assertThat(sender.runOnce()).isTrue();
         assertThat(sender.runOnce()).isTrue();
         assertThat(https.requests).hasSize(2);
@@ -411,9 +415,35 @@ class InventoryEvidenceEnqueueIntegrationTests {
         assertThat(commitPost.body().path("evidenceId")).isNotEqualTo(reservePost.body().path("evidenceId"));
         assertThat(commitPost.headers().getFirst("X-Command-Id")).isEqualTo(commit.identity().commandId());
         assertThat(jdbc.queryForMap("""
-                SELECT d.state, d.next_action FROM inventory_evidence_delivery d
+                SELECT on_hand_quantity - reserved_quantity - sold_quantity - other_commitments AS available,
+                       reserved_quantity, sold_quantity FROM inventory WHERE sku = 'SKU'
+                """)).containsEntry("available", 7).containsEntry("reserved_quantity", 0).containsEntry("sold_quantity", 3);
+        assertThat(jdbc.queryForMap("""
+                SELECT d.state, d.next_action, d.attempt_count, d.correlation_id FROM inventory_evidence_delivery d
                 JOIN inventory_operations o USING (operation_id) WHERE o.operation = 'COMMIT'
-                """)).containsEntry("state", "PENDING").containsEntry("next_action", "GET");
+                """)).containsEntry("state", state).containsEntry("next_action", nextAction)
+                .containsEntry("attempt_count", 1L).containsEntry("correlation_id", CORRELATION);
+
+        var before = snapshot();
+        var id = commit.identity();
+        var retry = new Fence("retry-trace", UUID.randomUUID(), 2);
+        var replay = new Commit(id, commit.commitId(), retry);
+        for (int i = 1; i <= 10; i++) {
+            assertThat(forward.commit(replay)).as("Commit replay %d", i).isEqualTo(saved);
+            assertThat(snapshot()).as("Database after replay %d", i).isEqualTo(before);
+        }
+
+        var differentCommand = new CommandIdentity(id.operation(), id.orderId(), id.reservationId(),
+                UUID.randomUUID().toString(), id.intentId(), id.key(), id.hash(), id.hashVersion());
+        assertThatThrownBy(() -> forward.commit(new Commit(differentCommand, commit.commitId(), retry)))
+                .isInstanceOfSatisfying(InventoryException.class, error -> {
+                    assertThat(error.status()).isEqualTo(409);
+                    assertThat(error.code()).isEqualTo("IDEMPOTENCY_KEY_CONFLICT");
+                });
+        assertThat(snapshot()).isEqualTo(before);
+        verify(gate, times(2)).requireAccepted(any(), eq(CORRELATION));
+        verifyNoMoreInteractions(gate);
+        assertThat(https.requests).isEmpty();
     }
 
     @Test
