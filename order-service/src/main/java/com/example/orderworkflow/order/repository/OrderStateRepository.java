@@ -1089,6 +1089,19 @@ public class OrderStateRepository {
     @Transactional(timeoutString = "${order.gate.transaction-timeout-seconds:5}")
     public CompensationMaterialization materializeCompensation(String orderId, UUID token, long generation,
             Duration lockTimeout) {
+        return materializeCompensationLocked(orderId, token, generation, lockTimeout, null);
+    }
+
+    public enum ContinuationBranch { FAILURE, EXPIRY }
+
+    @Transactional(timeoutString = "${order.gate.transaction-timeout-seconds:5}")
+    public CompensationMaterialization materializeContinuation(String orderId, UUID token, long generation,
+            Duration lockTimeout, ContinuationBranch branch) {
+        return materializeCompensationLocked(orderId, token, generation, lockTimeout, java.util.Objects.requireNonNull(branch));
+    }
+
+    private CompensationMaterialization materializeCompensationLocked(String orderId, UUID token, long generation,
+            Duration lockTimeout, ContinuationBranch branch) {
         if (!TransactionAspectSupport.currentTransactionStatus().isNewTransaction()) {
             throw new IllegalStateException("Compensation intent requires its own Order transaction");
         }
@@ -1097,6 +1110,12 @@ public class OrderStateRepository {
             return new CompensationMaterialization(CompensationDecision.waiting("NO_CURRENT_CLAIM", null), null);
         }
         var saga = locked.get();
+        if (branch != null && !branch.name().equals(saga.branch())) {
+            return new CompensationMaterialization(CompensationDecision.waiting("NO_COMPENSATION_BRANCH", null), null);
+        }
+        if (branch != null && "COMPENSATION_FAILED".equals(saga.status())) {
+            return new CompensationMaterialization(CompensationDecision.waiting("COMPENSATION_EXHAUSTED", null), null);
+        }
         var order = facts(orderId);
         var decision = evaluateCompensation(saga, order);
         if (decision.action() == CompensationAction.WAITING || decision.action() == CompensationAction.TERMINAL_CHECK) {
@@ -1378,8 +1397,21 @@ public class OrderStateRepository {
 
     public Optional<EventData> terminal(String orderId, UUID token, long generation, String target) {
         var lock = persistence.lock(orderId).filter(s -> s.claimable() && s.owns(token, generation));
-        if (lock.isEmpty()) return Optional.empty();
-        var saga = lock.get();
+        return lock.flatMap(saga -> terminalLocked(orderId, saga, target));
+    }
+
+    public Optional<EventData> terminalContinuation(String orderId, UUID token, long generation,
+            ContinuationBranch branch, Duration lockTimeout) {
+        String target = switch (branch) {
+            case FAILURE -> "FAILED";
+            case EXPIRY -> "EXPIRED";
+        };
+        return lockCompensation(orderId, token, generation, lockTimeout)
+                .filter(saga -> branch.name().equals(saga.branch()) && !"COMPENSATION_FAILED".equals(saga.status()))
+                .flatMap(saga -> terminalLocked(orderId, saga, target));
+    }
+
+    private Optional<EventData> terminalLocked(String orderId, SagaPersistenceRepository.LockedSaga saga, String target) {
         var facts = facts(orderId);
         var proof = terminalProof(orderId, saga, facts, target);
         if (proof.isEmpty()) return Optional.empty();
