@@ -38,3 +38,13 @@ Nguồn: [BA06 §3 và D-14](../../requirements/06-design-decisions.md), [BA07](
 #64/#65 nhận [guard đã thống nhất](retention-policy.md#bàn-giao-guards-cho-64-và-65) ngay tại D1. Cửa sổ, thời lượng và cấu hình production cần quyết định riêng. #64 trả evidence Inbox/Task/Quarantine và #65 trả evidence worker/provider/dedupe trong checkpoint sau. #33/#52 bổ sung evidence hệ thống.
 
 Preflight cập nhật 07/12/2026: `origin/dev` vẫn ở baseline trên, branch #67 sạch tại HEAD Linh đã review. #62/PR #80 đã bàn giao F01 và đang REVIEW; #64/PR #82 READY giới hạn sau review plan, chờ xác nhận interface/WIP trước implementation. #67 IN-PROGRESS và sử dụng 1/2 slot. [Review #82](https://github.com/nguyenthihuyenlinh236/SE2026-T02-Resilient-Order-Workflow/pull/82#issuecomment-7467899677)
+
+## Decision Package sau D1
+
+[Gói quyết định Q-04 và evidence](q04-decision-package.md) bổ sung sàn bảo vệ theo Policy A, lựa chọn storage/restore và giới hạn kiểm chứng. Guard Inventory/Payment giữ theo xác nhận DB owner. #67 aggregate **BLOCKED** đến khi có quyết định numeric/runtime, #64/#65 giữ policy gates.
+
+| Quyết định | Phương pháp đã duyệt và dữ liệu cần ghi | Còn TBD |
+|---|---|---|
+| Q-05 | Dùng [mẫu CR hiện tại](change-request-and-evidence.md). Ghi UTC received, impact-assessed và responded từ link gốc. Đổi baseline hoặc chạm invariant/owner khác thì chuyển owner và leader trước triển khai, delta cục bộ theo owner và quy trình §13. | SLA theo rủi ro, thời hạn phản hồi; nhóm chốt từ timeline CR thật. |
+| Q-06 | NFR-09b giữ **Should**. Mỗi run ghi workload/mix, concurrency, warm-up, duration, sample count, SHA/env/seed. Báo p50/p95/p99 API, throughput, error rate, Saga completion và event lag theo correlation, tách steady-state khỏi dependency chậm. | Mix/tải, concurrency, window quan sát, ngưỡng và điều kiện dependency chậm. Chưa chạy load test. |
+| Q-13 | Hỏi giảng viên có nghiệm thu uptime/MTTR không, tính theo boundary API/service hay toàn luồng, định nghĩa unavailable/degraded, cửa sổ quan sát, downtime planned và mốc đo từ sự cố đến phục hồi. Dùng riêng AC-11.6 cho recovery 30s/45s; health smoke và Maven CI chưa đo uptime/MTTR. | Mục tiêu, boundary, unavailable criteria và measurement window. |
