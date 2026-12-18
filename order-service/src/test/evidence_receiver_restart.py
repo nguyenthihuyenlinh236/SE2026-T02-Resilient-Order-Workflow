@@ -1,4 +1,5 @@
 """Opt-in Order crash between two lost first receipts and both sender recoveries."""
+from datetime import datetime
 import hashlib
 import json
 import os
@@ -119,19 +120,26 @@ def first_receipt(owner, operation):
     return body, receipt["receivedAt"]
 
 
-def conflict(owner, body):
+def verify_storage(rows, body, received):
+    matches = [r for r in rows if r["payload"].get("_envelope") == body]
+    require(len(matches) == 1 and matches[0]["evidence_hash"] == body["evidenceHash"]
+            and datetime.fromisoformat(matches[0]["received_at"].replace("Z", "+00:00"))
+            == datetime.fromisoformat(received.replace("Z", "+00:00")), "Stored envelope or timestamp")
+
+
+def reject(owner, body, expected_status, expected_code):
     headers = {"Authorization": "Bearer " + owner.outbound, "Content-Type": "application/json",
                "X-Command-Id": body["commandId"], "X-Correlation-Id": "trace",
                "Idempotency-Key": f'evidence:{body["sourceService"]}:{body["operation"]}:{body["evidenceId"]}:v1'}
-    invalid = dict(body, resourceVersion=body["resourceVersion"] + 1)
     path = f"https://localhost:{owner.order_port}/internal/v1/saga/evidence"
     try:
-        with urlopen(Request(path, canonical(invalid).encode(), headers), context=owner.tls, timeout=5):
+        with urlopen(Request(path, canonical(body).encode(), headers), context=owner.tls, timeout=5):
             raise AssertionError("Accepted conflicting replay")
     except HTTPError as error:
         with error:
-            require(error.code == 409 and json.load(error)["error"]["code"] == "IDEMPOTENCY_KEY_CONFLICT",
-                    "Expected conflict before proof lookup")
+            phase(f"Negative POST expected {expected_status}, observed {error.code}")
+            require(error.code == expected_status and json.load(error)["error"]["code"] == expected_code,
+                    "Expected rejection before proof lookup")
 
 
 def verify(inv, pay):
@@ -162,10 +170,19 @@ def verify(inv, pay):
     reserve, reserve_at = first_receipt(inv, "RESERVE")
     first = inv.evidence()
     require(len(first) == 2 and seed[0] in first and authority() == before, "First delivery changed authority")
+    verify_storage(first, reserve, reserve_at)
+    # The Payment relay uses its port marker when a B0 observation hook is attached.
+    # Keep the target on the running Payment Boot JAR.
+    (pay.folder / "concurrent-b0.port").write_text(str(pay.payment_port), encoding="utf-8")
+    pay.callback_barrier = probe
     payment_pid = pay.pump("stopsBeforePersistingLostReceipt")
+    pay.callback_barrier = None
+    require(probe.observations == ["t", "t"], "Expected both B0 lookups outside transactions")
     capture, capture_at = first_receipt(pay, "CAPTURE")
     committed = inv.evidence()
     require(len(committed) == 3 and all(row in committed for row in first), "Evidence overwritten")
+
+    verify_storage(committed, capture, capture_at)
 
     def unchanged():
         require(inv.evidence() == committed and authority() == before, "Durable state changed")
@@ -174,8 +191,15 @@ def verify(inv, pay):
     phase("Both initial ACCEPTED replies lost, terminating Order")
     inv.restart_order()
     unchanged()
-    for owner, body in ((inv, reserve), (pay, capture)):
-        conflict(owner, body)
+    for owner, other, body in ((inv, pay, reserve), (pay, inv, capture)):
+        reject(other, body, 403, "FORBIDDEN")
+        unchanged()
+        altered = dict(body, resourceVersion=body["resourceVersion"] + 1)
+        reject(owner, altered, 400, "INVALID_PAYLOAD_HASH")
+        unchanged()
+        del altered["evidenceHash"]
+        altered["evidenceHash"] = hashlib.sha256(canonical(altered).encode()).hexdigest()
+        reject(owner, altered, 409, "IDEMPOTENCY_KEY_CONFLICT")
         unchanged()
     pay.pump("reclaimsPostInNewJvm", payment_pid)
     replay = pay.events[-1]
