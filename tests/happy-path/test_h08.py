@@ -8,6 +8,37 @@ import run
 class HarnessTests(unittest.TestCase):
     cfg = run.config(32, 30, "owned-local")
 
+    def test_create_cardinality(self):
+        one = ("orders order_items sagas saga_intents saga_steps order_idempotency "
+               "payment_obligations").split()
+        zero = ("saga_attempts payment_attempts outbox_events gate_invocations "
+                "verified_evidence order_payment_attempt_requests").split()
+        digest = "a" * 32
+        snapshot = {table: [count, digest] for count, tables in enumerate((zero, one)) for table in tables}
+        run.assert_create_cardinality(snapshot)
+
+        wrong_counts = [(table, [0, digest]) for table in one]
+        wrong_counts += [(table, [1, digest]) for table in zero]
+        invalid = wrong_counts + [
+            ("payment_obligations", [2, digest]),
+            ("gate_invocations", [False, digest]),
+            ("verified_evidence", [0]),
+            ("order_payment_attempt_requests", [0, None]),
+        ]
+        for table, observation in invalid:
+            with self.subTest(table=table, observation=observation):
+                with self.assertRaises(AssertionError) as error:
+                    run.assert_create_cardinality(snapshot | {table: observation})
+                self.assertEqual(str(error.exception), f"create.cardinality.{table}")
+        for table in ("payment_obligations", "gate_invocations", "verified_evidence",
+                      "order_payment_attempt_requests"):
+            with self.subTest(missing=table):
+                incomplete = snapshot.copy()
+                del incomplete[table]
+                with self.assertRaises(AssertionError) as error:
+                    run.assert_create_cardinality(incomplete)
+                self.assertEqual(str(error.exception), f"create.cardinality.{table}")
+
     def test_config(self):
         for args in [(32, 30, "staging"), (32, 0, "owned-local"), (-1, 30, "owned-local")]:
             with self.assertRaises(ValueError):
