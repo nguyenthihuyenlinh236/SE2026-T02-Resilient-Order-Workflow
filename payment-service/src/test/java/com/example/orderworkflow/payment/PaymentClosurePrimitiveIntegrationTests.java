@@ -5,9 +5,12 @@ import static org.assertj.core.api.Assertions.*;
 import com.example.orderworkflow.payment.repository.PaymentEffectRepository;
 import com.example.orderworkflow.payment.repository.PaymentEffectRepository.Invocation;
 import com.example.orderworkflow.payment.repository.PaymentWriteModeRepository;
+import com.example.orderworkflow.payment.repository.RefundQueryRepository;
 import com.example.orderworkflow.payment.repository.RefundReplayRepository;
 import com.example.orderworkflow.payment.service.CanonicalCaptureCommand;
 import com.example.orderworkflow.payment.service.CanonicalRefundIdentity;
+import com.example.orderworkflow.payment.service.CanonicalRefundService;
+import com.example.orderworkflow.payment.service.CanonicalRefundService.VerifiedRefund;
 import com.example.orderworkflow.payment.service.PaymentException;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import java.util.List;
@@ -253,6 +256,60 @@ class PaymentClosurePrimitiveIntegrationTests {
         String payment = tx.execute(s -> capture(first, 1, "SUCCEEDED"));
         return new CanonicalRefundIdentity(ORDER, payment, CanonicalRefundIdentity.Reason.ORDER_FAILED,
                 UUID.randomUUID(), UUID.randomUUID());
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void newerFixtureGrantCannotOverrideRefundBinding(boolean alreadyCredited) {
+        var id = refundIdentity();
+        var service = new CanonicalRefundService(effects, new RefundQueryRepository(jdbc));
+        if (alreadyCredited) {
+            var original = new VerifiedRefund(obligation, OWNER, id.payloadHash(),
+                    new Invocation(id.commandId(), id.intentId(), "TX-ORIGINAL", 2));
+            tx.executeWithoutResult(s -> service.refund(id, original));
+        }
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM payment_ledger WHERE direction='CREDIT'", Integer.class))
+                .isEqualTo(alreadyCredited ? 1 : 0);
+        var before = financialState();
+        // Keep the request fixed and vary exactly one binding field in each fixture grant.
+        for (var grant : List.of(
+                new VerifiedRefund(obligation, OWNER, id.payloadHash(),
+                        new Invocation(first.commandId(), id.intentId(), "TX-COMMAND", 3)),
+                new VerifiedRefund(obligation, OWNER, id.payloadHash(),
+                        new Invocation(id.commandId(), first.intentId(), "TX-INTENT", 3)),
+                new VerifiedRefund(obligation, OWNER, first.payloadHash(),
+                        new Invocation(id.commandId(), id.intentId(), "TX-HASH", 3)))) {
+            assertThatThrownBy(() -> tx.execute(s -> service.refund(id, grant)))
+                    .as(grant.invocation().targetTransactionId())
+                    .isInstanceOfSatisfying(PaymentException.class, error -> {
+                        assertThat(error.status()).isEqualTo(409);
+                        assertThat(error.code()).isEqualTo("GATE_DENIED");
+                    });
+            assertThat(financialState()).isEqualTo(before);
+        }
+    }
+
+    @Test
+    void olderGenerationReplayPreservesWinningRefundTransaction() {
+        var id = refundIdentity();
+        var service = new CanonicalRefundService(effects, new RefundQueryRepository(jdbc));
+        var winner = new VerifiedRefund(obligation, OWNER, id.payloadHash(),
+                new Invocation(id.commandId(), id.intentId(), "TX-WINNER", 2));
+        var result = tx.execute(s -> service.refund(id, winner));
+        assertThat(result.status()).isEqualTo("SUCCEEDED");
+        assertThat(jdbc.queryForList("SELECT direction FROM payment_ledger", String.class))
+                .containsExactlyInAnyOrder("DEBIT", "CREDIT");
+        assertThat(jdbc.queryForObject("SELECT balance FROM mock_accounts", Integer.class)).isEqualTo(200);
+        assertThat(jdbc.queryForList("SELECT target_transaction_id FROM operation_journal WHERE operation='REFUND'",
+                String.class)).containsExactly("TX-WINNER");
+        var committed = financialState();
+
+        // Historical read only. This does not authorize a stale worker to dispatch a new effect.
+        var late = new VerifiedRefund(obligation, OWNER, id.payloadHash(),
+                new Invocation(id.commandId(), id.intentId(), "TX-LATE", 1));
+        var historical = tx.execute(s -> service.refund(id, late));
+        assertThat(historical).isEqualTo(result);
+        assertThat(financialState()).isEqualTo(committed);
     }
 
     @Test
