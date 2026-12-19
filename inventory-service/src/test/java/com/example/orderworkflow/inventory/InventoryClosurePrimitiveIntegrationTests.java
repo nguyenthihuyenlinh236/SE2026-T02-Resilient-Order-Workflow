@@ -15,6 +15,7 @@ import com.example.orderworkflow.inventory.service.ForwardInventoryEnvelope.Rese
 import com.example.orderworkflow.inventory.service.InventoryException;
 import com.example.orderworkflow.inventory.service.InventoryForwardService;
 import com.example.orderworkflow.inventory.service.OrderGateClient;
+import java.math.BigInteger;
 import java.sql.SQLException;
 import java.util.List;
 import java.util.UUID;
@@ -304,6 +305,47 @@ class InventoryClosurePrimitiveIntegrationTests {
         assertSqlFailure("P0001", () -> jdbc.update("UPDATE inventory_closure_journal SET generation=4"));
         assertSqlFailure("P0001", () -> jdbc.update("DELETE FROM inventory_closure_tombstones"));
         assertThat(closures.find("C1", reserve, K)).contains(saved);
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void historicalProjectionKeepsOriginalBindingAfterNewerGenerationIsDenied(boolean committing) throws Exception {
+        var original = prepare(committing);
+        underGuard(() -> {
+            journal(original, "NO_EFFECT", null);
+            tombstone(original, 2);
+        });
+        var before = snapshot();
+        var saved = closures.find("C1", original, K).orElseThrow();
+        // Supplied proof coordinates only. Neither a version allocator nor an Order grant.
+        var projection = new InventoryClosureProjection(original, "EVID-C1", BigInteger.ONE,
+                saved.snapshot().closedAt());
+        var proof = projection.closure(saved);
+        assertThat(proof.path("commandKey").asText()).isEqualTo(original.key());
+        assertThat(proof.path("intentId").asText()).isEqualTo(original.intentId());
+        assertThat(proof.path("commandId").asText()).isEqualTo(original.commandId());
+        assertThat(proof.path("commandPayloadHash").asText()).isEqualTo(original.hash());
+        assertThat(proof.at("/closure/closureKey").asText()).isEqualTo(key(original));
+        assertThat(proof.at("/closure/closureRequestHash").asText()).isEqualTo(K);
+        assertThat(proof.at("/closure/generation").asLong()).isEqualTo(2);
+        assertThat(proof.at("/tombstone/closedGeneration").asLong()).isEqualTo(2);
+        assertThat(proof.path("resourceVersion").asInt()).isOne();
+        verifyNoInteractions(gate);
+
+        doThrow(new InventoryException(409, "GATE_DENIED", "fixture")).when(gate).requireAccepted(any(), any());
+        assertThatThrownBy(() -> send(original, 3)).isInstanceOfSatisfying(InventoryException.class,
+                e -> assertThat(e.code()).isEqualTo("GATE_DENIED"));
+        var replay = closures.find("C1", original, K).orElseThrow();
+        assertThat(replay).isEqualTo(saved);
+        assertThat(projection.closure(replay)).isEqualTo(proof);
+
+        var other = identity(original.operation(), original.key());
+        assertThatThrownBy(() -> closures.find("C1", other, K))
+                .isInstanceOfSatisfying(InventoryException.class, e -> assertThat(e.status()).isEqualTo(409));
+        var rebound = new InventoryClosureProjection(other, "EVID-C1", BigInteger.ONE, saved.snapshot().closedAt());
+        assertThatThrownBy(() -> rebound.closure(replay)).isInstanceOf(IllegalArgumentException.class);
+        verify(gate, only()).requireAccepted(any(), any());
+        assertThat(snapshot()).isEqualTo(before);
     }
 
     @Test
