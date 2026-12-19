@@ -259,6 +259,44 @@ public class OrderStateRepository {
                 this::expiryCandidate, after.expireAt(), after.orderId(), limit);
     }
 
+    public OffsetDateTime expirySweepCutoff() {
+        return jdbc.queryForObject("SELECT clock_timestamp()", OffsetDateTime.class);
+    }
+
+    public List<ExpiryCandidate> findPendingExpired(int limit, ExpiryCandidate after, OffsetDateTime cutoff) {
+        String sql = """
+                SELECT expire_at,order_id FROM orders
+                WHERE status='PENDING' AND expire_at<=LEAST(?, (SELECT clock_timestamp()))
+                """;
+        String orderAndLimit = " ORDER BY expire_at,order_id LIMIT ?";
+        if (after == null) return jdbc.query(sql + orderAndLimit, this::expiryCandidate, cutoff, limit);
+        return jdbc.query(sql + " AND (expire_at,order_id) > (?,?)" + orderAndLimit,
+                this::expiryCandidate, cutoff, after.expireAt(), after.orderId(), limit);
+    }
+
+    public record ExpiringCursor(OffsetDateTime leaseUntil, String orderId) { }
+
+    public record ExpiringCandidate(ExpiringCursor cursor, UUID token, long generation) { }
+
+    public List<ExpiringCandidate> findExpiringCandidates(int limit, ExpiringCursor after, OffsetDateTime cutoff) {
+        String sql = """
+                SELECT s.lease_until,o.order_id,s.claim_token,s.generation
+                FROM orders o JOIN sagas s USING(order_id)
+                WHERE o.status='EXPIRING' AND s.branch='EXPIRY'
+                  AND s.status NOT IN ('COMPENSATION_FAILED','COMPLETED')
+                  AND s.claim_token IS NOT NULL AND s.lease_until<=LEAST(?, (SELECT clock_timestamp()))
+                """;
+        String orderAndLimit = " ORDER BY s.lease_until,o.order_id LIMIT ?";
+        if (after == null) return jdbc.query(sql + orderAndLimit, this::expiringCandidate, cutoff, limit);
+        return jdbc.query(sql + " AND (s.lease_until,o.order_id) > (?,?)" + orderAndLimit,
+                this::expiringCandidate, cutoff, after.leaseUntil(), after.orderId(), limit);
+    }
+
+    private ExpiringCandidate expiringCandidate(ResultSet row, int rowNumber) throws SQLException {
+        return new ExpiringCandidate(new ExpiringCursor(row.getObject("lease_until", OffsetDateTime.class),
+                row.getString("order_id")), row.getObject("claim_token", UUID.class), row.getLong("generation"));
+    }
+
     private ExpiryCandidate expiryCandidate(ResultSet row, int rowNumber) throws SQLException {
         return new ExpiryCandidate(row.getObject("expire_at", OffsetDateTime.class), row.getString("order_id"));
     }
