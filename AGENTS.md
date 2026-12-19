@@ -353,7 +353,7 @@ Tối đa hai issue hoạt động trên toàn bộ agent và session của cùn
 
 Ưu tiên một issue chính trên critical path. Issue thứ hai phải độc lập hoặc đã nhận đủ dependency cho checkpoint. Giải phóng một slot trước khi bắt đầu issue thứ ba. Không chuyển label giả hoặc chia branch để né giới hạn. Ngoại lệ do nhóm trưởng xác nhận, kèm phạm vi và lý do.
 
-**Ngoại lệ nước rút do nhóm trưởng phê duyệt ngày 14/12/2026 (giờ Việt Nam):** từ 00:00 ngày 15/12 đến hết 19/12/2026, WIP mặc định vẫn là 2; chỉ Lan Anh (#57 test độc lập) và Hà (#66 chuẩn bị demo offline) được dùng tối đa một slot thứ ba ít rủi ro, sau preflight xác nhận không chồng file/branch/writer, đủ dependency và không làm chậm critical path. Linh giữ tối đa 2. Không dùng slot bổ sung cho source nghiệp vụ, migration, contract, runtime activation hoặc bỏ HOLD. Chờ reviewer thuần túy không tính WIP; không bắt đầu thêm issue nếu đã đủ slot. Trước 00:00 ngày 20/12, kết thúc hoặc bàn giao/dừng slot thứ ba để trở lại WIP tối đa 2. Mọi điều kiện §17.3–17.4, ownership, review, CI và quyền merge giữ nguyên.
+**Ngoại lệ nước rút do nhóm trưởng phê duyệt ngày 19/12/2026 (giờ Việt Nam):** thay thế ngoại lệ ngày 14/12 kể từ quyết định này đến hết 23/12/2026. Tối đa 3 issue hoạt động cho mỗi assignee (Linh, Hà, Lan Anh), tính chung mọi agent/session. Chỉ bắt đầu khi đủ dependency của checkpoint, không chồng file/branch/writer, ưu tiên critical path. Không dùng slot bổ sung để bỏ invariant, HOLD kỹ thuật hoặc review bắt buộc. Trước 00:00 ngày 24/12, hoàn tất hoặc bàn giao/dừng để trở lại tối đa 2. Quyền approve/merge hiện hành không thay đổi.
 
 ### 17.3 Preflight và implementation plan
 
@@ -401,6 +401,8 @@ Trước khi sử dụng deliverable của thành viên khác, kiểm tra issue/
 - O05 chỉ nghiệm thu HP1 sau khi Forward Gate và các dependency thực tế đã đáp ứng.
 - H10 bàn giao policy decision sớm cho H06/H07. H10 có thể tiếp tục phần final evidence sau đó.
 - O10 checkpoint 1 theo dependency Compose/infra đã ghi. Checkpoint 2 chờ đúng các deliverable tại §6.
+
+**Điều phối nước rút đến hết 23/12/2026:** cấp trước GO/PARTIAL GO có điều kiện cho checkpoint độc lập; khi dependency thực tế và preflight đạt thì thực hiện ngay, không xin lại quyền hoặc chờ đóng toàn issue nguồn. Cho phép chuẩn bị/test độc lập song song trước merge theo §17.4; không coi code chưa merge là integrated. Chính sách production TBD có thể tách checkpoint kỹ thuật fixture cô lập, default-off, không tự chốt policy hoặc mở production. Giữ focused independent review bắt buộc, có thể dùng reviewer độc lập được ủy quyền; không yêu cầu nhóm trưởng review lại plan thông thường. BLOCKED chỉ giữ phần thực sự thiếu dependency, authority, contract, invariant hoặc quyết định ngoài phạm vi; không tự bỏ HOLD/FROZEN đã ghi. Quyền approve/merge hiện hành giữ nguyên. Không tự mở checkpoint chưa được cấp quyền.
 
 ### 17.5 Draft PR, review và handoff
 
