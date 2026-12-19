@@ -1,7 +1,9 @@
 package com.example.orderworkflow.order.repository;
 
 import com.fasterxml.jackson.core.JsonProcessingException;
+import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import java.math.BigDecimal;
 import java.util.Optional;
 import java.util.UUID;
 import org.springframework.jdbc.core.JdbcTemplate;
@@ -32,7 +34,7 @@ final class ClosureBindingLookup {
     Optional<Binding> match(Binding expected) {
         if (expected == null || expected.original() == null) return Optional.empty();
         Target t = expected.original();
-        if (t.closureId() == null || !t.closureId().matches("[A-Za-z0-9][A-Za-z0-9_-]{0,127}")
+        if (!identifier(t.closureId()) || !identifier(t.orderId())
                 || t.operation() == null || t.commandId() == null || t.intentId() == null
                 || t.intentId().equals(expected.closureIntentId())
                 || t.commandId().equals(expected.closureCommandId())) return Optional.empty();
@@ -44,7 +46,7 @@ final class ClosureBindingLookup {
         };
         if (owner == null || !owner.equals(expected.destination())) return Optional.empty();
         String scope = t.attemptId() == null ? t.resourceId() : t.attemptId().toString();
-        if (scope == null || !scope.matches("[A-Za-z0-9][A-Za-z0-9_-]{0,127}")) return Optional.empty();
+        if (!identifier(scope)) return Optional.empty();
         String key = "closure:" + owner + ":" + t.operation() + ":" + t.commandId() + ":" + scope + ":v1";
 
         // API14 §13.4 stable body including explicit nulls, never the live lease credentials.
@@ -55,8 +57,8 @@ final class ClosureBindingLookup {
 
         // Compare the whole stable body both to C and to O's independently joined scope.
         // A second candidate is a conflict even if it has a different idempotency key.
-        var originals = jdbc.queryForList("""
-                SELECT i.request_payload::text
+        var originals = jdbc.query("""
+                SELECT i.request_payload::text AS body, o.store_id, a.amount, a.currency
                   FROM saga_intents c
                   JOIN saga_intents i ON i.saga_id=c.saga_id
                   JOIN sagas s ON s.saga_id=i.saga_id
@@ -92,35 +94,75 @@ final class ClosureBindingLookup {
                             OR other.request_payload->>'closureId'=c.request_payload->>'closureId'
                             OR other.request_payload->>'intentId'=i.intent_id::text
                             OR other.request_payload->>'commandId'=i.command_id::text))
-                """, String.class, expected.closureIntentId(), expected.closureCommandId(), key,
+                """, (rs, row) -> originalMatches(rs.getString("body"), t, rs.getString("store_id"),
+                        rs.getBigDecimal("amount"), rs.getString("currency")),
+                expected.closureIntentId(), expected.closureCommandId(), key,
                 CanonicalJson.encode(body), t.intentId(), t.commandId(), t.operation(), t.payloadHash());
-        return originals.size() == 1 && originalMatches(originals.get(0), t)
+        return originals.size() == 1 && originals.get(0)
                 ? Optional.of(expected) : Optional.empty();
     }
 
-    private boolean originalMatches(String stored, Target t) {
+    private static boolean identifier(String value) {
+        return value != null && value.matches("[A-Za-z0-9][A-Za-z0-9_-]{0,127}");
+    }
+
+    private boolean originalMatches(String stored, Target t, String store, BigDecimal amount, String currency) {
         try {
             var payload = json.readTree(stored);
-            if (!t.operation().equals(payload.path("operation").textValue())
+            if (!payload.isObject() || !t.operation().equals(payload.path("operation").textValue())
                     || !t.orderId().equals(payload.path("orderId").textValue())
                     || !t.intentId().toString().equals(payload.path("intentId").textValue())) return false;
+
+            // Each branch checks every required field. Exact size then excludes additional fields.
             if ("CANCEL".equals(t.operation())) {
-                // OrderStateRepository hashes the ordered Cancel tuple, not the request object.
-                if (payload.size() != 5 || !payload.path("reason").isTextual()
+                String reason = payload.path("reason").textValue();
+                if (payload.size() != 5 || !("ORDER_FAILED".equals(reason) || "ORDER_EXPIRED".equals(reason))
                         || !t.commandId().toString().equals(payload.path("commandId").textValue())) return false;
-                var tuple = json.createArrayNode().add(t.operation()).add(t.orderId()).add(payload.get("reason"))
+                var tuple = json.createArrayNode().add(t.operation()).add(t.orderId()).add(reason)
                         .add(t.intentId().toString()).add(t.commandId().toString());
                 return t.payloadHash().equals(CanonicalJson.sha256(tuple));
             }
-            if ("CAPTURE".equals(t.operation())) {
-                if (!t.commandId().toString().equals(payload.path("commandId").textValue())
-                        || !t.attemptId().toString().equals(payload.path("attemptId").textValue())
-                        || !t.obligationId().toString().equals(payload.path("obligationId").textValue())
-                        || !t.ownerPrincipalId().equals(payload.path("ownerPrincipalId").textValue())) return false;
-            } else if (!t.resourceId().equals(payload.path("reservationId").textValue())) return false;
-            return t.payloadHash().equals(CanonicalJson.sha256(payload));
+            boolean valid = switch (t.operation()) {
+                case "CAPTURE" -> validCapture(payload, t, amount, currency);
+                case "COMMIT" -> payload.size() == 5 && identifier(payload.path("commitId").textValue())
+                        && t.resourceId().equals(payload.path("reservationId").textValue());
+                case "RESERVE" -> payload.size() == 6 && t.resourceId().equals(payload.path("reservationId").textValue())
+                        && store != null && !store.isBlank() && store.length() <= 100
+                        && store.equals(payload.path("storeId").textValue()) && canonicalItems(payload.path("items"));
+                default -> false;
+            };
+            return valid && t.payloadHash().equals(CanonicalJson.sha256(payload));
         } catch (JsonProcessingException | IllegalArgumentException malformed) {
             return false;
         }
+    }
+
+    private static boolean validCapture(JsonNode payload, Target t, BigDecimal amount, String currency) {
+        // SQL already requires Attempt and Order to agree. Compare numerically but hash the original string.
+        String decimal = payload.path("amount").textValue();
+        return payload.size() == 9 && decimal != null && decimal.matches("(0|[1-9][0-9]{0,11})([.][0-9]{1,2})?")
+                && amount != null && amount.signum() > 0 && amount.compareTo(new BigDecimal(decimal)) == 0
+                && "VND".equals(currency) && currency.equals(payload.path("currency").textValue())
+                && identifier(t.ownerPrincipalId()) && t.ownerPrincipalId().equals(payload.path("ownerPrincipalId").textValue())
+                && t.commandId().toString().equals(payload.path("commandId").textValue())
+                && t.attemptId().toString().equals(payload.path("attemptId").textValue())
+                && t.obligationId().toString().equals(payload.path("obligationId").textValue());
+    }
+
+    private static boolean canonicalItems(JsonNode items) {
+        if (!items.isArray() || items.isEmpty() || items.size() > 100) return false;
+        String previous = null;
+        for (var item : items) {
+            String sku = item.path("sku").textValue();
+            var quantity = item.path("quantity");
+            // Strict UTF-16 order also rejects ungrouped duplicates without rewriting the preimage.
+            if (!item.isObject() || item.size() != 2 || sku == null || sku.isBlank() || sku.length() > 128
+                    || (previous != null && previous.compareTo(sku) >= 0)
+                    || !quantity.isIntegralNumber() || !quantity.canConvertToInt() || quantity.intValue() <= 0) {
+                return false;
+            }
+            previous = sku;
+        }
+        return true;
     }
 }

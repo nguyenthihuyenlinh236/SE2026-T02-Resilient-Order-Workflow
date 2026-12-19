@@ -12,6 +12,7 @@ import java.util.List;
 import java.util.UUID;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
@@ -148,7 +149,103 @@ class ClosureBindingLookupIntegrationTests {
                 String.class)).toList();
     }
 
+    @ParameterizedTest
+    @CsvSource({
+        "COMMIT,missingCommit", "COMMIT,nullCommit", "COMMIT,badCommit", "COMMIT,numericCommit",
+        "COMMIT,extra", "COMMIT,missingReservation", "COMMIT,wrongIntent",
+        "CAPTURE,wrongAmount", "CAPTURE,wrongCurrency", "CAPTURE,missingAmount", "CAPTURE,nullAmount",
+        "CAPTURE,numberAmount", "CAPTURE,leadingZero", "CAPTURE,excessScale", "CAPTURE,zeroAmount",
+        "CAPTURE,missingCurrency", "CAPTURE,nullCurrency", "CAPTURE,lowerCurrency", "CAPTURE,numberCurrency",
+        "CAPTURE,extra", "CAPTURE,missingPrincipal",
+        "RESERVE,missingStore", "RESERVE,blankStore", "RESERVE,longStore", "RESERVE,numberStore",
+        "RESERVE,wrongStore", "RESERVE,missingItems", "RESERVE,nullItems", "RESERVE,emptyItems",
+        "RESERVE,objectItems", "RESERVE,tooMany", "RESERVE,nullItem", "RESERVE,duplicate",
+        "RESERVE,unsorted", "RESERVE,blankSku", "RESERVE,longSku", "RESERVE,nonTextSku",
+        "RESERVE,zero", "RESERVE,negative", "RESERVE,overflow", "RESERVE,stringQuantity",
+        "RESERVE,itemExtra", "RESERVE,extra", "CANCEL,wrongReason", "CANCEL,nullReason",
+        "CANCEL,missingReason", "CANCEL,wrongCommand", "CANCEL,extra"
+    })
+    void coherentHashesCannotValidateMalformedOriginal(String op, String change) {
+        check(seed(op, null, change), false);
+    }
+
+    @ParameterizedTest
+    @CsvSource({"CAPTURE,shortScale", "RESERVE,sorted", "COMMIT,opaque", "CANCEL,failure"})
+    void validAlternateRepresentationsRetainTheirHash(String op, String change) {
+        check(seed(op, null, change), true);
+    }
+
+    private void changeOriginal(ObjectNode body, String change) {
+        switch (change) {
+            case "missingCommit" -> body.remove("commitId");
+            case "nullCommit" -> body.putNull("commitId");
+            case "badCommit" -> body.put("commitId", "bad id");
+            case "numericCommit" -> body.put("commitId", 123);
+            case "opaque" -> body.put("commitId", "COMMIT-1");
+            case "extra" -> body.putNull("unexpected");
+            case "missingReservation" -> body.remove("reservationId");
+            case "wrongIntent" -> body.put("intentId", randomUUID().toString());
+            case "wrongAmount" -> body.put("amount", "101.00");
+            case "shortScale" -> body.put("amount", "100.0");
+            case "wrongCurrency" -> body.put("currency", "USD");
+            case "missingAmount" -> body.remove("amount");
+            case "nullAmount" -> body.putNull("amount");
+            case "numberAmount" -> body.put("amount", 100);
+            case "leadingZero" -> body.put("amount", "0100.00");
+            case "excessScale" -> body.put("amount", "100.000");
+            case "zeroAmount" -> body.put("amount", "0");
+            case "missingCurrency" -> body.remove("currency");
+            case "nullCurrency" -> body.putNull("currency");
+            case "lowerCurrency" -> body.put("currency", "vnd");
+            case "numberCurrency" -> body.put("currency", 704);
+            case "missingPrincipal" -> body.remove("ownerPrincipalId");
+            case "missingStore" -> body.remove("storeId");
+            case "blankStore" -> body.put("storeId", " ");
+            case "longStore" -> body.put("storeId", "S".repeat(101));
+            case "numberStore" -> body.put("storeId", 1);
+            case "wrongStore" -> body.put("storeId", "OTHER");
+            case "missingItems" -> body.remove("items");
+            case "nullItems" -> body.putNull("items");
+            case "emptyItems" -> body.putArray("items");
+            case "objectItems" -> body.putObject("items");
+            case "tooMany" -> {
+                var items = body.putArray("items");
+                for (int i = 100; i <= 200; i++) items.addObject().put("sku", "S" + i).put("quantity", 1);
+            }
+            case "nullItem" -> body.putArray("items").addNull();
+            case "sorted", "duplicate", "unsorted" -> {
+                var items = body.putArray("items");
+                items.addObject().put("sku", "SKU").put("quantity", Integer.MAX_VALUE);
+                String second = change.equals("sorted") ? "sku" : change.equals("duplicate") ? "SKU" : "A";
+                items.addObject().put("sku", second).put("quantity", 1);
+            }
+            case "wrongReason" -> body.put("reason", "LATE_CAPTURE");
+            case "failure" -> body.put("reason", "ORDER_FAILED");
+            case "nullReason" -> body.putNull("reason");
+            case "missingReason" -> body.remove("reason");
+            case "wrongCommand" -> body.put("commandId", randomUUID().toString());
+            default -> {
+                var item = (ObjectNode) body.get("items").get(0);
+                switch (change) {
+                    case "blankSku" -> item.put("sku", " ");
+                    case "longSku" -> item.put("sku", "S".repeat(129));
+                    case "nonTextSku" -> item.put("sku", 1);
+                    case "zero" -> item.put("quantity", 0);
+                    case "negative" -> item.put("quantity", -1);
+                    case "overflow" -> item.put("quantity", 2147483648L);
+                    case "stringQuantity" -> item.put("quantity", "1");
+                    case "itemExtra" -> item.put("extra", true);
+                    default -> throw new AssertionError("unknown fixture variant");
+                }
+            }
+        }
+    }
+
     private Binding seed(String op, String conflict) {
+        return seed(op, conflict, null);
+    }
+
+    private Binding seed(String op, String conflict, String change) {
         String reservation = "RES-" + randomUUID();
         jdbc.update("""
                 INSERT INTO users(principal_id,username,password_hash,status)
@@ -190,8 +287,15 @@ class ClosureBindingLookupIntegrationTests {
                     .addObject().put("sku", "SKU").put("quantity", 1);
             key = "reserve:" + order + ":v1";
         }
-        String hash = CanonicalJson.sha256(op.equals("CANCEL") ? json.createArrayNode().add(op).add(order)
-                .add("ORDER_EXPIRED").add(id.toString()).add(original.toString()) : payload);
+        // Build H from the modified payload before persisting either intent or computing K.
+        if (change != null) changeOriginal(payload, change);
+        var tuple = json.createArrayNode();
+        if (op.equals("CANCEL")) {
+            for (String field : List.of("operation", "orderId", "reason", "intentId", "commandId")) {
+                if (payload.has(field)) tuple.add(payload.get(field));
+            }
+        }
+        String hash = CanonicalJson.sha256(op.equals("CANCEL") ? tuple : payload);
         intent(id, original, op, key, payload, hash);
         if (payment) {
             jdbc.update("""
