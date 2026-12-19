@@ -11,6 +11,8 @@ import tempfile
 from time import monotonic
 import traceback
 from types import SimpleNamespace
+from urllib.error import HTTPError
+from urllib.request import Request, urlopen
 
 from joint_evidence_delivery import (ROOT, HoldInventory, Inventory, Payment, envelope, intake,
                                      report, require)
@@ -40,7 +42,7 @@ def locked_order(inv):
         require(proc.returncode == 0, "Blocker failed")
 
 
-def rollback_before_decision(inv, reserve):
+def rollback_before_decision(inv, reserve, key):
     def state():
         return (inv.order_authority_snapshot(), inv.snapshot(),
                 inv.sql(inv.inventory_db, "SELECT count(*) FROM inventory_evidence_delivery"),
@@ -53,23 +55,40 @@ def rollback_before_decision(inv, reserve):
         pending = pool.submit(reserve)
         # Observe the actual lock chain. Do not assume a timeout merely because the HTTP result is 503.
         while not pending.done() and monotonic() - start < 5:
-            if inv.sql(inv.order_db, f"""
-                    SELECT EXISTS(SELECT FROM pg_stat_activity WHERE datname=current_database()
-                      AND wait_event_type='Lock' AND {blocker}=ANY(pg_blocking_pids(pid)))
+            # Sample both sides together inside the 200 ms F01 lock window. The blocker
+            # PID belongs to this test's Order connection, never a business service.
+            if inv.sql(inv.inventory_db, f"""
+                    SELECT EXISTS(SELECT FROM pg_stat_activity WHERE wait_event_type='Lock'
+                                   AND {blocker}=ANY(pg_blocking_pids(pid)))
+                       AND EXISTS(SELECT FROM pg_locks l JOIN pg_stat_activity a USING(pid)
+                                  WHERE a.datname=current_database() AND a.xact_start IS NOT NULL
+                                    AND l.granted AND l.relation='inventory'::regclass AND l.mode='RowShareLock')
                     """) == "t":
                 break
         else:
-            raise AssertionError("Gate wait not observed")
-        require(inv.sql(inv.inventory_db, """
-            SELECT EXISTS(SELECT FROM pg_locks l JOIN pg_stat_activity a USING(pid)
-                WHERE a.datname=current_database() AND a.xact_start IS NOT NULL AND l.granted
-                  AND l.relation='inventory'::regclass AND l.mode='RowShareLock')
-            """) == "t" and not pending.done(), "Inventory transaction absent during Gate wait")
+            raise AssertionError("Gate wait with Inventory transaction not observed")
         status, _ = pending.result(timeout=10)
         report("Reserve", status, "Gate", [code for code, _ in inv.decisions],
                "elapsed_ms", round(1000 * (monotonic() - start)))
-        require(status == 503 and len(inv.decisions) == 1 and inv.decisions[0][0] == 503
-                and inv.decisions[0][1]["error"]["code"] == "SERVICE_UNAVAILABLE", "Gate did not fail closed")
+        require(status == 503 and len(inv.decisions) == 1, "Reserve did not fail closed")
+        code, reply = inv.decisions[0]
+        # Like httpsDenialsAndLockFailureFailClosedWithoutMutatingAuthority, distinguish
+        # the two infrastructure translations. Never treat a generic 500 as proof of timeout.
+        log = (inv.folder / "order-service.log").read_text(encoding="utf-8", errors="replace")
+        lock_timeout = "canceling statement due to lock timeout" in log
+        report("Lock timeout marker", lock_timeout, "retryable", reply.get("error", {}).get("retryable") is True)
+        require(lock_timeout and (code, reply["error"]["code"]) in
+                {(500, "INTERNAL_SERVER_ERROR"), (503, "SERVICE_UNAVAILABLE")}, "Unexpected Gate failure")
+    url = f"https://localhost:{inv.inventory_port}/internal/v1/inventory/operations/by-idempotency-key/{key}"
+    query = Request(url, headers={"Authorization": "Bearer " + inv.inbound, "X-Correlation-Id": "trace"})
+    try:
+        with urlopen(query, context=inv.tls, timeout=5):
+            raise AssertionError("Unexpected completed Reserve")
+    except HTTPError as error:
+        with error:
+            require(error.code == 404 and json.load(error)["error"]["code"] == "OPERATION_NOT_FOUND",
+                    "Unexpected operation query result")
+    # A missing query result is not NO_EFFECT. Check the actual transaction outcome independently.
     require(state() == before, "Failed Gate changed authority, stock, journal, proof or delivery")
     report("PASS blocked Gate, destination transaction observed, no decision or effect")
 
@@ -124,7 +143,7 @@ def verify(inv, pay):
     pay.seed_delivery(2)
     capture = json.loads(pay.request.read_text(encoding="utf-8"))
     proof = envelope(pay, capture, "CAPTURE", pay.capture_key, pay.payment_port)
-    rollback_before_decision(inv, reserve)
+    rollback_before_decision(inv, reserve, key)
     retry_during_lookup(inv, pay, reserve, proof)
     # A subsequent first lookup must still get a slot. No sender or recovery schedule is started.
     reserve_proof = envelope(inv, command, "RESERVE", key, inv.inventory_port)
