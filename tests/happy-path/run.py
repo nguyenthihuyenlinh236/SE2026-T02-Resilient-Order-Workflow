@@ -44,6 +44,21 @@ def check(value, name):
         raise AssertionError(name)
 
 
+def assert_create_cardinality(order_snapshot):
+    expected = {
+        "orders": 1, "order_items": 1, "sagas": 1, "saga_intents": 1,
+        "saga_steps": 1, "order_idempotency": 1, "payment_obligations": 1,
+        "saga_attempts": 0, "payment_attempts": 0, "outbox_events": 0,
+        "gate_invocations": 0, "verified_evidence": 0, "order_payment_attempt_requests": 0,
+    }
+    for table, count in expected.items():
+        observed = order_snapshot.get(table)
+        check(isinstance(observed, list) and len(observed) == 2
+              and type(observed[0]) is int and observed[0] == count
+              and isinstance(observed[1], str) and re.fullmatch(r"[0-9a-f]{32}", observed[1]),
+              f"create.cardinality.{table}")
+
+
 def config(seed, timeout, target):
     if target != "owned-local" or not 0 <= seed < 2**31 or not 1 <= timeout <= 300:
         raise ValueError("invalid run configuration")
@@ -318,8 +333,7 @@ def contract(env, order, report):
           "accepted")
     report.update(order_id=oid, correlation_id=trace)
     committed = snapshot(env)
-    for table in ("orders", "order_items", "sagas", "saga_intents", "saga_steps", "order_idempotency"):
-        check(committed["order"][table][0] == 1, table)
+    assert_create_cardinality(committed["order"])
     identity = env.sql("order_db", """BEGIN READ ONLY;
         SELECT json_build_array(order_id,status,correlation_id,consent_status,payment_consent_reference)
         FROM orders WHERE owner_principal_id='H08-owner'; COMMIT;""").splitlines()
@@ -328,8 +342,6 @@ def contract(env, order, report):
     report["committed"] = committed
     for service in ("inventory", "payment", "notification"):
         check(committed[service] == initial[service], service)
-    for table in ("outbox_events", "saga_attempts", "payment_attempts"):
-        check(committed["order"][table][0] == 0, table)
     path = "orders/" + oid
     obligation = read_obligation(env, oid)
     owner_view = request(http, "owner GET", path, 200, request_trace=trace + "-read")
