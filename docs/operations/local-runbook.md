@@ -162,9 +162,10 @@ Lan Anh bàn giao evidence component, Linh đối chiếu [registry O08](../../t
 | Trước khi bật lại | Dừng 4 ứng dụng và 4 container, giải phóng 7 cổng. Hai container phụ thoát 137, `OOMKilled=false`, chưa rõ nguyên nhân. Lúc 00:35:17 và khi kiểm cuối phiên, Wi-Fi ngắt, không có default route Connected/Unknown. Chỉ có mẫu tại các mốc kiểm tra. |
 | 00:35:18–00:35:53 | Compose `up -d --wait --pull never --no-build` exit 0, 4/4 container healthy. Ba JAR và frontend mở đủ cổng sau **35,29 giây** từ lúc chạy Compose. Số đo chỉ phản ánh thời gian mở cổng. |
 | 00:35:54 và sau demo (00:43) | HTTP 200 tại cả 4 endpoint, ba backend `UP`. Người chạy xác nhận thủ công Login, Catalog, Cart và Logout lúc 00:49:56. |
-| Cleanup | Dừng 4 ứng dụng, Compose down exit 0, xóa 4 container và mạng, giải phóng 7 cổng. Không yêu cầu xóa volume. Đã gỡ CA demo khỏi `CurrentUser/Root` lúc 00:53. |
+| Cleanup | Theo console của lượt `app08rehearsal66`, đã dừng 4 ứng dụng, Compose down exit 0, xóa 4 container và mạng, giải phóng 7 cổng. Người chạy giữ lại image và volume của lượt rehearsal, chưa kiểm kê lại từng volume. Đã gỡ CA demo khỏi `CurrentUser/Root` lúc 00:53. |
 
 - **NOT_VERIFIED** — cài mới trên máy trống, checksum ngay lúc cold-start, override từng JVM, DB role/MQ sau restart, kiểm kê volume sau cleanup và SHA phát hành cuối.
+- **Runtime queue capacity · NOT_VERIFIED.** Preflight ban đầu ghi `EMPTY` cho `RABBITMQ_QUEUE_MAX_LENGTH_BYTES`. Giá trị `RABBITMQ_QUEUE_MAX_LENGTH_BYTES=1048576` chỉ được duyệt cho isolated rehearsal. Chưa có bằng chứng runtime độc lập xác nhận dung lượng queue thực tế.
 - **NOT_RUN** — Checkout, Payment, Order Status, Wait, Retry, Expiry, UNKNOWN, session expiry, owner verification, HP2, alert thực tế và restore. Lượt này chưa đủ nghiệm thu toàn bộ #52.
 
 ### Kiểm tra riêng trên máy phát triển
