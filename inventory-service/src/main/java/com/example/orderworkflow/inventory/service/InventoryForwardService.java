@@ -2,6 +2,7 @@ package com.example.orderworkflow.inventory.service;
 
 import com.example.orderworkflow.inventory.api.InventoryContractResponses;
 import com.example.orderworkflow.inventory.repository.InventoryJournalProofs;
+import com.example.orderworkflow.inventory.repository.InventoryClosures;
 import com.example.orderworkflow.inventory.repository.InventoryOperations;
 import com.example.orderworkflow.inventory.repository.InventoryOperations.CommandIdentity;
 import com.example.orderworkflow.inventory.repository.InventoryRepository;
@@ -19,6 +20,7 @@ import org.springframework.transaction.annotation.Transactional;
 public class InventoryForwardService {
     private final InventoryRepository repository;
     private final InventoryOperations operations;
+    private final InventoryClosures closures;
     private final InventoryJournalProofs proofs;
     private final InventoryService inventory;
     private final InventoryCommitService commits;
@@ -28,12 +30,13 @@ public class InventoryForwardService {
 
     public InventoryForwardService(InventoryRepository repository, InventoryOperations operations,
             InventoryJournalProofs proofs, InventoryService inventory, InventoryCommitService commits,
-            OrderGateClient gate, ObjectMapper json,
+            OrderGateClient gate, ObjectMapper json, InventoryClosures closures,
             @Value("${INVENTORY_FORWARD_LOCK_TIMEOUT_MS:1500}") long lockTimeoutMs) {
         if (lockTimeoutMs < 1 || lockTimeoutMs > Integer.MAX_VALUE) {
             throw new IllegalArgumentException("Inventory forward lock timeout must be a positive PostgreSQL interval");
         }
         this.repository = repository;
+        this.closures = closures;
         this.operations = operations;
         this.proofs = proofs;
         this.inventory = inventory;
@@ -54,6 +57,7 @@ public class InventoryForwardService {
         // Recheck after the guard lock in case a competing transaction committed this command.
         replay = operations.replayForwardReserve(identity, command.legacyHash());
         if (replay.isPresent()) return replay.get();
+        closures.requireOpen(identity, command.fence().generation());
         if (repository.payloadHash(identity.orderId()).isPresent()) {
             throw new InventoryException(409, "RESERVE_HISTORY_UNAVAILABLE",
                     "Original Reserve response is unavailable; query the Reservation instead");
