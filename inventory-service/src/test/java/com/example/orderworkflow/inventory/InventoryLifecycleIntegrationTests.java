@@ -32,6 +32,7 @@ import org.testcontainers.junit.jupiter.Testcontainers;
 
 import com.example.orderworkflow.inventory.api.InventoryDtos.*;
 import com.example.orderworkflow.inventory.repository.InventoryOperations;
+import com.example.orderworkflow.inventory.repository.InventoryClosures;
 import com.example.orderworkflow.inventory.repository.InventoryRepository;
 import com.example.orderworkflow.inventory.service.InventoryException;
 import com.example.orderworkflow.inventory.service.InventoryCommitService;
@@ -76,7 +77,8 @@ class InventoryLifecycleIntegrationTests {
         if (client.getInterceptors().stream().noneMatch(interceptor -> interceptor instanceof DefaultTraceHeader)) {
             client.getInterceptors().add(new DefaultTraceHeader());
         }
-        jdbc.execute("TRUNCATE inventory_evidence_delivery, inventory_journal_proof_history, inventory_operations,"
+        jdbc.execute("TRUNCATE inventory_closure_tombstones, inventory_closure_journal,"
+                + " inventory_evidence_delivery, inventory_journal_proof_history, inventory_operations,"
                 + " reservation_items, reservations, inventory_order_guards, inventory");
         for (String sku : List.of("A", "B")) {
             jdbc.update("INSERT INTO inventory(product_id, sku, store_id, product_name, on_hand_quantity) VALUES (?, ?, 'STORE', ?, 10)",
@@ -317,7 +319,8 @@ class InventoryLifecycleIntegrationTests {
         inventory.reserve(request, reserveKey(request));
         var command = commitCommand("CMD-COMMIT");
         var undo = undoCommand("COMMIT-53", "expiry");
-        var withoutGate = new InventoryCommitService(repository, operations, Optional.empty());
+        var withoutGate = new InventoryCommitService(repository, operations, Optional.empty(),
+                new InventoryClosures(jdbc));
         var transaction = new TransactionTemplate(transactionManager);
 
         assertError(() -> transaction.executeWithoutResult(ignored -> withoutGate.commit(command, "COMMIT-53")),
