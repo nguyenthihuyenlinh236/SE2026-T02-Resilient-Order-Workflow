@@ -9,6 +9,7 @@ import sys
 import tempfile
 import traceback
 from types import SimpleNamespace
+from uuid import UUID
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 import xml.etree.ElementTree as ET
@@ -16,6 +17,7 @@ import xml.etree.ElementTree as ET
 ROOT = Path(__file__).resolve().parents[3]
 sys.path[:0] = [str(ROOT / f"{name}-service/src/test") for name in ("inventory", "payment")]
 from inventory_evidence_order_https import DeliveryFixture, canonical, require
+from forward_gate_https import quote
 from payment_evidence_order_https import PaymentDeliveryFixture
 
 
@@ -120,11 +122,50 @@ def first_receipt(owner, operation):
     return body, receipt["receivedAt"]
 
 
-def verify_storage(rows, body, received):
+def verify_storage(rows, body, received, proof, storage_id):
+    # V011 scopes the public ID by source. Order generates a separate UUID for its local PK.
+    require(proof["evidence_id"] == body["evidenceId"] and proof["intent_id"] == body["intentId"],
+            "Owner proof identity")
     matches = [r for r in rows if r["payload"].get("_envelope") == body]
-    require(len(matches) == 1 and matches[0]["evidence_hash"] == body["evidenceHash"]
-            and datetime.fromisoformat(matches[0]["received_at"].replace("Z", "+00:00"))
+    require(len(matches) == 1, "Expected exactly one stored envelope")
+    row = matches[0]
+    require(row["order_id"] == body["orderId"] and row["source_service"] == body["sourceService"]
+            and row["intent_id"] == body["intentId"] and row["evidence_id"] == storage_id
+            and row["payload"]["_envelope"]["evidenceId"] == body["evidenceId"], "Order evidence identity")
+    require(row["evidence_hash"] == body["evidenceHash"]
+            and datetime.fromisoformat(row["received_at"].replace("Z", "+00:00"))
             == datetime.fromisoformat(received.replace("Z", "+00:00")), "Stored envelope or timestamp")
+
+
+def check_identifiers(owner, rows, body, received):
+    database = owner.inventory_db if owner.service == "inventory" else owner.payment_db
+    # The isolated cohort contains exactly one proof per owner.
+    proof = json.loads(owner.sql(database, f"""
+        SELECT json_build_object('intent_id', intent_id, 'evidence_id', evidence_id)
+        FROM {owner.service}_journal_proof_history
+        """))
+    # Resolve the internal PK independently through the same wire key as Order intake.
+    storage_id = owner.sql(owner.order_db, f"""
+        SELECT evidence_id FROM verified_evidence
+        WHERE source_service={quote(body["sourceService"])}
+          AND payload -> '_envelope' ->> 'evidenceId'={quote(body["evidenceId"])}
+        """)
+    UUID(storage_id)
+    verify_storage(rows, body, received, proof, storage_id)
+    # Corrupt one field at a time in memory, preserving the original envelope, hash and time.
+    for column in ("order_id", "evidence_id", "owner_evidence_id"):
+        altered = [dict(row) for row in rows]
+        altered_proof = dict(proof)
+        if column == "owner_evidence_id":
+            altered_proof["evidence_id"] = "wrong-wire-id"
+        else:
+            next(row for row in altered if row["evidence_id"] == storage_id)[column] = "wrong-id"
+        try:
+            verify_storage(altered, body, received, altered_proof, storage_id)
+        except AssertionError:
+            continue
+        raise AssertionError("Mismatched persisted identifier accepted")
+    phase("PASS " + owner.service + " storage identity and three isolated mismatches")
 
 
 def reject(owner, body, expected_status, expected_code):
@@ -170,7 +211,7 @@ def verify(inv, pay):
     reserve, reserve_at = first_receipt(inv, "RESERVE")
     first = inv.evidence()
     require(len(first) == 2 and seed[0] in first and authority() == before, "First delivery changed authority")
-    verify_storage(first, reserve, reserve_at)
+    check_identifiers(inv, first, reserve, reserve_at)
     # The Payment relay uses its port marker when a B0 observation hook is attached.
     # Keep the target on the running Payment Boot JAR.
     (pay.folder / "concurrent-b0.port").write_text(str(pay.payment_port), encoding="utf-8")
@@ -182,7 +223,7 @@ def verify(inv, pay):
     committed = inv.evidence()
     require(len(committed) == 3 and all(row in committed for row in first), "Evidence overwritten")
 
-    verify_storage(committed, capture, capture_at)
+    check_identifiers(pay, committed, capture, capture_at)
 
     def unchanged():
         require(inv.evidence() == committed and authority() == before, "Durable state changed")
