@@ -890,5 +890,53 @@
       "config": "Isolated PostgreSQL/RabbitMQ fixture, retention 600 seconds",
       "tested_base": "f89a0b8183fdcfc3a399975e2106a5f76c66f732",
       "tested_checkout": "515c1d83d2529d560aecffbb0bacf653b1add75f"
-    }
+    },
+  {
+    "id": "h08-create-cardinality-offline",
+    "requirements": [
+      "AC-01.1",
+      "AC-01.2",
+      "AC-01.4",
+      "AC-12.1"
+    ],
+    "owner": "vuha410",
+    "source": "#32/#183 integrated via 5fe604c5872b1286cd47655f70d27b38a0ec63ac",
+    "source_sha": "022f670be7afdf9e502b455a43fab8ae8b960a66",
+    "scope": "diagnostic",
+    "provenance": "reported",
+    "expected": "assert_create_cardinality checks 13 post-Create observations before replay: seven counts of one and six of zero, strict int and 32 lowercase hex digest.",
+    "actual": "Batch 05 clean baseline H08 29/29 including valid counts, wrong counts across 13 tables, duplicate obligation, boolean count, short observation, null digest and four missing-table cases. Batch 04 handoff separately reports 29/29.",
+    "status": "PASS",
+    "evidence_url": "https://github.com/nguyenthihuyenlinh236/SE2026-T02-Resilient-Order-Workflow/issues/33#issuecomment-7861863573",
+    "limitations": "Offline synthetic snapshots only. The linked handoff corroborates the suite count. The checkout below is the Batch 05 Python run, not the #183 Maven checkout. No runtime Create/Get, replay, conflict or authorization verdict. Does not replace #132/#151.",
+    "blocker": "Runtime acceptance and HP1/HP2 remain blocked.",
+    "test": "HarnessTests.test_create_cardinality",
+    "command": "python3 -B -m unittest discover -s tests/happy-path -v",
+    "config": "Python 3.12.14, offline H08-G01 on clean dev",
+    "tested_base": "94268ff3f2d972ed21a68b30c3a3abc8d587802b",
+    "tested_checkout": "94268ff3f2d972ed21a68b30c3a3abc8d587802b"
+  },
+  {
+    "id": "inventory-concurrent-undo-replay",
+    "requirements": [
+      "AC-10.1",
+      "AC-13.5"
+    ],
+    "owner": "nguyenlananh290605-sudo",
+    "source": "#53/#185 integrated via f44b72fa5f7203ad64176de0c6a343e30df165ca",
+    "source_sha": "fd7b52d7962d43209ed107a92c3cf44ecbb5945d",
+    "scope": "component",
+    "provenance": "independent-log",
+    "expected": "Under PostgreSQL lock contention (pg_blocking_pids), the same Undo key and reason replay the winner. A changed reason returns 409 IDEMPOTENCY_KEY_CONFLICT without returning stock twice.",
+    "actual": "Hosted class 2/2, Inventory 237/237, zero skips. Both cases preserve the winner snapshot: available 7 to 10 once, reserved and sold zero, RELEASED, exactly RESERVE, COMMIT and UNDO_COMMIT journal entries.",
+    "status": "PASS",
+    "evidence_url": "https://github.com/nguyenthihuyenlinh236/SE2026-T02-Resilient-Order-Workflow/actions/runs/50448559248/job/155661213224",
+    "limitations": "Integrated V012 only. No V011-only run, Commit vs Release/Cancel race, live Undo or compensation authority. Supporting evidence only for both ACs and #53.",
+    "blocker": "Live authority and aggregate acceptance remain blocked.",
+    "test": "InventoryUndoConcurrencyIntegrationTests.waitingUndoReplaysOrConflictsWithoutReturningStockTwice",
+    "command": "mvn -B clean verify",
+    "config": "Hosted Temurin 17, Testcontainers postgres:16, Flyway V012, mocked authority",
+    "tested_base": "5fe604c5872b1286cd47655f70d27b38a0ec63ac",
+    "tested_checkout": "c1e8a67235e8afe90084fc47b50d42e9da269497"
+  }
 ]
