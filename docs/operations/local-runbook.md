@@ -28,7 +28,7 @@ Trên Windows, bootstrap Notification cần script shell dùng LF. Nếu contain
 
 Nếu rehearsal gồm giao diện, chuẩn bị **Node.js và source proxy frontend cùng revision** trước khi ngắt mạng. `frontend/dist/` chỉ có file trình duyệt. Từ thư mục `frontend`, chạy `npm run dev` với `FRONTEND_MODE=real`, `FRONTEND_ORIGIN=https://localhost:3443`, khóa/chứng chỉ frontend ở `FRONTEND_TLS_KEY`/`FRONTEND_TLS_CERT`, `ORDER_UPSTREAM=https://127.0.0.1:3444` và `ORDER_CA_FILE` trỏ tới CA thử nghiệm. Đối chiếu hostname trong chứng chỉ với URL cấu hình; nếu không khớp, dùng hostname hợp lệ thay vì tắt kiểm TLS. Xem [cấu hình proxy](../../frontend/README.md#chạy-với-order-thật). Dừng nếu thiếu source proxy hoặc TLS lỗi.
 
-Ghi UTC lúc ngắt mạng **trước** khi chạy Compose từ trạng thái dừng. Sau Compose và ba JAR, khởi động proxy frontend từ source đã chuẩn bị, kiểm HTML ở HTTPS 3443 và đường proxy đến Order HTTPS 3444, rồi thử Auth/Catalog/Cart. Ghi từng lệnh, response, revision và thời gian. Kết thúc bằng dừng proxy/JAR, dọn đúng project thử và gỡ CA demo khỏi trust store nếu đã cài cho rehearsal; lưu kết quả cleanup. Chuỗi cold start offline này hiện `NOT_RUN` theo [log #66](https://github.com/nguyenthihuyenlinh236/SE2026-T02-Resilient-Order-Workflow/issues/66#issuecomment-7818248619).
+Ghi UTC lúc ngắt mạng **trước** khi chạy Compose từ trạng thái dừng. Sau Compose và ba JAR, khởi động proxy frontend từ source đã chuẩn bị, kiểm HTML ở HTTPS 3443 và đường proxy đến Order HTTPS 3444, rồi thử Auth/Catalog/Cart. Ghi từng lệnh, response, revision và thời gian. Kết thúc bằng dừng proxy/JAR, dọn đúng project thử và gỡ CA demo khỏi trust store nếu đã cài cho rehearsal; lưu kết quả cleanup. Xem [kết quả rehearsal offline](#kết-quả-kiểm-tra-runbook).
 
 Ngày 18/12, Hà đã kiểm trên máy demo Windows 11/WSL2 với project riêng `app08demo66`, kit `29249311` và runbook tại `b48606b`. Hà báo đăng nhập, xem catalog và cập nhật giỏ thành công sau khi ngắt Internet lúc dịch vụ đang chạy. Khởi động từ trạng thái dừng khi đã ngắt Internet vẫn cần log riêng. [Log máy demo #66](https://github.com/nguyenthihuyenlinh236/SE2026-T02-Resilient-Order-Workflow/issues/66#issuecomment-7818248619)
 
@@ -150,7 +150,25 @@ Lan Anh bàn giao evidence component, Linh đối chiếu [registry O08](../../t
 
 ## Kết quả kiểm tra runbook
 
-**Candidate rehearsal-only mới** là `local-build:10cc6822b641bd88225e0ab87ad75cb9a85e3e01`, được Linh duyệt riêng cho `app08rehearsal66`. Hà báo build backend **844 PASS / 6 skipped**, frontend **22/22 REPORTED**, checksum nội bộ **15/15** và image digest/platform **3/3**. Đây là bằng chứng build/preload của candidate; lượt này chưa khởi động dịch vụ. Cold start offline, override hiệu lực từng JVM, health runtime mới, alert thực tế, restore và cleanup của candidate đều **NOT_RUN** hoặc **NOT_VERIFIED** đến khi có log máy demo. Kết quả runtime health 4/4, TLS và seed bên trên thuộc kit cũ `29249311`, không dùng làm PASS runtime cho `10cc682`. [Bàn giao của Hà](https://github.com/nguyenthihuyenlinh236/SE2026-T02-Resilient-Order-Workflow/issues/66#issuecomment-7833087626) · [Quyết định của Linh](https://github.com/nguyenthihuyenlinh236/SE2026-T02-Resilient-Order-Workflow/issues/66#issuecomment-7833143657).
+### Rehearsal offline ngày 19/12/2026 (UTC+7)
+
+**Candidate rehearsal-only** là `local-build:10cc6822b641bd88225e0ab87ad75cb9a85e3e01`, được Linh duyệt riêng cho `app08rehearsal66`. Hà báo build backend **844 PASS / 6 skipped**, frontend **22/22 REPORTED**, checksum nội bộ **15/15** và image digest/platform **3/3**. [Bàn giao của Hà](https://github.com/nguyenthihuyenlinh236/SE2026-T02-Resilient-Order-Workflow/issues/66#issuecomment-7833087626) · [Quyết định của Linh](https://github.com/nguyenthihuyenlinh236/SE2026-T02-Resilient-Order-Workflow/issues/66#issuecomment-7833143657).
+
+**OWNER_REPORTED PASS** trên Windows, frontend REAL và artifact dựng sẵn. Hà đã chạy lại từ trạng thái dừng với volume có sẵn. Xem [báo cáo theo từng mốc](https://github.com/user-attachments/files/36580378/APP08-rehearsal-66.md), [đối soát của Hà](https://github.com/nguyenthihuyenlinh236/SE2026-T02-Resilient-Order-Workflow/issues/66#issuecomment-7862882843) và [phạm vi Linh duyệt](https://github.com/nguyenthihuyenlinh236/SE2026-T02-Resilient-Order-Workflow/issues/52#issuecomment-7862333295). Báo cáo tổng hợp từ PowerShell và xác nhận thủ công, không đính kèm 56 tệp gốc. Chưa xác minh độc lập trên máy demo. Kết quả kit cũ `29249311` được ghi riêng trong checklist.
+
+| Mốc | Kết quả Hà ghi nhận |
+|---|---|
+| Chuẩn bị | Migration Order 13/13, Inventory 10/10, Payment 9/9. Seed 3 sản phẩm (2 active), 1 demo user, 0 đơn. OpenSSL xác minh chứng chỉ frontend và Order. Curl dùng `--ssl-revoke-best-effort` vì Schannel không kiểm tra được thu hồi. |
+| Trước khi bật lại | Dừng 4 ứng dụng và 4 container, giải phóng 7 cổng. Hai container phụ thoát 137, `OOMKilled=false`, chưa rõ nguyên nhân. Lúc 00:35:17 và khi kiểm cuối phiên, Wi-Fi ngắt, không có default route Connected/Unknown. Chỉ có mẫu tại các mốc kiểm tra. |
+| 00:35:18–00:35:53 | Compose `up -d --wait --pull never --no-build` exit 0, 4/4 container healthy. Ba JAR và frontend mở đủ cổng sau **35,29 giây** từ lúc chạy Compose. Số đo chỉ phản ánh thời gian mở cổng. |
+| 00:35:54 và sau demo (00:43) | HTTP 200 tại cả 4 endpoint, ba backend `UP`. Người chạy xác nhận thủ công Login, Catalog, Cart và Logout lúc 00:49:56. |
+| Cleanup | Theo console của lượt `app08rehearsal66`, đã dừng 4 ứng dụng, Compose down exit 0, xóa 4 container và mạng, giải phóng 7 cổng. Người chạy giữ lại image và volume của lượt rehearsal, chưa kiểm kê lại từng volume. Đã gỡ CA demo khỏi `CurrentUser/Root` lúc 00:53. |
+
+- **NOT_VERIFIED** — cài mới trên máy trống, checksum ngay lúc cold-start, override từng JVM, DB role/MQ sau restart, kiểm kê volume sau cleanup và SHA phát hành cuối.
+- **Runtime queue capacity · NOT_VERIFIED.** Preflight ban đầu ghi `EMPTY` cho `RABBITMQ_QUEUE_MAX_LENGTH_BYTES`. Giá trị `RABBITMQ_QUEUE_MAX_LENGTH_BYTES=1048576` chỉ được duyệt cho isolated rehearsal. Chưa có bằng chứng runtime độc lập xác nhận dung lượng queue thực tế.
+- **NOT_RUN** — Checkout, Payment, Order Status, Wait, Retry, Expiry, UNKNOWN, session expiry, owner verification, HP2, alert thực tế và restore. Lượt này chưa đủ nghiệm thu toàn bộ #52.
+
+### Kiểm tra riêng trên máy phát triển
 
 Trên Windows với source `399d8e5`, lệnh Maven ở mục ba ca diễn tập chạy PASS 3/3 (Order 2, Payment 1), không failure/error/skip. Khi Docker Desktop tắt, Testcontainers dừng ở khởi tạo. Sau khi Docker Linux Engine sẵn sàng, cả ba method chạy thành công. Compose config với giá trị thử riêng và các liên kết nội bộ đã được kiểm. Kết quả này thuộc component trên máy phát triển. Log máy demo do Hà cung cấp tại #66 được đối chiếu riêng trong checklist preflight.
 
