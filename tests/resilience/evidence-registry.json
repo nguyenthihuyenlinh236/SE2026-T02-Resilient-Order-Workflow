@@ -938,5 +938,26 @@
     "config": "Hosted Temurin 17, Testcontainers postgres:16, Flyway V012, mocked authority",
     "tested_base": "5fe604c5872b1286cd47655f70d27b38a0ec63ac",
     "tested_checkout": "c1e8a67235e8afe90084fc47b50d42e9da269497"
+  },
+  {
+    "id": "order-evidence-receiver-restart-fixture",
+    "requirements": [
+      "AC-09.4",
+      "AC-13.2"
+    ],
+    "owner": "nguyenthihuyenlinh236",
+    "source": "#49/#180 merged f1d5062b1080c60659754b8183b53978b0dfb537, final HEAD 2166984f6ce19df899bf9cb28a94b9f8c4d369a2. Hosted default only: base 94268ff3f2d972ed21a68b30c3a3abc8d587802b, checkout 46c17eed3c04cd74bfefe9f722c7b7c51286e578.",
+    "source_sha": "03a15c284e2f6e072f597ff20442c842cda6a2ce",
+    "scope": "fixture",
+    "provenance": "reported",
+    "expected": "After both first POST receipts are lost, restarting the Order receiver preserves accepted wire identities and original receipt timestamps without duplicate effects.",
+    "actual": "Owner reports Order 73/73 (restart suite 2/2, Gate 71/71) and separately 5/5 owner executions. After Order JVM replacement, Payment CAPTURE POST returned 202 DUPLICATE and Inventory RESERVE GET returned 200. Both retained original evidenceId and receivedAt, with unchanged Evidence, effect and authority snapshots. Three fixture databases cleaned.",
+    "status": "PASS",
+    "evidence_url": "https://github.com/nguyenthihuyenlinh236/SE2026-T02-Resilient-Order-Workflow/pull/180",
+    "limitations": "Author-reported opt-in at 03a15c2 with three JARs built at 042e3b31303e7a7cd9253cf4e86f4240c9d117cf and an experimental Payment proof adapter. No independent rerun. Hosted default CI skipped both restart tests. No full AC, Closure or HP acceptance.",
+    "blocker": "Independent runtime acceptance remains gated.",
+    "test": "EvidenceReceiverRestartTests.recoverBothFirstReceiptsAfterOrderProcessLoss",
+    "command": "mvn -B -pl order-service -am -Dtest=EvidenceReceiverRestartTests,OrderGateAuthorityIntegrationTests -Dtest.evidence.receiver.restart=true -Dsurefire.failIfNoSpecifiedTests=false test",
+    "config": "Java 17, postgres:16-alpine, isolated owner fixtures, Order receiver JVM restart, f01-experimental Payment proof adapter, opt-in"
   }
 ]
