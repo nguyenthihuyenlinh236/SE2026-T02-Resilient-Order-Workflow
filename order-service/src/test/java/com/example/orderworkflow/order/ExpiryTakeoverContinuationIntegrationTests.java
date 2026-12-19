@@ -18,6 +18,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 
 import com.example.orderworkflow.order.repository.CanonicalJson;
+import com.example.orderworkflow.order.repository.TtlTransactionBudget;
 import com.example.orderworkflow.order.repository.OrderEvidenceIntake;
 import com.example.orderworkflow.order.repository.OrderStateRepository.ContinuationBranch;
 import com.example.orderworkflow.order.repository.OrderStateRepository;
@@ -308,6 +309,46 @@ class ExpiryTakeoverContinuationIntegrationTests {
         assertThat(continuation.tick(f.id(), currentClaim(f), ContinuationBranch.EXPIRY, Optional.empty()).outcome())
                 .isEqualTo(Outcome.TERMINAL_APPLIED);
         assertThat(outbox(f)).isOne();
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void boundedContinuationRollsBackSlowWriteButKeepsTakeover(boolean terminal) throws Exception {
+        var f = order();
+        Claim previous;
+        if (terminal) {
+            previous = readyForTerminal(f);
+        } else {
+            var holder = persistence.initialClaim(f.id(), Duration.ofSeconds(30)).orElseThrow();
+            historicalInventory(f, holder, "RESERVE");
+            previous = enterExpiry(f, holder);
+        }
+        String table = terminal ? "outbox_events" : "saga_intents";
+        jdbc.execute("""
+                CREATE FUNCTION ttl_test_slow_write() RETURNS trigger LANGUAGE plpgsql
+                AS $$ BEGIN PERFORM pg_sleep(2); RETURN NEW; END $$
+                """);
+        jdbc.execute("CREATE TRIGGER ttl_slow_write BEFORE INSERT ON " + table
+                + " FOR EACH ROW EXECUTE FUNCTION ttl_test_slow_write()");
+        var budget = new TtlTransactionBudget(Duration.ofMillis(900), Duration.ofSeconds(1));
+        long start = System.nanoTime();
+        try {
+            assertThatThrownBy(() -> budget.run(() -> run(f, previous))).hasStackTraceContaining("statement timeout");
+            long millis = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start);
+            assertThat(millis).isBetween(500L, 2500L);
+            System.out.println("TTL " + table + " timeout/drain: " + millis + " ms");
+            assertThat(currentClaim(f).generation()).isEqualTo(previous.generation() + 1);
+            assertThat(status(f)).isEqualTo("EXPIRING");
+            assertThat(outbox(f)).isZero();
+            assertThat(jdbc.queryForObject("SELECT count(*) FROM saga_intents WHERE saga_id=? AND operation='CANCEL'",
+                    Integer.class, f.saga())).isZero();
+        } finally {
+            jdbc.execute("DROP TRIGGER ttl_slow_write ON " + table);
+            jdbc.execute("DROP FUNCTION ttl_test_slow_write()");
+        }
+        assertThat(continuation.tick(f.id(), currentClaim(f), ContinuationBranch.EXPIRY, Optional.empty()).outcome())
+                .isEqualTo(terminal ? Outcome.TERMINAL_APPLIED : Outcome.INTENT_CREATED);
+        assertThat(outbox(f)).isEqualTo(terminal ? 1 : 0);
     }
 
     private Optional<ExpiryTakeoverContinuation.ClaimedTick> run(Fixture f, Claim previous) {

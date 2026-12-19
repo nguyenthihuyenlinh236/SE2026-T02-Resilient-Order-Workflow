@@ -26,14 +26,14 @@ import org.springframework.stereotype.Repository;
 
 @Repository
 public class OrderStateRepository {
-    private final JdbcTemplate jdbc;
+    private final org.springframework.jdbc.core.JdbcOperations jdbc;
 
     private final SagaPersistenceRepository persistence;
 
     private final ObjectMapper json;
 
     public OrderStateRepository(JdbcTemplate jdbc, SagaPersistenceRepository persistence, ObjectMapper json) {
-        this.jdbc = jdbc;
+        this.jdbc = TtlTransactionBudget.scopedJdbc(jdbc);
         this.persistence = persistence;
         this.json = json;
     }
