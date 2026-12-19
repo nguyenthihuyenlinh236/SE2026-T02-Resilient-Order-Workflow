@@ -117,13 +117,30 @@ class InventoryEvidenceDeliveryMigrationTests {
         var journal = jdbc.queryForMap("SELECT * FROM inventory_operations WHERE operation_id = ?", operation);
         var proof = jdbc.queryForMap("SELECT * FROM inventory_journal_proof_history WHERE operation_id = ?", operation);
 
-        assertThat(migrations().load().migrate().migrationsExecuted).isOne();
+        assertThat(migrations().target("010").load().migrate().migrationsExecuted).isOne();
 
         assertThat(jdbc.queryForMap("SELECT * FROM inventory_operations WHERE operation_id = ?", operation))
                 .isEqualTo(journal);
         assertThat(jdbc.queryForMap("SELECT * FROM inventory_journal_proof_history WHERE operation_id = ?", operation))
                 .isEqualTo(proof);
         assertThat(jdbc.queryForObject("SELECT count(*) FROM inventory_evidence_delivery", Integer.class)).isZero();
+    }
+
+    @Test
+    void upgradeFromV010PreservesPendingDeliveryAndProofWithoutInferringClosures() {
+        migrations().target("010").load().migrate();
+        UUID operation = seedProof("ORD-1");
+        insertPending(operation, "closure-upgrade");
+        String snapshot = """
+                SELECT to_jsonb(o)::text, to_jsonb(p)::text AS proof, to_jsonb(d)::text AS delivery
+                FROM inventory_operations o JOIN inventory_journal_proof_history p USING (operation_id)
+                JOIN inventory_evidence_delivery d USING (operation_id)
+                """;
+        var before = jdbc.queryForMap(snapshot);
+        assertThat(migrations().target("011").load().migrate().migrationsExecuted).isOne();
+        assertThat(jdbc.queryForMap(snapshot)).isEqualTo(before);
+        assertThat(jdbc.queryForList("SELECT * FROM inventory_closure_journal")).isEmpty();
+        assertThat(jdbc.queryForList("SELECT * FROM inventory_closure_tombstones")).isEmpty();
     }
 
     private FluentConfiguration migrations() {

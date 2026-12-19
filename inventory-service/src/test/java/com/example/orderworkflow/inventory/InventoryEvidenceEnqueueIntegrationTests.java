@@ -114,7 +114,8 @@ class InventoryEvidenceEnqueueIntegrationTests {
     void seed() {
         https.requests.clear();
         https.replies.clear();
-        jdbc.execute("TRUNCATE inventory_evidence_delivery, inventory_journal_proof_history, inventory_operations,"
+        jdbc.execute("TRUNCATE inventory_closure_tombstones, inventory_closure_journal,"
+                + " inventory_evidence_delivery, inventory_journal_proof_history, inventory_operations,"
                 + " reservation_items, reservations, inventory_order_guards, inventory");
         jdbc.update("""
                 INSERT INTO inventory(product_id, sku, store_id, product_name, on_hand_quantity)
