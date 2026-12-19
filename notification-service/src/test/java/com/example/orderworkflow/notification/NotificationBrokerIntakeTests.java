@@ -932,11 +932,15 @@ class NotificationBrokerIntakeTests {
     }
 
     private static boolean recoveryAcknowledged(JsonNode queue) {
+        return acknowledgedOnDrainedQueue(queue, 1);
+    }
+
+    private static boolean acknowledgedOnDrainedQueue(JsonNode queue, long expected) {
         var stats = queue.path("message_stats");
         // ACK and delivery must both be present. An omitted redeliver counter is
         // normal when RabbitMQ has recorded no redelivery for this fresh queue.
-        return stats.path("ack").asLong(-1) == 1
-                && stats.path("deliver_get").asLong(-1) == 1
+        return stats.path("ack").asLong(-1) == expected
+                && stats.path("deliver_get").asLong(-1) == expected
                 && (!stats.has("redeliver") || stats.path("redeliver").asLong(-1) == 0)
                 && queue.path("messages").asLong(-1) == 0
                 && queue.path("messages_ready").asLong(-1) == 0
@@ -964,18 +968,27 @@ class NotificationBrokerIntakeTests {
 
     @Test
     void replayFixtureWithinRetentionDoesNotDuplicateDurableWork(@TempDir Path directory) throws Exception {
+        try (var network = Network.newNetwork(); var broker = rabbit(network);
+             var provisioning = topology(network, broker)) {
+            provisioning.start();
+            verifyReplayWithinFixtureRetention(directory, broker);
+        }
+    }
+
+    private void verifyReplayWithinFixtureRetention(Path directory, GenericContainer<?> broker) throws Exception {
         var event = (ObjectNode) NotificationEventValidatorTests.fixture("order-confirmed.json");
         String id = UUID.randomUUID().toString();
         event.put("eventId", id);
         String notificationId = "notification:" + id + ":OrderConfirmed:internal";
-        long before = stableAckBaseline();
-        var runtime = notificationProcess(directory, "replay", 4);
-        try (var database = adminDatabase(); var sender = connect("order-outbox-publisher", PUBLISHER_PASSWORD);
+        var runtime = notificationProcess(directory, "replay", 4, broker);
+        try (var database = adminDatabase();
+             var sender = factory(broker, "order-outbox-publisher", PUBLISHER_PASSWORD).newConnection();
              var output = sender.createChannel(); var sql = database.createStatement()) {
-            await(() -> consumerPrefetch() == 1);
+            await(() -> consumerPrefetch(broker) == 1);
             output.confirmSelect();
             publish(output, event);
-            await(() -> ackCount() == before + 1 && receipt(database, notificationId) != null);
+            await(() -> acknowledgedOnDrainedQueue(recoveryQueueStats(broker), 1)
+                    && receipt(database, notificationId) != null);
             await(() -> "SENT".equals(workerState(database, id).status()));
             var original = workerState(database, id);
             String originalReceipt = receipt(database, notificationId);
@@ -985,7 +998,11 @@ class NotificationBrokerIntakeTests {
             assertThat(scalar(sql, "SELECT extract(epoch FROM retain_until-received_at)::integer::text "
                     + "FROM notification.inbox_messages WHERE event_id = '" + id + "'")).isEqualTo("600");
             publish(output, event);
-            await(() -> ackCount() == before + 2);
+            await(() -> acknowledgedOnDrainedQueue(recoveryQueueStats(broker), 2));
+            try (var admin = factory(broker, "test-admin", ADMIN_PASSWORD).newConnection();
+                 var monitor = admin.createChannel()) {
+                assertThat(monitor.queueDeclarePassive(QUEUE).getMessageCount()).isZero();
+            }
             assertThat(inboxFor(id)).isEqualTo(1);
             assertThat(snapshot(database, "inbox_messages", id)).isEqualTo(beforeSnapshot);
             assertThat(snapshot(database, "notification_tasks", id)).hasSize(1);
@@ -1000,12 +1017,6 @@ class NotificationBrokerIntakeTests {
         } finally {
             stopOrder(runtime);
         }
-    }
-
-    private static long stableAckBaseline() throws Exception {
-        // Allow the management collector to flush activity from the preceding test.
-        Thread.sleep(1500);
-        return ackCount();
     }
 
     private static void installWorkerCut(java.sql.Statement sql, boolean afterReceipt) throws SQLException {

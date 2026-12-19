@@ -220,15 +220,19 @@ public class OrderStateRepository {
     }
 
     public int takeOverExpired(String orderId, UUID oldToken, long observedGeneration, UUID newToken, Duration lease) {
+        return takeOverExpiredWithAuthority(orderId, oldToken, observedGeneration, newToken, lease) == null ? 0 : 1;
+    }
+
+    public SagaPersistenceRepository.Claim takeOverExpiredWithAuthority(
+            String orderId, UUID oldToken, long observedGeneration, UUID newToken, Duration lease) {
         var locked = persistence.lock(orderId);
-        if (locked.isEmpty()) return 0;
+        if (locked.isEmpty()) return null;
         var saga = locked.get();
         if (!saga.claimable() || !"EXPIRY".equals(saga.branch()) || oldToken == null
                 || saga.claim().generation() != observedGeneration || !oldToken.equals(saga.claim().token())
                 || saga.claim().leaseUntil().isAfter(saga.now().toInstant())
-                || status(orderId).filter("EXPIRING"::equals).isEmpty()) return 0;
-        persistence.replaceClaim(saga, newToken, lease);
-        return 1;
+                || status(orderId).filter("EXPIRING"::equals).isEmpty()) return null;
+        return persistence.replaceClaim(saga, newToken, lease);
     }
 
     public Optional<String> status(String orderId) {
