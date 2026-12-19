@@ -152,6 +152,20 @@ def verify(inv, pay):
     report("PASS subsequent Inventory proof")
 
 
+def close_owners(pay, inv):
+    primary = sys.exc_info()[1]
+    first = None
+    for owner in (pay, inv):
+        try:
+            owner.close()
+        except Exception as error:
+            report("Owner cleanup failed", type(owner).__name__, type(error).__name__)
+            if first is None:
+                first = error
+    if primary is None and first is not None:
+        raise first
+
+
 def main():
     os.chdir(ROOT)
     args = SimpleNamespace(container=sys.argv[1], pg_port=int(sys.argv[2]), pg_user=sys.argv[3],
@@ -163,10 +177,7 @@ def main():
             inv.start()
             verify(inv, pay)
         finally:
-            try:
-                pay.close()
-            finally:
-                inv.close()
+            close_owners(pay, inv)
         require(inv.sql("postgres", "SELECT count(*) FROM pg_database WHERE datname LIKE 'gate_%'") == "0",
                 "Fixture databases remain")
         report("PASS databases removed")
