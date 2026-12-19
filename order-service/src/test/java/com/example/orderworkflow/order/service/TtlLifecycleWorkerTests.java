@@ -32,14 +32,20 @@ class TtlLifecycleWorkerTests {
 
     @Test
     void configurationIsDefaultOffAndRejectsAnOversizedPage() {
-        var context = new ApplicationContextRunner().withUserConfiguration(TtlLifecycleConfiguration.class)
+        var context = new ApplicationContextRunner()
+                .withInitializer(c -> c.getBeanFactory().setConversionService(
+                        org.springframework.boot.convert.ApplicationConversionService.getSharedInstance()))
+                .withUserConfiguration(TtlLifecycleConfiguration.class)
                 .withBean(TtlCandidateScanner.class, () -> pending)
                 .withBean(ExpiringCandidateScanner.class, () -> expiring)
                 .withBean(ExpiryCompensationContinuation.class, () -> initial)
                 .withBean(ExpiryTakeoverContinuation.class, () -> takeover);
         context.run(c -> assertThat(c).doesNotHaveBean(TtlLifecycleWorker.class));
         context.withPropertyValues("order.ttl-lifecycle.enabled=true", "order.ttl-lifecycle.page-size=21")
-                .run(c -> assertThat(c).hasFailed());
+                .run(c -> {
+                    assertThat(c).hasFailed();
+                    assertThat(c.getStartupFailure()).hasRootCauseMessage("Invalid isolated TTL lifecycle configuration");
+                });
         context.withPropertyValues("order.ttl-lifecycle.enabled=true")
                 .run(c -> assertThat(c).hasSingleBean(TtlLifecycleWorker.class));
     }
@@ -111,6 +117,37 @@ class TtlLifecycleWorkerTests {
         }
         org.mockito.Mockito.verify(initial, org.mockito.Mockito.never()).run(b);
         verifyNoInteractions(expiring, takeover);
+    }
+
+    @Test
+    void isolatedFiveSecondDelayYieldsTenSecondSameLaneCadence() throws Exception {
+        var times = new CopyOnWriteArrayList<Long>();
+        var completed = new CountDownLatch(3);
+        when(pending.scanSweep(2, null, null)).thenAnswer(call -> {
+            times.add(System.nanoTime());
+            completed.countDown();
+            return new TtlCandidateScanner.SweepPage(cutoff, List.of());
+        });
+        when(expiring.scan(2, null, null)).thenAnswer(call -> {
+            times.add(System.nanoTime());
+            completed.countDown();
+            return new ExpiringCandidateScanner.Page(cutoff, List.of());
+        });
+        var worker = new TtlLifecycleWorker(pending, expiring, initial, takeover,
+                new TtlTransactionBudget(Duration.ofSeconds(5), Duration.ofSeconds(1)), 2,
+                Duration.ofSeconds(5), Duration.ofSeconds(2));
+        worker.start();
+        try {
+            assertThat(completed.await(21, TimeUnit.SECONDS)).isTrue();
+        } finally {
+            worker.stop();
+        }
+        assertThat(times).hasSize(3);
+        long firstDelay = TimeUnit.NANOSECONDS.toMillis(times.get(1) - times.get(0));
+        long sameLane = TimeUnit.NANOSECONDS.toMillis(times.get(2) - times.get(0));
+        assertThat(firstDelay).isGreaterThanOrEqualTo(5000);
+        assertThat(sameLane).isGreaterThanOrEqualTo(10000);
+        System.out.println("TTL isolated fixed-delay tick: " + firstDelay + " ms; same lane: " + sameLane + " ms");
     }
 
     @Test
