@@ -10,6 +10,8 @@ import java.time.Instant;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 
 import com.example.orderworkflow.order.recovery.OrderRetryPolicy.Observation;
@@ -18,7 +20,7 @@ import com.example.orderworkflow.order.repository.CanonicalJson;
 import com.example.orderworkflow.order.repository.DurableRetryRepository;
 import com.example.orderworkflow.order.repository.DurableRetryRepository.Awaited;
 import com.example.orderworkflow.order.repository.DurableRetryRepository.Owner;
-import com.example.orderworkflow.order.repository.DurableRetryRepository.RecoveryDisposition;
+import com.example.orderworkflow.order.repository.OrderEvidenceIntake;
 import com.example.orderworkflow.order.repository.OrderStateRepository;
 import com.example.orderworkflow.order.repository.SagaPersistenceRepository;
 import com.example.orderworkflow.order.repository.SagaPersistenceRepository.Intent;
@@ -27,6 +29,8 @@ import com.example.orderworkflow.order.service.RecoveryCoordinator;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.junit.jupiter.api.io.TempDir;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.WebApplicationType;
@@ -41,6 +45,7 @@ import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
 import org.springframework.test.context.junit.jupiter.SpringJUnitConfig;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 import org.testcontainers.containers.PostgreSQLContainer;
 import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
@@ -64,7 +69,7 @@ class RecoveryProcessRestartIntegrationTests {
     @Autowired SagaPersistenceRepository persistence;
     @Autowired SagaRepository sagas;
     @Autowired DurableRetryRepository retry;
-    @Autowired RecoveryCoordinator coordinator;
+    @Autowired OrderEvidenceIntake evidenceIntake;
     @TempDir Path directory;
 
     @Test
@@ -142,6 +147,16 @@ class RecoveryProcessRestartIntegrationTests {
             assertThat(snapshot("ORD-2", "RESERVE")).isEqualTo(recoveredInventory);
             assertThat(effectSnapshot()).isEqualTo(effects);
 
+            UUID historical = acceptLateReserveEvidence(inventory);
+            assertThat(persistence.renewLease("ORD-2", inventory.owner().token(), inventory.owner().generation(), LEASE))
+                    .isEmpty();
+            assertThat(retry.complete(inventory.stepId(), inventory.owner(), staleAttempt,
+                    Observation.SUCCEEDED, historical, null)).isFalse();
+            assertThat(snapshot("ORD-2", "RESERVE")).isEqualTo(recoveredInventory);
+            assertThat(effectSnapshot()).containsEntry("evidence", (Long) effects.get("evidence") + 1)
+                    .containsEntry("outbox", effects.get("outbox"));
+
+
             var childEvidence = Files.readString(directory.resolve("recovered"));
             long childMillis = Long.parseLong(childEvidence.trim());
             System.out.printf("restart originalPid=%d exit=%d stopMs=%d replacementPid=%d exit=0 "
@@ -158,6 +173,107 @@ class RecoveryProcessRestartIntegrationTests {
                 stop(original);
             }
         }
+    }
+
+    private UUID acceptLateReserveEvidence(Snapshot original) throws Exception {
+        String source = "inventory-service";
+        String orderId = "ORD-2";
+        String resource = "RES-2";
+        String command = original.identity().get("command_id").toString();
+        String wireId = UUID.randomUUID().toString();
+        String observedAt = dbNow().toString();
+        var envelope = json.createObjectNode().put("sourceService", source).put("operation", "RESERVE")
+                .put("orderId", orderId).put("commandId", command)
+                .put("intentId", original.step().get("intent_id").toString())
+                .putNull("attemptId").put("resourceId", resource).put("resourceVersion", 1)
+                .put("evidenceId", wireId).put("observedAt", observedAt)
+                .put("commandPayloadHash", original.identity().get("payload_hash").toString())
+                .putNull("amount").putNull("currency").putNull("reasonCode").put("status", "RESERVED");
+        envelope.put("evidenceHash", CanonicalJson.sha256(envelope));
+        var journal = envelope.deepCopy().put("commandKey", original.identity().get("idempotency_key").toString())
+                .putNull("closure").putNull("tombstone");
+        journal.putObject("result").put("reservationId", resource).put("orderId", orderId)
+                .put("status", "RESERVED").put("reservedAt", observedAt).putNull("reasonCode");
+        byte[] wire = json.writeValueAsBytes(envelope);
+        byte[] ownerProof = json.writeValueAsBytes(journal);
+        String key = "evidence:inventory-service:RESERVE:" + wireId + ":v1";
+        assertThat(evidenceIntake.intakeHttp(source, key, command, wire, facts -> {
+            assertThat(TransactionSynchronizationManager.isActualTransactionActive()).isFalse();
+            return ownerProof;
+        }).disposition()).isEqualTo(OrderEvidenceIntake.Disposition.ACCEPTED);
+        assertThat(evidenceIntake.intakeHttp(source, key, command, wire, facts -> {
+            throw new AssertionError("Exact replay must use the committed receipt");
+        }).disposition()).isEqualTo(OrderEvidenceIntake.Disposition.DUPLICATE);
+        return jdbc.queryForObject("""
+                SELECT evidence_id FROM verified_evidence WHERE order_id=? AND payload->'_envelope'->>'evidenceId'=?
+                """, UUID.class, orderId, wireId);
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void exactRenewalAndTakeoverArbitrateOnTheDatabaseLease(boolean expired) throws Exception {
+        var fixture = saga(expired ? "4" : "3");
+        var owner = fixture.owner();
+        var claim = persistence.continueWithCurrentClaim(fixture.id(), owner.token(), owner.generation()).orElseThrow();
+        var before = claimRow(fixture.id());
+        assertThat(persistence.renewLease(fixture.id(), owner.token(), owner.generation() + 1, LEASE)).isEmpty();
+        assertThat(persistence.renewLease(fixture.id(), UUID.randomUUID(), owner.generation(), LEASE)).isEmpty();
+        assertThat(claimRow(fixture.id())).isEqualTo(before);
+        if (expired) {
+            jdbc.update("""
+                    UPDATE sagas SET claimed_at=clock_timestamp()-interval '2 seconds',
+                        lease_until=clock_timestamp()-interval '1 second' WHERE saga_id=?
+                    """, fixture.sagaId());
+        }
+
+        var ready = new CountDownLatch(2);
+        var go = new CountDownLatch(1);
+        var pool = Executors.newFixedThreadPool(2);
+        try {
+            var renew = pool.submit(() -> {
+                ready.countDown();
+                assertThat(go.await(5, TimeUnit.SECONDS)).isTrue();
+                return persistence.renewLease(fixture.id(), owner.token(), owner.generation(), LEASE);
+            });
+            var takeover = pool.submit(() -> {
+                ready.countDown();
+                assertThat(go.await(5, TimeUnit.SECONDS)).isTrue();
+                return persistence.takeoverExpiredLease(fixture.id(), owner.generation(), LEASE);
+            });
+            assertThat(ready.await(5, TimeUnit.SECONDS)).isTrue();
+            Instant start = dbNow();
+            go.countDown();
+            var renewed = renew.get(10, TimeUnit.SECONDS);
+            var successor = takeover.get(10, TimeUnit.SECONDS);
+            Instant end = dbNow();
+            var row = claimRow(fixture.id());
+            assertThat(instant(row, "lease_until")).isBetween(start.plus(LEASE), end.plus(LEASE));
+            assertThat(row).containsEntry("version", (Long) before.get("version") + 1);
+            if (expired) {
+                assertThat(renewed).isEmpty();
+                var winner = successor.orElseThrow();
+                assertThat(winner.token()).isNotEqualTo(owner.token());
+                assertThat(winner.generation()).isEqualTo(owner.generation() + 1);
+                assertThat(persistence.renewLease(fixture.id(), owner.token(), owner.generation(), LEASE)).isEmpty();
+                assertThat(persistence.renewLease(fixture.id(), winner.token(), owner.generation(), LEASE)).isEmpty();
+                assertThat(claimRow(fixture.id())).isEqualTo(row);
+            } else {
+                var winner = renewed.orElseThrow();
+                assertThat(successor).isEmpty();
+                assertThat(winner.token()).isEqualTo(owner.token());
+                assertThat(winner.generation()).isEqualTo(owner.generation());
+                assertThat(winner.leaseUntil()).isAfter(claim.leaseUntil());
+                assertThat(row.get("claimed_at")).isEqualTo(before.get("claimed_at"));
+            }
+        } finally {
+            pool.shutdownNow();
+            assertThat(pool.awaitTermination(5, TimeUnit.SECONDS)).isTrue();
+        }
+    }
+
+    private Map<String, Object> claimRow(String order) {
+        return jdbc.queryForMap("SELECT claim_token,generation,claimed_at,lease_until,version FROM sagas WHERE order_id=?",
+                order);
     }
 
     private void assertSuccessor(Snapshot before, Snapshot after) {
@@ -285,7 +401,7 @@ class RecoveryProcessRestartIntegrationTests {
     @TestConfiguration(proxyBeanMethods = false)
     @EnableAutoConfiguration
     @Import({SagaPersistenceRepository.class, OrderStateRepository.class, SagaRepository.class,
-            DurableRetryRepository.class, RecoveryCoordinator.class})
+            DurableRetryRepository.class, RecoveryCoordinator.class, OrderEvidenceIntake.class})
     static class DatabaseConfiguration {
         @Bean
         static ConversionService conversionService() {
@@ -296,9 +412,19 @@ class RecoveryProcessRestartIntegrationTests {
     public static class Worker {
         public static void main(String[] args) throws Exception {
             Path directory = Path.of(args[1]);
-            try (var context = new SpringApplicationBuilder(DatabaseConfiguration.class)
-                    .web(WebApplicationType.NONE).run("--spring.flyway.enabled=false",
-                            "--order.forward-runner.enabled=false", "--order.outbox.publisher.enabled=false")) {
+            var builder = new SpringApplicationBuilder(DatabaseConfiguration.class).web(WebApplicationType.NONE);
+            var options = new java.util.ArrayList<>(List.of("--spring.flyway.enabled=false",
+                    "--order.forward-runner.enabled=false", "--order.outbox.publisher.enabled=false"));
+            if ("replacement".equals(args[0])) {
+                String service = RecoveryCoordinator.class.getPackageName() + ".";
+                builder.sources(Class.forName(service + "OrdinaryRecoveryConfiguration"),
+                        Class.forName(service + "ExhaustionRecoveryConfiguration"));
+                options.addAll(List.of("--spring.profiles.active=isolated-recovery-authority-test",
+                        "--order.ordinary-recovery.enabled=true", "--order.ordinary-recovery.scan-interval=5s",
+                        "--order.ordinary-recovery.claim-lease=30s", "--order.exhaustion-recovery.enabled=true",
+                        "--order.exhaustion-recovery.scan-interval=5s", "--order.exhaustion-recovery.claim-lease=30s"));
+            }
+            try (var context = builder.run(options.toArray(String[]::new))) {
                 var fixture = new RecoveryProcessRestartIntegrationTests();
                 context.getAutowireCapableBeanFactory().autowireBean(fixture);
                 if ("original".equals(args[0])) {
@@ -331,30 +457,23 @@ class RecoveryProcessRestartIntegrationTests {
         Instant liveScan = dbNow();
         assertThat(liveScan).isBefore(instant(beforePayment.claim(), "lease_until"))
                 .isBefore(instant(beforeInventory.claim(), "lease_until"));
-        var live = coordinator.runPage(null, 2, 1, LEASE, Map.of(), Map.of());
-        assertThat(live.outcomes()).extracting(RecoveryCoordinator.Outcome::disposition)
-                .containsExactly(RecoveryDisposition.OWNERSHIP_REQUIRED, RecoveryDisposition.OWNERSHIP_REQUIRED);
-        assertThat(live.acquiredClaims()).isEmpty();
-        assertThat(snapshot("ORD-1", "CAPTURE")).isEqualTo(beforePayment);
-        assertThat(snapshot("ORD-2", "RESERVE")).isEqualTo(beforeInventory);
         marker(directory, "foreign-live", liveScan.toString());
 
-        // Hold the stale renewal probe until both original claims actually expire.
-        Instant boundary = instant(beforeInventory.claim(), "lease_until");
-        for (int scan = 0; scan < 8; scan++) {
-            Thread.sleep(SCAN.toMillis());
-            if (dbNow().isBefore(boundary)) continue;
-
-            var expired = beforeInventory.owner();
-            assertThat(persistence.renewLease("ORD-2", expired.token(), expired.generation(), LEASE)).isEmpty();
-            assertThat(snapshot("ORD-2", "RESERVE").claim()).isEqualTo(beforeInventory.claim());
-            var page = coordinator.runPage(null, 2, 1, LEASE, Map.of(), Map.of());
-            assertThat(page.outcomes()).extracting(RecoveryCoordinator.Outcome::disposition)
-                    .containsExactly(RecoveryDisposition.RECOVERED, RecoveryDisposition.RECOVERED);
-            assertThat(page.acquiredClaims()).hasSize(2);
-            assertThat(page.next()).isNull();
-            marker(directory, "recovered", Long.toString(millis(System.nanoTime() - ready)));
-            return;
+        long deadline = System.nanoTime() + Duration.ofSeconds(42).toNanos();
+        while (System.nanoTime() < deadline) {
+            var payment = snapshot("ORD-1", "CAPTURE");
+            var inventory = snapshot("ORD-2", "RESERVE");
+            if (payment.owner().generation() > beforePayment.owner().generation()
+                    && inventory.owner().generation() > beforeInventory.owner().generation()) {
+                marker(directory, "recovered", Long.toString(millis(System.nanoTime() - ready)));
+                return;
+            }
+            if (dbNow().isBefore(instant(beforePayment.claim(), "lease_until"))
+                    && dbNow().isBefore(instant(beforeInventory.claim(), "lease_until"))) {
+                assertThat(payment).isEqualTo(beforePayment);
+                assertThat(inventory).isEqualTo(beforeInventory);
+            }
+            Thread.sleep(100);
         }
         throw new IllegalStateException("Original leases did not expire within the polling budget");
     }

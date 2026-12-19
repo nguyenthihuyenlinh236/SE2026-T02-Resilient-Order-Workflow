@@ -169,6 +169,10 @@ class ExhaustionRecoveryWorkerIntegrationTests {
         assertThat(retry.enroll(ordinary, normal.owner(), OrderRetryPolicyConfig.demo())).isTrue();
         retry.await(ordinary, normal.owner()).orElseThrow();
         var before = snapshot(work);
+        var ordinaryBefore = jdbc.queryForMap("""
+                SELECT st.command_id,st.idempotency_key,st.payload_hash,st.attempt_count,st.query_count,
+                    st.retry_config::text,st.next_attempt_at FROM saga_steps st WHERE step_id=?
+                """, ordinary);
         var blocked = worker(coordinator);
         blocked.start();
         try {
@@ -182,35 +186,46 @@ class ExhaustionRecoveryWorkerIntegrationTests {
         }
         jdbc.update("""
                 UPDATE sagas SET claimed_at=clock_timestamp()-interval '2 seconds',
-                    lease_until=clock_timestamp()-interval '1 second' WHERE saga_id=?
-                """, saga.sagaId());
+                    lease_until=clock_timestamp()-interval '1 second' WHERE saga_id IN (?,?)
+                """, saga.sagaId(), normal.sagaId());
         var first = worker(coordinator);
         var second = worker(coordinator);
-        var pool = Executors.newFixedThreadPool(2);
+        var ordinaryWorker = new OrdinaryRecoveryWorker(coordinator, INTERVAL, LEASE, 20, 5);
+        var pool = Executors.newFixedThreadPool(3);
         first.start();
         second.start();
+        ordinaryWorker.start();
         try {
             var start = new CountDownLatch(1);
             var a = pool.submit(() -> { start.await(); first.tick(); return null; });
             var b = pool.submit(() -> { start.await(); second.tick(); return null; });
+            var c = pool.submit(() -> { start.await(); ordinaryWorker.tick(); return null; });
             start.countDown();
             a.get(10, TimeUnit.SECONDS);
             b.get(10, TimeUnit.SECONDS);
+            c.get(10, TimeUnit.SECONDS);
         } finally {
             first.stop();
             second.stop();
+            ordinaryWorker.stop();
             pool.shutdownNow();
+            assertThat(pool.awaitTermination(5, TimeUnit.SECONDS)).isTrue();
         }
         assertThat(audits(saga)).isOne();
         assertThat(jdbc.queryForMap("SELECT generation,status FROM sagas WHERE saga_id=?", saga.sagaId()))
                 .containsEntry("generation", saga.owner().generation() + 1)
                 .containsEntry("status", "COMPENSATING");
         assertThat(snapshot(work)).isEqualTo(before);
-        var ordinaryPage = coordinator.runPage(null, 20, 1, LEASE, Map.of(normal.sagaId(), normal.owner()), Map.of());
-        assertThat(ordinaryPage.outcomes()).singleElement().satisfies(outcome -> {
-            assertThat(outcome.candidate().cursor().stepId()).isEqualTo(ordinary);
-            assertThat(outcome.disposition()).isEqualTo(DurableRetryRepository.RecoveryDisposition.LIVE_WAITER);
-        });
+        assertThat(jdbc.queryForMap("SELECT generation,status FROM sagas WHERE saga_id=?", normal.sagaId()))
+                .containsEntry("generation", normal.owner().generation() + 1).containsEntry("status", "RUNNING");
+        assertThat(jdbc.queryForMap("""
+                SELECT command_id,idempotency_key,payload_hash,attempt_count,query_count,
+                    retry_config::text,next_attempt_at FROM saga_steps WHERE step_id=?
+                """, ordinary)).isEqualTo(ordinaryBefore);
+        assertThat(jdbc.queryForObject("SELECT retry_waiter FROM saga_steps WHERE step_id=?", UUID.class, ordinary))
+                .isNull();
+        assertThat(sagas.findAttempts(ordinary)).isEmpty();
+        assertThat(audits(normal)).isZero();
     }
 
     private ApplicationContextRunner context(RecoveryCoordinator delegate) {
