@@ -8,6 +8,35 @@ import run
 class HarnessTests(unittest.TestCase):
     cfg = run.config(32, 30, "owned-local")
 
+    def test_create_timestamps(self):
+        start, end = "2026-10-29T10:00:00", "2026-10-29T10:15:00"
+        for suffix in ("Z", ".123Z"):
+            run.assert_create_timestamps(dict(createdAt=start + suffix, expireAt=end + suffix))
+        with self.subTest(precision="submicrosecond"):
+            run.assert_create_timestamps(dict(createdAt=start + ".0000001Z", expireAt=start + ".0000002Z"))
+
+        for suffix in ("", "+00:00", "+07:00"):
+            with self.subTest(suffix=suffix), self.assertRaisesRegex(AssertionError, r"^create\.createdAt$"):
+                run.assert_create_timestamps(dict(createdAt=start + suffix, expireAt=end + suffix))
+
+        valid = dict(createdAt=start + "Z", expireAt=end + "Z")
+        for field, value in valid.items():
+            for bad in (None, False, 42, [], {}, "", "untrusted-valueZ", "2026-02-30T10:00:00Z",
+                        "2026-10-29Z", "2026-10-29T10:00Z", " " + value, value + " ", value + "extra",
+                        value[:-1], value[:-1] + "+00:00", value[:-1] + "+07:00", value[:-1] + "+00:00Z"):
+                with self.subTest(field=field, bad=bad):
+                    with self.assertRaises(AssertionError) as error:
+                        run.assert_create_timestamps(valid | {field: bad})
+                    self.assertEqual(str(error.exception), "create." + field)
+            with self.subTest(missing=field):
+                with self.assertRaises(AssertionError) as error:
+                    run.assert_create_timestamps({k: v for k, v in valid.items() if k != field})
+                self.assertEqual(str(error.exception), "create." + field)
+
+        for expiry in (start + "Z", start + ".000Z", "2026-10-29T09:59:59Z"):
+            with self.subTest(expiry=expiry), self.assertRaisesRegex(AssertionError, r"^create\.timestamp\.order$"):
+                run.assert_create_timestamps(valid | {"expireAt": expiry})
+
     def test_create_cardinality(self):
         one = ("orders order_items sagas saga_intents saga_steps order_idempotency "
                "payment_obligations").split()
