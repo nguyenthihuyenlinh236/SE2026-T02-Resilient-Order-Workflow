@@ -44,6 +44,12 @@ class PaymentDeterministicSeedIntegrationTests {
         var firstObligations = snapshot("SELECT obligation_id, order_id, owner_principal_id, account_id, amount, currency, status, version FROM payment_obligations ORDER BY order_id");
         var firstAttempts = snapshot("SELECT attempt_id, payment_id, obligation_id, ordinal, command_id, intent_id, idempotency_key, payload_hash, status FROM payment_attempts ORDER BY payment_id");
 
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM mock_accounts WHERE account_id = 'ACCT-SEED' AND principal_id = 'OWNER-SEED' AND currency = 'VND' AND balance = 150.00 AND version = 0", Integer.class)).isEqualTo(1);
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM payment_obligations WHERE obligation_id = ? AND order_id = 'ORDER-SEED' AND owner_principal_id = 'OWNER-SEED' AND account_id = 'ACCT-SEED' AND amount = 25.00 AND currency = 'VND' AND status = 'ACTIVE' AND successful_attempt_id IS NULL", Integer.class, OBLIGATION)).isEqualTo(1);
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM payment_attempts WHERE attempt_id = ? AND payment_id = 'PAYMENT-SEED' AND obligation_id = ? AND ordinal = 1 AND command_id = '33333333-3333-4333-8333-333333333333' AND intent_id = '44444444-4444-4444-8444-444444444444' AND idempotency_key = 'payment:capture:seed:v1' AND payload_hash = repeat('a', 64) AND hash_schema_version = 'canonical-v1' AND amount = 25.00 AND currency = 'VND' AND status = 'IN_PROGRESS' AND debit_evidence IS NULL", Integer.class, ATTEMPT, OBLIGATION)).isEqualTo(1);
+        assertThat(jdbc.queryForObject("SELECT balance FROM mock_accounts WHERE account_id = 'ACCT-OUTSIDE'", String.class)).isEqualTo("77.00");
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM payment_ledger", Integer.class)).isZero();
+
         seed();
 
         assertThat(snapshot("SELECT account_id, principal_id, currency, balance, version FROM mock_accounts ORDER BY account_id"))
