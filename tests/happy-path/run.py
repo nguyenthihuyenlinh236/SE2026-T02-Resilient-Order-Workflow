@@ -44,6 +44,23 @@ def check(value, name):
         raise AssertionError(name)
 
 
+def assert_create_timestamps(created):
+    def instant(field):
+        value = created.get(field)
+        label = "create." + field
+        check(isinstance(value, str), label)
+        match = re.fullmatch(r"(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:[.,](\d+))?Z", value, re.ASCII)
+        check(match, label)
+        try:
+            second = datetime.fromisoformat(match[1] + "Z")
+        except ValueError:
+            raise AssertionError(label) from None
+        # Compare fractional digits separately so datetime cannot truncate sub-microsecond differences.
+        return second, (match[2] or "").rstrip("0")
+
+    check(instant("createdAt") < instant("expireAt"), "create.timestamp.order")
+
+
 def assert_create_cardinality(order_snapshot):
     expected = {
         "orders": 1, "order_items": 1, "sagas": 1, "saga_intents": 1,
@@ -328,9 +345,9 @@ def contract(env, order, report):
     created = request(http, "create", "orders", 202, body, csrf)
     oid = created["orderId"]
     check(created.keys() == {"orderId", "status", "createdAt", "expireAt", "correlationId"}
-          and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}", oid) and created["status"] == "PENDING"
-          and datetime.fromisoformat(created["createdAt"]) < datetime.fromisoformat(created["expireAt"]),
+          and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}", oid) and created["status"] == "PENDING",
           "accepted")
+    assert_create_timestamps(created)
     report.update(order_id=oid, correlation_id=trace)
     committed = snapshot(env)
     assert_create_cardinality(committed["order"])
