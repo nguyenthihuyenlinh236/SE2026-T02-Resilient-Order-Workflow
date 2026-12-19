@@ -166,7 +166,7 @@ class TtlLifecycleWorkerTests {
         try {
             assertThat(entered.await(2, TimeUnit.SECONDS)).isTrue();
             long start = System.nanoTime();
-            var stopping = executor.submit(worker::stop);
+            var stopping = executor.submit(() -> { worker.stop(); });
             org.awaitility.Awaitility.await().atMost(Duration.ofSeconds(1)).until(() -> !worker.isRunning());
             assertThat(stopping.isDone()).isFalse();
             release.countDown();
