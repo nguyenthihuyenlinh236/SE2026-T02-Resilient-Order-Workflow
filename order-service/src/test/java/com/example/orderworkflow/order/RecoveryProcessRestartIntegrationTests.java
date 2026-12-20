@@ -89,6 +89,13 @@ class RecoveryProcessRestartIntegrationTests {
             awaitMarker(original, "original-ready", Duration.ofSeconds(35));
             var payment = snapshot("ORD-1", "CAPTURE");
             var inventory = snapshot("ORD-2", "RESERVE");
+            var expiredCapture = snapshot("ORD-5", "CAPTURE");
+            var expiredAuthority = captureAuthority("ORD-5");
+            assertThat(expiredAuthority).containsEntry("order_status", "PENDING")
+                    .containsEntry("branch", "SUCCESS");
+            assertThat(expiredCapture.step()).containsEntry("status", "UNKNOWN");
+            assertThat(expiredCapture.journal()).singleElement().satisfies(entry ->
+                    assertThat(entry).containsEntry("kind", "SEND"));
             var effects = effectSnapshot();
             assertThat(payment.step()).containsEntry("retry_phase", "PAYMENT_FAST_QUERY");
             Instant anchor = instant(payment.step(), "unknown_since");
@@ -126,6 +133,14 @@ class RecoveryProcessRestartIntegrationTests {
             long observed = System.nanoTime();
             assertThat(replacement.waitFor(10, TimeUnit.SECONDS)).isTrue();
             assertThat(replacement.exitValue()).withFailMessage(() -> readLog("replacement")).isZero();
+
+            // Recovery must leave expired PENDING/UNKNOWN for the dedicated Closure authority.
+            var observation = Files.readAllLines(directory.resolve("recovered"));
+            Instant observedDb = Instant.parse(observation.get(0));
+            assertThat(observedDb).isAfter(instant(expiredAuthority, "expire_at"))
+                    .isAfter(instant(expiredCapture.claim(), "lease_until"));
+            assertThat(snapshot("ORD-5", "CAPTURE")).isEqualTo(expiredCapture);
+            assertThat(captureAuthority("ORD-5")).isEqualTo(expiredAuthority);
 
             var recoveredPayment = snapshot("ORD-1", "CAPTURE");
             var recoveredInventory = snapshot("ORD-2", "RESERVE");
@@ -191,9 +206,7 @@ class RecoveryProcessRestartIntegrationTests {
                     .containsEntry("outbox", effects.get("outbox"));
 
             var ready = Files.readAllLines(directory.resolve("replacement-ready"));
-            var result = Files.readAllLines(directory.resolve("recovered"));
             Instant readyDb = Instant.parse(ready.get(0));
-            Instant observedDb = Instant.parse(result.get(0));
             assertThat(readyDb).isBetween(launchDb, observedDb);
             System.out.printf("restart phase=%ds scan=5s lease=30s originalPid=%d exit=%d"
                             + " replacementPid=%d exit=0 stopDb=%s launchDb=%s readyDb=%s observedDb=%s"
@@ -203,7 +216,7 @@ class RecoveryProcessRestartIntegrationTests {
                     leaseAgeSeconds, original.pid(), originalExit, replacement.pid(), stopDb, launchDb,
                     readyDb, observedDb, millis(start - stop), millis(spawned - stop),
                     millis(mainObserved - stop), elapsed(launchDb, readyDb), ready.get(1),
-                    millis(observed - stop), result.get(1));
+                    millis(observed - stop), observation.get(1));
             timing("Capture", payment, recoveredPayment, stopDb, launchDb, readyDb, recoveredAt, next, observedDb);
             timing("Reserve", inventory, recoveredInventory, stopDb, launchDb, readyDb,
                     finishedReserve.get(0).finishedAt(),
@@ -394,6 +407,16 @@ class RecoveryProcessRestartIntegrationTests {
         return new Snapshot(claim, step, counters, identity, journal);
     }
 
+    private Map<String, Object> captureAuthority(String orderId) {
+        return jdbc.queryForMap("""
+                SELECT o.status AS order_status,o.expire_at,s.branch,p.current_attempt_id,
+                    p.successful_attempt_id,
+                    (SELECT count(*) FROM saga_intents i WHERE i.saga_id=s.saga_id) AS intents
+                FROM orders o JOIN sagas s USING(order_id) JOIN payment_obligations p USING(order_id)
+                WHERE o.order_id=?
+                """, orderId);
+    }
+
     private Map<String, Object> effectSnapshot() {
         return jdbc.queryForMap("""
                 SELECT (SELECT count(*) FROM outbox_events) AS outbox,
@@ -517,6 +540,8 @@ class RecoveryProcessRestartIntegrationTests {
     }
 
     private void commitOriginalWork() {
+        // The short TTL is set at creation. It expires naturally while waiting for takeover.
+        paymentWaiter(saga("5", Duration.ofSeconds(15)));
         var payment = saga("1");
         var inventory = saga("2");
         paymentWaiter(payment);
@@ -591,16 +616,17 @@ class RecoveryProcessRestartIntegrationTests {
         UUID reserve = step(saga, "proof", false);
         var reserveStep = sagas.findStep(reserve).orElseThrow();
         var reserveIntent = jdbc.queryForObject("SELECT intent_id FROM saga_steps WHERE step_id=?", UUID.class, reserve);
+        String reservation = saga.id().replace("ORD-", "RES-");
         assertThat(persistence.recordVerifiedEvidence(saga.id(), new SagaPersistenceRepository.Evidence(
-                UUID.randomUUID(), reserveIntent, reserveStep.commandId(), null, "RES-1", "inventory-service",
-                "RESERVE", "RES-1", "1", "RESERVED", "{}", reserveStep.payloadHash(), "b".repeat(64),
+                UUID.randomUUID(), reserveIntent, reserveStep.commandId(), null, reservation, "inventory-service",
+                "RESERVE", reservation, "1", "RESERVED", "{}", reserveStep.payloadHash(), "b".repeat(64),
                 "canonical-v1", null, null, null, dbNow()))).isTrue();
         UUID obligation = persistence.findCurrentAttempt(saga.id()).orElseThrow().obligationId();
         UUID intentId = UUID.randomUUID();
         UUID attempt = UUID.randomUUID();
         var payload = json.createObjectNode().put("operation", "CAPTURE").put("orderId", saga.id())
                 .put("intentId", intentId.toString()).put("attemptId", attempt.toString())
-                .put("obligationId", obligation.toString()).put("ownerPrincipalId", "principal-1")
+                .put("obligationId", obligation.toString()).put("ownerPrincipalId", saga.principal())
                 .put("amount", "100.00").put("currency", "VND");
         var intent = new Intent(intentId, "CAPTURE", UUID.randomUUID(), "capture:" + saga.id(),
                 CanonicalJson.encode(payload), CanonicalJson.sha256(payload), "canonical-v1");
@@ -614,9 +640,13 @@ class RecoveryProcessRestartIntegrationTests {
         return step;
     }
 
-    private record Fixture(String id, UUID sagaId, Owner owner) {}
+    private record Fixture(String id, UUID sagaId, Owner owner, String principal) {}
 
     private Fixture saga(String suffix) {
+        return saga(suffix, Duration.ofMinutes(5));
+    }
+
+    private Fixture saga(String suffix, Duration ttl) {
         String order = "ORD-" + suffix;
         UUID saga = new UUID(0, Long.parseLong(suffix));
         String principal = "principal-" + suffix;
@@ -626,14 +656,14 @@ class RecoveryProcessRestartIntegrationTests {
                     correlation_id,created_at,updated_at,expire_at,owner_principal_id,consent_status,
                     payment_method,payment_consent_at,payment_consent_reference)
                 VALUES (?,?,?,'STORE',100,'VND',?,'corr',clock_timestamp(),clock_timestamp(),
-                    clock_timestamp()+interval '5 minutes',?,'VERIFIED','MOCK_ACCOUNT',clock_timestamp(),'consent')
-                """, order, principal, principal, "RES-" + suffix, principal);
+                    clock_timestamp()+(? * interval '1 second'),?,'VERIFIED','MOCK_ACCOUNT',clock_timestamp(),'consent')
+                """, order, principal, principal, "RES-" + suffix, ttl.toSeconds(), principal);
         jdbc.update("""
                 INSERT INTO sagas(saga_id,order_id,status,branch,current_operation,forward_dispatch_open)
                 VALUES (?,?,'RUNNING','SUCCESS','RESERVE',true)
                 """, saga, order);
         var claim = persistence.initialClaim(order, LEASE).orElseThrow();
-        return new Fixture(order, saga, new Owner(claim.token(), claim.generation()));
+        return new Fixture(order, saga, new Owner(claim.token(), claim.generation()), principal);
     }
 
     private UUID step(Fixture saga, String suffix, boolean enrolled) {
