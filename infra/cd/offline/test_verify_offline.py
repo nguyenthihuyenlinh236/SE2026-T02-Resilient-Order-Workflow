@@ -1,4 +1,5 @@
 import copy
+import hashlib
 import json
 from pathlib import Path
 import subprocess
@@ -39,7 +40,7 @@ class InventoryTests(unittest.TestCase):
             return subprocess.CompletedProcess(args, 0, "vfs", "")
         expected = next(image for image in self.data["images"].values() if image["reference"] == args[-1])
         return subprocess.CompletedProcess(args, 0, json.dumps([
-            "sha256:" + "f" * 64, ["example@" + expected["digest"]], "linux", "amd64",
+            "sha256:" + "f" * 64, [expected["reference"].split(":")[0] + "@" + expected["digest"]], "linux", "amd64",
         ]), "")
 
     def run_checks(self, with_docker=True):
@@ -55,6 +56,63 @@ class InventoryTests(unittest.TestCase):
         self.assertEqual(result["runtime"], "NOT_RUN")
         self.assertNotIn(str(self.root), json.dumps(result))
         self.assertNotIn("DO_NOT_ECHO_SECRET", json.dumps(result))
+
+    def test_backend_artifacts_must_be_distinct(self):
+        original = self.data["artifacts"]["inventory"].copy()
+        order = self.root / "order"
+        (self.root / "alias").symlink_to(order)
+        (self.root / "copy").write_bytes(order.read_bytes())
+        self.assertEqual(self.run_checks()["status"], "PASS")
+        for path in ("order", "alias", "copy"):
+            with self.subTest(path=path):
+                self.data["artifacts"]["inventory"] = original | {
+                    "path": path, "sha256": self.data["artifacts"]["order"]["sha256"],
+                }
+                report = self.run_checks()
+                self.assertEqual(self.status(report, "inventory"), "FAIL")
+                self.assertEqual(report["status"], "FAIL")
+
+    def test_frontend_tree_uses_posix_string_order(self):
+        expected_order = [("a.txt", b"file"), ("a/z.js", b"script"), ("index.html", b"page")]
+        listing = [[name, hashlib.sha256(content).hexdigest()] for name, content in expected_order]
+        expected = hashlib.sha256(json.dumps(listing, separators=(",", ":"), ensure_ascii=True)
+                                  .encode("utf-8")).hexdigest()
+        for index, entries in enumerate((expected_order, list(reversed(expected_order)))):
+            with self.subTest(index=index):
+                root = self.root / f"tree-{index}"
+                for name, content in entries:
+                    file = root / name
+                    file.parent.mkdir(parents=True, exist_ok=True)
+                    file.write_bytes(content)
+                self.assertEqual(offline.tree_sha(root), expected)
+                (root / "a.txt").write_bytes(b"changed")
+                self.assertNotEqual(offline.tree_sha(root), expected)
+
+    def test_digest_must_belong_to_expected_repository(self):
+        digest = self.data["images"]["postgres"]["digest"]
+        different = "sha256:" + "b" * 64
+        cases = (
+            (["postgres@" + digest], "PASS"),
+            (["docker.io/library/postgres@" + digest], "PASS"),
+            (["postgres@" + different], "FAIL"),
+            (["example@" + digest], "BLOCKED"),
+            (["example.org/library/postgres@" + digest], "BLOCKED"),
+            (["docker.io/elsewhere/postgres@" + digest], "BLOCKED"),
+            (["example@" + digest, "postgres@" + different], "FAIL"),
+            ([], "BLOCKED"),
+            (7, "BLOCKED"),
+        )
+        for refs, expected in cases:
+            with self.subTest(refs=refs):
+                def inspect(*args):
+                    if args[-1] != "postgres:16":
+                        return self.observed_docker(*args)
+                    return subprocess.CompletedProcess(args, 0, json.dumps([
+                        "sha256:" + "f" * 64, refs, "linux", "amd64",
+                    ]), "")
+                with patch.object(offline, "docker", side_effect=inspect):
+                    report = offline.verify(self.data, self.root, with_docker=True)
+                self.assertEqual(self.status(report, "postgres"), expected)
 
     def test_bad_structure_and_invalid_checksum(self):
         for key, value in (("baseline", "bogus-sha"), ("endpoint", "https://example.org:3443")):
