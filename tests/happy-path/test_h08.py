@@ -196,6 +196,19 @@ class HarnessTests(unittest.TestCase):
             run.assert_order_view({key: value for key, value in view.items() if key != "retryReason"},
                                   created, 2, "consent", obligation)
 
+    def test_error_correlation_boundaries(self):
+        code = "ORDER_NOT_FOUND"
+        error = dict(code=code, message="error", details=[], retryable=False)
+        boundary = "é" * 128
+        run.assert_error({"error": dict(error, correlationId=boundary)}, code, boundary)
+
+        for header, value in (("x" * 129, "x" * 129), ("   ", "   "), ("", ""), (None, None),
+                              (42, 42), ("trace", "trace "), ("trace ", "trace")):
+            with self.subTest(header=header, value=value), self.assertRaisesRegex(AssertionError, "^error envelope$"):
+                run.assert_error({"error": dict(error, correlationId=value)}, code, header)
+        with self.assertRaisesRegex(AssertionError, "^error envelope$"):
+            run.assert_error({"error": error}, code, "trace")
+
     def test_get_errors_distinguish_owner_denial_and_validate_envelope(self):
         for code in ("ORDER_ACCESS_DENIED", "UNAUTHENTICATED", "ORDER_NOT_FOUND", "IDEMPOTENCY_KEY_CONFLICT"):
             body = dict(error=dict(code=code, message="error", details=[], retryable=False, correlationId="trace"))

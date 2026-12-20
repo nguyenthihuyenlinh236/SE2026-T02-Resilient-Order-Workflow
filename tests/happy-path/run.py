@@ -243,7 +243,7 @@ def assert_error(data, expected, correlation):
     check(error.keys() == {"code", "message", "details", "retryable", "correlationId"}
           and error["code"] == expected and isinstance(error["message"], str) and bool(error["message"])
           and isinstance(error["details"], list) and error["retryable"] is False
-          and isinstance(correlation, str) and bool(correlation)
+          and isinstance(correlation, str) and 1 <= len(correlation) <= 128 and not correlation.isspace()
           and error["correlationId"] == correlation, "error envelope")
 
 
