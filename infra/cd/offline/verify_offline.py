@@ -17,7 +17,8 @@ from uuid import uuid4
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "release"))
 from validate import read_json
 
-ARTIFACTS = ("order", "inventory", "payment", "frontend", "frontend-lockfile")
+BACKENDS = ("order", "inventory", "payment")
+ARTIFACTS = (*BACKENDS, "frontend", "frontend-lockfile")
 IMAGES = {
     "postgres": "postgres:16",
     "rabbitmq": "rabbitmq:4.4.1-management@sha256:096d7dbf919aa460f19c26ae553e2fd970cc3f468710402a4a980a8944de6173",
@@ -117,7 +118,8 @@ def tree_sha(path):
             files.append(child)
     if not (path / "index.html").is_file():
         raise ValueError("frontend artifact is missing index.html")
-    listing = [[child.relative_to(path).as_posix(), file_sha(child)] for child in sorted(files)]
+    files.sort(key=lambda child: child.relative_to(path).as_posix())
+    listing = [[child.relative_to(path).as_posix(), file_sha(child)] for child in files]
     return hashlib.sha256(json.dumps(listing, separators=(",", ":"), ensure_ascii=True).encode()).hexdigest()
 
 
@@ -135,16 +137,31 @@ def inspect_image(name, entry, record):
         missing = "no such image" in result.stderr.lower()
         record(name, "BLOCKED", "local image metadata", "image not preloaded" if missing else "inspect unavailable")
         return
-    image_id, refs, *parts = json.loads(result.stdout)
-    digests = {ref.rsplit("@", 1)[-1] for ref in (refs or []) if isinstance(ref, str)}
-    actual_platform = "/".join(p for p in parts if matches(p, r"[a-z0-9]+"))
+    payload = json.loads(result.stdout)
+    if not isinstance(payload, list) or len(payload) != 4:
+        raise ValueError("invalid image metadata")
+    image_id, refs, os_name, architecture = payload
+    if refs is not None and (not isinstance(refs, list) or not all(isinstance(ref, str) for ref in refs)):
+        raise ValueError("invalid repository digests")
+    repository = IMAGES[name].split(":", 1)[0]
+    official_names = {repository, "docker.io/library/" + repository}
+    digests = set()
+    for ref in refs or []:
+        observed_repo, _, digest = ref.partition("@")
+        if not observed_repo or not matches(digest, DIGEST):
+            raise ValueError("invalid repository digest")
+        if observed_repo in official_names:
+            digests.add(digest)
+    actual_platform = (f"{os_name}/{architecture}"
+                       if all(matches(part, r"[a-z0-9]+") for part in (os_name, architecture)) else None)
     expected = {"reference": entry["reference"], "digest": entry["digest"], "platform": entry["platform"]}
-    actual = {"repo_digests": sorted(d for d in digests if matches(d, DIGEST)),
+    actual = {"repo_digests": sorted(digests),
               "image_id": image_id if matches(image_id, DIGEST) else None,
               "platform": actual_platform}
-    if actual_platform != entry["platform"] or (entry["digest"] and digests and entry["digest"] not in digests):
+    if ((actual_platform and actual_platform != entry["platform"])
+            or (entry["digest"] and digests and entry["digest"] not in digests)):
         record(name, "FAIL", expected, actual, "docker image inspect", "digest or platform mismatch")
-    elif not entry["digest"] or not actual["repo_digests"] or not actual["image_id"]:
+    elif not all((entry["digest"], digests, actual["image_id"], actual_platform)):
         record(name, "BLOCKED", expected, actual, "docker image inspect", "missing expected or observed identity")
     else:
         record(name, "PASS", expected, actual, "docker image inspect")
@@ -176,6 +193,8 @@ def verify(data, root, with_docker=False):
     confirmation = data["candidate"]["source"]
     record("candidate", "PASS" if confirmation and data["kind"] == "observed" else "BLOCKED",
            "confirmed candidate reference", confirmation, blocker=None if confirmation else "candidate not confirmed")
+    backend_paths = set()
+    backend_hashes = set()
     for name, path in paths.items():
         entry = data["artifacts"][name]
         expected = {key: entry[key] for key in ("sha256", "revision")}
@@ -188,11 +207,18 @@ def verify(data, root, with_docker=False):
         except (ValueError, OSError):
             record(name, "FAIL", expected, "artifact unreadable or invalid")
             continue
+        if name in BACKENDS:
+            duplicate = path in backend_paths or actual in backend_hashes
+            backend_paths.add(path)
+            backend_hashes.add(actual)
+            if duplicate:
+                record(name, "FAIL", expected, actual, blocker="duplicate backend artifact path or content")
+                continue
         if (entry["sha256"] and actual != entry["sha256"]) or (entry["revision"] and entry["revision"] != revision):
             record(name, "FAIL", expected, actual, blocker="checksum or revision mismatch")
         elif (not all((entry["sha256"], entry["revision"], entry["source"])) or data["kind"] == "fixture"
               or (not entry["source"].startswith("actions:") and entry["source"].split(":")[1] != revision)
-              or (name in ("order", "inventory", "payment") and entry["source"].startswith("source-tree:"))):
+              or (name in BACKENDS and entry["source"].startswith("source-tree:"))):
             record(name, "BLOCKED", expected, actual, blocker="missing matching build provenance or fixture")
         else:
             record(name, "PASS", expected, actual, entry["source"])
