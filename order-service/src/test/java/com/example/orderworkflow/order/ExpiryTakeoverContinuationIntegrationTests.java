@@ -8,7 +8,19 @@ import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.verify;
 
+import java.sql.Connection;
 import java.time.Duration;
+import java.util.ArrayList;
+
+import javax.sql.DataSource;
+
+import ch.qos.logback.classic.Logger;
+import ch.qos.logback.classic.spi.ILoggingEvent;
+import ch.qos.logback.core.AppenderBase;
+import com.zaxxer.hikari.HikariDataSource;
+import org.slf4j.LoggerFactory;
+import org.springframework.test.context.jdbc.Sql;
+import org.junit.jupiter.params.provider.EnumSource;
 import java.time.Instant;
 import java.time.OffsetDateTime;
 import java.util.Optional;
@@ -18,6 +30,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 
 import com.example.orderworkflow.order.repository.CanonicalJson;
+import com.example.orderworkflow.order.repository.TtlTransactionBudget;
 import com.example.orderworkflow.order.repository.OrderEvidenceIntake;
 import com.example.orderworkflow.order.repository.OrderStateRepository.ContinuationBranch;
 import com.example.orderworkflow.order.repository.OrderStateRepository;
@@ -28,6 +41,10 @@ import com.example.orderworkflow.order.service.CompensationContinuationCoordinat
 import com.example.orderworkflow.order.service.CompensationContinuationCoordinator.Outcome;
 import com.example.orderworkflow.order.service.ExpiryTakeoverContinuation;
 import com.example.orderworkflow.order.service.OrderStateMachine;
+import com.example.orderworkflow.order.service.ExpiringCandidateScanner;
+import com.example.orderworkflow.order.service.ExpiryCompensationContinuation;
+import com.example.orderworkflow.order.service.TtlCandidateScanner;
+import com.example.orderworkflow.order.service.TtlWorkerTestFixture;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -60,6 +77,10 @@ class ExpiryTakeoverContinuationIntegrationTests {
     }
 
     @Autowired JdbcTemplate jdbc;
+    @Autowired DataSource dataSource;
+    @Autowired TtlCandidateScanner pending;
+    @Autowired ExpiringCandidateScanner expiring;
+    @Autowired ExpiryCompensationContinuation initial;
     @Autowired OrderStateMachine machine;
     @Autowired SagaPersistenceRepository persistence;
     @Autowired OrderStateRepository orders;
@@ -308,6 +329,202 @@ class ExpiryTakeoverContinuationIntegrationTests {
         assertThat(continuation.tick(f.id(), currentClaim(f), ContinuationBranch.EXPIRY, Optional.empty()).outcome())
                 .isEqualTo(Outcome.TERMINAL_APPLIED);
         assertThat(outbox(f)).isOne();
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void boundedContinuationRollsBackSlowWriteButKeepsTakeover(boolean terminal) throws Exception {
+        var f = order();
+        Claim previous;
+        if (terminal) {
+            previous = readyForTerminal(f);
+        } else {
+            var holder = persistence.initialClaim(f.id(), Duration.ofSeconds(30)).orElseThrow();
+            historicalInventory(f, holder, "RESERVE");
+            previous = enterExpiry(f, holder);
+        }
+        String table = terminal ? "outbox_events" : "saga_intents";
+        jdbc.execute("""
+                CREATE FUNCTION ttl_test_slow_write() RETURNS trigger LANGUAGE plpgsql
+                AS $$ BEGIN PERFORM pg_sleep(2); RETURN NEW; END $$
+                """);
+        jdbc.execute("CREATE TRIGGER ttl_slow_write BEFORE INSERT ON " + table
+                + " FOR EACH ROW EXECUTE FUNCTION ttl_test_slow_write()");
+        var budget = new TtlTransactionBudget(Duration.ofMillis(900), Duration.ofSeconds(1));
+        long start = System.nanoTime();
+        try {
+            assertThatThrownBy(() -> budget.run(() -> run(f, previous))).hasStackTraceContaining("statement timeout");
+            long millis = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start);
+            assertThat(millis).isBetween(500L, 2500L);
+            System.out.println("TTL " + table + " timeout/drain: " + millis + " ms");
+            assertThat(currentClaim(f).generation()).isEqualTo(previous.generation() + 1);
+            assertThat(status(f)).isEqualTo("EXPIRING");
+            assertThat(outbox(f)).isZero();
+            assertThat(jdbc.queryForObject("SELECT count(*) FROM saga_intents WHERE saga_id=? AND operation='CANCEL'",
+                    Integer.class, f.saga())).isZero();
+        } finally {
+            jdbc.execute("DROP TRIGGER ttl_slow_write ON " + table);
+            jdbc.execute("DROP FUNCTION ttl_test_slow_write()");
+        }
+        assertThat(continuation.tick(f.id(), currentClaim(f), ContinuationBranch.EXPIRY, Optional.empty()).outcome())
+                .isEqualTo(terminal ? Outcome.TERMINAL_APPLIED : Outcome.INTENT_CREATED);
+        assertThat(outbox(f)).isEqualTo(terminal ? 1 : 0);
+    }
+
+    enum BlockedPhase { DISCOVERY, PENDING_CLAIM, EXPIRING_TAKEOVER, MATERIALIZATION, OUTBOX }
+
+    @ParameterizedTest(name = "real worker shutdown during {0}")
+    @EnumSource(BlockedPhase.class)
+    @Sql(statements = "TRUNCATE orders CASCADE")
+    void actualWorkerDrainsOnlyAdmittedPostgresWork(BlockedPhase phase) throws Exception {
+        var target = order();
+        Claim previous = switch (phase) {
+            case DISCOVERY, PENDING_CLAIM -> null;
+            case EXPIRING_TAKEOVER -> enterExpiry(target);
+            case MATERIALIZATION -> {
+                var holder = persistence.initialClaim(target.id(), Duration.ofSeconds(30)).orElseThrow();
+                historicalInventory(target, holder, "RESERVE");
+                yield enterExpiry(target, holder);
+            }
+            case OUTBOX -> readyForTerminal(target);
+        };
+        var tail = order();
+        var tailBefore = previous == null ? null : enterExpiry(tail);
+        int intentCount = intentsFor(target);
+        String guardedTable = switch (phase) {
+            case MATERIALIZATION -> "saga_intents";
+            case OUTBOX -> "outbox_events";
+            default -> null;
+        };
+        if (guardedTable != null) {
+            jdbc.execute("""
+                    CREATE FUNCTION ttl_shutdown_block_write() RETURNS trigger LANGUAGE plpgsql
+                    AS $$ BEGIN PERFORM pg_advisory_xact_lock(31050204); RETURN NEW; END $$
+                    """);
+            jdbc.execute("CREATE TRIGGER ttl_shutdown_block BEFORE INSERT ON " + guardedTable
+                    + " FOR EACH ROW EXECUTE FUNCTION ttl_shutdown_block_write()");
+        }
+
+        var lifecycle = TtlWorkerTestFixture.worker(pending, expiring, initial, adapter);
+        var logger = (Logger) LoggerFactory.getLogger("com.example.orderworkflow.order.service.TtlLifecycleWorker");
+        var messages = new ArrayList<String>();
+        var log = new AppenderBase<ILoggingEvent>() {
+            @Override protected void append(ILoggingEvent event) {
+                synchronized (messages) {
+                    messages.add(event.getFormattedMessage());
+                }
+            }
+        };
+        log.start();
+        logger.addAppender(log);
+        try {
+            try (var blocker = dataSource.getConnection()) {
+                blocker.setAutoCommit(false);
+                int blockerPid = holdShutdownLock(blocker, phase, target);
+                long began = System.nanoTime();
+                lifecycle.start();
+                org.awaitility.Awaitility.await().pollInterval(Duration.ofMillis(15))
+                        .atMost(Duration.ofSeconds(4)).until(() -> workerWaitsOn(blockerPid));
+                long stopStart = System.nanoTime();
+                lifecycle.stop();
+                assertThat(lifecycle.isRunning()).isFalse();
+                assertThatThrownBy(lifecycle::start).hasMessageContaining("still draining");
+                synchronized (messages) {
+                    assertThat(messages).anySatisfy(message -> assertThat(message).contains("still draining after 50 ms"));
+                }
+                org.awaitility.Awaitility.await().pollInterval(Duration.ofMillis(20))
+                        .atMost(Duration.ofSeconds(3)).until(() -> !workerThreadAlive());
+                assertThat(workerWaitsOn(blockerPid)).isFalse();
+                System.out.printf("TTL shutdown %s: stop-to-exit=%d ms, total=%d ms%n", phase,
+                        TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - stopStart),
+                        TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - began));
+                blocker.rollback();
+            }
+            assertThat(dataSource.unwrap(HikariDataSource.class).getHikariPoolMXBean().getActiveConnections())
+                    .isZero();
+            assertThat(jdbc.queryForObject("""
+                    SELECT count(*) FROM pg_stat_activity WHERE datname=current_database()
+                      AND pid<>pg_backend_pid() AND xact_start IS NOT NULL
+                    """, Integer.class)).isZero();
+            assertThat(status(tail)).isEqualTo(tailBefore == null ? "PENDING" : "EXPIRING");
+            if (tailBefore != null) assertThat(currentClaim(tail)).isEqualTo(tailBefore);
+            else assertThat(currentClaimToken(tail)).isNull();
+
+            assertThat(outbox(target)).isZero();
+            assertThat(intentsFor(target)).isEqualTo(intentCount);
+            if (previous == null) {
+                assertThat(status(target)).isEqualTo("PENDING");
+                assertThat(currentClaimToken(target)).isNull();
+            } else if (guardedTable == null) {
+                assertThat(status(target)).isEqualTo("EXPIRING");
+                assertThat(currentClaim(target)).isEqualTo(previous);
+            } else {
+                assertThat(status(target)).isEqualTo("EXPIRING");
+                assertThat(currentClaim(target).generation()).isEqualTo(previous.generation() + 1);
+                assertThat(currentClaim(target).token()).isNotEqualTo(previous.token());
+            }
+        } finally {
+            lifecycle.stop();
+            logger.detachAppender(log);
+            log.stop();
+            if (guardedTable != null) {
+                jdbc.execute("DROP TRIGGER ttl_shutdown_block ON " + guardedTable);
+                jdbc.execute("DROP FUNCTION ttl_shutdown_block_write()");
+            }
+        }
+        if (phase == BlockedPhase.OUTBOX) {
+            // Restart after a committed takeover and rolled-back terminal write. Only the target is due.
+            jdbc.update("UPDATE sagas SET lease_until=clock_timestamp()+interval '1 minute' WHERE saga_id=?", tail.saga());
+            expireLease(target);
+            lifecycle.start();
+            try {
+                org.awaitility.Awaitility.await().atMost(Duration.ofSeconds(3))
+                        .until(() -> "EXPIRED".equals(status(target)));
+            } finally {
+                lifecycle.stop();
+            }
+            assertThat(outbox(target)).isOne();
+            assertThat(workerThreadAlive()).isFalse();
+        }
+    }
+
+    private int holdShutdownLock(Connection connection, BlockedPhase phase, Fixture target) throws Exception {
+        try (var statement = connection.createStatement();
+                var result = statement.executeQuery("SELECT pg_backend_pid()")) {
+            assertThat(result.next()).isTrue();
+            int pid = result.getInt(1);
+            switch (phase) {
+                case DISCOVERY -> statement.execute("LOCK TABLE orders IN ACCESS EXCLUSIVE MODE");
+                case PENDING_CLAIM, EXPIRING_TAKEOVER -> {
+                    try (var lock = connection.prepareStatement("SELECT saga_id FROM sagas WHERE order_id=? FOR UPDATE")) {
+                        lock.setString(1, target.id());
+                        lock.execute();
+                    }
+                }
+                case MATERIALIZATION, OUTBOX -> statement.execute("SELECT pg_advisory_xact_lock(31050204)");
+            }
+            return pid;
+        }
+    }
+
+    private boolean workerWaitsOn(int blockerPid) {
+        return jdbc.queryForObject("""
+                SELECT EXISTS (SELECT 1 FROM pg_stat_activity
+                  WHERE datname=current_database() AND ?=ANY(pg_blocking_pids(pid)))
+                """, Boolean.class, blockerPid);
+    }
+
+    private boolean workerThreadAlive() {
+        return Thread.getAllStackTraces().keySet().stream()
+                .anyMatch(thread -> thread.isAlive() && "order-ttl-lifecycle".equals(thread.getName()));
+    }
+
+    private UUID currentClaimToken(Fixture fixture) {
+        return jdbc.queryForObject("SELECT claim_token FROM sagas WHERE saga_id=?", UUID.class, fixture.saga());
+    }
+
+    private int intentsFor(Fixture fixture) {
+        return jdbc.queryForObject("SELECT count(*) FROM saga_intents WHERE saga_id=?", Integer.class, fixture.saga());
     }
 
     private Optional<ExpiryTakeoverContinuation.ClaimedTick> run(Fixture f, Claim previous) {
