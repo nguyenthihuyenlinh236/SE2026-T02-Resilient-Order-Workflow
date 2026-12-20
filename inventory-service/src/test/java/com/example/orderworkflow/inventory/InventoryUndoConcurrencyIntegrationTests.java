@@ -114,7 +114,8 @@ class InventoryUndoConcurrencyIntegrationTests {
         String closureTables = hasClosure ? "inventory_closure_tombstones, inventory_closure_journal, " : "";
         jdbc.execute("TRUNCATE " + closureTables
                 + "inventory_evidence_delivery, inventory_journal_proof_history, inventory_operations,"
-                + " reservation_items, reservations, inventory_order_guards, inventory");
+                + " reservation_items, reservations, inventory");
+        jdbc.update("DELETE FROM inventory_order_guards");
     }
 
     private String snapshot() {

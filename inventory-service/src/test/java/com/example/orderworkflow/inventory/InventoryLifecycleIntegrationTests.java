@@ -79,7 +79,8 @@ class InventoryLifecycleIntegrationTests {
         }
         jdbc.execute("TRUNCATE inventory_closure_tombstones, inventory_closure_journal,"
                 + " inventory_evidence_delivery, inventory_journal_proof_history, inventory_operations,"
-                + " reservation_items, reservations, inventory_order_guards, inventory");
+                + " reservation_items, reservations, inventory");
+        jdbc.update("DELETE FROM inventory_order_guards");
         for (String sku : List.of("A", "B")) {
             jdbc.update("INSERT INTO inventory(product_id, sku, store_id, product_name, on_hand_quantity) VALUES (?, ?, 'STORE', ?, 10)",
                     UUID.randomUUID(), sku, sku);
