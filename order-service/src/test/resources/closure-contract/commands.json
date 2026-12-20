@@ -1,0 +1,132 @@
+{
+  "RESERVE": {
+    "originalPreimage": {
+      "operation": "RESERVE",
+      "orderId": "ORD-001",
+      "intentId": "00000001-0000-4000-8000-000000000001",
+      "reservationId": "RSV-001",
+      "storeId": "DEMO-STORE",
+      "items": [
+        {
+          "sku": "SKU-001",
+          "quantity": 5
+        },
+        {
+          "sku": "SKU-002",
+          "quantity": 2
+        }
+      ]
+    },
+    "originalKey": "reserve:ORD-001:v1",
+    "closureStableBody": {
+      "closureId": "CLOSE-INV-1",
+      "orderId": "ORD-001",
+      "intentId": "00000001-0000-4000-8000-000000000001",
+      "operation": "RESERVE",
+      "commandId": "00000002-0000-4000-8000-000000000001",
+      "attemptId": null,
+      "obligationId": null,
+      "resourceId": "RSV-001",
+      "ownerPrincipalId": null,
+      "payloadHash": "182dcd80d61fa78856fd34c6f036f384bc00b3231308040a1b6a266204940798"
+    },
+    "closureKey": "closure:inventory-service:RESERVE:00000002-0000-4000-8000-000000000001:RSV-001:v1",
+    "closureHeaders": {
+      "X-Closure-Intent-Id": "00000006-0000-4000-8000-000000000001",
+      "X-Closure-Command-Id": "00000007-0000-4000-8000-000000000001",
+      "X-Closure-Request-Hash": "0228b97cb01c86b21c3f3f2fa30ef3ddbd46f84f89b7e7d2c58b0809f4fb52a4"
+    },
+    "destinationService": "inventory-service"
+  },
+  "COMMIT": {
+    "originalPreimage": {
+      "operation": "COMMIT",
+      "orderId": "ORD-002",
+      "intentId": "00000001-0000-4000-8000-000000000002",
+      "reservationId": "RSV-002",
+      "commitId": "COMMIT-002"
+    },
+    "originalKey": "inventory:commit:ORD-002:RSV-002:v1",
+    "closureStableBody": {
+      "closureId": "CLOSE-INV-2",
+      "orderId": "ORD-002",
+      "intentId": "00000001-0000-4000-8000-000000000002",
+      "operation": "COMMIT",
+      "commandId": "00000002-0000-4000-8000-000000000002",
+      "attemptId": null,
+      "obligationId": null,
+      "resourceId": "RSV-002",
+      "ownerPrincipalId": null,
+      "payloadHash": "e11987d79a829d3d448c3921791cf2812b48a065a0518451b51e89216098ea4d"
+    },
+    "closureKey": "closure:inventory-service:COMMIT:00000002-0000-4000-8000-000000000002:RSV-002:v1",
+    "closureHeaders": {
+      "X-Closure-Intent-Id": "00000006-0000-4000-8000-000000000002",
+      "X-Closure-Command-Id": "00000007-0000-4000-8000-000000000002",
+      "X-Closure-Request-Hash": "4b44f4bf214b118e411ecb646e39f17ba583ad62ab2e7744cb794d081ddc1a73"
+    },
+    "destinationService": "inventory-service"
+  },
+  "CANCEL": {
+    "originalPreimage": [
+      "CANCEL",
+      "ORD-003",
+      "ORDER_EXPIRED",
+      "00000001-0000-4000-8000-000000000003",
+      "00000002-0000-4000-8000-000000000003"
+    ],
+    "originalKey": "inventory:cancel:ORD-003:v1",
+    "closureStableBody": {
+      "closureId": "CLOSE-INV-3",
+      "orderId": "ORD-003",
+      "intentId": "00000001-0000-4000-8000-000000000003",
+      "operation": "CANCEL",
+      "commandId": "00000002-0000-4000-8000-000000000003",
+      "attemptId": null,
+      "obligationId": null,
+      "resourceId": "ORD-003",
+      "ownerPrincipalId": null,
+      "payloadHash": "e48641f466f86bbd74ddd18fd520197729bc434ec59d254fb9602ce1396ce6d1"
+    },
+    "closureKey": "closure:inventory-service:CANCEL:00000002-0000-4000-8000-000000000003:ORD-003:v1",
+    "closureHeaders": {
+      "X-Closure-Intent-Id": "00000006-0000-4000-8000-000000000003",
+      "X-Closure-Command-Id": "00000007-0000-4000-8000-000000000003",
+      "X-Closure-Request-Hash": "9c48a572d55ae3a353c8ce36fee9f95942f654836c99fe252fa917a44289e11a"
+    },
+    "destinationService": "inventory-service"
+  },
+  "CAPTURE": {
+    "originalPreimage": {
+      "operation": "CAPTURE",
+      "orderId": "ORD-001",
+      "intentId": "00000001-0000-4000-8000-000000000004",
+      "attemptId": "00000003-0000-4000-8000-000000000001",
+      "obligationId": "00000004-0000-4000-8000-000000000001",
+      "ownerPrincipalId": "USER-001",
+      "amount": "250000.00",
+      "currency": "VND",
+      "commandId": "00000002-0000-4000-8000-000000000004"
+    },
+    "originalKey": "payment:capture:00000004-0000-4000-8000-000000000001:00000003-0000-4000-8000-000000000001:v1",
+    "closureStableBody": {
+      "closureId": "CLOSE-001",
+      "orderId": "ORD-001",
+      "intentId": "00000001-0000-4000-8000-000000000004",
+      "operation": "CAPTURE",
+      "commandId": "00000002-0000-4000-8000-000000000004",
+      "attemptId": "00000003-0000-4000-8000-000000000001",
+      "obligationId": "00000004-0000-4000-8000-000000000001",
+      "resourceId": null,
+      "ownerPrincipalId": "USER-001",
+      "payloadHash": "3ae753ef9fc173a5d0ad5e38a196a779bd3cd593435ea8519145c222a688ccdf"
+    },
+    "closureKey": "closure:payment-service:CAPTURE:00000002-0000-4000-8000-000000000004:00000003-0000-4000-8000-000000000001:v1",
+    "closureHeaders": {
+      "X-Closure-Intent-Id": "00000006-0000-4000-8000-000000000004",
+      "X-Closure-Command-Id": "00000007-0000-4000-8000-000000000004",
+      "X-Closure-Request-Hash": "e75276a5f8cd152caa336c5f4b98af00f7578a1ef7ba9f21ff9ae988ac5c1fce"
+    },
+    "destinationService": "payment-service"
+  }
+}
