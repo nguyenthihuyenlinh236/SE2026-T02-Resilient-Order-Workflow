@@ -142,6 +142,20 @@ public class SagaRepository {
                 .map(saga -> new ForwardClaim(orderId, persistence.replaceClaim(saga, UUID.randomUUID(), lease))));
     }
 
+    /** Advisory liveness for the caller's exact handle. SEND and progression still recheck under locks. */
+    @Transactional(readOnly = true, timeoutString = "${order.dispatch.transaction-timeout-seconds:5}")
+    public boolean isLiveForwardClaim(ForwardClaim handle) {
+        var claim = handle.claim();
+        return Boolean.TRUE.equals(jdbc.queryForObject("""
+                SELECT EXISTS (
+                    SELECT 1 FROM orders o JOIN sagas s USING(order_id)
+                    WHERE o.order_id=? AND o.status='PENDING' AND o.expire_at>clock_timestamp()
+                      AND s.status='RUNNING' AND s.branch='SUCCESS' AND s.forward_dispatch_open
+                      AND s.claim_token=? AND s.generation=? AND s.lease_until>clock_timestamp()
+                )
+                """, Boolean.class, handle.orderId(), claim.token(), claim.generation()));
+    }
+
     // Pick the latest forward stage before looking for proof. Earlier stages stay in the journal.
     // Both applying Evidence and authorizing SEND recheck authority under the Order lock.
     public Optional<ForwardWork> findForwardWork(String orderId, SagaPersistenceRepository.Claim claim) {

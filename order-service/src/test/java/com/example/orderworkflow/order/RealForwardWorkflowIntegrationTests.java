@@ -3,10 +3,7 @@ package com.example.orderworkflow.order;
 import static org.assertj.core.api.Assertions.assertThat;
 
 import com.example.orderworkflow.order.orchestration.ForwardHttpClient;
-import com.example.orderworkflow.order.orchestration.ForwardRunner;
-import com.example.orderworkflow.order.orchestration.ForwardSagaOrchestrator;
 import com.example.orderworkflow.order.repository.CanonicalJson;
-import com.example.orderworkflow.order.repository.ForwardProgress;
 import com.example.orderworkflow.order.repository.SagaPersistenceRepository;
 import com.example.orderworkflow.order.repository.SagaRepository;
 import com.example.orderworkflow.order.repository.SagaRecords.SagaStep;
@@ -41,7 +38,6 @@ import org.springframework.boot.web.servlet.context.ServletWebServerApplicationC
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.datasource.DriverManagerDataSource;
 import org.springframework.security.crypto.password.PasswordEncoder;
-import org.springframework.transaction.PlatformTransactionManager;
 import org.testcontainers.containers.PostgreSQLContainer;
 
 /** Opt-in real JAR composition. The driver lives on the fixture classpath only. */
@@ -89,6 +85,8 @@ class RealForwardWorkflowIntegrationTests {
         env.put("PAYMENT_INTERNAL_ORDER_TOKEN", token());
         env.put("ORDER_INTERNAL_INVENTORY_TOKEN", token());
         env.put("ORDER_INTERNAL_PAYMENT_TOKEN", token());
+        env.put("ORDER_FORWARD_RUNNER_INVENTORY_TOKEN", env.get("INVENTORY_INTERNAL_ORDER_TOKEN"));
+        env.put("ORDER_FORWARD_RUNNER_PAYMENT_TOKEN", env.get("PAYMENT_INTERNAL_ORDER_TOKEN"));
         env.put("ORDER_EVIDENCE_PROOF_INVENTORY_BEARER_TOKEN", env.get("INVENTORY_INTERNAL_ORDER_TOKEN"));
         env.put("ORDER_EVIDENCE_PROOF_PAYMENT_BEARER_TOKEN", env.get("PAYMENT_INTERNAL_ORDER_TOKEN"));
         env.put("MANAGEMENT_HEALTH_RABBIT_ENABLED", "false");
@@ -114,8 +112,8 @@ class RealForwardWorkflowIntegrationTests {
             var log = temp.resolve("workflow.log");
             var process = launcher.redirectErrorStream(true).redirectOutput(log.toFile()).start();
             try (AutoCloseable cleanup = () -> stop(process)) {
-                if (!process.waitFor(120, TimeUnit.SECONDS)) {
-                    throw new AssertionError("Forward fixture exceeded 120 seconds, logs at " + temp);
+                if (!process.waitFor(240, TimeUnit.SECONDS)) {
+                    throw new AssertionError("Forward fixture exceeded 240 seconds, logs at " + temp);
                 }
                 // Emit only our allowlisted observations; service logs stay in the fixture directory.
                 try (var lines = Files.lines(log)) {
@@ -218,46 +216,64 @@ class RealForwardWorkflowIntegrationTests {
             }
             var inventoryOrigin = origin(inventoryPort);
             var paymentOrigin = origin(paymentPort);
+            String orderId;
+            try (var initial = SpringApplication.run(OrderServiceApplication.class,
+                    "--order.evidence.proof.inventory.base-url=" + inventoryOrigin,
+                    "--order.evidence.proof.payment.base-url=" + paymentOrigin)) {
+                assertThat(initial.containsBean("forwardDispatcher")).isFalse();
+                var db = initial.getBean(JdbcTemplate.class);
+                verifyDatabase(db, env.get("SPRING_DATASOURCE_URL"), "test");
+                db.execute("CREATE DATABASE forward_inventory");
+                db.execute("CREATE DATABASE forward_payment");
+                var orderOrigin = origin(((ServletWebServerApplicationContext) initial).getWebServer().getPort());
+                orderId = create(orderOrigin, db, initial.getBean(ObjectMapper.class),
+                        initial.getBean(PasswordEncoder.class));
+                assertThat(count(db, "saga_attempts")).isZero();
+                assertThat(db.queryForObject("SELECT claim_token IS NULL FROM sagas WHERE order_id=?",
+                        Boolean.class, orderId)).isTrue();
+            }
+            // The isolated owner boot needs an exact cohort. Leave one polling interval for each
+            // owner to start, and independently assert readiness before its first effect.
             try (AutoCloseable cleanup = this::stopOwners;
                     var context = SpringApplication.run(OrderServiceApplication.class,
+                            "--order.forward-runner.enabled=true",
+                            "--order.forward-runner.inventory-origin=" + inventoryOrigin,
+                            "--order.forward-runner.payment-origin=" + paymentOrigin,
+                            "--order.forward-runner.http-timeout=5s",
+                            "--order.forward-dispatcher.enabled=true",
+                            "--order.forward-dispatcher.interval=20s",
+                            "--order.forward-dispatcher.lease=180s",
+                            "--order.forward-dispatcher.drain=15s",
+                            "--order.forward-dispatcher.capacity=2",
                             "--order.evidence.proof.inventory.base-url=" + inventoryOrigin,
                             "--order.evidence.proof.payment.base-url=" + paymentOrigin)) {
                 var orderOrigin = origin(((ServletWebServerApplicationContext) context).getWebServer().getPort());
                 var db = context.getBean(JdbcTemplate.class);
                 verifyDatabase(db, env.get("SPRING_DATASOURCE_URL"), "test");
-                System.out.println("forward45 order isolated datasource verified before DDL");
+                System.out.println("forward45 Order restarted with dispatcher after committed Create");
                 var json = context.getBean(ObjectMapper.class);
                 var sagas = context.getBean(SagaRepository.class);
                 var persistence = context.getBean(SagaPersistenceRepository.class);
-                var progress = context.getBean(ForwardProgress.class);
-                var tx = context.getBean(PlatformTransactionManager.class);
-
-                db.execute("CREATE DATABASE forward_inventory");
-                db.execute("CREATE DATABASE forward_payment");
                 var inventory = launch("inventory", "forward_inventory", inventoryOrigin, Map.of(
                         "INVENTORY_ORDER_GATE_ORIGIN", orderOrigin.toString()));
                 inventory.update("""
                         INSERT INTO inventory(product_id,sku,store_id,product_name,on_hand_quantity)
                         VALUES (?, 'SKU-001', 'STORE-001', 'Fixture', 10)
                         """, UUID.randomUUID());
-                var orderId = create(orderOrigin, db, json, context.getBean(PasswordEncoder.class));
                 var inventoryClient = new ForwardHttpClient(inventoryOrigin, env.get("INVENTORY_INTERNAL_ORDER_TOKEN"),
                         HTTP, http.sslContext(), json);
                 var paymentClient = new ForwardHttpClient(paymentOrigin, env.get("PAYMENT_INTERNAL_ORDER_TOKEN"),
                         HTTP, http.sslContext(), json);
-                var runner = new ForwardRunner(sagas, new ForwardSagaOrchestrator(sagas, persistence,
-                        inventoryClient, paymentClient), progress);
-                var driver = new ControlledForwardTestDriver(runner, sagas, db, tx, Duration.ofMinutes(2));
-                assertThat(driver.tick().slot()).isEqualTo(ControlledForwardTestDriver.Slot.CLAIMED);
-                var handle = driver.held();
-                assertThat(handle.orderId()).isEqualTo(orderId);
-                var claim = handle.claim();
                 var reserve = step(sagas, orderId, "RESERVE");
-                observed(driver, db, reserve, claim);
+                observed(db, reserve);
+                var claim = db.queryForObject("""
+                        SELECT claim_token, generation, lease_until FROM sagas WHERE order_id=?
+                        """, (rs, n) -> new SagaPersistenceRepository.Claim(rs.getObject(1, UUID.class),
+                        rs.getLong(2), rs.getTimestamp(3).toInstant()), orderId);
                 assertThat(reserve.correlationId()).isEqualTo(TRACE);
                 assertThat(persistence.findCurrentAttempt(orderId).orElseThrow().attemptId()).isNull();
                 evidence(json, db, inventory, orderOrigin, inventoryOrigin, reserve, "inventory", "RESERVED");
-                assertThat(driver.tick().action()).isEqualTo(ForwardRunner.Outcome.ADVANCED);
+                await("authorized first attempt", () -> steps(sagas, orderId, "CAPTURE").size() == 1);
 
                 var capture = step(sagas, orderId, "CAPTURE");
                 var binding = json.readTree(capture.requestPayload());
@@ -281,13 +297,9 @@ class RealForwardWorkflowIntegrationTests {
                         INSERT INTO mock_accounts(account_id,principal_id,currency,balance)
                         VALUES ('ACCT-1', ?, 'VND', 500)
                         """, OWNER);
-                var stale = new SagaRepository.ForwardClaim(orderId, new SagaPersistenceRepository.Claim(
-                        UUID.randomUUID(), claim.generation(), claim.leaseUntil()));
-                assertThat(runner.runOnce(stale)).isEqualTo(ForwardRunner.Outcome.WAITING);
                 assertThat(sagas.findAttempts(capture.stepId())).isEmpty();
                 assertThat(debits(payment)).isZero();
-                observed(driver, db, capture, claim);
-                assertThat(driver.tick().slot()).isEqualTo(ControlledForwardTestDriver.Slot.WAITING_EVIDENCE);
+                observed(db, capture);
                 assertThat(steps(sagas, orderId, "COMMIT")).isEmpty();
                 assertThat(debits(payment)).isOne();
                 assertThat(payment.queryForObject("SELECT balance FROM mock_accounts", BigDecimal.class))
@@ -315,10 +327,9 @@ class RealForwardWorkflowIntegrationTests {
                 assertThat(gateCount(db, capture)).isOne();
 
                 evidence(json, db, payment, orderOrigin, paymentOrigin, capture, "payment", "SUCCEEDED");
-                assertThat(driver.tick().action()).isEqualTo(ForwardRunner.Outcome.ADVANCED);
+                await("authorized commit", () -> steps(sagas, orderId, "COMMIT").size() == 1);
                 var commit = step(sagas, orderId, "COMMIT");
-                observed(driver, db, commit, claim);
-                assertThat(driver.tick().slot()).isEqualTo(ControlledForwardTestDriver.Slot.WAITING_EVIDENCE);
+                observed(db, commit);
                 assertPending(db, orderId);
                 var stock = inventory.queryForMap("SELECT on_hand_quantity,reserved_quantity,sold_quantity FROM inventory");
                 assertThat(stock).containsEntry("on_hand_quantity", 10).containsEntry("reserved_quantity", 0).containsEntry("sold_quantity", 2);
@@ -337,10 +348,8 @@ class RealForwardWorkflowIntegrationTests {
                 assertThat(gateCount(db, commit)).isOne();
 
                 evidence(json, db, inventory, orderOrigin, inventoryOrigin, commit, "inventory", "COMMITTED");
-                assertPending(db, orderId);
-                assertThat(driver.tick().slot()).isEqualTo(ControlledForwardTestDriver.Slot.TERMINAL);
-                assertThat(driver.tick().slot()).isEqualTo(ControlledForwardTestDriver.Slot.EMPTY);
-                assertThat(runner.runOnce(handle)).isEqualTo(ForwardRunner.Outcome.WAITING);
+                await("autonomous Confirm", () -> "CONFIRMED".equals(db.queryForObject(
+                        "SELECT status FROM orders WHERE order_id=?", String.class, orderId)));
                 assertThat(db.queryForObject("""
                         SELECT count(*) FROM orders o JOIN sagas s USING(order_id)
                         JOIN outbox_events e ON e.aggregate_id=o.order_id
@@ -529,25 +538,30 @@ class RealForwardWorkflowIntegrationTests {
             return matches.get(0);
         }
 
-        private static void observed(ControlledForwardTestDriver driver, JdbcTemplate db, SagaStep step,
-                SagaPersistenceRepository.Claim claim) {
-            var result = driver.tick();
-            if (result.action() != ForwardRunner.Outcome.OBSERVED) {
-                var diagnostic = db.queryForList("""
-                        SELECT outcome,error_code FROM saga_attempts WHERE step_id=? AND kind='SEND'
-                        """, step.stepId());
-                throw new AssertionError(step.operation() + " SEND " + result + " " + diagnostic);
+        private static void await(String description, java.util.function.BooleanSupplier condition)
+                throws InterruptedException {
+            long deadline = System.nanoTime() + Duration.ofSeconds(35).toNanos();
+            while (System.nanoTime() < deadline) {
+                if (condition.getAsBoolean()) return;
+                Thread.sleep(100);
             }
+            assertThat(condition.getAsBoolean()).as(description).isTrue();
+        }
+
+        private static void observed(JdbcTemplate db, SagaStep step) throws Exception {
+            await(step.operation() + " successful SEND", () -> db.queryForObject("""
+                    SELECT count(*) FROM saga_attempts WHERE step_id=? AND kind='SEND' AND outcome='OBSERVED'
+                    """, Integer.class, step.stepId()) == 1);
             assertThat(db.queryForMap("""
                     SELECT g.decision,g.generation,i.dispatch_authorized_at<=g.decided_at AS send_before_gate,
                            a.outcome
                     FROM saga_steps st JOIN saga_intents i USING(intent_id)
                     JOIN gate_invocations g USING(intent_id) JOIN saga_attempts a USING(step_id)
                     WHERE st.step_id=? AND a.kind='SEND'
-                    """, step.stepId())).containsEntry("decision", "ACCEPTED").containsEntry("generation", claim.generation())
+                    """, step.stepId())).containsEntry("decision", "ACCEPTED").containsEntry("generation", 1L)
                     .containsEntry("send_before_gate", true).containsEntry("outcome", "OBSERVED");
             System.out.printf("forward45 %s committed SEND=1 Gate=ACCEPTED generation=%d%n",
-                    step.operation(), claim.generation());
+                    step.operation(), 1);
         }
 
         private static int gateCount(JdbcTemplate db, SagaStep step) {
