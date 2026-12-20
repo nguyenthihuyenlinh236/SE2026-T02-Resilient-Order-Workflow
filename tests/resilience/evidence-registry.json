@@ -959,5 +959,27 @@
     "test": "EvidenceReceiverRestartTests.recoverBothFirstReceiptsAfterOrderProcessLoss",
     "command": "mvn -B -pl order-service -am -Dtest=EvidenceReceiverRestartTests,OrderGateAuthorityIntegrationTests -Dtest.evidence.receiver.restart=true -Dsurefire.failIfNoSpecifiedTests=false test",
     "config": "Java 17, postgres:16-alpine, isolated owner fixtures, Order receiver JVM restart, f01-experimental Payment proof adapter, opt-in"
+  },
+  {
+    "id": "h08-create-timestamps-offline",
+    "requirements": [
+      "AC-01.1"
+    ],
+    "owner": "vuha410",
+    "source": "#32/#193 H08-G02 integrated via aa6e44592c0178a67c04b151f1fdc25b2cf60224 (final HEAD 3f187a4f41a7373c594d5e1d92a7fa7d8adc850c)",
+    "source_sha": "25faa35b67df9430de5ac7489242c83fa7c9c182",
+    "scope": "diagnostic",
+    "provenance": "reported",
+    "expected": "Validate complete UTC Z timestamps and strict createdAt < expireAt ordering in the Create response, preserving fractional precision.",
+    "actual": "H08-G02 handoff reports 30/30 offline H08 tests including valid UTC Z timestamps, rejection of missing timezone, offsets, malformed values, invalid calendar dates and invalid ordering, with a positive submicrosecond case. O08 21/21 reported separately.",
+    "status": "PASS",
+    "evidence_url": "https://github.com/nguyenthihuyenlinh236/SE2026-T02-Resilient-Order-Workflow/issues/32#issuecomment-7871616729",
+    "limitations": "Offline synthetic Create response assertions only. Python results were reported before sync. The H08 files were unchanged through final HEAD and merge. Hosted Maven checkout bed3f09baf725db7fde7804ef002ea8e7364dd54 is separate. No runtime Create/Get, TTL, replay, authorization, composition or HP acceptance.",
+    "blocker": "Independent runtime acceptance and HP1/HP2 remain blocked.",
+    "test": "HarnessTests.test_create_timestamps",
+    "command": "python3 -B -m unittest discover -s tests/happy-path -v",
+    "config": "Offline H08-G02 synthetic Create timestamp regression, no live services",
+    "tested_base": "6805100d70756fc8980d073ad1e7f51502d2c231",
+    "tested_checkout": "25faa35b67df9430de5ac7489242c83fa7c9c182"
   }
 ]
