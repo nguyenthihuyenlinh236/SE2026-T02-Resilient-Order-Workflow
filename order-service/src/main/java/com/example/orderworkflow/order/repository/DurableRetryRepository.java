@@ -259,7 +259,16 @@ public class DurableRetryRepository {
         return action == Action.PAYMENT_FAST_QUERY || action == Action.PAYMENT_SLOW_QUERY;
     }
 
+    @org.springframework.beans.factory.annotation.Value("${order.closure.enabled:false}")
+    private boolean closureEnabled;
+
     private boolean executable(Step step) {
+        if (step.operation() == Operation.CLOSURE) {
+            if (!closureEnabled) return false;
+            var history = new ClosureHistory(jdbc, json);
+            history.load(step.intentId(), false, true);
+            if (!history.canSend(step.intentId(), step.saga().claim().generation())) return false;
+        }
         Action action = step.slot().action();
         if (action == Action.SEND) {
             return step.state().sends() < 5 && sagas.findDurableDispatch(step.id(), step.saga())
@@ -440,8 +449,15 @@ public class DurableRetryRepository {
     }
 
     private boolean evidence(Step step, UUID id, String status) {
+        if (step.operation()==Operation.CLOSURE) {
+            return jdbc.queryForObject("""
+                    SELECT EXISTS(SELECT FROM covered_order_evidence e JOIN closure_evidence_bindings l USING(evidence_id)
+                    WHERE l.c_intent_id=? AND e.status='NO_EFFECT' AND (?::uuid IS NULL OR e.evidence_id=?)
+                      AND (?::text IS NULL OR e.status=?))
+                    """,Boolean.class,step.intentId(),id,id,status,status);
+        }
         return Boolean.TRUE.equals(jdbc.queryForObject("""
-                SELECT EXISTS(SELECT 1 FROM verified_evidence WHERE intent_id=? AND command_id=?
+                SELECT EXISTS(SELECT 1 FROM covered_order_evidence WHERE intent_id=? AND command_id=?
                     AND command_payload_hash=? AND evidence_hash IS NOT NULL
                     AND status NOT IN ('UNKNOWN','IN_PROGRESS','EFFECT_UNRESOLVED','EFFECT_FOUND')
                     AND (?::uuid IS NULL OR evidence_id=?) AND (?::text IS NULL OR status=?))

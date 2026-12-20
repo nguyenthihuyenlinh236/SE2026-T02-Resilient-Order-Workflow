@@ -46,7 +46,7 @@ public class OrderGateController {
             @RequestHeader("X-Correlation-Id") String correlationId,
             @RequestHeader("X-Command-Id") String commandHeader,
             @RequestHeader("Idempotency-Key") List<String> keys,
-            @RequestBody byte[] wire) {
+            jakarta.servlet.http.HttpServletRequest http, @RequestBody byte[] wire) {
         if (keys.size() != 1) invalid();
         String key = keys.get(0);
         ObjectNode body = object(wire);
@@ -75,7 +75,24 @@ public class OrderGateController {
                 uuid(body, "invocationId"), orderId, uuid(body, "intentId"), operation,
                 canonicalUuid(commandText), target, attemptId, payloadHash, uuid(body, "claimToken"),
                 positiveLong(body, "generation"), destination);
-        return authority.decide(principal.serviceId(), key, correlationId, invocation);
+        String hash = null;
+        if ("CLOSURE".equals(operation)) {
+            UUID intent = canonicalUuid(single(http, "X-Closure-Intent-Id"));
+            UUID command = canonicalUuid(single(http, "X-Closure-Command-Id"));
+            hash = single(http, "X-Closure-Request-Hash");
+            if (!intent.equals(invocation.intentId()) || !command.equals(invocation.commandId()))
+                throw new OrderException(400, "HEADER_BODY_MISMATCH", "Closure identity mismatch");
+            if (!HASH.matcher(hash).matches())
+                throw new OrderException(400, "INVALID_PAYLOAD_HASH", "Invalid Closure hash");
+        } else if (http.getHeader("X-Closure-Intent-Id") != null || http.getHeader("X-Closure-Command-Id") != null
+                || http.getHeader("X-Closure-Request-Hash") != null) invalid();
+        return authority.decide(principal.serviceId(), key, correlationId, invocation, hash);
+    }
+
+    private static String single(jakarta.servlet.http.HttpServletRequest http, String name) {
+        var values = java.util.Collections.list(http.getHeaders(name));
+        if (values.size()!=1 || !PRINTABLE.matcher(values.get(0)).matches() || values.get(0).contains(",")) invalid();
+        return values.get(0);
     }
 
     @GetMapping(value = "/{invocationId}", produces = MediaType.APPLICATION_JSON_VALUE)

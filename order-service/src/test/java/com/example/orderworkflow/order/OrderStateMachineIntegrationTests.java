@@ -92,7 +92,7 @@ class OrderStateMachineIntegrationTests {
         jdbc.execute("DROP FUNCTION IF EXISTS fail_outbox_insert()");
         jdbc.execute("DROP TRIGGER IF EXISTS fail_attempt_trigger ON saga_attempts");
         jdbc.execute("DROP FUNCTION IF EXISTS fail_attempt_insert()");
-        jdbc.execute("TRUNCATE order_payment_attempt_requests, saga_audit,saga_obligations,verified_evidence,gate_invocations,"
+        jdbc.execute("TRUNCATE closure_evidence_bindings, closure_gate_bindings, closure_dispatch_sends, closure_dispatch_bindings, order_payment_attempt_requests, saga_audit,saga_obligations,verified_evidence,gate_invocations,"
                 + "saga_attempts,saga_steps,saga_intents,payment_attempts,payment_obligations,"
                 + "sagas,outbox_events,order_items,order_idempotency,idempotency_records,orders,users,product_catalog");
     }
@@ -1607,6 +1607,7 @@ class OrderStateMachineIntegrationTests {
                 .isInstanceOf(IllegalArgumentException.class);
         var journal = new ClosureJournal("CLOSURE-1", key, holder.generation(), closedAt, null);
         assertThat(persistence.recordClosureEvidence(id, proof, journal)).isTrue();
+        com.example.orderworkflow.order.DownstreamClosureFixture.observe(jdbc, proof.id());
         assertThat(persistence.recordClosureEvidence(id, proof, journal)).isFalse();
         var expiry = machine.claimExpired(id, holder.token(), holder.generation());
         assertThat(expiry).isNotNull();

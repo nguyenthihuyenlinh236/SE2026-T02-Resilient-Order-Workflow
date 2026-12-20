@@ -396,7 +396,11 @@ public class OrderStateRepository {
                     && !order.expiry().after(saga.now()) && capture == SagaPersistenceRepository.CaptureResolution.UNKNOWN
                     && "CAPTURE".equals(payload.path("operation").asText()) && order.attempt() != null
                     && order.attempt().toString().equals(payload.path("attemptId").asText());
-            return (compensation || technical) && closureTargetMatches(order, payload);
+            return (compensation || technical) && closureTargetMatches(order, payload)
+                    && jdbc.queryForObject("""
+                          SELECT EXISTS(SELECT FROM closure_dispatch_bindings
+                            WHERE saga_id=? AND c_intent_id=? AND o_intent_id::text=?)
+                          """, Boolean.class, saga.id(), intentId, payload.path("intentId").asText());
         }
         boolean lateRefund = "LATE_REFUND".equals(saga.branch()) && "EXPIRED".equals(order.status())
                 && "REFUND".equals(operation);
@@ -421,7 +425,7 @@ public class OrderStateRepository {
         return Boolean.TRUE.equals(jdbc.queryForObject("""
                 SELECT EXISTS(SELECT 1 FROM saga_intents i WHERE i.saga_id=? AND i.operation='COMMIT'
                   AND (i.status='LEGACY_UNVERIFIED' OR i.dispatch_authorized_at IS NOT NULL)
-                  AND NOT EXISTS (SELECT 1 FROM verified_evidence e JOIN sagas s ON s.saga_id=i.saga_id
+                  AND NOT EXISTS (SELECT 1 FROM covered_order_evidence e JOIN sagas s ON s.saga_id=i.saga_id
                     JOIN orders o ON o.order_id=s.order_id WHERE e.intent_id=i.intent_id
                       AND e.order_id=o.order_id AND e.command_id=i.command_id AND e.command_payload_hash=i.payload_hash
                       AND e.operation='COMMIT' AND e.source_service='inventory-service'
@@ -1259,7 +1263,7 @@ public class OrderStateRepository {
         if (attemptId == null) return false;
         return Boolean.TRUE.equals(jdbc.queryForObject("""
                 SELECT COUNT(DISTINCT e.status)>1
-                FROM verified_evidence e JOIN saga_intents i ON i.intent_id=e.intent_id
+                FROM covered_order_evidence e JOIN saga_intents i ON i.intent_id=e.intent_id
                 WHERE e.order_id=? AND e.payment_attempt_id=? AND i.payment_attempt_id=e.payment_attempt_id
                   AND e.operation='CAPTURE' AND i.operation=e.operation AND e.source_service='payment-service'
                   AND e.command_id=i.command_id AND e.command_payload_hash=i.payload_hash
@@ -1392,7 +1396,14 @@ public class OrderStateRepository {
                   AND (?::text IS NULL OR i.operation=?) AND (?::uuid IS NULL OR i.intent_id=?)
                   AND (i.status IN ('DISPATCH_AUTHORIZED','LEGACY_UNVERIFIED')
                        OR i.status='CLOSED' AND i.dispatch_authorized_at IS NOT NULL)
-                  AND NOT EXISTS (SELECT 1 FROM verified_evidence e WHERE e.intent_id=i.intent_id AND e.order_id=o.order_id
+                  -- Closure observations identify O. C can resolve only through the explicit link.
+                  -- EFFECT_FOUND does not remove the independent requirement to resolve O.
+                  AND NOT (i.operation='CLOSURE' AND EXISTS (
+                    SELECT FROM closure_evidence_bindings l JOIN covered_order_evidence ce USING(evidence_id)
+                    JOIN closure_dispatch_bindings b ON b.c_intent_id=l.c_intent_id
+                    WHERE l.c_intent_id=i.intent_id AND ce.intent_id=b.o_intent_id AND ce.order_id=o.order_id
+                      AND ce.status IN ('NO_EFFECT','EFFECT_FOUND') AND ce.closure_closed_at IS NOT NULL))
+                  AND NOT EXISTS (SELECT 1 FROM covered_order_evidence e WHERE e.intent_id=i.intent_id AND e.order_id=o.order_id
                     AND (?::uuid IS NULL OR e.evidence_id=?)
                     AND e.command_id=i.command_id AND e.command_payload_hash=i.payload_hash
                     AND e.evidence_hash IS NOT NULL AND e.operation=i.operation
