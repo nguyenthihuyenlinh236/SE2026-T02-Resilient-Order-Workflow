@@ -110,7 +110,7 @@ public class OrderStateMachine {
     }
 
     /** Returns the initial expiry authority after the enclosing Spring proxy commits it. */
-    @Transactional
+    @Transactional(timeoutString = "${order.gate.transaction-timeout-seconds:5}")
     public Claim claimExpiredWithAuthority(String orderId) {
         if (!TransactionAspectSupport.currentTransactionStatus().isNewTransaction()) {
             throw new IllegalStateException("Full TTL claim requires its own Order transaction");
@@ -135,7 +135,7 @@ public class OrderStateMachine {
     }
 
     /** Returns replacement authority after the Spring proxy commits the takeover. */
-    @Transactional
+    @Transactional(timeoutString = "${order.gate.transaction-timeout-seconds:5}")
     public Claim takeOverExpiredWithAuthority(String orderId, UUID oldToken, long observedGeneration) {
         if (!TransactionAspectSupport.currentTransactionStatus().isNewTransaction()) {
             throw new IllegalStateException("Full expiry takeover requires its own Order transaction");
