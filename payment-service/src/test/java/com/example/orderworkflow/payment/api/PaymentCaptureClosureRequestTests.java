@@ -136,6 +136,7 @@ class PaymentCaptureClosureRequestTests {
             "X-Closure-Intent-Id,1-0-4-8-1,VALIDATION_ERROR",
             "X-Closure-Command-Id,FFFFFFFF-0000-4000-8000-000000000001,VALIDATION_ERROR",
             "X-Closure-Request-Hash,not-hex,INVALID_PAYLOAD_HASH",
+            "X-Command-Id,1-0-4-8-1,VALIDATION_ERROR",
             "X-Command-Id,00000007-0000-4000-8000-000000000001,HEADER_BODY_MISMATCH",
             "Idempotency-Key,invalid-key,VALIDATION_ERROR"
     })
@@ -155,6 +156,49 @@ class PaymentCaptureClosureRequestTests {
         assertRejected(sample, json.writeValueAsBytes(sample.body()), expectedCode);
     }
 
+
+    private static void replaceHeader(Sample sample, String name, String value) {
+        sample.request().removeHeader(name);
+        sample.request().addHeader(name, value);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"missingAttempt", "nonNullResource", "invalidGeneration"})
+    void structuralDefectPrecedesCommandMismatchAndMalformedHash(String defect) throws Exception {
+        var sample = sample();
+        switch (defect) {
+            case "missingAttempt" -> sample.body().remove("attemptId");
+            case "nonNullResource" -> sample.body().put("resourceId", "RSV-001");
+            case "invalidGeneration" -> sample.body().put("generation", 0);
+            default -> throw new AssertionError(defect);
+        }
+        replaceHeader(sample, "X-Closure-Request-Hash", "bad-hash");
+        replaceHeader(sample, "X-Command-Id", sample.request().getHeader("X-Closure-Command-Id"));
+        assertRejected(sample, json.writeValueAsBytes(sample.body()), "VALIDATION_ERROR");
+    }
+
+    @org.junit.jupiter.api.Test
+    void canonicalCommandMismatchPrecedesMalformedHash() throws Exception {
+        var sample = sample();
+        replaceHeader(sample, "X-Closure-Request-Hash", "bad-hash");
+        replaceHeader(sample, "X-Command-Id", sample.request().getHeader("X-Closure-Command-Id"));
+        assertRejected(sample, json.writeValueAsBytes(sample.body()), "HEADER_BODY_MISMATCH");
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"attemptId", "ownerPrincipalId"})
+    void changedValidScopeWithMatchingKeyRejectsStaleHash(String field) throws Exception {
+        var sample = sample();
+        if (field.equals("attemptId")) {
+            String attempt = "00000003-0000-4000-8000-000000000002";
+            sample.body().put(field, attempt);
+            replaceHeader(sample, "Idempotency-Key", "closure:payment-service:CAPTURE:"
+                    + sample.body().required("commandId").textValue() + ":" + attempt + ":v1");
+        } else {
+            sample.body().put(field, "USER-002");
+        }
+        assertRejected(sample, json.writeValueAsBytes(sample.body()), "INVALID_PAYLOAD_HASH");
+    }
 
     private static boolean changesOnlyHashPreimage(String field) {
         return field.equals("payloadHash") || field.equals("closureId") || field.equals("ownerPrincipalId");

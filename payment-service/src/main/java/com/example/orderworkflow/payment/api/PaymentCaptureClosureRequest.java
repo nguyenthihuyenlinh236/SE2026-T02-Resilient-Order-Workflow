@@ -28,7 +28,8 @@ record PaymentCaptureClosureRequest(String closureId, String orderId, UUID oblig
     static PaymentCaptureClosureRequest parse(HttpServletRequest request, byte[] wire) {
         UUID c = uuid(header(request, "X-Closure-Intent-Id"));
         UUID command = uuid(header(request, "X-Closure-Command-Id"));
-        String k = hash(header(request, "X-Closure-Request-Hash"));
+        String rawK = header(request, "X-Closure-Request-Hash");
+        UUID commandHeader = uuid(header(request, "X-Command-Id"));
         String correlation = header(request, "X-Correlation-Id");
         if (!correlation.matches("[ -~]{1,128}")) throw invalid();
         try {
@@ -45,14 +46,15 @@ record PaymentCaptureClosureRequest(String closureId, String orderId, UUID oblig
             UUID o = uuid(body.get("intentId").textValue());
             UUID originalCommand = uuid(body.get("commandId").textValue());
             if (c.equals(o) || command.equals(originalCommand)) throw invalid();
-            if (!originalCommand.toString().equals(header(request, "X-Command-Id"))) {
-                throw new PaymentException(400, "HEADER_BODY_MISMATCH", "Original command header mismatch");
-            }
             String key = "closure:payment-service:CAPTURE:" + originalCommand + ":" + attempt + ":v1";
             if (!key.equals(header(request, "Idempotency-Key"))) throw invalid();
             UUID token = uuid(body.get("claimToken").textValue());
             var g = body.get("generation");
             if (!g.isIntegralNumber() || !g.canConvertToLong() || g.longValue() <= 0) throw invalid();
+            if (!originalCommand.equals(commandHeader)) {
+                throw new PaymentException(400, "HEADER_BODY_MISMATCH", "Original command header mismatch");
+            }
+            String k = hash(rawK);
             String h = hash(body.get("payloadHash").textValue());
             var stable = new TreeMap<String, JsonNode>();
             body.fields().forEachRemaining(entry -> stable.put(entry.getKey(), entry.getValue()));
