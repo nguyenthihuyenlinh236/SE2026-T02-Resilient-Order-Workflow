@@ -5,6 +5,7 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import static java.nio.charset.StandardCharsets.UTF_8;
 import java.nio.file.Path;
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
@@ -134,6 +135,7 @@ class InventoryClosureRequestTests {
             "X-Closure-Intent-Id,1-0-4-8-1,VALIDATION_ERROR",
             "X-Closure-Command-Id,FFFFFFFF-0000-4000-8000-000000000001,VALIDATION_ERROR",
             "X-Closure-Request-Hash,not-hex,INVALID_PAYLOAD_HASH",
+            "X-Command-Id,1-0-4-8-1,VALIDATION_ERROR",
             "X-Command-Id,00000007-0000-4000-8000-000000000001,HEADER_BODY_MISMATCH",
             "Idempotency-Key,invalid-key,VALIDATION_ERROR"
     })
@@ -153,6 +155,58 @@ class InventoryClosureRequestTests {
         assertRejected(sample, json.writeValueAsBytes(sample.body()), expectedCode);
     }
 
+
+    private static void replaceHeader(Sample sample, String name, String value) {
+        sample.request().removeHeader(name);
+        sample.request().addHeader(name, value);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"duplicateGeneration", "invalidUtf8"})
+    void malformedBodyPrecedesMalformedRequestHash(String defect) throws Exception {
+        var sample = sample("RESERVE");
+        replaceHeader(sample, "X-Closure-Request-Hash", "bad-hash");
+        String body = json.writeValueAsString(sample.body());
+        byte[] wire;
+        if (defect.equals("duplicateGeneration")) {
+            wire = (body.substring(0, body.length() - 1) + ",\"generation\":1}").getBytes(UTF_8);
+        } else {
+            wire = body.getBytes(UTF_8);
+            wire[body.indexOf("CLOSE-INV-1")] = (byte) 0xff;
+        }
+        assertRejected(sample, wire, "VALIDATION_ERROR");
+    }
+
+    @Test
+    void commandMismatchPrecedesMalformedRequestHash() throws Exception {
+        var sample = sample("RESERVE");
+        replaceHeader(sample, "X-Command-Id", sample.request().getHeader("X-Closure-Command-Id"));
+        replaceHeader(sample, "X-Closure-Request-Hash", "bad-hash");
+        assertRejected(sample, json.writeValueAsBytes(sample.body()), "HEADER_BODY_MISMATCH");
+    }
+
+    @Test
+    void invalidGenerationPrecedesCommandMismatch() throws Exception {
+        var sample = sample("RESERVE");
+        replaceHeader(sample, "X-Command-Id", sample.request().getHeader("X-Closure-Command-Id"));
+        sample.body().put("generation", 0);
+        assertRejected(sample, json.writeValueAsBytes(sample.body()), "VALIDATION_ERROR");
+    }
+
+    @Test
+    void closureCommandMustDifferFromOriginal() throws Exception {
+        var sample = sample("RESERVE");
+        replaceHeader(sample, "X-Closure-Command-Id", sample.request().getHeader("X-Command-Id"));
+        assertRejected(sample, json.writeValueAsBytes(sample.body()), "VALIDATION_ERROR");
+    }
+
+    @Test
+    void wellFormedHashMustMatchStableProjection() throws Exception {
+        var sample = sample("RESERVE");
+        String k = sample.request().getHeader("X-Closure-Request-Hash");
+        replaceHeader(sample, "X-Closure-Request-Hash", (k.startsWith("0") ? "1" : "0") + k.substring(1));
+        assertRejected(sample, json.writeValueAsBytes(sample.body()), "INVALID_PAYLOAD_HASH");
+    }
 
     private static boolean changesOnlyHashPreimage(String field) {
         return field.equals("payloadHash") || field.equals("closureId");
