@@ -1283,6 +1283,73 @@ Lỗi hash tuân §3.1.2. Tùy contract, lỗi giao thức và quyền trả `40
 
 Field contract chung: các ID dùng kiểu UUID kỹ thuật canonical hoặc Identifier theo §3.1.1, bắt buộc có mặt và theo nullable của từng schema; payloadHash là đúng 64 ký tự hex lowercase SHA-256; `generation` integer ≥1; timestamp string UTC. Gate và Evidence dùng `attemptId` của đúng Capture cho CAPTURE và của Capture thành công cho REFUND; operation Inventory dùng `attemptId: null`. Closure dùng identity của operation gốc; Capture Closure giữ đúng Attempt, obligation, owner và `resourceId: null`. Gate response dùng `reasonCode: null` khi ACCEPTED. Hash đều là SHA-256 hex lowercase. Enum operation là `RESERVE/CAPTURE/COMMIT/RELEASE/CANCEL/UNDO_COMMIT/REFUND/CLOSURE`; decision `ACCEPTED/DENIED`; closure `EFFECT_FOUND/EFFECT_UNRESOLVED/NO_EFFECT`. Field lạ hoặc null sai schema trả 400.
 
+#### CR-49-C/O — Liên kết Closure với lệnh gốc
+
+**Điều kiện áp dụng.** Đây là delta contract cho #49, #54 và #56. Chỉ áp dụng sau review độc lập về bảo mật và khóa, thống nhất API14/DB15 và tích hợp contract. Không bật route, dispatcher hoặc worker bằng việc tích hợp tài liệu. Cohort thử nghiệm cô lập mặc định tắt. Không thay đổi authority của REFUND, RELEASE hoặc UNDO_COMMIT.
+
+**Danh tính.** O là intent đã commit quyền SEND của lệnh gốc. C là intent riêng có operation `CLOSURE`, cùng Order và Saga, có UUID intent và command riêng do Order cấp một lần. Không ép `closureId` (Identifier) thành UUID, tra theo current Attempt, lấy dòng mới nhất hoặc suy C từ O. H là hash business O theo §3.1.2, đối chiếu với O, C.payload_hash và C.request_payload.payloadHash. K là hash Closure theo §3.1.2 của đúng mười trường ổn định, kể cả null, sau khi bỏ claimToken và generation. K không thay H. Key O theo §10.1. C dùng đúng key Closure ở trên. K, hai cặp UUID, hai key, closureId và scope không đổi khi retry hoặc takeover.
+
+| O | Owner xác thực | Scope bắt buộc | Null tường minh |
+|---|---|---|---|
+| RESERVE, COMMIT | inventory-service | resourceId = reservationId đã cấp | attemptId, obligationId, ownerPrincipalId |
+| CANCEL | inventory-service | resourceId = orderId | attemptId, obligationId, ownerPrincipalId |
+| CAPTURE | payment-service | obligationId, attemptId, ownerPrincipalId đã xác minh | resourceId |
+
+**Header.** Ngoài §3.4, hai POST trong bảng dưới bắt buộc cùng bộ ba giá trị. Tên header không phân biệt hoa thường. Sau khi parse HTTP, mỗi tên phải có đúng một giá trị đơn, cấm thiếu, rỗng, lặp kể cả cùng giá trị, danh sách nối bằng dấu phẩy, whitespace trong giá trị hoặc ép kiểu. UUID phải round-trip theo §3.1.1. Không truyền bộ này trên Gate khác, GET, Evidence hoặc business POST khác. Từ chối khi sai ngữ cảnh.
+
+| Header | Giá trị |
+|---|---|
+| `X-Closure-Intent-Id` | C.intentId, UUID canonical, khác O.intentId |
+| `X-Closure-Command-Id` | C.commandId, UUID canonical, khác O.commandId |
+| `X-Closure-Request-Hash` | K, đúng 64 ký tự hex thường |
+
+| POST | Body chính xác theo §13.4 | X-Command-Id | Idempotency-Key |
+|---|---|---|---|
+| Order → owner `/internal/v1/operation-closures` | 12 trường, intentId, operation, commandId của O, payloadHash = H | O.commandId | `closure:{service}:{O.operation}:{O.commandId}:{attemptId-or-resource}:v1` |
+| Owner → Order `/internal/v1/saga/gate-invocations` | 11 trường, intentId và commandId của C khớp header, operation = CLOSURE, payloadHash = H | C.commandId | `gate:{C.intentId}:{targetTransactionId}:v1` |
+
+Giữ nguyên orderId, attemptId (hoặc null), claimToken, generation và X-Correlation-Id trên hai chặng của cùng lần gọi. Owner tự cấp invocationId và targetTransactionId mới cho từng transaction, đặt destinationService theo service đã xác thực. Không chuyển tiếp Authorization. Mỗi chiều dùng credential riêng qua HTTPS đến origin cấu hình cố định, không redirect, không dùng Cookie, session, CSRF hoặc header tự khai làm quyền. Xác thực caller và role trước mọi replay. Không log token, credential hoặc payload.
+
+**Thứ tự xử lý**
+
+1. Order commit C và binding theo [DB15 §14.5](15-database-design.md#145-transaction-sql-chuẩn). Mỗi SEND cần trace và dispatch generation đã commit trước I/O. Không giữ transaction Order khi gọi owner. Kiểm tra O đầy đủ trước khi chấp nhận H, kể cả tập trường, key, thứ tự và nhóm SKU, store, commitId, reason CANCEL, Attempt, consent, principal, amount và currency từ snapshot độc lập. Không sửa payload lỗi để khớp hash.
+2. Owner kiểm caller Order, header, schema, key, H tham chiếu nếu có và tự tính K trước replay. So toàn bộ binding bất biến với journal. Exact final trả lại snapshot cũ kể cả khi generation thay đổi, không nâng coverage. Nếu chưa final, khóa cùng guard như O, đọc lại trước ghi. Nếu thiếu O, không lấy tuple tự khai làm bằng chứng. Chỉ Gate xác nhận đúng binding mới cho phép ghi dưới guard. Không tạo Attempt để có khóa. Không gọi Order lookup thứ hai dưới khóa.
+3. Gate xác thực owner theo O. So header C với body Gate, tính lại K từ binding đã lưu, kiểm H, key, scope, cùng Saga và owner. Hash Gate §3.1.2 vẫn trên toàn body. Replay yêu cầu **đồng thời** đúng hash Gate, tuple ba header đã kiểm với binding bất biến, caller, key, invocation và target. Không chấp nhận decision legacy thiếu liên kết. Replay đúng trả nguyên quyết định cũ, không cấp quyền mới. Invocation mới phải kiểm lại nhánh, trạng thái, TTL, lease, token và generation bằng DB clock sau khóa. C.dispatch_generation phải bằng g của claim hiện hành, O đã SEND với latest dispatch ≤ g. Giữ điều kiện compensation hợp lệ hoặc duy nhất Closure kỹ thuật CAPTURE UNKNOWN đúng Attempt khi PENDING đã đến hạn, không cho forward. Không gọi ngược owner.
+4. Owner chỉ commit với response Gate đúng schema, invocationId, generation, decisionId hợp lệ và ACCEPTED của transaction đang mở. Giữ ngoại lệ gọi Gate dưới khóa đích của Architecture 17 §Gate, không mở rộng ngân sách, pool hoặc retry. DENIED, timeout, mất response hay sai binding phải rollback toàn bộ ghi đích. GET decision chỉ đối soát. Transaction mới dùng invocation và target mới. Commit guard, journal, proof và tombstone khi cần trong cùng transaction trước khi trả kết quả. Giữ nguyên response Gate, response Closure và hai GET §13.4. GET Closure theo closureId đã gắn key, không nhận token claim.
+5. Evidence giữ nguyên 16 trường và GET proof 20 trường ở dưới. Dùng identity O, commandKey O, không thay bằng C. Dedupe xác thực theo source trước B0. B0 chỉ đọc đúng version đã commit, ngoài transaction Order. Owner phải chứng minh liên kết với transaction đã commit theo DB15 trước khi trả proof. Order kiểm K, H, C, O, lịch sử ACCEPTED tương ứng và latest dispatch dưới khóa trước ghi. Không yêu cầu worker gửi Evidence còn lease. Không hồi sinh quyền của worker stale.
+6. NO_EFFECT đòi guard thật và `closedGeneration = closure.generation >= latestDispatch(O)`. Không lấy generation hiện tại thay generation lịch sử. EFFECT_FOUND giữ effectId và proof gốc riêng, không chuyển thành SUCCEEDED. EFFECT_UNRESOLVED giữ mở và query tiếp. Closure không cấp Attempt, Refund, SEND, nhánh hoặc terminal Outbox. Không có proof, timeout và 404 đều không chứng minh no-effect.
+
+**Lỗi theo thứ tự kiểm tra.** Không thay tập lỗi của các route khác.
+
+| Điều kiện | Kết quả |
+|---|---|
+| Thiếu, lặp hoặc sai credential / service không có quyền | 401 UNAUTHENTICATED / 403 FORBIDDEN |
+| Thiếu/lặp header Closure, UUID sai, sai schema hoặc gửi sai ngữ cảnh | 400 VALIDATION_ERROR |
+| Header và body không khớp về ID hoặc tracing | 400 HEADER_BODY_MISMATCH |
+| H hoặc K sai định dạng, sai preimage hay tham chiếu của đúng intent | 400 INVALID_PAYLOAD_HASH |
+| Không có identity đúng scope khi lookup | 404 INTENT_OR_RESOURCE_NOT_FOUND |
+| Preimage hợp lệ nhưng key, closureId, cặp C, invocation hoặc target đã gắn snapshot khác | 409 IDEMPOTENCY_KEY_CONFLICT |
+| Fencing thất bại với invocation hợp lệ | Gate 200 DENIED với reasonCode hiện hành. Owner rollback, trả 409 STALE_GENERATION hoặc GATE_DENIED |
+| Không thể xác minh, binding legacy thiếu dữ liệu, lỗi hạ tầng hoặc timeout upstream | 503 SERVICE_UNAVAILABLE nếu còn trả được response, giữ nghĩa vụ mở |
+
+[Bộ vector liên dịch vụ](../../order-service/src/test/resources/closure-contract/commands.json) dùng dữ liệu tổng hợp, không chứa credential. Xem ví dụ Capture bên dưới. Không coi vector là bằng chứng endpoint live.
+
+**Bảng kiểm liên dịch vụ bắt buộc trước khi bật cohort** (chạy cho cả bốn vector, trừ ca riêng theo owner). Mỗi ca từ chối phải kiểm tra snapshot hai DB, chỉ cho phép audit và decision đúng quy định. Không dùng response thiếu effect để suy tombstone.
+
+| Đầu vào hoặc lịch cạnh tranh | Quan sát bắt buộc |
+|---|---|
+| Bỏ lần lượt từng header, hai dòng cùng tên khác casing, giá trị ghép hoặc header trên POST khác | 400, không có Gate ACCEPTED mới |
+| Đổi ID của C ở Gate nhưng giữ header, đổi X-Command-Id O thành C ở Closure | 400 HEADER_BODY_MISMATCH |
+| Thay H hoặc K một chữ số, đổi principal, resource hoặc Attempt mà giữ K | 400 INVALID_PAYLOAD_HASH khi kiểm preimage sai. Nếu tính lại K trên scope sai thì không được cấp Gate |
+| O có H/K tự nhất quán nhưng thiếu commitId, SKU lặp, reason sai hoặc amount/currency khác snapshot | Từ chối trước quyền, không tự sửa payload |
+| Đổi credential giữa hai chặng hoặc service khác gọi đúng key đã final | 401 hoặc 403 trước replay, không tiết lộ snapshot |
+| Giữ khóa rồi takeover hoặc hết TTL, response ACCEPTED bị mất | DB clock sau khóa, rollback đích khi không nhận ACCEPTED, transaction mới có invocation và target mới |
+| C và O cùng tranh guard theo cả hai thứ tự, journal IN_PROGRESS, lỗi giữa các lần ghi | Chỉ effect hợp lệ hoặc guard bao phủ thắng, trạng thái chưa rõ giữ mở, lỗi rollback toàn bộ |
+| B0 timeout/404, proof sai version, g thấp hơn latest O, duplicate sau restart | Không suy no-effect. Exact duplicate đã lưu giữ receivedAt, không gọi B0 lại |
+| Duplicate Closure ATT-1 sau ATT-2, g lớn hơn snapshot final | Trả đúng snapshot ATT-1. Giữ nguyên closedGeneration, journal ATT-2, current pointer và số debit |
+
+#### Ví dụ command, Gate và Closure
+
 Ví dụ Commit request với `X-Command-Id: 00000002-0000-4000-8000-000000000007`, `X-Correlation-Id: corr-ord-001`, `Idempotency-Key: inventory:commit:ORD-001:RSV-001:v1`:
 
 ```json
@@ -1326,6 +1393,14 @@ Ví dụ Gate invocation và response cho Commit trên: key `gate:00000001-0000-
   "decidedAt": "2026-12-03T08:00:05Z",
   "generation": 7
 }
+```
+
+Ví dụ Capture Closure dưới đây dùng thêm ba header sau và `X-Command-Id` của O. Khi gọi Gate, giữ nguyên bộ ba và chuyển `X-Command-Id` sang command của C.
+
+```http
+X-Closure-Intent-Id: 00000006-0000-4000-8000-000000000004
+X-Closure-Command-Id: 00000007-0000-4000-8000-000000000004
+X-Closure-Request-Hash: e75276a5f8cd152caa336c5f4b98af00f7578a1ef7ba9f21ff9ae988ac5c1fce
 ```
 
 Ví dụ Capture Closure, key `closure:payment-service:CAPTURE:00000002-0000-4000-8000-000000000004:00000003-0000-4000-8000-000000000001:v1`:
