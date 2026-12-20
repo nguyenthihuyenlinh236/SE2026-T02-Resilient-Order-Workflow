@@ -26,7 +26,7 @@ jobs:
         shell: bash
         run: |
           python3 - <<'PY'
-          import json, os, urllib.request
+          import json, os, urllib.error, urllib.request
           repo = os.environ["GITHUB_REPOSITORY"]
           owner, name = repo.split("/")
           if not os.environ.get("UPDATE_TOKEN"):
@@ -39,12 +39,28 @@ jobs:
                            "Content-Type": "application/json",
                            "X-GitHub-Api-Version": "2022-11-28"}, method=method)
               with urllib.request.urlopen(req, timeout=30) as response:
+                  if method == "PUT":
+                      if response.status != 202:
+                          raise ValueError("unexpected update status")
+                      return
                   return json.load(response)
           fields = """
             number createdAt isDraft state baseRefName headRefName headRefOid
             isCrossRepository reviewDecision mergeStateStatus mergeable
             autoMergeRequest { enabledAt }
-            commits(last: 1) { nodes { commit { oid statusCheckRollup { state } } } }
+            author { login }
+            latestOpinionatedReviews(first:50) {
+              pageInfo { hasNextPage }
+              nodes { state authorAssociation author { login } }
+            }
+            commits(last:1) { nodes { commit { oid statusCheckRollup {
+              state contexts(first:50) {
+                pageInfo { hasNextPage }
+                nodes { ... on CheckRun {
+                  name status conclusion checkSuite { app { databaseId } commit { oid } }
+                } }
+              }
+            } } } }
           """
           query = """query($owner:String!, $name:String!, $cursor:String) {
             repository(owner:$owner,name:$name) {
@@ -60,56 +76,91 @@ jobs:
               if result.get("errors"):
                   raise RuntimeError("GraphQL query failed; no update")
               return result["data"]["repository"]
-          def eligible(p):
-              return (p["state"] == "OPEN" and not p["isDraft"]
-                      and not p["isCrossRepository"] and p["baseRefName"] == "dev"
-                      and p["headRefName"] not in ("dev", "main")
-                      and p["reviewDecision"] == "APPROVED" and p["autoMergeRequest"] is not None)
-          def check_state(p):
+          def reason(p):
+              if (p["state"] != "OPEN" or p["isDraft"] or p["isCrossRepository"]
+                      or p["baseRefName"] != "dev" or p["headRefName"] in ("dev", "main")):
+                  return "outside open same-repo non-draft scope"
+              reviews = p["latestOpinionatedReviews"]
+              if reviews["pageInfo"]["hasNextPage"] or any(
+                      r["state"] == "CHANGES_REQUESTED" for r in reviews["nodes"]):
+                  return "incomplete reviews or changes requested"
+              if p["reviewDecision"] != "APPROVED" or not any(
+                      r["state"] == "APPROVED" and r["authorAssociation"] in ("OWNER","MEMBER","COLLABORATOR")
+                      and r["author"] and r["author"] != p["author"] for r in reviews["nodes"]):
+                  return "missing independent approval"
+              if not p["autoMergeRequest"]:
+                  return "auto-merge disabled"
+              if p["mergeable"] != "MERGEABLE" or p["mergeStateStatus"] not in ("BEHIND","CLEAN","BLOCKED"):
+                  return f"mergeable={p['mergeable']} state={p['mergeStateStatus']}"
               nodes = p["commits"]["nodes"]
               if len(nodes) != 1 or nodes[0]["commit"]["oid"] != p["headRefOid"]:
-                  return None
-              return (nodes[0]["commit"]["statusCheckRollup"] or {}).get("state")
-          def green(p):
-              return check_state(p) == "SUCCESS"
-          def candidate(p):
-              if not eligible(p):
-                  print(f"PR #{p['number']}: skip eligibility review={p['reviewDecision']} auto_merge={p['autoMergeRequest'] is not None}")
-                  return False
-              if p["mergeable"] != "MERGEABLE" or not green(p):
-                  print(f"PR #{p['number']}: skip mergeable={p['mergeable']} checks={check_state(p)}")
-                  return False
-              if p["mergeStateStatus"] not in ("BEHIND", "CLEAN", "BLOCKED"):
-                  print(f"PR #{p['number']}: skip state={p['mergeStateStatus']}")
-                  return False
+                  return "missing or stale HEAD"
+              rollup = nodes[0]["commit"]["statusCheckRollup"]
+              if not rollup or rollup["state"] != "SUCCESS":
+                  return f"checks={rollup and rollup['state']}"
+              contexts = rollup["contexts"]
+              # Ruleset 25976087 requires the GitHub Actions job on this exact HEAD.
+              jobs = [c for c in contexts["nodes"] if c.get("name") == "Maven build and test"]
+              if contexts["pageInfo"]["hasNextPage"] or len(jobs) != 1:
+                  return "incomplete contexts or missing/ambiguous Maven check"
+              job = jobs[0]
+              suite = job["checkSuite"]
+              if suite["commit"]["oid"] != p["headRefOid"] or (suite["app"] or {}).get("databaseId") != 15368:
+                  return "stale Maven check or unexpected app"
+              if job["status"] != "COMPLETED" or job["conclusion"] != "SUCCESS":
+                  return f"Maven={job['status']}/{job['conclusion']}"
               comparison = request("https://api.github.com/repos/" + repo + "/compare/dev..." + p["headRefOid"],
                                    os.environ["READ_TOKEN"], None, "GET")
               behind = comparison["behind_by"]
-              print(f"PR #{p['number']}: behind={behind}")
-              return behind > 0
-          prs, cursor = [], None
-          while True:
-              page = graphql(query, {"owner":owner,"name":name,"cursor":cursor})["pullRequests"]
-              prs.extend(page["nodes"])
-              if not page["pageInfo"]["hasNextPage"]:
-                  break
-              cursor = page["pageInfo"]["endCursor"]
-          candidates = sorted((p for p in prs if candidate(p)),
-                              key=lambda p:(p["autoMergeRequest"]["enabledAt"],p["number"]))
-          if not candidates:
-              print("No eligible behind PR")
-              raise SystemExit(0)
-          selected = candidates[0]
+              if type(behind) is not int or behind <= 0:
+                  return "not behind dev"
+              print(f"PR #{p['number']}: state={p['mergeStateStatus']} behind={behind}")
+
           fresh_query = """query($owner:String!, $name:String!, $number:Int!) {
             repository(owner:$owner,name:$name) {
               pullRequest(number:$number) { """ + fields + """ }
             }
           }"""
-          p = graphql(fresh_query, {"owner":owner,"name":name,"number":selected["number"]})["pullRequest"]
-          if not (p and p["headRefOid"] == selected["headRefOid"] and candidate(p)):
-              print("Candidate changed; retry on next invocation")
-              raise SystemExit(0)
-          request("https://api.github.com/repos/" + repo + "/pulls/" + str(p["number"]) + "/update-branch",
-                  os.environ["UPDATE_TOKEN"], {"expected_head_sha":p["headRefOid"]}, "PUT")
-          print("Update requested for PR #" + str(p["number"]) + "; GitHub handles checks and auto-merge")
+          variables = {"owner":owner, "name":name}
+          prs, cursor = [], None
+          while True:
+              try:
+                  page = graphql(query, dict(variables, cursor=cursor))["pullRequests"]
+              except (OSError, ValueError, KeyError, TypeError, RuntimeError) as exc:
+                  raise SystemExit(f"PR listing failed {type(exc).__name__} HTTP {getattr(exc,'code','unknown')}") from None
+              prs.extend(page["nodes"])
+              if not page["pageInfo"]["hasNextPage"]:
+                  break
+              cursor = page["pageInfo"]["endCursor"]
+
+          errors = False
+          for p in sorted(prs, key=lambda item: ((item["autoMergeRequest"] or {}).get("enabledAt",""), item["number"])):
+              number = p["number"]
+              try:
+                  skip = reason(p)
+                  if not skip:
+                      fresh = graphql(fresh_query, dict(variables, number=number))["pullRequest"]
+                      if not fresh or fresh["headRefOid"] != p["headRefOid"] or fresh["headRefName"] != p["headRefName"]:
+                          skip = "HEAD changed"
+                      else:
+                          skip = reason(fresh)
+                  if skip:
+                      print(f"PR #{number}: skip {skip}")
+                      continue
+              except (OSError, ValueError, KeyError, TypeError, RuntimeError) as exc:
+                  errors = True
+                  print(f"PR #{number}: read failed {type(exc).__name__} HTTP {getattr(exc,'code','unknown')}")
+                  continue
+              # Never attempt another write after an ambiguous network failure.
+              try:
+                  request(f"https://api.github.com/repos/{repo}/pulls/{number}/update-branch",
+                          os.environ["UPDATE_TOKEN"], {"expected_head_sha":p["headRefOid"]}, "PUT")
+              except (OSError, ValueError) as exc:
+                  raise SystemExit(f"PR #{number}: update failed {type(exc).__name__} HTTP {getattr(exc,'code','unknown')}") from None
+              print(f"Update requested for PR #{number}; GitHub handles checks and auto-merge")
+              break
+          else:
+              if errors:
+                  raise SystemExit("Candidate reads failed; no update")
+              print("No eligible behind PR")
           PY
