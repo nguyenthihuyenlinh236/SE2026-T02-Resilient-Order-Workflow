@@ -8,6 +8,7 @@ import com.example.orderworkflow.order.repository.ClosureBindingLookup.Binding;
 import com.example.orderworkflow.order.repository.ClosureBindingLookup.Target;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
+import com.example.orderworkflow.order.recovery.OrderRetryPolicy.Observation;
 import java.util.List;
 import java.util.UUID;
 import org.junit.jupiter.api.Test;
@@ -193,6 +194,102 @@ class ClosureRuntimeIntegrationTests {
     @ParameterizedTest
     @ValueSource(strings={"RESERVE","COMMIT","CANCEL","CAPTURE"})
     void committedSendGateAndHistoricalProof(String operation) throws Exception {
+        exercise(operation,null);
+    }
+
+    @ParameterizedTest
+    @CsvSource({"COMMIT,complete","COMMIT,restart","COMMIT,queued","COMMIT,scan","COMMIT,late",
+            "COMMIT,mismatch","RESERVE,complete","CANCEL,complete","CAPTURE,complete"})
+    void effectFoundRequiresVerifiedOriginal(String operation,String mode) throws Exception {
+        exercise(operation,mode);
+    }
+
+    private void verifyEffect(String mode,UUID step,Owner owner,UUID attempt,ClosureBindingLookup.Binding b,
+            ObjectNode env,ObjectNode journal,String receipt,String caller) throws Exception {
+        var t=b.original();
+        String operation=t.operation();
+        if ("queued".equals(mode)) assertTrue(retry.complete(step,owner,attempt,Observation.UNKNOWN,null,null));
+        String effect=switch(operation) {
+            case "CAPTURE" -> "P-"+randomUUID();
+            case "COMMIT" -> jdbc.queryForObject("SELECT request_payload->>'commitId' FROM saga_intents WHERE intent_id=?",
+                        String.class,t.intentId());
+            default -> t.resourceId();
+        };
+        env.put("status","EFFECT_FOUND").remove("evidenceHash");
+        env.put("evidenceHash",CanonicalJson.sha256(env));
+        var found=env.deepCopy().putNull("result").putNull("tombstone").put("commandKey",journal.get("commandKey").asText());
+        found.set("closure",((ObjectNode)journal.get("closure")).put("effectId","mismatch".equals(mode)?"different":effect));
+        proof=json.writeValueAsBytes(found);
+        assertEquals(202,post(env,receipt,caller).statusCode());
+        var cId=jdbc.queryForObject("SELECT evidence_id FROM closure_evidence_bindings WHERE c_intent_id=?",
+                UUID.class,b.closureIntentId());
+        assertFalse(retry.complete(step,owner,attempt,Observation.SUCCEEDED,cId,null));
+        assertFalse(new ClosureHistory(jdbc,json).canSend(b.closureIntentId(),7));
+        assertEquals(1,jdbc.queryForObject("SELECT count(*) FROM verified_evidence WHERE intent_id=?",
+                Integer.class,t.intentId()));
+        String oid="E-"+randomUUID();
+        var o=env.deepCopy().put("status","COMMITTED").put("resourceVersion",2).put("evidenceId",oid);
+        switch (operation) {
+            case "CAPTURE" -> o.put("status","SUCCEEDED").put("amount","100.00").put("currency","VND");
+            case "RESERVE" -> o.put("status","RESERVED");
+            case "CANCEL" -> o.put("status","CANCELLATION_RECORDED");
+        }
+        o.remove("evidenceHash");
+        o.put("evidenceHash",CanonicalJson.sha256(o));
+        var result=o.deepCopy().put("commandKey",found.get("commandKey").asText()).putNull("closure").putNull("tombstone");
+        var details=result.putObject("result");
+        switch (operation) {
+            case "COMMIT" -> details.put("commitId",effect);
+            case "CAPTURE" -> details.put("paymentId",effect).put("debitEvidence","POSTED").put("retryable",false);
+            case "CANCEL" -> details.put("reservationStatus","NOT_CREATED");
+            case "RESERVE" -> details.put("reservationId",effect).put("orderId",t.orderId()).put("status","RESERVED")
+                    .put("reservedAt","2026-12-03T08:10:00Z").putNull("reasonCode");
+        }
+        proof=json.writeValueAsBytes(result);
+        assertEquals(202,post(o,"evidence:"+b.destination()+":"+operation+":"+oid+":v1",caller).statusCode());
+        var originalId=jdbc.queryForObject("SELECT evidence_id FROM verified_evidence WHERE intent_id=? AND status=?",
+                UUID.class,t.intentId(),o.get("status").asText());
+        assertFalse(retry.complete(step,owner,attempt,Observation.SUCCEEDED,originalId,null));
+        if (!"queued".equals(mode)) assertFalse(retry.recover(step,owner));
+        if ("mismatch".equals(mode)) {
+            assertFalse(retry.complete(step,owner,attempt,Observation.SUCCEEDED,cId,null));
+            return;
+        }
+        if ("late".equals(mode)) {
+            assertTrue(retry.complete(step,owner,attempt,Observation.UNKNOWN,null,null));
+        } else if ("complete".equals(mode)) {
+            assertTrue(retry.complete(step,owner,attempt,Observation.SUCCEEDED,cId,null));
+        } else {
+            var successor=new Owner(randomUUID(),8);
+            jdbc.update("UPDATE sagas SET generation=8,claim_token=? WHERE order_id=?",successor.token(),t.orderId());
+            assertFalse(retry.complete(step,owner,attempt,Observation.SUCCEEDED,cId,null));
+            assertFalse(retry.recover(step,owner));
+            if ("scan".equals(mode)) {
+                var candidate=retry.scanRecovery(null,50).stream()
+                        .filter(row -> row.cursor().stepId().equals(step)).findFirst().orElseThrow();
+                assertEquals(DurableRetryRepository.RecoveryDisposition.RECOVERED,
+                        retry.recoverCandidate(candidate,successor,null,java.time.Duration.ofSeconds(30)).disposition());
+            } else {
+                assertTrue(retry.recover(step,successor));
+            }
+            owner=successor;
+        }
+        assertTrue(jdbc.queryForObject("""
+                SELECT retry_reason='FINAL_OUTCOME' AND retry_phase IS NULL AND retry_in_flight IS NULL
+                   AND retry_waiter IS NULL AND next_attempt_at IS NULL AND next_query_at IS NULL AND attempt_count=1
+                FROM saga_steps WHERE step_id=?
+                """,Boolean.class,step));
+        if (!"queued".equals(mode) && !"late".equals(mode)) assertEquals(cId,jdbc.queryForObject(
+                "SELECT retry_evidence_id FROM saga_attempts WHERE attempt_id=? AND outcome='SUCCEEDED'",
+                UUID.class,attempt));
+        assertEquals(1,jdbc.queryForObject("SELECT count(*) FROM closure_dispatch_sends WHERE c_intent_id=?",
+                Integer.class,b.closureIntentId()));
+        assertFalse(retry.recover(step,owner));
+        assertTrue(retry.await(step,owner).isEmpty());
+        assertEquals(0,jdbc.queryForObject("SELECT count(*) FROM outbox_events",Integer.class));
+    }
+
+    private void exercise(String operation,String mode) throws Exception {
         db=jdbc;
         proof=null;
         var fixture=new ClosureBindingLookupIntegrationTests();
@@ -209,7 +306,8 @@ class ClosureRuntimeIntegrationTests {
         var step=runtime.prepare(t.orderId(),t.intentId(),owner);
         assertEquals(step,runtime.prepare(t.orderId(),t.intentId(),owner));
         var slot=retry.await(step,owner).orElseThrow();
-        assertEquals(200,runtime.execute(slot,owner).orElseThrow().httpStatus());
+        var sent=runtime.execute(slot,owner).orElseThrow();
+        assertEquals(200,sent.httpStatus());
         assertTrue(runtime.execute(slot,owner).isEmpty());
         var b=new ClosureHistory(jdbc,json).load(t.intentId(),true,false);
         String caller=payment?PAYMENT_TOKEN:INVENTORY_TOKEN;
@@ -254,12 +352,6 @@ class ClosureRuntimeIntegrationTests {
         next.put("targetTransactionId",target);
         assertEquals("ACCEPTED",json.readTree(post(next,"gate:"+h[1]+":"+target+":v1",caller,h).body())
                 .path("decision").asText());
-        jdbc.update("UPDATE sagas SET generation=8,claim_token=gen_random_uuid() WHERE order_id=?",t.orderId());
-        assertEquals(accepted.body(),post(gate,key,caller,h).body());
-        target=randomUUID().toString();
-        next.put("invocationId",randomUUID().toString()).put("targetTransactionId",target);
-        assertEquals("DENIED",json.readTree(post(next,"gate:"+h[1]+":"+target+":v1",caller,h).body())
-                .path("decision").asText());
         String id="E-"+randomUUID();
         String receipt="evidence:"+b.destination()+":"+operation+":"+id+":v1";
         var env=json.createObjectNode().put("evidenceId",id).put("sourceService",b.destination())
@@ -273,6 +365,16 @@ class ClosureRuntimeIntegrationTests {
                 "SELECT original_key FROM closure_dispatch_bindings WHERE c_intent_id=?",String.class,b.closureIntentId()));
         journal.putObject("closure").put("closureId",b.original().closureId()).put("closureKey",b.closureKey())
                 .put("closureRequestHash",h[5]).put("generation",7).put("closedAt","2026-12-03T08:10:00Z").putNull("effectId");
+        if (mode!=null) {
+            verifyEffect(mode,step,owner,sent.attemptId(),b,env,journal,receipt,caller);
+            return;
+        }
+        jdbc.update("UPDATE sagas SET generation=8,claim_token=gen_random_uuid() WHERE order_id=?",t.orderId());
+        assertEquals(accepted.body(),post(gate,key,caller,h).body());
+        target=randomUUID().toString();
+        next.put("invocationId",randomUUID().toString()).put("targetTransactionId",target);
+        assertEquals("DENIED",json.readTree(post(next,"gate:"+h[1]+":"+target+":v1",caller,h).body())
+                .path("decision").asText());
         var tomb=journal.putObject("tombstone").put("closedGeneration",7);
         for (String field:List.of("intentId","commandId","attemptId","resourceId","commandPayloadHash"))
             tomb.set(field,env.get(field));
