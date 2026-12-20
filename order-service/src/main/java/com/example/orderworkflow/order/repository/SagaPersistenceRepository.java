@@ -16,10 +16,10 @@ import org.springframework.transaction.support.TransactionSynchronizationManager
 
 @Repository
 public class SagaPersistenceRepository {
-    private final JdbcTemplate jdbc;
+    private final org.springframework.jdbc.core.JdbcOperations jdbc;
 
     public SagaPersistenceRepository(JdbcTemplate jdbc) {
-        this.jdbc = jdbc;
+        this.jdbc = TtlTransactionBudget.scopedJdbc(jdbc);
     }
 
     public record Claim(UUID token, long generation, Instant leaseUntil) { }
