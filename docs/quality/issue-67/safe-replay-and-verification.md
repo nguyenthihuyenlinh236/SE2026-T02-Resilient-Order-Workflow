@@ -28,3 +28,16 @@ Nguồn: [BA06 D-02/D-06/D-14](../../requirements/06-design-decisions.md), [API1
 Phương pháp Q-06 được Linh đồng ý ngày 07/12/2026. Giữ bộ kiểm thử bắt buộc trong DB15 §12 và AC12, gồm replay/identity conflict, crash boundaries, fault injection và kiểm thử cạnh tranh theo NFR-02. Các yêu cầu baseline này tiếp tục áp dụng; mục tiêu hiệu năng và workload theo môi trường còn TBD. Thời gian recovery theo AC-11.6 được báo riêng với uptime/MTTR chưa chốt. [Review PR #81](https://github.com/nguyenthihuyenlinh236/SE2026-T02-Resilient-Order-Workflow/pull/81#issuecomment-7467893601)
 
 Bằng chứng D1 giới hạn ở đối chiếu tài liệu, links, scope và workflow build nếu chạy. Các dòng runtime trong bảng chưa nghiệm thu.
+
+## #64 Checkpoint A · fixture-only test oracle
+
+Policy A giữ các clock/hold/backup guards đã duyệt. Checkpoint A có conditional GO cho storage fixture cô lập, mặc định OFF. F01/F02 đang chờ focused independent review PASS; V005/source/migration vẫn chờ gate đó và fresh preflight. Checkpoint B và production activation **HOLD**. Các test dưới đây là kế hoạch **NOT_RUN**. Xem exact oracle T01–28 trong [Delta Plan](https://github.com/nguyenthihuyenlinh236/SE2026-T02-Resilient-Order-Workflow/issues/64#issuecomment-7864803471), [review F01/F02](https://github.com/nguyenthihuyenlinh236/SE2026-T02-Resilient-Order-Workflow/issues/64#issuecomment-7863417671) và [conditional GO](https://github.com/nguyenthihuyenlinh236/SE2026-T02-Resilient-Order-Workflow/issues/64#issuecomment-7862428823).
+
+| Delta Plan | Oracle dự kiến trong fixture |
+|---|---|
+| T01–03, T26 · raw và identity | Giữ hành vi inline hiện có. Oversized giữ bytes/hash/size nguyên vẹn và body eventId khi xác định duy nhất; broker ID nằm trong evidence đã lọc. Thiếu, trùng, lệch hoặc vượt giới hạn xử lý theo oracle F02. Không tạo Inbox/Task từ nhánh quarantine. |
+| T04–12, T16–18, T24 · durability và restart | Create-only object, verify readback trước commit reference; kiểm mất object/key, checksum, crash giữa link/sync và sau object trước DB commit. Không overwrite, truncate, tái tạo object mất từ reference committed hoặc xóa orphan. |
+| T13–15, T23, T25, T27 · commit UNKNOWN, probe và ACK | Probe least privilege chỉ xác nhận exact own-write tuple; ngoài scope hoặc không thấy row không chứng minh rollback. Kiểm fresh/upgrade, quyền app và hai connection khi commit/rollback/collision. ACK chỉ trên delivery hiện tại sau commit xác nhận hoặc exact own-write MATCH với object verified. Ambiguous restart/redelivery, lỗi durability hoặc identity chưa đủ thì HOLD/no ACK, không hot loop. |
+| T19–22, T28 · policy B | Live replay, restore và approval chưa được mở. Chỉ đối chiếu guard dự kiến; **HOLD / NOT_RUN**. |
+
+Các nhóm trên phục vụ FR-10, MQ-07/10/16 và AC-08.3/08.4 ở mức kỹ thuật fixture. MQ-15 #179 là [evidence riêng](q04-decision-package.md#evidence-theo-dependency). Numeric Q-04, production storage/inline limit, replay horizon, quyền archive/restore và Q-05/Q-06/Q-13 vẫn TBD.
