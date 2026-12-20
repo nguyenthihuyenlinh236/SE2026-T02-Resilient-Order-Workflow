@@ -6,12 +6,51 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
 import socket
 from threading import Barrier, Event
-from time import monotonic
+from time import monotonic, sleep
 
 from forward_gate_https import canonical, quote, require, uid
 
 
+def report_server_times(folder, samples):
+    # Tomcat %F (truncated ms) and %{us}T (us) start at request parsing.
+    # Response commit and request completion do not mark client arrival.
+    # Wait only after the overlap test, never inside its Gate deadline.
+    deadline = monotonic() + 2
+    while True:
+        rows = {}
+        for log in folder.glob("capture-timing*.log"):
+            for line in log.read_text(encoding="ascii").splitlines():
+                tag, status, commit, elapsed = line.split()
+                if tag in samples:
+                    require(tag not in rows, "Duplicate server timing")
+                    rows[tag] = (int(status), int(commit), int(elapsed) / 1000)
+        if rows.keys() == samples.keys():
+            break
+        require(monotonic() < deadline, "Incomplete Tomcat timing evidence")
+        sleep(0.02)
+    for tag, (expected, adapter) in samples.items():
+        status, commit, elapsed = rows[tag]
+        require(status == expected and 0 <= commit <= elapsed, "Invalid Tomcat timing")
+        extra = ""
+        if adapter is not None:
+            # Includes authentication, parsing, logging and serialization before commit.
+            require(adapter < commit + 1, "Adapter exceeds server precommit interval")
+            extra = f" precommit_minus_adapter_approx_ms={commit-adapter:.3f}"
+        print(f"sample={tag} tomcat_to_commit_ms={commit} tomcat_total_ms={elapsed:.3f} "
+              f"tomcat_after_commit_upper_ms={elapsed-commit:.3f}{extra}")
+    print("pure_reply_transport cap_ms=750 status=NOT_VERIFIED "
+          "reason=no independent serialization/transport boundary")
+
+
 def verify_http(f, port, wire):
+    samples = {}
+    timing = {
+        "SERVER_TOMCAT_ACCESSLOG_ENABLED": "true",
+        "SERVER_TOMCAT_ACCESSLOG_DIRECTORY": str(f.folder.resolve()),
+        "SERVER_TOMCAT_ACCESSLOG_PREFIX": "capture-timing",
+        "SERVER_TOMCAT_ACCESSLOG_BUFFERED": "false",
+        "SERVER_TOMCAT_ACCESSLOG_PATTERN": "%{X-Fixture-Sample}i %s %F %{us}T",
+    } if f.args.retry_http else {}
     root = "/internal/v1/payments"
     origin = f"https://127.0.0.1:{port}"
     cohort = f'{wire["orderId"]}:{wire["attemptId"]}'
@@ -34,7 +73,7 @@ def verify_http(f, port, wire):
         previous.terminate()
         previous.wait(timeout=15)
         f.boot("payment-service", f.payment_db, f.payment_port, {
-            **f.payment_options, "PAYMENT_CAPTURE_HTTP_FIXTURE_COHORT": allowed,
+            **f.payment_options, **timing, "PAYMENT_CAPTURE_HTTP_FIXTURE_COHORT": allowed,
             "LOGGING_LEVEL_PAYMENT_FIXTURE_TIMINGS": "DEBUG",
             "PAYMENT_ATTEMPT_AUTHORITY_ORIGIN": origin, "ORDER_INTERNAL_PAYMENT_TOKEN": f.outbound,
             "PAYMENT_ORDER_GATE_ORIGIN": origin, "SPRING_DATASOURCE_HIKARI_CONNECTION_TIMEOUT": "250",
@@ -42,6 +81,13 @@ def verify_http(f, port, wire):
             "PAYMENT_EVIDENCE_DELIVERY_FIXTURE_CAPTURE_COHORT": allowed if f.args.retry_http else cohort})
 
     def request(expected, body=wire, auth=post, path=None, target=None):
+        outgoing = headers if path else auth
+        adapter = None
+        label = ""
+        if timing:
+            tag = uid()
+            outgoing = {**outgoing, "X-Fixture-Sample": tag}
+            label = f"sample={tag} "
         conn = HTTPSConnection("127.0.0.1", target or f.payment_port, context=f.tls, timeout=7)
         start = monotonic()
         try:
@@ -50,7 +96,7 @@ def verify_http(f, port, wire):
             conn.sock = conn._context.wrap_socket(plain, server_hostname=conn.host)
             tls_connected = monotonic()
             conn.request("GET" if path else "POST", root + (path or "/captures"),
-                         None if path else canonical(body).encode(), headers if path else auth)
+                         None if path else canonical(body).encode(), outgoing)
             request_written = monotonic()
             response = conn.getresponse()
             headers_received = monotonic()
@@ -70,7 +116,9 @@ def verify_http(f, port, wire):
                 print(f"phase_ms={actual} adapter_ms={adapter:.3f} non_adapter_http_ms={outside:.3f}")
                 require(actual.keys() == caps.keys() and all(0 < actual[k] <= caps[k] for k in caps)
                         and 0 < adapter <= 4250 and 0 <= outside <= 750, "Observed fixture budget exceeded")
-            print(f"HTTP {f.mode} status={response.status} total_ms={(end-start)*1000:.3f} "
+            if timing:
+                samples[tag] = (response.status, adapter)
+            print(f"HTTP {f.mode} status={response.status} {label}total_ms={(end-start)*1000:.3f} "
                   f"tcp_ms={(tcp_connected-start)*1000:.3f} "
                   f"tls_ms={(tls_connected-tcp_connected)*1000:.3f} "
                   f"request_write_ms={(request_written-tls_connected)*1000:.3f} "
@@ -89,6 +137,7 @@ def verify_http(f, port, wire):
         "INSERT INTO mock_accounts VALUES ('ACCT-1','owner','VND',175,0)")
     if f.args.retry_http:
         verify_retry(f, wire, post, sql, state, restart, request)
+        report_server_times(f.folder, samples)
         return
     before = state()
     request(503)

@@ -150,6 +150,59 @@ class OrderAuthIntegrationTests {
     }
 
     @Test
+    void csrfCannotMoveBetweenLiveSessionsEvenForTheSamePrincipal(CapturedOutput output) throws Exception {
+        var first = bootstrap(null);
+        var second = bootstrap(null);
+        var credentials = json.writeValueAsString(Map.of("username", CUSTOMER, "password", PASSWORD));
+        var rejected = request("POST", AUTH + "/login", first.session(), second.token(), credentials);
+        expect(rejected, 403);
+        expect(request("GET", AUTH + "/me", first.session(), null, null), 401);
+        var a = authenticated(first);
+        var b = authenticated(second);
+        rotated(a.session(), b.session());
+        var denied = request("POST", AUTH + "/logout", a.session(), b.token(), null);
+        expect(denied, 403);
+        expect(request("GET", AUTH + "/me", a.session(), null, null), 200);
+        expect(request("POST", AUTH + "/logout", a.session(), a.token(), null), 204);
+        expect(request("GET", AUTH + "/me", a.session(), null, null), 401);
+        expect(request("GET", AUTH + "/me", b.session(), null, null), 200);
+        expect(request("POST", AUTH + "/logout", b.session(), b.token(), null), 204);
+        String hash = jdbc.queryForObject("SELECT password_hash FROM users WHERE principal_id='AUTH-A'", String.class);
+        for (var text : List.of(rejected.body(), denied.body(), output.getAll())) {
+            excludeFragments(text, PASSWORD, hash, first.token(), second.token(), first.session(), second.session(),
+                    a.token(), b.token(), a.session(), b.session());
+        }
+    }
+
+    private Bootstrap authenticated(Bootstrap anonymous) throws Exception {
+        var response = login(anonymous, CUSTOMER, PASSWORD);
+        expect(response, 204);
+        return bootstrap(cookieValue(cookie(response, "ROWSESSION")));
+    }
+
+    @Test
+    void foreignLogoutCannotInvalidateSessionEvenWithValidCsrf(CapturedOutput output) throws Exception {
+        var active = authenticated(bootstrap(null));
+        String origin = "https://localhost:" + port;
+        for (var headers : List.of(Map.of("Origin", "http://localhost:" + port),
+                Map.of("Origin", origin + "/path"), Map.of("Origin", "null"),
+                Map.of("Origin", origin, "Sec-Fetch-Site", "same-site"),
+                Map.of("Origin", origin, "Sec-Fetch-Site", "cross-site"))) {
+            var builder = HttpRequest.newBuilder(uri(AUTH + "/logout"))
+                    .header("Cookie", "ROWSESSION=" + active.session()).header("X-CSRF-TOKEN", active.token());
+            headers.forEach(builder::header);
+            var response = HTTP.send(builder.POST(HttpRequest.BodyPublishers.noBody()).build(),
+                    HttpResponse.BodyHandlers.ofString());
+            expect(response, 403);
+            excludeFragments(response.body(), active.token(), active.session(), PASSWORD);
+            assertThat(response.headers().allValues("Set-Cookie").isEmpty()).as("No replacement cookie").isTrue();
+            expect(request("GET", AUTH + "/me", active.session(), null, null), 200);
+        }
+        expect(request("POST", AUTH + "/logout", active.session(), active.token(), null), 204);
+        excludeFragments(output.getAll(), active.token(), active.session(), PASSWORD);
+    }
+
+    @Test
     void bootstrapLogoutAndRepeatedLogoutRequireHeaderToken() throws Exception {
         expect(request("POST", AUTH + "/logout", null, null, null), 403);
         var first = bootstrap(null);
