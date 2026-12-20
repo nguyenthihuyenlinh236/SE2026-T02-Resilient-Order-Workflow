@@ -65,6 +65,10 @@ BEGIN
             WHEN 'CAPTURE' THEN 'payment:capture:'||p.obligation_id||':'||a.attempt_id||':v1' END
         AND NEW.closure_key='closure:'||NEW.destination_service||':'||i.operation||':'||
             i.command_id||':'||COALESCE(NEW.resource_id,NEW.attempt_id::text)||':v1'
+        -- The ten stable values are strings or null. Their ASCII keys sort in JCS order.
+        AND NEW.closure_request_hash=(SELECT encode(sha256(convert_to(
+                '{'||string_agg(to_json(k)::text||':'||v::text,',' ORDER BY k COLLATE "C")||'}','UTF8')),'hex')
+                FROM jsonb_each(c.request_payload) AS stable(k,v))
         AND c.request_payload=jsonb_build_object('closureId',NEW.closure_id,'orderId',o.order_id,
            'intentId',i.intent_id,'commandId',i.command_id,'operation',i.operation,'payloadHash',i.payload_hash,
            'attemptId',NEW.attempt_id,'obligationId',NEW.obligation_id,'ownerPrincipalId',NEW.owner_principal_id,

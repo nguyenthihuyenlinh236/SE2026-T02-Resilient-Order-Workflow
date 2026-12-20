@@ -209,7 +209,7 @@ class ClosureRuntimeIntegrationTests {
         var step=runtime.prepare(t.orderId(),t.intentId(),owner);
         assertEquals(step,runtime.prepare(t.orderId(),t.intentId(),owner));
         var slot=retry.await(step,owner).orElseThrow();
-        assertTrue(runtime.execute(slot,owner).orElseThrow().received());
+        assertEquals(200,runtime.execute(slot,owner).orElseThrow().httpStatus());
         assertTrue(runtime.execute(slot,owner).isEmpty());
         var b=new ClosureHistory(jdbc,json).load(t.intentId(),true,false);
         String caller=payment?PAYMENT_TOKEN:INVENTORY_TOKEN;
@@ -236,6 +236,13 @@ class ClosureRuntimeIntegrationTests {
         var accepted=post(gate,key,caller,h);
         assertEquals(200,accepted.statusCode());
         assertEquals("ACCEPTED",json.readTree(accepted.body()).path("decision").asText());
+        var query=HttpRequest.newBuilder(URI.create("https://localhost:"+port+
+                "/internal/v1/saga/gate-invocations/"+gate.get("invocationId").asText()))
+                .timeout(java.time.Duration.ofSeconds(5)).header("Authorization","Bearer "+caller)
+                .header("X-Correlation-Id","trace");
+        assertEquals(json.readTree(accepted.body()),json.readTree(HTTP.send(query.GET().build(),
+                HttpResponse.BodyHandlers.ofString()).body()));
+        assertEquals(400,HTTP.send(query.headers(h).GET().build(),HttpResponse.BodyHandlers.discarding()).statusCode());
         assertEquals(accepted.body(),post(gate,key,caller,h).body());
         var wrong=h.clone();
         wrong[5]="0".repeat(64);
@@ -269,6 +276,7 @@ class ClosureRuntimeIntegrationTests {
         var tomb=journal.putObject("tombstone").put("closedGeneration",7);
         for (String field:List.of("intentId","commandId","attemptId","resourceId","commandPayloadHash"))
             tomb.set(field,env.get(field));
+        assertEquals(400,post(env,receipt,caller,h).statusCode());
         assertEquals(503,post(env,receipt,caller).statusCode());
         if (payment) {
             proof=new byte[0];

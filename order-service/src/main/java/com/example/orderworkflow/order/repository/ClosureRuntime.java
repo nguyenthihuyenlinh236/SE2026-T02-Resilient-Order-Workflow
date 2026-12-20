@@ -92,7 +92,8 @@ public class ClosureRuntime {
         return step;
     }
 
-    public record Observation(UUID attemptId, boolean received) {}
+    /** HTTP status 0 means no confirmed response. HTTP 200 alone never resolves an intent. */
+    public record Observation(UUID attemptId, int httpStatus) {}
 
     /** Consume exactly one already scheduled slot. A response is never evidence. */
     @Transactional(propagation=Propagation.NEVER)
@@ -108,9 +109,9 @@ public class ClosureRuntime {
             wire.put("claimToken",owner.token().toString()).put("generation",owner.generation());
             String correlation=jdbc.queryForObject("SELECT correlation_id FROM orders WHERE order_id=?",
                     String.class,b.original().orderId());
-            boolean received=client.closure(b.destination(),correlation,b.closureIntentId(),b.closureCommandId(),
+            int status=client.closure(b.destination(),correlation,b.closureIntentId(),b.closureCommandId(),
                     b.closureRequestHash(),b.closureKey(),wire,start.action().name().equals("SEND"));
-            return new Observation(start.attemptId(),received);
+            return new Observation(start.attemptId(),status);
         });
     }
 }

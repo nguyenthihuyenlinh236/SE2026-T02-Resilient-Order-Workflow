@@ -25,7 +25,7 @@ final class ClosureTransport {
 
     // No journal semaphore is held across Closure -> owner -> Gate.
     // This transport returns only a receipt observation, never business authority.
-    boolean closure(String destination, String correlation, java.util.UUID intent, java.util.UUID command,
+    int closure(String destination, String correlation, java.util.UUID intent, java.util.UUID command,
             String hash, String key, com.fasterxml.jackson.databind.node.ObjectNode wire, boolean send) {
         if (TransactionSynchronizationManager.isActualTransactionActive())
             throw new IllegalStateException("Closure requires committed SEND");
@@ -34,7 +34,7 @@ final class ClosureTransport {
             case "payment-service" -> settings.payment();
             default -> throw new IllegalArgumentException("Unknown owner");
         };
-        if (owner == null || owner.baseUrl() == null) return false;
+        if (owner == null || owner.baseUrl() == null) return 0;
         String path = "/internal/v1/operation-closures";
         var builder = HttpRequest.newBuilder(owner.baseUrl().resolve(send ? path : path + "/" + wire.get("closureId").asText()))
                 .timeout(settings.requestTimeout()).header("Authorization", "Bearer " + owner.bearerToken())
@@ -49,14 +49,14 @@ final class ClosureTransport {
         }
         var pending = client.sendAsync(builder.build(), r -> HttpResponse.BodySubscribers.discarding());
         try {
-            return pending.get(settings.requestTimeout().toNanos(), TimeUnit.NANOSECONDS).statusCode() == 200;
+            return pending.get(settings.requestTimeout().toNanos(), TimeUnit.NANOSECONDS).statusCode();
         } catch (TimeoutException | ExecutionException failure) {
             pending.cancel(true);
-            return false;
+            return 0;
         } catch (InterruptedException interrupted) {
             pending.cancel(true);
             Thread.currentThread().interrupt();
-            return false;
+            return 0;
         }
     }
 

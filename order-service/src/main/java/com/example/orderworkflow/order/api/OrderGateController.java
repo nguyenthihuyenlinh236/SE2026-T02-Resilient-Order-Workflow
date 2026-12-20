@@ -86,6 +86,7 @@ public class OrderGateController {
                 throw new OrderException(400, "INVALID_PAYLOAD_HASH", "Invalid Closure hash");
         } else if (http.getHeader("X-Closure-Intent-Id") != null || http.getHeader("X-Closure-Command-Id") != null
                 || http.getHeader("X-Closure-Request-Hash") != null) invalid();
+        if (hash == null) return authority.decide(principal.serviceId(), key, correlationId, invocation);
         return authority.decide(principal.serviceId(), key, correlationId, invocation, hash);
     }
 

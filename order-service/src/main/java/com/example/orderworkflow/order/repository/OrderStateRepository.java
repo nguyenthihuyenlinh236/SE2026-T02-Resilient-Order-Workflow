@@ -1418,8 +1418,6 @@ public class OrderStateRepository {
                           AND e.entity_id=i.payment_attempt_id::text AND e.source_service='payment-service' AND (e.status IN ('SUCCEEDED','NO_EFFECT')
                           OR (e.status='FAILED' AND e.payload->>'debitEvidence'='NO_DEBIT')))
                       OR (i.operation='REFUND' AND e.source_service='payment-service' AND e.status='SUCCEEDED')
-                      OR (i.operation='CLOSURE' AND e.status='NO_EFFECT'
-                          AND e.source_service IN ('inventory-service','payment-service'))
                     ))
                 ORDER BY i.created_at,i.intent_id LIMIT 1
                 """, (rs, n) -> new IntentIdentity(rs.getObject(1, UUID.class), rs.getString(2), rs.getString(3)),
