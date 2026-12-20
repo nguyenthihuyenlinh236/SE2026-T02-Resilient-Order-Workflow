@@ -36,7 +36,7 @@ public class OrderGateClient {
             .enable(JsonParser.Feature.STRICT_DUPLICATE_DETECTION)
             .enable(DeserializationFeature.FAIL_ON_TRAILING_TOKENS);
 
-    public enum Operation { RESERVE, COMMIT }
+    public enum Operation { RESERVE, COMMIT, CLOSURE }
 
     public record Invocation(UUID invocationId, String orderId, UUID intentId, Operation operation,
             UUID commandId, String targetTransactionId, String payloadHash, UUID claimToken, long generation) {}
@@ -70,10 +70,29 @@ public class OrderGateClient {
 
     /** Requires a matching ACCEPTED response for the supplied local transaction invocation. */
     public void requireAccepted(Invocation invocation, String correlationId) {
-        if (endpoint == null || token.isEmpty()) {
-            throw unavailable();
+        send(invocation, correlationId, null);
+    }
+
+    public record AcceptedDecision(UUID invocationId, String targetTransactionId, UUID decisionId,
+            Instant decidedAt, long generation) {}
+
+    /** Called once under the owner guard for a new target transaction; never for historical replay. */
+    public AcceptedDecision requireClosureAccepted(String orderId, UUID closureIntent, UUID closureCommand,
+            String originalHash, String closureHash, UUID claimToken, long generation, String correlationId) {
+        if (closureHash == null || !HASH.matcher(closureHash).matches()) {
+            throw new InventoryException(400, "INVALID_PAYLOAD_HASH", "Invalid Closure request hash");
         }
+        var invocation = new Invocation(UUID.randomUUID(), orderId, closureIntent, Operation.CLOSURE,
+                closureCommand, UUID.randomUUID().toString(), originalHash, claimToken, generation);
+        return send(invocation, correlationId, closureHash);
+    }
+
+    private AcceptedDecision send(Invocation invocation, String correlationId, String closureHash) {
+        if (endpoint == null || token.isEmpty()) throw unavailable();
         validate(invocation, correlationId);
+        if ((invocation.operation() == Operation.CLOSURE) != (closureHash != null)) {
+            throw new InventoryException(400, "VALIDATION_ERROR", "Closure binding is required");
+        }
         var body = JSON.createObjectNode()
                 .put("invocationId", invocation.invocationId().toString())
                 .put("orderId", invocation.orderId())
@@ -86,14 +105,20 @@ public class OrderGateClient {
                 .put("claimToken", invocation.claimToken().toString())
                 .put("generation", invocation.generation())
                 .put("destinationService", "inventory-service");
-        var request = HttpRequest.newBuilder(endpoint).timeout(timeout)
+        var builder = HttpRequest.newBuilder(endpoint).timeout(timeout)
                 .header("Authorization", "Bearer " + token)
                 .header("Content-Type", "application/json")
                 .header("Accept", "application/json")
                 .header("X-Correlation-Id", correlationId)
                 .header("X-Command-Id", invocation.commandId().toString())
                 .header("Idempotency-Key", "gate:" + invocation.intentId() + ":" + invocation.targetTransactionId() + ":v1")
-                .POST(HttpRequest.BodyPublishers.ofString(body.toString())).build();
+                .POST(HttpRequest.BodyPublishers.ofString(body.toString()));
+        if (closureHash != null) {
+            builder.header("X-Closure-Intent-Id", invocation.intentId().toString())
+                    .header("X-Closure-Command-Id", invocation.commandId().toString())
+                    .header("X-Closure-Request-Hash", closureHash);
+        }
+        var request = builder.build();
         var pending = http.sendAsync(request, HttpResponse.BodyHandlers.ofByteArray());
         try {
             // Waiting for the completed body also bounds a peer that stalls after sending headers.
@@ -101,7 +126,7 @@ public class OrderGateClient {
             if (response.statusCode() != 200) {
                 throw unavailable();
             }
-            verifyResponse(response.body(), invocation);
+            return verifyResponse(response.body(), invocation);
         } catch (InterruptedException e) {
             pending.cancel(true);
             Thread.currentThread().interrupt();
@@ -136,7 +161,7 @@ public class OrderGateClient {
         }
     }
 
-    private static void verifyResponse(byte[] wire, Invocation invocation) {
+    private static AcceptedDecision verifyResponse(byte[] wire, Invocation invocation) {
         try {
             var body = JSON.readTree(StandardCharsets.UTF_8.newDecoder().decode(ByteBuffer.wrap(wire)).toString());
             if (body == null || !body.isObject() || body.size() != RESPONSE_FIELDS.size()
@@ -152,11 +177,12 @@ public class OrderGateClient {
                     || decidedAt == null || !decidedAt.endsWith("Z")) {
                 throw unavailable();
             }
-            Instant.parse(decidedAt);
+            Instant decisionTime = Instant.parse(decidedAt);
             var reason = body.path("reasonCode");
             String decision = body.path("decision").textValue();
             if ("ACCEPTED".equals(decision) && reason.isNull()) {
-                return;
+                return new AcceptedDecision(invocation.invocationId(), invocation.targetTransactionId(),
+                        UUID.fromString(body.required("decisionId").textValue()), decisionTime, invocation.generation());
             }
             if ("DENIED".equals(decision) && reason.isTextual() && IDENTIFIER.matcher(reason.textValue()).matches()) {
                 throw new InventoryException(409, "GATE_DENIED", "Order Gate denied the Inventory invocation");

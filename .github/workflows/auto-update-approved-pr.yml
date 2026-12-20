@@ -26,25 +26,43 @@ jobs:
         shell: bash
         run: |
           python3 - <<'PY'
-          import json, os, urllib.request
+          import json, os, urllib.error, urllib.request
           repo = os.environ["GITHUB_REPOSITORY"]
           owner, name = repo.split("/")
           if not os.environ.get("UPDATE_TOKEN"):
               print("Disabled: AUTO_UPDATE_TOKEN not configured")
               raise SystemExit(0)
           def request(url, token, payload, method="POST"):
-              req = urllib.request.Request(url, data=json.dumps(payload).encode(),
+              req = urllib.request.Request(url, data=None if payload is None else json.dumps(payload).encode(),
                   headers={"Authorization": "Bearer " + token,
                            "Accept": "application/vnd.github+json",
                            "Content-Type": "application/json",
                            "X-GitHub-Api-Version": "2022-11-28"}, method=method)
               with urllib.request.urlopen(req, timeout=30) as response:
+                  if method == "PUT":
+                      if response.status != 202:
+                          raise ValueError("unexpected update status")
+                      return
+                  if response.status != 200:
+                      raise ValueError("unexpected read status")
                   return json.load(response)
           fields = """
             number createdAt isDraft state baseRefName headRefName headRefOid
             isCrossRepository reviewDecision mergeStateStatus mergeable
             autoMergeRequest { enabledAt }
-            commits(last: 1) { nodes { commit { oid statusCheckRollup { state } } } }
+            author { login }
+            latestOpinionatedReviews(first:50) {
+              pageInfo { hasNextPage }
+              nodes { state authorAssociation author { login } }
+            }
+            commits(last:1) { nodes { commit { oid statusCheckRollup {
+              state contexts(first:50) {
+                pageInfo { hasNextPage }
+                nodes { ... on CheckRun {
+                  name status conclusion checkSuite { app { databaseId } commit { oid } }
+                } }
+              }
+            } } } }
           """
           query = """query($owner:String!, $name:String!, $cursor:String) {
             repository(owner:$owner,name:$name) {
@@ -57,57 +75,115 @@ jobs:
           def graphql(q, variables):
               result = request("https://api.github.com/graphql", os.environ["READ_TOKEN"],
                                {"query":q,"variables":variables})
-              if result.get("errors"):
-                  raise RuntimeError("GraphQL query failed; no update")
+              if "errors" in result:
+                  raise SystemExit("GraphQL errors: check access, quota and query; no update")
               return result["data"]["repository"]
-          def eligible(p):
-              return (p["state"] == "OPEN" and not p["isDraft"]
-                      and not p["isCrossRepository"] and p["baseRefName"] == "dev"
-                      and p["headRefName"] not in ("dev", "main")
-                      and p["reviewDecision"] == "APPROVED" and p["autoMergeRequest"] is not None)
-          def check_state(p):
+          class CompareUnavailable(Exception):
+              pass
+
+          def reason(p):
+              if (p["state"] != "OPEN" or p["isDraft"] is not False or p["isCrossRepository"] is not False
+                      or p["baseRefName"] != "dev" or p["headRefName"] in ("dev", "main")):
+                  return "outside open same-repo non-draft scope"
+              reviews = p["latestOpinionatedReviews"]
+              if reviews["pageInfo"]["hasNextPage"] is not False or any(
+                      r["state"] == "CHANGES_REQUESTED" for r in reviews["nodes"]):
+                  return "incomplete reviews or changes requested"
+              if p["reviewDecision"] != "APPROVED" or not any(
+                      r["state"] == "APPROVED" and r["authorAssociation"] in ("OWNER","MEMBER","COLLABORATOR")
+                      and r["author"] and r["author"] != p["author"] for r in reviews["nodes"]):
+                  return "missing independent approval"
+              if not p["autoMergeRequest"]:
+                  return "auto-merge disabled"
+              if p["mergeable"] != "MERGEABLE" or p["mergeStateStatus"] not in ("BEHIND","CLEAN","BLOCKED"):
+                  return f"mergeable={p['mergeable']} state={p['mergeStateStatus']}"
               nodes = p["commits"]["nodes"]
               if len(nodes) != 1 or nodes[0]["commit"]["oid"] != p["headRefOid"]:
-                  return None
-              return (nodes[0]["commit"]["statusCheckRollup"] or {}).get("state")
-          def green(p):
-              return check_state(p) == "SUCCESS"
-          def waiting(p):
-              # A known failed head must not starve unrelated green PRs.
-              if check_state(p) in ("FAILURE", "ERROR"):
-                  return False
-              return (p["mergeStateStatus"] in ("CLEAN", "UNKNOWN", "UNSTABLE")
-                      or (p["mergeStateStatus"] in ("BEHIND", "BLOCKED") and not green(p)))
-          prs, cursor = [], None
-          while True:
-              page = graphql(query, {"owner":owner,"name":name,"cursor":cursor})["pullRequests"]
-              prs.extend(p for p in page["nodes"] if eligible(p))
-              if not page["pageInfo"]["hasNextPage"]:
-                  break
-              cursor = page["pageInfo"]["endCursor"]
-          # Do not update another branch while an approved auto-merge PR
-          # is already integrating, or its checks/state are still unknown.
-          if any(waiting(p) for p in prs):
-              print("Waiting for existing approved PR checks or merge")
-              raise SystemExit(0)
-          candidates = sorted((p for p in prs if p["mergeStateStatus"] == "BEHIND"
-                               and p["mergeable"] == "MERGEABLE" and green(p)),
-                              key=lambda p:(p["autoMergeRequest"]["enabledAt"],p["number"]))
-          if not candidates:
-              print("No eligible behind PR")
-              raise SystemExit(0)
-          selected = candidates[0]
+                  return "missing or stale HEAD"
+              rollup = nodes[0]["commit"]["statusCheckRollup"]
+              if not rollup or rollup["state"] != "SUCCESS":
+                  return f"checks={rollup and rollup['state']}"
+              contexts = rollup.get("contexts") or {}
+              checks = contexts.get("nodes")
+              if (not isinstance(checks, list) or not all(isinstance(c, dict) for c in checks)
+                      or (contexts.get("pageInfo") or {}).get("hasNextPage") is not False):
+                  return "incomplete check contexts"
+              # Ruleset 25976087 requires the GitHub Actions job on this exact HEAD.
+              jobs = [c for c in checks if c.get("name") == "Maven build and test"]
+              if len(jobs) != 1:
+                  return "incomplete contexts or missing/ambiguous Maven check"
+              job = jobs[0]
+              suite = job.get("checkSuite") or {}
+              if (suite.get("commit") or {}).get("oid") != p["headRefOid"] or (suite.get("app") or {}).get("databaseId") != 15368:
+                  return "stale Maven check or unexpected app"
+              if job.get("status") != "COMPLETED" or job.get("conclusion") != "SUCCESS":
+                  return "Maven incomplete or unsuccessful"
+              try:
+                  comparison = request("https://api.github.com/repos/" + repo + "/compare/dev..." + p["headRefOid"],
+                                       os.environ["READ_TOKEN"], None, "GET")
+              except urllib.error.HTTPError as exc:
+                  if exc.code != 404:
+                      raise
+                  raise CompareUnavailable("HTTP 404") from None
+              except (TimeoutError, urllib.error.URLError) as exc:
+                  if isinstance(exc, urllib.error.URLError) and not isinstance(exc.reason, TimeoutError):
+                      raise
+                  raise CompareUnavailable("timeout") from None
+              if not isinstance(comparison, dict):
+                  return "invalid compare response"
+              ahead, behind = comparison.get("ahead_by"), comparison.get("behind_by")
+              if (comparison.get("status") != "diverged" or type(ahead) is not int or ahead <= 0
+                      or type(behind) is not int or behind <= 0):
+                  return "not diverged or invalid compare counts"
+              print(f"PR #{p['number']}: state={p['mergeStateStatus']} ahead={ahead} behind={behind}")
+
           fresh_query = """query($owner:String!, $name:String!, $number:Int!) {
             repository(owner:$owner,name:$name) {
               pullRequest(number:$number) { """ + fields + """ }
             }
           }"""
-          p = graphql(fresh_query, {"owner":owner,"name":name,"number":selected["number"]})["pullRequest"]
-          if not (eligible(p) and green(p) and p["mergeStateStatus"] == "BEHIND"
-                  and p["mergeable"] == "MERGEABLE" and p["headRefOid"] == selected["headRefOid"]):
-              print("Candidate changed; retry on next invocation")
-              raise SystemExit(0)
-          request("https://api.github.com/repos/" + repo + "/pulls/" + str(p["number"]) + "/update-branch",
-                  os.environ["UPDATE_TOKEN"], {"expected_head_sha":p["headRefOid"]}, "PUT")
-          print("Update requested for PR #" + str(p["number"]) + "; GitHub handles checks and auto-merge")
+          variables = {"owner":owner, "name":name}
+          prs, cursor = [], None
+          while True:
+              try:
+                  page = graphql(query, dict(variables, cursor=cursor))["pullRequests"]
+              except (OSError, ValueError, KeyError, TypeError, RuntimeError) as exc:
+                  raise SystemExit(f"PR listing failed {type(exc).__name__} HTTP {getattr(exc,'code','unknown')}") from None
+              prs.extend(page["nodes"])
+              if not page["pageInfo"]["hasNextPage"]:
+                  break
+              cursor = page["pageInfo"]["endCursor"]
+
+          errors = False
+          for p in sorted(prs, key=lambda item: ((item["autoMergeRequest"] or {}).get("enabledAt",""), item["number"])):
+              number = p["number"]
+              try:
+                  skip = reason(p)
+                  if not skip:
+                      fresh = graphql(fresh_query, dict(variables, number=number))["pullRequest"]
+                      if not fresh or fresh["headRefOid"] != p["headRefOid"] or fresh["headRefName"] != p["headRefName"]:
+                          skip = "HEAD changed"
+                      else:
+                          skip = reason(fresh)
+                  if skip:
+                      print(f"PR #{number}: skip {skip}")
+                      continue
+              except CompareUnavailable as exc:
+                  errors = True
+                  print(f"PR #{number}: skip compare {exc}")
+                  continue
+              except (OSError, ValueError, KeyError, TypeError, AttributeError, RuntimeError) as exc:
+                  raise SystemExit(f"PR #{number}: read failed {type(exc).__name__} HTTP {getattr(exc,'code','unknown')}") from None
+              # Never attempt another write after an ambiguous network failure.
+              try:
+                  request(f"https://api.github.com/repos/{repo}/pulls/{number}/update-branch",
+                          os.environ["UPDATE_TOKEN"], {"expected_head_sha":p["headRefOid"]}, "PUT")
+              except (OSError, ValueError) as exc:
+                  raise SystemExit(f"PR #{number}: update failed {type(exc).__name__} HTTP {getattr(exc,'code','unknown')}") from None
+              print(f"Update requested for PR #{number}; GitHub handles checks and auto-merge")
+              break
+          else:
+              if errors:
+                  raise SystemExit("Candidate reads failed; no update")
+              print("No eligible behind PR")
           PY
