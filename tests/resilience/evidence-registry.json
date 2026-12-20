@@ -981,5 +981,51 @@
     "config": "Offline H08-G02 synthetic Create timestamp regression, no live services",
     "tested_base": "6805100d70756fc8980d073ad1e7f51502d2c231",
     "tested_checkout": "25faa35b67df9430de5ac7489242c83fa7c9c182"
-  }
+  },
+    {
+      "id": "h08-error-correlation-offline",
+      "requirements": [
+        "AC-01.4",
+        "AC-12.1"
+      ],
+      "owner": "vuha410",
+      "source": "#32/#208 H08-G03 integrated via dce6676434248cf8efabbd8f4c9ba5b64c4d5649 (final HEAD 5adfde25afc0c80df9ff6c81ebaf639171e3cd24)",
+      "source_sha": "1ea30598aaec360d1511a6d1e53f217876a29f6e",
+      "scope": "diagnostic",
+      "provenance": "reported",
+      "expected": "Validate public error correlationId as a nonblank string of length 1–128, with exact header/body equality; do not impose the internal-header ASCII restriction.",
+      "actual": "Owner reports focused RED with two failing subcases (129 characters and whitespace-only), then GREEN 1/1 (positive Unicode 128; reject 129, blank, empty, null, numeric, missing, and both directions of whitespace mismatch). H08 31/31 and O08 21/21 separately reported; 0 failures/errors/skips on GREEN.",
+      "status": "PASS",
+      "evidence_url": "https://github.com/nguyenthihuyenlinh236/SE2026-T02-Resilient-Order-Workflow/issues/32#issuecomment-7882973372",
+      "limitations": "Offline synthetic error-envelope oracle only; direct focused test uses ORDER_NOT_FOUND, not real 409/403. Python reported before sync, not independently rerun. Both H08 blobs unchanged across final HEAD/merge. Hosted Maven checkout 9d4a3e6e0db55a51e3fada607bddaab4279e22eb separate; see reconciliation. No real HTTP conflict, auth, intent/Attempt, financial effect, NO_EFFECT, composition or HP verdict.",
+      "blocker": "Independent cross-service runtime acceptance and HP1/HP2 remain blocked.",
+      "test": "HarnessTests.test_error_correlation_boundaries",
+      "command": "(cd tests/happy-path && python3 -B -m unittest test_h08.HarnessTests.test_error_correlation_boundaries -v)",
+      "config": "Python 3.12.14 offline synthetic error JSON/header values, no live services; H08 and O08 suites separately reported",
+      "tested_base": "ae0e06438b4d3766af87da8382d24d07ce92358c",
+      "tested_checkout": "1ea30598aaec360d1511a6d1e53f217876a29f6e"
+    },
+    {
+      "id": "checkout-coordinator-regression-mock",
+      "requirements": [
+        "AC-04.1",
+        "AC-12.1"
+      ],
+      "owner": "vuha410",
+      "source": "#61/#199 frontend/test/checkout-coordinator.test.js integrated via f4ad43b51c9dc8775ec57c84fb966f997cfe560d (final HEAD 9e778b4fc404cc8f0446b0719aa47b9765512d12)",
+      "source_sha": "32548eb5ceae2d20f9676277dbb9c52bd2f7ffe2",
+      "scope": "fixture",
+      "provenance": "reported",
+      "expected": "Fence stale reads around Attempt acceptance, isolate pending mutation by principal, and allow explicit retry only from valid eligibility or exact pending replay.",
+      "actual": "Owner reports focused 11/11 and full frontend 24/24 with 0 failures/cancellations/skips, lint/build PASS. G01 aborts late GET and keeps one POST/key; fresh GET has accepted Attempt and retry disabled. G02 poll 401 expires once and stops polling; B cannot replay A; A explicitly replays same route/body/key with fresh CSRF, two transport POSTs for one logical Attempt and unchanged fixture snapshot. G03 rejects 403/500, wrong order/Attempt, string true, UNKNOWN/IN_PROGRESS with zero POST/key; fresh valid GET permits one POST/key.",
+      "status": "PASS",
+      "evidence_url": "https://github.com/nguyenthihuyenlinh236/SE2026-T02-Resilient-Order-Workflow/issues/61#issuecomment-7883075884",
+      "limitations": "Synthetic principals, in-memory pending state and mock transport only. Hosted Maven is separate from Node evidence. No real HTTP, server auth/CSRF, durable replay, TTL, Ledger, single-debit or runtime acceptance.",
+      "blocker": "Real Create/Get/Retry HOLD; independent runtime and HP acceptance remain blocked.",
+      "test": "frontend/test/checkout-coordinator.test.js G01–G03",
+      "command": "cd frontend && node --test test/checkout-coordinator.test.js; npm test; npm run lint; npm run build",
+      "config": "Node 24.22.3, npm 11.19.1; in-memory checkout fixture and mocked timer/transport",
+      "tested_base": "e976f3011cf34f596ab9e4e8752928207f986664",
+      "tested_checkout": "32548eb5ceae2d20f9676277dbb9c52bd2f7ffe2"
+    }
 ]
