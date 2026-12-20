@@ -171,6 +171,67 @@ class CompensationContinuationIntegrationTests {
     }
 
     @Test
+    void materializedReleaseSurvivesTakeoverAndRecoveryInvalidatesAbandonedWaiter() throws Exception {
+        pending();
+        reserve();
+        enterExpiry();
+        var release = tick().materialization().createdIntent();
+        assertThat(release.operation()).isEqualTo("RELEASE");
+        UUID step = jdbc.queryForObject("SELECT step_id FROM saga_steps WHERE intent_id=?", UUID.class, release.id());
+        assertThat(jdbc.queryForMap("""
+                SELECT st.retry_revision, st.retry_waiter, i.dispatch_authorized_at
+                FROM saga_steps st JOIN saga_intents i USING(intent_id) WHERE st.step_id=?
+                """, step)).containsEntry("retry_revision", null).containsEntry("retry_waiter", null)
+                .containsEntry("dispatch_authorized_at", null);
+
+        // The first claimant stopped after materialization, before registering retry state.
+        Claim materializer = claim;
+        takeOverForReleaseFixture();
+        var enrollingOwner = new Owner(claim.token(), claim.generation());
+        var staleOwner = new Owner(materializer.token(), materializer.generation());
+        assertThat(retry.enroll(step, staleOwner, continuationTestPolicy())).isFalse();
+        assertThat(tick().outcome()).isEqualTo(Outcome.WAITING);
+        assertThat(retry.enroll(step, enrollingOwner, continuationTestPolicy())).isTrue();
+        var abandoned = retry.await(step, enrollingOwner).orElseThrow();
+
+        // A second stop leaves a live waiter but no committed SEND; recovery fences the old nonce.
+        takeOverForReleaseFixture();
+        var successor = new Owner(claim.token(), claim.generation());
+        assertThat(retry.consume(abandoned, enrollingOwner)).isEmpty();
+        assertThat(retry.recover(step, successor)).isTrue();
+        assertThat(retry.consume(abandoned, successor)).isEmpty();
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM saga_attempts WHERE step_id=?", Integer.class, step))
+                .isZero();
+        assertThat(outbox()).isEmpty();
+
+        var fresh = retry.await(step, successor).orElseThrow();
+        assertThat(fresh.revision()).isGreaterThan(abandoned.revision());
+        assertThat(fresh.nonce()).isNotEqualTo(abandoned.nonce());
+        var send = retry.consume(fresh, successor).orElseThrow();
+        assertThat(send.action()).isEqualTo(Action.SEND);
+        assertThat(send.intentId()).isEqualTo(release.id());
+        assertThat(send.commandId()).isEqualTo(release.commandId());
+        assertThat(send.key()).isEqualTo(release.key());
+        assertThat(send.hash()).isEqualTo(release.hash());
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM saga_attempts WHERE step_id=? AND kind='SEND'",
+                Integer.class, step)).isOne();
+        assertThat(obligations()).containsExactly(Map.of("type", "INVENTORY_RELEASE", "status", "OPEN",
+                "related_entity_id", reservation));
+        assertThat(outbox()).isEmpty();
+    }
+
+    private void takeOverForReleaseFixture() {
+        jdbc.update("""
+                UPDATE sagas SET claimed_at=clock_timestamp()-interval '2 seconds',
+                    lease_until=clock_timestamp()-interval '1 second' WHERE saga_id=?
+                """, saga);
+        var previous = claim;
+        claim = machine.takeOverExpiredWithAuthority(order, previous.token(), previous.generation());
+        assertThat(claim).isNotNull();
+        assertThat(claim.generation()).isEqualTo(previous.generation() + 1);
+    }
+
+    @Test
     void expiryRequiresUndoAndRefundThenRollsBackAndReplaysTerminalAtomically() throws Exception {
         prepareCapturedExpiry();
         var refund = compensation("REFUND");
