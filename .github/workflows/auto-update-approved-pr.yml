@@ -33,7 +33,7 @@ jobs:
               print("Disabled: AUTO_UPDATE_TOKEN not configured")
               raise SystemExit(0)
           def request(url, token, payload, method="POST"):
-              req = urllib.request.Request(url, data=json.dumps(payload).encode(),
+              req = urllib.request.Request(url, data=None if payload is None else json.dumps(payload).encode(),
                   headers={"Authorization": "Bearer " + token,
                            "Accept": "application/vnd.github+json",
                            "Content-Type": "application/json",
@@ -72,26 +72,29 @@ jobs:
               return (nodes[0]["commit"]["statusCheckRollup"] or {}).get("state")
           def green(p):
               return check_state(p) == "SUCCESS"
-          def waiting(p):
-              # A known failed head must not starve unrelated green PRs.
-              if check_state(p) in ("FAILURE", "ERROR"):
+          def candidate(p):
+              if not eligible(p):
+                  print(f"PR #{p['number']}: skip eligibility review={p['reviewDecision']} auto_merge={p['autoMergeRequest'] is not None}")
                   return False
-              return (p["mergeStateStatus"] in ("CLEAN", "UNKNOWN", "UNSTABLE")
-                      or (p["mergeStateStatus"] in ("BEHIND", "BLOCKED") and not green(p)))
+              if p["mergeable"] != "MERGEABLE" or not green(p):
+                  print(f"PR #{p['number']}: skip mergeable={p['mergeable']} checks={check_state(p)}")
+                  return False
+              if p["mergeStateStatus"] not in ("BEHIND", "CLEAN", "BLOCKED"):
+                  print(f"PR #{p['number']}: skip state={p['mergeStateStatus']}")
+                  return False
+              comparison = request("https://api.github.com/repos/" + repo + "/compare/dev..." + p["headRefOid"],
+                                   os.environ["READ_TOKEN"], None, "GET")
+              behind = comparison["behind_by"]
+              print(f"PR #{p['number']}: behind={behind}")
+              return behind > 0
           prs, cursor = [], None
           while True:
               page = graphql(query, {"owner":owner,"name":name,"cursor":cursor})["pullRequests"]
-              prs.extend(p for p in page["nodes"] if eligible(p))
+              prs.extend(page["nodes"])
               if not page["pageInfo"]["hasNextPage"]:
                   break
               cursor = page["pageInfo"]["endCursor"]
-          # Do not update another branch while an approved auto-merge PR
-          # is already integrating, or its checks/state are still unknown.
-          if any(waiting(p) for p in prs):
-              print("Waiting for existing approved PR checks or merge")
-              raise SystemExit(0)
-          candidates = sorted((p for p in prs if p["mergeStateStatus"] == "BEHIND"
-                               and p["mergeable"] == "MERGEABLE" and green(p)),
+          candidates = sorted((p for p in prs if candidate(p)),
                               key=lambda p:(p["autoMergeRequest"]["enabledAt"],p["number"]))
           if not candidates:
               print("No eligible behind PR")
@@ -103,8 +106,7 @@ jobs:
             }
           }"""
           p = graphql(fresh_query, {"owner":owner,"name":name,"number":selected["number"]})["pullRequest"]
-          if not (eligible(p) and green(p) and p["mergeStateStatus"] == "BEHIND"
-                  and p["mergeable"] == "MERGEABLE" and p["headRefOid"] == selected["headRefOid"]):
+          if not (p and p["headRefOid"] == selected["headRefOid"] and candidate(p)):
               print("Candidate changed; retry on next invocation")
               raise SystemExit(0)
           request("https://api.github.com/repos/" + repo + "/pulls/" + str(p["number"]) + "/update-branch",
