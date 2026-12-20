@@ -11,7 +11,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.context.SmartLifecycle;
 
-/** Schedules initial forward work. Durable retry and expired claims belong to recovery. */
+/** Schedules initial and resumable unenrolled forward work. Durable retry remains with recovery. */
 final class ForwardDispatcher implements SmartLifecycle {
     private static final Logger LOG = LoggerFactory.getLogger(ForwardDispatcher.class);
     private final ForwardRunner runner;

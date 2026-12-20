@@ -217,6 +217,7 @@ class RealForwardWorkflowIntegrationTests {
             var inventoryOrigin = origin(inventoryPort);
             var paymentOrigin = origin(paymentPort);
             String orderId;
+            SagaRepository.ForwardClaim abandoned;
             try (var initial = SpringApplication.run(OrderServiceApplication.class,
                     "--order.evidence.proof.inventory.base-url=" + inventoryOrigin,
                     "--order.evidence.proof.payment.base-url=" + paymentOrigin)) {
@@ -231,6 +232,10 @@ class RealForwardWorkflowIntegrationTests {
                 assertThat(count(db, "saga_attempts")).isZero();
                 assertThat(db.queryForObject("SELECT claim_token IS NULL FROM sagas WHERE order_id=?",
                         Boolean.class, orderId)).isTrue();
+                abandoned = initial.getBean(SagaRepository.class).claimNextForward(Duration.ofSeconds(30))
+                        .orElseThrow();
+                assertThat(abandoned.orderId()).isEqualTo(orderId);
+                assertThat(count(db, "saga_attempts")).isZero();
             }
             // The isolated owner boot needs an exact cohort. Leave one polling interval for each
             // owner to start, and independently assert readiness before its first effect.
@@ -250,7 +255,17 @@ class RealForwardWorkflowIntegrationTests {
                 var orderOrigin = origin(((ServletWebServerApplicationContext) context).getWebServer().getPort());
                 var db = context.getBean(JdbcTemplate.class);
                 verifyDatabase(db, env.get("SPRING_DATASOURCE_URL"), "test");
-                System.out.println("forward45 Order restarted with dispatcher after committed Create");
+                assertThat(db.queryForObject("SELECT claim_token FROM sagas WHERE order_id=?", UUID.class, orderId))
+                        .isEqualTo(abandoned.claim().token());
+                assertThat(count(db, "saga_attempts")).isZero();
+                db.update("""
+                        UPDATE sagas SET claimed_at=clock_timestamp()-interval '2 seconds',
+                            lease_until=clock_timestamp()-interval '1 second' WHERE order_id=?
+                        """, orderId);
+                assertThat(db.queryForObject("SELECT expire_at>clock_timestamp() FROM orders WHERE order_id=?",
+                        Boolean.class, orderId)).isTrue();
+                long successorGeneration = abandoned.claim().generation() + 1;
+                System.out.println("forward45 Order restarted after committed claim and before first SEND");
                 var json = context.getBean(ObjectMapper.class);
                 var sagas = context.getBean(SagaRepository.class);
                 var persistence = context.getBean(SagaPersistenceRepository.class);
@@ -265,11 +280,13 @@ class RealForwardWorkflowIntegrationTests {
                 var paymentClient = new ForwardHttpClient(paymentOrigin, env.get("PAYMENT_INTERNAL_ORDER_TOKEN"),
                         HTTP, http.sslContext(), json);
                 var reserve = step(sagas, orderId, "RESERVE");
-                observed(db, reserve);
+                observed(db, reserve, successorGeneration);
                 var claim = db.queryForObject("""
                         SELECT claim_token, generation, lease_until FROM sagas WHERE order_id=?
                         """, (rs, n) -> new SagaPersistenceRepository.Claim(rs.getObject(1, UUID.class),
                         rs.getLong(2), rs.getTimestamp(3).toInstant()), orderId);
+                assertThat(claim.token()).isNotEqualTo(abandoned.claim().token());
+                assertThat(claim.generation()).isEqualTo(successorGeneration);
                 assertThat(reserve.correlationId()).isEqualTo(TRACE);
                 assertThat(persistence.findCurrentAttempt(orderId).orElseThrow().attemptId()).isNull();
                 evidence(json, db, inventory, orderOrigin, inventoryOrigin, reserve, "inventory", "RESERVED");
@@ -299,7 +316,7 @@ class RealForwardWorkflowIntegrationTests {
                         """, OWNER);
                 assertThat(sagas.findAttempts(capture.stepId())).isEmpty();
                 assertThat(debits(payment)).isZero();
-                observed(db, capture);
+                observed(db, capture, successorGeneration);
                 assertThat(steps(sagas, orderId, "COMMIT")).isEmpty();
                 assertThat(debits(payment)).isOne();
                 assertThat(payment.queryForObject("SELECT balance FROM mock_accounts", BigDecimal.class))
@@ -329,7 +346,7 @@ class RealForwardWorkflowIntegrationTests {
                 evidence(json, db, payment, orderOrigin, paymentOrigin, capture, "payment", "SUCCEEDED");
                 await("authorized commit", () -> steps(sagas, orderId, "COMMIT").size() == 1);
                 var commit = step(sagas, orderId, "COMMIT");
-                observed(db, commit);
+                observed(db, commit, successorGeneration);
                 assertPending(db, orderId);
                 var stock = inventory.queryForMap("SELECT on_hand_quantity,reserved_quantity,sold_quantity FROM inventory");
                 assertThat(stock).containsEntry("on_hand_quantity", 10).containsEntry("reserved_quantity", 0).containsEntry("sold_quantity", 2);
@@ -548,7 +565,7 @@ class RealForwardWorkflowIntegrationTests {
             assertThat(condition.getAsBoolean()).as(description).isTrue();
         }
 
-        private static void observed(JdbcTemplate db, SagaStep step) throws Exception {
+        private static void observed(JdbcTemplate db, SagaStep step, long generation) throws Exception {
             await(step.operation() + " successful SEND", () -> db.queryForObject("""
                     SELECT count(*) FROM saga_attempts WHERE step_id=? AND kind='SEND' AND outcome='OBSERVED'
                     """, Integer.class, step.stepId()) == 1);
@@ -558,10 +575,10 @@ class RealForwardWorkflowIntegrationTests {
                     FROM saga_steps st JOIN saga_intents i USING(intent_id)
                     JOIN gate_invocations g USING(intent_id) JOIN saga_attempts a USING(step_id)
                     WHERE st.step_id=? AND a.kind='SEND'
-                    """, step.stepId())).containsEntry("decision", "ACCEPTED").containsEntry("generation", 1L)
+                    """, step.stepId())).containsEntry("decision", "ACCEPTED").containsEntry("generation", generation)
                     .containsEntry("send_before_gate", true).containsEntry("outcome", "OBSERVED");
             System.out.printf("forward45 %s committed SEND=1 Gate=ACCEPTED generation=%d%n",
-                    step.operation(), 1);
+                    step.operation(), generation);
         }
 
         private static int gateCount(JdbcTemplate db, SagaStep step) {

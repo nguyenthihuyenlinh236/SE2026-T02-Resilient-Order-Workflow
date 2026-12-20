@@ -79,6 +79,34 @@ class ForwardDispatcherTests {
     }
 
     @Test
+    void stopWhileActionIsBlockedDoesNotAdmitAnotherTick() throws Exception {
+        var handle = claim("blocked");
+        var entered = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        when(runner.claimNext(LEASE)).thenReturn(Optional.of(handle));
+        when(sagas.isLiveForwardClaim(handle)).thenReturn(true);
+        when(runner.runOnce(handle)).thenAnswer(invocation -> {
+            entered.countDown();
+            if (!release.await(5, TimeUnit.SECONDS)) throw new IllegalStateException("test did not release action");
+            return ForwardRunner.Outcome.OBSERVED;
+        });
+
+        var dispatcher = dispatcher(Duration.ofMillis(30));
+        dispatcher.start();
+        try {
+            assertThat(entered.await(3, TimeUnit.SECONDS)).isTrue();
+            dispatcher.stop();
+            assertThatThrownBy(dispatcher::start).isInstanceOf(IllegalStateException.class)
+                    .hasMessageContaining("still draining");
+        } finally {
+            release.countDown();
+            dispatcher.stop();
+        }
+        verify(runner).claimNext(LEASE);
+        verify(runner).runOnce(handle);
+    }
+
+    @Test
     void expiredOrDisplacedHandleDoesNotRun() throws Exception {
         var stale = claim("stale");
         var live = claim("live");
