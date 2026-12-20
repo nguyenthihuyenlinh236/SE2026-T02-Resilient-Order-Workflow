@@ -65,10 +65,19 @@ jobs:
                       and not p["isCrossRepository"] and p["baseRefName"] == "dev"
                       and p["headRefName"] not in ("dev", "main")
                       and p["reviewDecision"] == "APPROVED" and p["autoMergeRequest"] is not None)
-          def green(p):
+          def check_state(p):
               nodes = p["commits"]["nodes"]
-              return (len(nodes) == 1 and nodes[0]["commit"]["oid"] == p["headRefOid"]
-                      and (nodes[0]["commit"]["statusCheckRollup"] or {}).get("state") == "SUCCESS")
+              if len(nodes) != 1 or nodes[0]["commit"]["oid"] != p["headRefOid"]:
+                  return None
+              return (nodes[0]["commit"]["statusCheckRollup"] or {}).get("state")
+          def green(p):
+              return check_state(p) == "SUCCESS"
+          def waiting(p):
+              # A known failed head must not starve unrelated green PRs.
+              if check_state(p) in ("FAILURE", "ERROR"):
+                  return False
+              return (p["mergeStateStatus"] in ("CLEAN", "UNKNOWN", "UNSTABLE")
+                      or (p["mergeStateStatus"] in ("BEHIND", "BLOCKED") and not green(p)))
           prs, cursor = [], None
           while True:
               page = graphql(query, {"owner":owner,"name":name,"cursor":cursor})["pullRequests"]
@@ -78,9 +87,7 @@ jobs:
               cursor = page["pageInfo"]["endCursor"]
           # Do not update another branch while an approved auto-merge PR
           # is already integrating, or its checks/state are still unknown.
-          if any(p["mergeStateStatus"] in ("CLEAN","UNKNOWN","UNSTABLE")
-                 or (p["mergeStateStatus"] in ("BEHIND","BLOCKED") and not green(p))
-                 for p in prs):
+          if any(waiting(p) for p in prs):
               print("Waiting for existing approved PR checks or merge")
               raise SystemExit(0)
           candidates = sorted((p for p in prs if p["mergeStateStatus"] == "BEHIND"
