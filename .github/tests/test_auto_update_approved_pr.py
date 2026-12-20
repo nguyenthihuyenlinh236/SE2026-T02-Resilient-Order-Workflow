@@ -30,7 +30,9 @@ def pr(number=1, **changes):
 
 
 class Selection(unittest.TestCase):
-    def invoke(self, *items, fresh=None, behind=2, fail=None, token="dummy", error=False):
+    def invoke(self, *items, fresh=None, behind=2, fail=None, token="dummy", error=False,
+               comparisons=(), graphql_error=None, write_timeout=False):
+        responses = iter(comparisons)
         writes = []
         reads = []
 
@@ -39,6 +41,8 @@ class Selection(unittest.TestCase):
             method = req.get_method()
             if method == "PUT":
                 writes.append((url, json.loads(req.data)))
+                if write_timeout:
+                    raise TimeoutError("private")
             else:
                 reads.append(url)
             if method == fail:
@@ -52,9 +56,15 @@ class Selection(unittest.TestCase):
                 else:
                     repository = dict(pullRequests=dict(nodes=items, pageInfo=END))
                 body = dict(data=dict(repository=repository))
+                if graphql_error and number == 1:
+                    body["errors"] = [dict(type=graphql_error, message="private")]
             elif method == "GET":
                 self.assertIn(url, [API + "/compare/dev..." + p["headRefOid"] for p in items])
-                body = dict(behind_by=behind)
+                body = next(responses, dict(status="diverged" if behind else "ahead", ahead_by=1, behind_by=behind))
+                if isinstance(body, int):
+                    raise HTTPError(url, body, "private", {}, None)
+                if isinstance(body, Exception):
+                    raise body
             else:
                 self.assertEqual(method, "PUT")
                 body = {}
@@ -143,3 +153,52 @@ class Selection(unittest.TestCase):
 
     def test_missing_secret(self):
         self.assertFalse(self.invoke(pr(), token=""))
+
+    def test_compare_404_and_timeout_are_local(self):
+        for failure in (404, TimeoutError("private")):
+            with self.subTest(failure=type(failure)):
+                self.assertEqual(self.invoke(pr(), pr(2), comparisons=[failure]),
+                                 [(API + "/pulls/2/update-branch", {"expected_head_sha": "2"*40})])
+
+    def test_global_http_errors_stop_before_second_candidate(self):
+        for code in (401, 403, 429):
+            with self.subTest(code=code):
+                self.assertFalse(self.invoke(pr(), pr(2), comparisons=[code], error=True))
+
+    def test_graphql_partial_data_with_errors(self):
+        for kind in ("UNAUTHENTICATED", "FORBIDDEN", "RATE_LIMITED", "UNKNOWN"):
+            with self.subTest(kind=kind):
+                self.assertFalse(self.invoke(pr(), pr(2), graphql_error=kind, error=True))
+
+    def test_non_diverged(self):
+        for status, ahead, behind in (("behind", 0, 2), ("identical", 0, 0), ("ahead", 1, 0)):
+            data = dict(status=status, ahead_by=ahead, behind_by=behind)
+            self.assertFalse(self.invoke(pr(), comparisons=[data]))
+
+    def test_diverged_then_rechecked(self):
+        good = dict(status="diverged", ahead_by=1, behind_by=2)
+        ancestor = dict(status="behind", ahead_by=0, behind_by=2)
+        self.assertEqual(len(self.invoke(pr(), comparisons=[good, good])), 1)
+        self.assertFalse(self.invoke(pr(), comparisons=[good, ancestor]))
+
+    def test_malformed_comparison(self):
+        good = dict(status="diverged", ahead_by=1, behind_by=2)
+        for key in good:
+            invalid = good.copy()
+            del invalid[key]
+            self.assertFalse(self.invoke(pr(), comparisons=[invalid]))
+            for value in (None, True, 1.5, "2", 0, -1):
+                self.assertFalse(self.invoke(pr(), comparisons=[good | {key: value}]))
+
+    def test_incomplete_maven_data(self):
+        for change in (None, {}, dict(nodes=None), dict(nodes=[None]), dict(pageInfo={}),
+                       dict(pageInfo=dict(hasNextPage=None)), dict(nodes=[dict(name="Maven build and test")])):
+            current = pr()
+            rollup = current["commits"]["nodes"][0]["commit"]["statusCheckRollup"]
+            rollup["contexts"] = None if change is None else rollup["contexts"] | change
+            if change == {}:
+                rollup["contexts"]["nodes"] *= 2
+            self.assertFalse(self.invoke(pr(), fresh={1: current}))
+
+    def test_ambiguous_write_never_retried(self):
+        self.assertEqual(len(self.invoke(pr(), pr(2), write_timeout=True, error=True)), 1)
