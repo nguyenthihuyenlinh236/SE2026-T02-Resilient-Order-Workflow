@@ -26,13 +26,19 @@ import com.example.orderworkflow.order.repository.SagaPersistenceRepository;
 import com.example.orderworkflow.order.repository.SagaPersistenceRepository.Intent;
 import com.example.orderworkflow.order.repository.SagaRepository;
 import com.example.orderworkflow.order.service.RecoveryCoordinator;
+import com.example.orderworkflow.order.service.CompensationIntentCoordinator;
+import com.example.orderworkflow.order.service.RefundEvidenceProgress;
+import com.example.orderworkflow.order.service.ExhaustionRecoveryWorkerIntegrationTests;
 import com.fasterxml.jackson.databind.ObjectMapper;
-import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.junit.jupiter.api.io.TempDir;
+import org.aopalliance.intercept.MethodInterceptor;
+import org.springframework.aop.framework.ProxyFactory;
+import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.beans.factory.config.BeanPostProcessor;
 import org.springframework.boot.WebApplicationType;
 import org.springframework.boot.autoconfigure.EnableAutoConfiguration;
 import org.springframework.boot.builder.SpringApplicationBuilder;
@@ -72,9 +78,11 @@ class RecoveryProcessRestartIntegrationTests {
     @Autowired OrderEvidenceIntake evidenceIntake;
     @TempDir Path directory;
 
-    @Test
+    @ParameterizedTest(name = "lease aged {0}s before stopping")
+    @ValueSource(ints = {0, 15})
     @Timeout(120)
-    void recoversCommittedWaiterAndUncertainSendAcrossJvmRestart() throws Exception {
+    void recoversCommittedWaiterAndUncertainSendAcrossJvmRestart(int leaseAgeSeconds) throws Exception {
+        jdbc.execute("TRUNCATE orders, users CASCADE");
         Process original = launch("original");
         Process replacement = null;
         try {
@@ -92,15 +100,28 @@ class RecoveryProcessRestartIntegrationTests {
             assertThat(sagas.findAttempts(inventory.stepId())).singleElement()
                     .satisfies(attempt -> assertThat(attempt.finishedAt()).isNull());
 
+            var exhausted = snapshot("ORD-worker", "REFUND");
+            Instant leaseExpiry = instant(payment.claim(), "lease_until");
+            Instant faultAt = leaseExpiry.minus(LEASE).plusSeconds(leaseAgeSeconds);
+            while (dbNow().isBefore(faultAt)) {
+                Thread.sleep(50);
+            }
+            Instant stopDb = dbNow();
+            assertThat(stopDb).isBefore(leaseExpiry).isBeforeOrEqualTo(instant(inventory.claim(), "lease_until"));
+            assertThat(stopDb).isBefore(instant(exhausted.claim(), "lease_until"));
             long stop = System.nanoTime();
             stop(original);
             int originalExit = original.exitValue();
+            Instant launchDb = dbNow();
             long start = System.nanoTime();
             replacement = launch("replacement");
+            long spawned = System.nanoTime();
             assertThat(replacement.pid()).isNotEqualTo(original.pid());
             assertThat(original.isAlive()).isFalse();
 
-            awaitMarker(replacement, "foreign-live", Duration.ofSeconds(25));
+            awaitMarker(replacement, "replacement-main", Duration.ofSeconds(10));
+            long mainObserved = System.nanoTime();
+            awaitMarker(replacement, "replacement-ready", Duration.ofSeconds(25));
             awaitMarker(replacement, "recovered", Duration.ofSeconds(45));
             long observed = System.nanoTime();
             assertThat(replacement.waitFor(10, TimeUnit.SECONDS)).isTrue();
@@ -110,6 +131,18 @@ class RecoveryProcessRestartIntegrationTests {
             var recoveredInventory = snapshot("ORD-2", "RESERVE");
             assertSuccessor(payment, recoveredPayment);
             assertSuccessor(inventory, recoveredInventory);
+            var recoveredExhaustion = snapshot("ORD-worker", "REFUND");
+            assertClaimSuccessor(exhausted, recoveredExhaustion);
+            assertThat(recoveredExhaustion.identity()).isEqualTo(exhausted.identity());
+            assertThat(recoveredExhaustion.step()).isEqualTo(exhausted.step());
+            assertThat(recoveredExhaustion.journal()).isEqualTo(exhausted.journal()).hasSize(5);
+            assertThat(recoveredExhaustion.counters()).isEqualTo(exhausted.counters());
+            assertThat(persistence.renewLease("ORD-worker", exhausted.owner().token(),
+                    exhausted.owner().generation(), LEASE)).isEmpty();
+            Instant restored = restorationTime();
+            assertThat(restored).isNotNull().isAfterOrEqualTo(instant(recoveredExhaustion.claim(), "claimed_at"));
+            assertThat(jdbc.queryForObject("SELECT status FROM sagas WHERE order_id='ORD-worker'", String.class))
+                    .isEqualTo("COMPENSATING");
             assertThat(recoveredPayment.step()).containsEntry("unknown_since", Timestamp.from(anchor))
                     .containsEntry("retry_phase", "PAYMENT_FAST_QUERY");
             Instant next = instant(recoveredPayment.step(), "next_query_at");
@@ -132,7 +165,8 @@ class RecoveryProcessRestartIntegrationTests {
             assertThat(recoveredInventory.journal()).singleElement()
                     .satisfies(entry -> assertThat(entry).containsEntry("kind", "SEND"));
             assertThat(recoveredInventory.journal()).isEqualTo(inventory.journal());
-            assertThat(sagas.findAttempts(inventory.stepId())).singleElement().satisfies(attempt -> {
+            var finishedReserve = sagas.findAttempts(inventory.stepId());
+            assertThat(finishedReserve).singleElement().satisfies(attempt -> {
                 assertThat(attempt.outcome()).isEqualTo("UNKNOWN");
                 assertThat(attempt.errorCode()).isEqualTo("DISPATCH_OUTCOME_UNKNOWN");
                 assertThat(attempt.finishedAt()).isNotNull();
@@ -156,15 +190,28 @@ class RecoveryProcessRestartIntegrationTests {
             assertThat(effectSnapshot()).containsEntry("evidence", (Long) effects.get("evidence") + 1)
                     .containsEntry("outbox", effects.get("outbox"));
 
-
-            var childEvidence = Files.readString(directory.resolve("recovered"));
-            long childMillis = Long.parseLong(childEvidence.trim());
-            System.out.printf("restart originalPid=%d exit=%d stopMs=%d replacementPid=%d exit=0 "
-                            + "launchToObservedMs=%d readyToRecoveryMs=%d liveScanDb=%s%n",
-                    original.pid(), originalExit, millis(start - stop), replacement.pid(),
-                    millis(observed - start), childMillis, Files.readString(directory.resolve("foreign-live")).trim());
-            System.out.printf("payment old=%s new=%s; inventory old=%s new=%s; effects=%s%n",
-                    payment.trace(), recoveredPayment.trace(), inventory.trace(), recoveredInventory.trace(), effects);
+            var ready = Files.readAllLines(directory.resolve("replacement-ready"));
+            var result = Files.readAllLines(directory.resolve("recovered"));
+            Instant readyDb = Instant.parse(ready.get(0));
+            Instant observedDb = Instant.parse(result.get(0));
+            assertThat(readyDb).isBetween(launchDb, observedDb);
+            System.out.printf("restart phase=%ds scan=5s lease=30s originalPid=%d exit=%d"
+                            + " replacementPid=%d exit=0 stopDb=%s launchDb=%s readyDb=%s observedDb=%s"
+                            + " stopToLaunchMs=%d stopToSpawnMs=%d stopToMainObservedMs=%d"
+                            + " launchToReadyMs=%d childMainToReadyMs=%s"
+                            + " stopToObservedMs=%d lockSamples=%s%n",
+                    leaseAgeSeconds, original.pid(), originalExit, replacement.pid(), stopDb, launchDb,
+                    readyDb, observedDb, millis(start - stop), millis(spawned - stop),
+                    millis(mainObserved - stop), elapsed(launchDb, readyDb), ready.get(1),
+                    millis(observed - stop), result.get(1));
+            timing("Capture", payment, recoveredPayment, stopDb, launchDb, readyDb, recoveredAt, next, observedDb);
+            timing("Reserve", inventory, recoveredInventory, stopDb, launchDb, readyDb,
+                    finishedReserve.get(0).finishedAt(),
+                    instant(recoveredInventory.step(), "next_query_at"), observedDb);
+            timing("Exhaustion", exhausted, recoveredExhaustion, stopDb, launchDb, readyDb,
+                    restored, restored, observedDb);
+            Files.readAllLines(directory.resolve("replacement.log")).stream()
+                    .filter(line -> line.startsWith("recovery-page ")).forEach(System.out::println);
             assertThat(millis(observed - stop)).isLessThanOrEqualTo(45_000);
         } finally {
             try {
@@ -173,6 +220,33 @@ class RecoveryProcessRestartIntegrationTests {
                 stop(original);
             }
         }
+    }
+
+    private static void timing(String lane, Snapshot before, Snapshot after, Instant stopDb,
+            Instant launchDb, Instant readyDb, Instant action, Instant eligibleAt, Instant observedDb) {
+        Instant expiry = instant(before.claim(), "lease_until");
+        Instant takeover = instant(after.claim(), "claimed_at");
+        System.out.printf("recovery-timing lane=%s expiry=%s takeover=%s actionDb=%s eligibleAt=%s"
+                        + " residualAtStopMs=%d residualAtReadyMs=%d expiryToTakeoverMs=%d"
+                        + " takeoverToActionMs=%d takeoverToEligibleMs=%d startupToActionMs=%d"
+                        + " stopToTakeoverMs=%d observedDb=%s restart30Exceeded=%b takeover45Exceeded=%b%n",
+                lane, expiry, takeover, action, eligibleAt, elapsed(stopDb, expiry),
+                Math.max(0, elapsed(readyDb, expiry)), elapsed(expiry, takeover), elapsed(takeover, action),
+                elapsed(takeover, eligibleAt), elapsed(launchDb, action), elapsed(stopDb, takeover), observedDb,
+                action.isAfter(launchDb.plusSeconds(30)), takeover.isAfter(stopDb.plusSeconds(45)));
+    }
+
+    private static long elapsed(Instant start, Instant end) {
+        return Duration.between(start, end).toMillis();
+    }
+
+    private Instant restorationTime() {
+        var audits = jdbc.queryForList("""
+                SELECT happened_at FROM saga_audit WHERE order_id='ORD-worker'
+                    AND action='COMPENSATION_RESTORED_AFTER_EXHAUSTION'
+                """, Timestamp.class);
+        assertThat(audits).hasSizeLessThanOrEqualTo(1);
+        return audits.isEmpty() ? null : audits.get(0).toInstant();
     }
 
     private UUID acceptLateReserveEvidence(Snapshot original) throws Exception {
@@ -277,13 +351,17 @@ class RecoveryProcessRestartIntegrationTests {
     }
 
     private void assertSuccessor(Snapshot before, Snapshot after) {
-        assertThat(after.owner().token()).isNotEqualTo(before.owner().token());
-        assertThat(after.owner().generation()).isEqualTo(before.owner().generation() + 1);
+        assertClaimSuccessor(before, after);
         assertThat(after.revision()).isEqualTo(before.revision() + 1);
         assertThat(after.step()).containsEntry("retry_generation", after.owner().generation())
                 .containsEntry("retry_waiter", null).containsEntry("retry_in_flight", null);
         assertThat(after.counters()).isEqualTo(before.counters());
         assertThat(after.identity()).isEqualTo(before.identity());
+    }
+
+    private void assertClaimSuccessor(Snapshot before, Snapshot after) {
+        assertThat(after.owner().token()).isNotEqualTo(before.owner().token());
+        assertThat(after.owner().generation()).isEqualTo(before.owner().generation() + 1);
         Instant boundary = instant(before.claim(), "lease_until");
         Instant acquired = instant(after.claim(), "claimed_at");
         assertThat(acquired).isAfterOrEqualTo(boundary);
@@ -304,7 +382,7 @@ class RecoveryProcessRestartIntegrationTests {
         UUID stepId = id(step, "step_id");
         var counters = jdbc.queryForMap("""
                 SELECT attempt_count,query_count,fast_query_count,slow_query_count,background_query_count,
-                    payment_lookup_count,retry_config::text FROM saga_steps WHERE step_id=?
+                    payment_lookup_count,policy_version,retry_config::text FROM saga_steps WHERE step_id=?
                 """, stepId);
         var identity = jdbc.queryForMap("""
                 SELECT command_id,idempotency_key,payload_hash,hash_schema_version FROM saga_intents WHERE intent_id=?
@@ -332,14 +410,7 @@ class RecoveryProcessRestartIntegrationTests {
         long revision() { return (Long) step.get("retry_revision"); }
         Owner owner() { return new Owner(id(claim, "claim_token"), (Long) claim.get("generation")); }
 
-        String trace() {
-            return "generation=" + owner().generation() + ", claimedAt=" + claim.get("claimed_at")
-                    + ", leaseUntil=" + claim.get("lease_until") + ", revision=" + revision()
-                    + ", status=" + step.get("status") + ", phase=" + step.get("retry_phase")
-                    + ", anchor=" + step.get("unknown_since") + ", due=" + step.get("next_query_at")
-                    + ", sends=" + counters.get("attempt_count") + ", queries=" + counters.get("query_count")
-                    + ", journalRows=" + journal.size();
-        }
+
     }
 
     private Process launch(String mode) throws Exception {
@@ -401,7 +472,8 @@ class RecoveryProcessRestartIntegrationTests {
     @TestConfiguration(proxyBeanMethods = false)
     @EnableAutoConfiguration
     @Import({SagaPersistenceRepository.class, OrderStateRepository.class, SagaRepository.class,
-            DurableRetryRepository.class, RecoveryCoordinator.class, OrderEvidenceIntake.class})
+            DurableRetryRepository.class, RecoveryCoordinator.class, OrderEvidenceIntake.class,
+            CompensationIntentCoordinator.class, RefundEvidenceProgress.class})
     static class DatabaseConfiguration {
         @Bean
         static ConversionService conversionService() {
@@ -411,14 +483,19 @@ class RecoveryProcessRestartIntegrationTests {
 
     public static class Worker {
         public static void main(String[] args) throws Exception {
+            long mainStarted = System.nanoTime();
             Path directory = Path.of(args[1]);
+            if ("replacement".equals(args[0])) {
+                marker(directory, "replacement-main", Long.toString(ProcessHandle.current().pid()));
+            }
             var builder = new SpringApplicationBuilder(DatabaseConfiguration.class).web(WebApplicationType.NONE);
             var options = new java.util.ArrayList<>(List.of("--spring.flyway.enabled=false",
-                    "--order.forward-runner.enabled=false", "--order.outbox.publisher.enabled=false"));
+                    "--order.forward-runner.enabled=false", "--order.outbox.publisher.enabled=false",
+                    "--spring.datasource.hikari.data-source-properties.ApplicationName=recovery-restart-child"));
             if ("replacement".equals(args[0])) {
                 String service = RecoveryCoordinator.class.getPackageName() + ".";
                 builder.sources(Class.forName(service + "OrdinaryRecoveryConfiguration"),
-                        Class.forName(service + "ExhaustionRecoveryConfiguration"));
+                        Class.forName(service + "ExhaustionRecoveryConfiguration"), TimingConfiguration.class);
                 options.addAll(List.of("--spring.profiles.active=isolated-recovery-authority-test",
                         "--order.ordinary-recovery.enabled=true", "--order.ordinary-recovery.scan-interval=5s",
                         "--order.ordinary-recovery.claim-lease=30s", "--order.exhaustion-recovery.enabled=true",
@@ -428,12 +505,13 @@ class RecoveryProcessRestartIntegrationTests {
                 var fixture = new RecoveryProcessRestartIntegrationTests();
                 context.getAutowireCapableBeanFactory().autowireBean(fixture);
                 if ("original".equals(args[0])) {
+                    ExhaustionRecoveryWorkerIntegrationTests.prepareRestartProof(context.getAutowireCapableBeanFactory());
                     fixture.commitOriginalWork();
                     marker(directory, "original-ready", Long.toString(ProcessHandle.current().pid()));
                     Thread.sleep(Duration.ofSeconds(60).toMillis());
                     throw new IllegalStateException("Original worker was never stopped");
                 }
-                fixture.recoverFromReplacement(directory);
+                fixture.recoverFromReplacement(directory, mainStarted);
             }
         }
     }
@@ -450,32 +528,63 @@ class RecoveryProcessRestartIntegrationTests {
                 .isPresent();
     }
 
-    private void recoverFromReplacement(Path directory) throws Exception {
-        long ready = System.nanoTime();
-        var beforePayment = snapshot("ORD-1", "CAPTURE");
-        var beforeInventory = snapshot("ORD-2", "RESERVE");
-        Instant liveScan = dbNow();
-        assertThat(liveScan).isBefore(instant(beforePayment.claim(), "lease_until"))
-                .isBefore(instant(beforeInventory.claim(), "lease_until"));
-        marker(directory, "foreign-live", liveScan.toString());
+    @TestConfiguration(proxyBeanMethods = false)
+    static class TimingConfiguration {
+        @Bean
+        static BeanPostProcessor recoveryTiming(ObjectProvider<JdbcTemplate> jdbc) {
+            return new BeanPostProcessor() {
+                @Override
+                public Object postProcessAfterInitialization(Object bean, String name) {
+                    if (!(bean instanceof RecoveryCoordinator)) return bean;
+                    var proxy = new ProxyFactory(bean);
+                    proxy.setProxyTargetClass(true);
+                    proxy.addAdvice((MethodInterceptor) invocation -> {
+                        String lane = invocation.getMethod().getName();
+                        if (!lane.equals("runPage") && !lane.equals("runExhaustionPage")) {
+                            return invocation.proceed();
+                        }
+                        var db = jdbc.getObject();
+                        Instant start = db.queryForObject("SELECT clock_timestamp()", Timestamp.class).toInstant();
+                        try {
+                            var page = invocation.proceed();
+                            var dispositions = page instanceof RecoveryCoordinator.Page ordinary
+                                    ? ordinary.outcomes().stream().map(outcome -> outcome.disposition().name()).toList()
+                                    : ((RecoveryCoordinator.ExhaustionPage) page).outcomes().stream()
+                                            .map(outcome -> outcome.disposition().name()).toList();
+                            System.out.printf("recovery-page lane=%s dispositions=%s%n", lane, dispositions);
+                            return page;
+                        } finally {
+                            Instant end = db.queryForObject("SELECT clock_timestamp()", Timestamp.class).toInstant();
+                            System.out.printf("recovery-page lane=%s startedDb=%s finishedDb=%s durationMs=%d%n",
+                                    lane, start, end, elapsed(start, end));
+                        }
+                    });
+                    return proxy.getProxy();
+                }
+            };
+        }
+    }
 
+    private void recoverFromReplacement(Path directory, long mainStarted) throws Exception {
+        Instant readyDb = dbNow();
+        marker(directory, "replacement-ready", readyDb + "\n" + millis(System.nanoTime() - mainStarted));
         long deadline = System.nanoTime() + Duration.ofSeconds(42).toNanos();
+        int lockSamples = 0;
         while (System.nanoTime() < deadline) {
-            var payment = snapshot("ORD-1", "CAPTURE");
-            var inventory = snapshot("ORD-2", "RESERVE");
-            if (payment.owner().generation() > beforePayment.owner().generation()
-                    && inventory.owner().generation() > beforeInventory.owner().generation()) {
-                marker(directory, "recovered", Long.toString(millis(System.nanoTime() - ready)));
-                return;
+            if (jdbc.queryForObject("""
+                    SELECT EXISTS (SELECT 1 FROM pg_stat_activity
+                        WHERE application_name='recovery-restart-child' AND wait_event_type='Lock')
+                    """, Boolean.class)) {
+                lockSamples++;
             }
-            if (dbNow().isBefore(instant(beforePayment.claim(), "lease_until"))
-                    && dbNow().isBefore(instant(beforeInventory.claim(), "lease_until"))) {
-                assertThat(payment).isEqualTo(beforePayment);
-                assertThat(inventory).isEqualTo(beforeInventory);
+            if (snapshot("ORD-1", "CAPTURE").owner().generation() == 2
+                    && snapshot("ORD-2", "RESERVE").owner().generation() == 2 && restorationTime() != null) {
+                marker(directory, "recovered", dbNow() + "\n" + lockSamples);
+                return;
             }
             Thread.sleep(100);
         }
-        throw new IllegalStateException("Original leases did not expire within the polling budget");
+        throw new IllegalStateException("Recovery did not commit within the polling budget");
     }
 
     private UUID paymentWaiter(Fixture saga) {

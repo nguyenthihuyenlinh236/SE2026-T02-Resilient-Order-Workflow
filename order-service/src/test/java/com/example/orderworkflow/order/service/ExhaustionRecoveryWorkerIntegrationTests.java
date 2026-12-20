@@ -35,6 +35,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.beans.factory.config.AutowireCapableBeanFactory;
 import org.springframework.boot.convert.ApplicationConversionService;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.test.context.runner.ApplicationContextRunner;
@@ -48,7 +49,7 @@ import org.testcontainers.junit.jupiter.Testcontainers;
 
 @Testcontainers
 @SpringBootTest(properties = {"spring.flyway.enabled=true", "management.health.rabbit.enabled=false"})
-class ExhaustionRecoveryWorkerIntegrationTests {
+public class ExhaustionRecoveryWorkerIntegrationTests {
     @Container static final PostgreSQLContainer<?> POSTGRES = new PostgreSQLContainer<>("postgres:16-alpine");
     private static final Duration INTERVAL = Duration.ofSeconds(5);
     private static final Duration LEASE = Duration.ofSeconds(30);
@@ -226,6 +227,18 @@ class ExhaustionRecoveryWorkerIntegrationTests {
                 .isNull();
         assertThat(sagas.findAttempts(ordinary)).isEmpty();
         assertThat(audits(normal)).isZero();
+    }
+
+    /** Reuse the exact exhausted Refund proof fixture in the isolated restart JVM. */
+    public static void prepareRestartProof(AutowireCapableBeanFactory beans) {
+        var fixture = new ExhaustionRecoveryWorkerIntegrationTests();
+        beans.autowireBean(fixture);
+        var work = fixture.exhausted();
+        fixture.closeCommit(work);
+        assertThat(fixture.audits(work.saga())).isZero();
+        var saga = work.saga();
+        assertThat(fixture.persistence.renewLease(saga.id(), saga.owner().token(), saga.owner().generation(), LEASE))
+                .isPresent();
     }
 
     private ApplicationContextRunner context(RecoveryCoordinator delegate) {
