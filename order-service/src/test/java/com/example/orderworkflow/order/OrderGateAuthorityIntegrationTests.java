@@ -555,6 +555,100 @@ class OrderGateAuthorityIntegrationTests {
                 .containsEntry("claim_token", current.token()).containsEntry("generation", 9L);
     }
 
+    @ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"duplicate", "same-target", "same-invocation", "stale"})
+    void concurrentHttpsGateDecisionsRemainImmutable(String scenario) throws Exception {
+        var f = order();
+        var capture = capture(f, true);
+        var intent = capture.intent();
+        send(step(intent), f.claim());
+        var first = invocation(f, intent, f.claim(), "target-a", PAYMENT, capture.attempt());
+        if ("stale".equals(scenario)) takeover(f);
+        var second = switch (scenario) {
+            case "same-target" -> invocation(f, intent, f.claim(), "target-a", PAYMENT, capture.attempt());
+            case "same-invocation" -> new Invocation(first.invocationId(), first.orderId(), first.intentId(),
+                    first.operation(), first.commandId(), "target-b", first.attemptId(), first.payloadHash(),
+                    first.claimToken(), first.generation(), PAYMENT);
+            default -> first;
+        };
+        var before = nonGateState(f);
+        var pool = Executors.newFixedThreadPool(2);
+        try {
+            var calls = new TransactionTemplate(transactions).execute(status -> {
+                jdbc.queryForList("SELECT order_id FROM orders WHERE order_id=? FOR UPDATE", f.orderId());
+                var pending = java.util.List.of(
+                        pool.submit(() -> post(first, PAYMENT_TOKEN, key(first), wire(first))),
+                        pool.submit(() -> post(second, PAYMENT_TOKEN, key(second), wire(second))));
+                // Observe both backend sessions waiting for this row (directly or behind the first waiter).
+                org.awaitility.Awaitility.await().pollInSameThread().pollInterval(Duration.ofMillis(20))
+                        .atMost(Duration.ofSeconds(2)).until(() -> {
+                            jdbc.execute("SELECT pg_stat_clear_snapshot()");
+                            return jdbc.queryForObject("""
+                                    WITH RECURSIVE blocked(pid) AS (
+                                        SELECT pg_backend_pid()
+                                        UNION
+                                        SELECT a.pid FROM pg_stat_activity a JOIN blocked b
+                                          ON b.pid=ANY(pg_blocking_pids(a.pid))
+                                         WHERE a.datname=current_database() AND a.wait_event_type='Lock'
+                                           AND a.query ILIKE '%FROM orders WHERE order_id=%FOR UPDATE%'
+                                    )
+                                    SELECT count(*) FROM blocked WHERE pid<>pg_backend_pid()
+                                    """, Integer.class) == 2;
+                        });
+                return pending;
+            });
+            var left = calls.get(0).get(5, TimeUnit.SECONDS);
+            var right = calls.get(1).get(5, TimeUnit.SECONDS);
+            boolean leftWon = left.statusCode() == 200;
+            var winner = leftWon ? first : second;
+            var accepted = leftWon ? left : right;
+            var other = leftWon ? right : left;
+            expect(accepted, 200, "stale".equals(scenario) ? "DENIED" : "ACCEPTED");
+            if (first.equals(second)) {
+                assertThat(other.statusCode()).isEqualTo(200);
+                assertThat(other.body().equals(accepted.body())).as("Identical concurrent replay").isTrue();
+            } else {
+                assertError(other, 409, "IDEMPOTENCY_KEY_CONFLICT");
+                if ("same-target".equals(scenario)) {
+                    assertThat(get((leftWon ? second : first).invocationId(), PAYMENT_TOKEN).statusCode()).isEqualTo(404);
+                }
+            }
+            if ("stale".equals(scenario)) {
+                assertThat(json.readTree(accepted.body()).path("reasonCode").asText()).isEqualTo("STALE_GENERATION");
+            }
+            assertThat(get(winner.invocationId(), PAYMENT_TOKEN).body().equals(accepted.body()))
+                    .as("GET returns winning decision").isTrue();
+            assertThat(post(winner, PAYMENT_TOKEN, key(winner), wire(winner)).body().equals(accepted.body()))
+                    .as("POST retains winning decision").isTrue();
+            assertThat(jdbc.queryForObject("SELECT count(*) FROM gate_invocations WHERE intent_id=?",
+                    Integer.class, intent.id())).isOne();
+            assertThat(jdbc.queryForObject("""
+                    SELECT count(*) FROM gate_invocations WHERE intent_id=? AND invocation_id=?
+                        AND target_transaction_id=? AND decision_id::text=?
+                    """, Integer.class, intent.id(), winner.invocationId(), winner.targetTransactionId(),
+                    json.readTree(accepted.body()).path("decisionId").asText())).isOne();
+            assertThat(jdbc.queryForObject("SELECT count(*) FROM saga_audit WHERE order_id=? AND action='GATE_DECISION'",
+                    Integer.class, f.orderId())).isOne();
+            assertThat(before.equals(nonGateState(f))).as("No authority, evidence or business mutation").isTrue();
+        } finally {
+            pool.shutdownNow();
+            assertThat(pool.awaitTermination(5, TimeUnit.SECONDS)).as("Gate callers stopped").isTrue();
+        }
+    }
+
+    private Map<String, Object> nonGateState(Fixture f) {
+        var state = new HashMap<>(deliveryAuthority(f));
+        state.remove("gate_decisions");
+        state.put("evidence", jdbc.queryForObject("""
+                SELECT jsonb_agg(to_jsonb(e) ORDER BY e.evidence_id)::text FROM verified_evidence e WHERE order_id=?
+                """, String.class, f.orderId()));
+        state.put("saga_obligations", jdbc.queryForObject("""
+                SELECT jsonb_agg(to_jsonb(b) ORDER BY to_jsonb(b))::text
+                FROM saga_obligations b JOIN sagas s USING(saga_id) WHERE s.order_id=?
+                """, String.class, f.orderId()));
+        return state;
+    }
+
     @Test
     void authenticatedHttpsCommitsCaptureAndCommitAndScopesImmutableReplay() throws Exception {
         var f = order();
