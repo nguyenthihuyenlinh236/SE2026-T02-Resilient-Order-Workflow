@@ -49,6 +49,9 @@ class OrderGateClientTests {
         var request = captor.getValue();
         assertThat(request.uri().toString()).isEqualTo("https://order.example/internal/v1/saga/gate-invocations");
         assertThat(request.timeout()).contains(Duration.ofSeconds(1));
+        assertThat(request.headers().allValues("X-Closure-Intent-Id")).isEmpty();
+        assertThat(request.headers().allValues("X-Closure-Command-Id")).isEmpty();
+        assertThat(request.headers().allValues("X-Closure-Request-Hash")).isEmpty();
         assertThat(request.headers().firstValue("Authorization")).contains("Bearer " + TOKEN);
         assertThat(request.headers().firstValue("X-Correlation-Id")).contains("corr-123");
         assertThat(request.headers().firstValue("X-Command-Id")).contains(INVOCATION.commandId().toString());
@@ -62,6 +65,71 @@ class OrderGateClientTests {
         assertThat(body.path("invocationId").asText()).isEqualTo(INVOCATION.invocationId().toString());
         assertThat(body.path("targetTransactionId").asText()).isEqualTo("ITX-001");
         assertThat(body.path("generation").asLong()).isEqualTo(7);
+    }
+
+    @Test
+    void closureBindsHeadersAndReturnsOnlyTheMatchingDecisionForEachNewTransaction() throws Exception {
+        String k = "b".repeat(64);
+        UUID decisionId = UUID.randomUUID();
+        when(http.sendAsync(any(HttpRequest.class), any(HttpResponse.BodyHandler.class))).thenAnswer(call -> {
+            HttpRequest request = call.getArgument(0);
+            var json = new ObjectMapper();
+            var body = json.readTree(readBody(request));
+            assertThat(body.size()).isEqualTo(11);
+            assertThat(body.required("operation").textValue()).isEqualTo("CLOSURE");
+            assertThat(body.required("payloadHash").textValue()).isEqualTo(INVOCATION.payloadHash());
+            assertThat(body.required("attemptId").isNull()).isTrue();
+            assertThat(body.required("intentId").textValue()).isEqualTo(INVOCATION.intentId().toString());
+            assertThat(body.required("commandId").textValue()).isEqualTo(INVOCATION.commandId().toString());
+            assertThat(request.headers().allValues("X-Closure-Intent-Id")).containsExactly(INVOCATION.intentId().toString());
+            assertThat(request.headers().allValues("X-Closure-Command-Id")).containsExactly(INVOCATION.commandId().toString());
+            assertThat(request.headers().allValues("X-Closure-Request-Hash")).containsExactly(k);
+            assertThat(request.headers().allValues("Idempotency-Key")).containsExactly(
+                    "gate:" + INVOCATION.intentId() + ":" + body.required("targetTransactionId").textValue() + ":v1");
+            var accepted = json.readValue(ACCEPTED, com.fasterxml.jackson.databind.node.ObjectNode.class);
+            accepted
+                    .put("invocationId", body.required("invocationId").textValue()).put("decisionId", decisionId.toString());
+            @SuppressWarnings("unchecked")
+            HttpResponse<byte[]> response = mock(HttpResponse.class);
+            when(response.statusCode()).thenReturn(200);
+            when(response.body()).thenReturn(json.writeValueAsBytes(accepted));
+            return CompletableFuture.completedFuture(response);
+        });
+        var first = closure(k);
+        var second = closure(k);
+        assertThat(first.decisionId()).isEqualTo(decisionId);
+        assertThat(first.generation()).isEqualTo(7);
+        assertThat(second.invocationId()).isNotEqualTo(first.invocationId());
+        assertThat(second.targetTransactionId()).isNotEqualTo(first.targetTransactionId());
+    }
+
+    @Test
+    void closureCannotUseForwardEntryPointWithoutBinding() {
+        var unbound = new OrderGateClient.Invocation(INVOCATION.invocationId(), INVOCATION.orderId(),
+                INVOCATION.intentId(), OrderGateClient.Operation.CLOSURE, INVOCATION.commandId(),
+                INVOCATION.targetTransactionId(), INVOCATION.payloadHash(), INVOCATION.claimToken(), 7);
+        assertThatThrownBy(() -> client.requireAccepted(unbound, "corr-123"))
+                .isInstanceOfSatisfying(InventoryException.class, e -> assertThat(e.code()).isEqualTo("VALIDATION_ERROR"));
+        verifyNoInteractions(http);
+    }
+
+    @Test
+    void malformedClosureHashFailsBeforeDispatch() {
+        assertThatThrownBy(() -> closure("invalid"))
+                .isInstanceOfSatisfying(InventoryException.class, e -> assertThat(e.code()).isEqualTo("INVALID_PAYLOAD_HASH"));
+        verifyNoInteractions(http);
+    }
+
+    private OrderGateClient.AcceptedDecision closure(String hash) {
+        return client.requireClosureAccepted(INVOCATION.orderId(), INVOCATION.intentId(), INVOCATION.commandId(),
+                INVOCATION.payloadHash(), hash, INVOCATION.claimToken(), INVOCATION.generation(), "corr-123");
+    }
+
+    @Test
+    void previousAcceptedResponseCannotAuthorizeANewClosureTransaction() {
+        respond(200, ACCEPTED);
+        assertThatThrownBy(() -> closure("b".repeat(64))).isInstanceOfSatisfying(InventoryException.class,
+                error -> assertThat(error.code()).isEqualTo("SERVICE_UNAVAILABLE"));
     }
 
     @ParameterizedTest
