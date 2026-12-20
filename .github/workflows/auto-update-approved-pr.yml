@@ -1,0 +1,106 @@
+name: Auto update approved PR
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '*/10 * * * *'
+  push:
+    branches: [dev]
+permissions:
+  contents: read
+  pull-requests: read
+  checks: read
+  statuses: read
+concurrency:
+  group: auto-update-approved-dev
+  cancel-in-progress: false
+jobs:
+  update:
+    if: github.ref == 'refs/heads/dev'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Select and update at most one approved PR
+        env:
+          READ_TOKEN: ${{ github.token }}
+          UPDATE_TOKEN: ${{ secrets.AUTO_UPDATE_TOKEN }}
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import json, os, urllib.request
+          repo = os.environ["GITHUB_REPOSITORY"]
+          owner, name = repo.split("/")
+          if not os.environ.get("UPDATE_TOKEN"):
+              print("Disabled: AUTO_UPDATE_TOKEN not configured")
+              raise SystemExit(0)
+          def request(url, token, payload, method="POST"):
+              req = urllib.request.Request(url, data=json.dumps(payload).encode(),
+                  headers={"Authorization": "Bearer " + token,
+                           "Accept": "application/vnd.github+json",
+                           "Content-Type": "application/json",
+                           "X-GitHub-Api-Version": "2022-11-28"}, method=method)
+              with urllib.request.urlopen(req, timeout=30) as response:
+                  return json.load(response)
+          fields = """
+            number createdAt isDraft state baseRefName headRefName headRefOid
+            isCrossRepository reviewDecision mergeStateStatus mergeable
+            autoMergeRequest { enabledAt }
+            commits(last: 1) { nodes { commit { oid statusCheckRollup { state } } } }
+          """
+          query = """query($owner:String!, $name:String!, $cursor:String) {
+            repository(owner:$owner,name:$name) {
+              pullRequests(first:50,states:OPEN,baseRefName:"dev",after:$cursor) {
+                pageInfo { hasNextPage endCursor }
+                nodes { """ + fields + """ }
+              }
+            }
+          }"""
+          def graphql(q, variables):
+              result = request("https://api.github.com/graphql", os.environ["READ_TOKEN"],
+                               {"query":q,"variables":variables})
+              if result.get("errors"):
+                  raise RuntimeError("GraphQL query failed; no update")
+              return result["data"]["repository"]
+          def eligible(p):
+              return (p["state"] == "OPEN" and not p["isDraft"]
+                      and not p["isCrossRepository"] and p["baseRefName"] == "dev"
+                      and p["headRefName"] not in ("dev", "main")
+                      and p["reviewDecision"] == "APPROVED" and p["autoMergeRequest"] is not None)
+          def green(p):
+              nodes = p["commits"]["nodes"]
+              return (len(nodes) == 1 and nodes[0]["commit"]["oid"] == p["headRefOid"]
+                      and (nodes[0]["commit"]["statusCheckRollup"] or {}).get("state") == "SUCCESS")
+          prs, cursor = [], None
+          while True:
+              page = graphql(query, {"owner":owner,"name":name,"cursor":cursor})["pullRequests"]
+              prs.extend(p for p in page["nodes"] if eligible(p))
+              if not page["pageInfo"]["hasNextPage"]:
+                  break
+              cursor = page["pageInfo"]["endCursor"]
+          # Do not update another branch while an approved auto-merge PR
+          # is already integrating, or its checks/state are still unknown.
+          if any(p["mergeStateStatus"] in ("CLEAN","UNKNOWN","UNSTABLE")
+                 or (p["mergeStateStatus"] in ("BEHIND","BLOCKED") and not green(p))
+                 for p in prs):
+              print("Waiting for existing approved PR checks or merge")
+              raise SystemExit(0)
+          candidates = sorted((p for p in prs if p["mergeStateStatus"] == "BEHIND"
+                               and p["mergeable"] == "MERGEABLE" and green(p)),
+                              key=lambda p:(p["autoMergeRequest"]["enabledAt"],p["number"]))
+          if not candidates:
+              print("No eligible behind PR")
+              raise SystemExit(0)
+          selected = candidates[0]
+          fresh_query = """query($owner:String!, $name:String!, $number:Int!) {
+            repository(owner:$owner,name:$name) {
+              pullRequest(number:$number) { """ + fields + """ }
+            }
+          }"""
+          p = graphql(fresh_query, {"owner":owner,"name":name,"number":selected["number"]})["pullRequest"]
+          if not (eligible(p) and green(p) and p["mergeStateStatus"] == "BEHIND"
+                  and p["mergeable"] == "MERGEABLE" and p["headRefOid"] == selected["headRefOid"]):
+              print("Candidate changed; retry on next invocation")
+              raise SystemExit(0)
+          request("https://api.github.com/repos/" + repo + "/pulls/" + str(p["number"]) + "/update-branch",
+                  os.environ["UPDATE_TOKEN"], {"expected_head_sha":p["headRefOid"]}, "PUT")
+          print("Update requested for PR #" + str(p["number"]) + "; GitHub handles checks and auto-merge")
+          PY
