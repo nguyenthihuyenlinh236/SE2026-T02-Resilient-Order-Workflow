@@ -1,0 +1,112 @@
+package com.example.orderworkflow.payment.api;
+
+import com.example.orderworkflow.payment.service.PaymentException;
+import com.fasterxml.jackson.core.JsonParser;
+import com.fasterxml.jackson.databind.DeserializationFeature;
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import jakarta.servlet.http.HttpServletRequest;
+import java.io.IOException;
+import java.nio.ByteBuffer;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
+import java.util.HexFormat;
+import java.util.Set;
+import java.util.TreeMap;
+import java.util.UUID;
+
+/** Syntactic binding only. The caller must authenticate Order and verify the original command independently. */
+record PaymentCaptureClosureRequest(String closureId, String orderId, UUID obligationId, UUID attemptId, String ownerPrincipalId,
+        UUID originalIntent, UUID originalCommand, String originalHash, UUID closureIntent, UUID closureCommand,
+        String requestHash, UUID claimToken, long generation, String correlationId) {
+    private static final ObjectMapper JSON = new ObjectMapper().enable(JsonParser.Feature.STRICT_DUPLICATE_DETECTION)
+            .enable(DeserializationFeature.FAIL_ON_TRAILING_TOKENS);
+    private static final Set<String> FIELDS = Set.of("closureId", "orderId", "operation", "resourceId", "intentId",
+            "commandId", "attemptId", "obligationId", "ownerPrincipalId", "payloadHash", "generation", "claimToken");
+
+    static PaymentCaptureClosureRequest parse(HttpServletRequest request, byte[] wire) {
+        UUID c = uuid(header(request, "X-Closure-Intent-Id"));
+        UUID command = uuid(header(request, "X-Closure-Command-Id"));
+        String rawK = header(request, "X-Closure-Request-Hash");
+        UUID commandHeader = uuid(header(request, "X-Command-Id"));
+        String correlation = header(request, "X-Correlation-Id");
+        if (!correlation.matches("[ -~]{1,128}")) throw invalid();
+        try {
+            var body = JSON.readTree(StandardCharsets.UTF_8.newDecoder().decode(ByteBuffer.wrap(wire)).toString());
+            if (body == null || !body.isObject() || body.size() != FIELDS.size()
+                    || !FIELDS.stream().allMatch(body::has)) throw invalid();
+            String operation = body.path("operation").asText("");
+            String order = identifier(body, "orderId");
+            UUID obligation = uuid(body.get("obligationId").textValue());
+            UUID attempt = uuid(body.get("attemptId").textValue());
+            String principal = identifier(body, "ownerPrincipalId");
+            String closure = identifier(body, "closureId");
+            if (!"CAPTURE".equals(operation) || !body.get("resourceId").isNull()) throw invalid();
+            UUID o = uuid(body.get("intentId").textValue());
+            UUID originalCommand = uuid(body.get("commandId").textValue());
+            if (c.equals(o) || command.equals(originalCommand)) throw invalid();
+            String key = "closure:payment-service:CAPTURE:" + originalCommand + ":" + attempt + ":v1";
+            if (!key.equals(header(request, "Idempotency-Key"))) throw invalid();
+            UUID token = uuid(body.get("claimToken").textValue());
+            var g = body.get("generation");
+            if (!g.isIntegralNumber() || !g.canConvertToLong() || g.longValue() <= 0) throw invalid();
+            if (!originalCommand.equals(commandHeader)) {
+                throw new PaymentException(400, "HEADER_BODY_MISMATCH", "Original command header mismatch");
+            }
+            String k = hash(rawK);
+            String h = hash(body.get("payloadHash").textValue());
+            var stable = new TreeMap<String, JsonNode>();
+            body.fields().forEachRemaining(entry -> stable.put(entry.getKey(), entry.getValue()));
+            stable.remove("generation");
+            stable.remove("claimToken");
+            String computed = HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256")
+                    .digest(JSON.writeValueAsBytes(stable)));
+            if (!k.equals(computed)) throw invalidHash();
+            return new PaymentCaptureClosureRequest(closure, order, obligation, attempt, principal, o, originalCommand, h,
+                    c, command, k, token, g.longValue(), correlation);
+        } catch (IOException e) {
+            throw invalid();
+        } catch (NoSuchAlgorithmException e) {
+            throw new IllegalStateException(e);
+        }
+    }
+
+    private static String header(HttpServletRequest request, String name) {
+        var values = request.getHeaders(name);
+        if (!values.hasMoreElements()) throw invalid();
+        String value = values.nextElement();
+        if (values.hasMoreElements() || value.isBlank() || value.contains(",")) throw invalid();
+        return value;
+    }
+
+    private static UUID uuid(String value) {
+        if (value == null) throw invalid();
+        try {
+            var id = UUID.fromString(value);
+            if (!id.toString().equals(value)) throw invalid();
+            return id;
+        } catch (IllegalArgumentException e) {
+            throw invalid();
+        }
+    }
+
+    private static String identifier(JsonNode body, String field) {
+        String value = body.get(field).textValue();
+        if (value == null || !value.matches("[A-Za-z0-9][A-Za-z0-9_-]{0,127}")) throw invalid();
+        return value;
+    }
+
+    private static String hash(String value) {
+        if (value == null || !value.matches("[0-9a-f]{64}")) throw invalidHash();
+        return value;
+    }
+
+    private static PaymentException invalidHash() {
+        return new PaymentException(400, "INVALID_PAYLOAD_HASH", "Invalid Closure hash");
+    }
+
+    private static PaymentException invalid() {
+        return new PaymentException(400, "VALIDATION_ERROR", "Invalid Payment CAPTURE Closure request");
+    }
+}
