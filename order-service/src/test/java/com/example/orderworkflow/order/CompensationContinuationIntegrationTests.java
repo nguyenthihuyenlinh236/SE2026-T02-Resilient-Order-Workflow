@@ -16,6 +16,7 @@ import com.example.orderworkflow.order.repository.CanonicalJson;
 import com.example.orderworkflow.order.repository.DurableRetryRepository;
 import com.example.orderworkflow.order.repository.DurableRetryRepository.Owner;
 import com.example.orderworkflow.order.repository.OrderStateRepository.ContinuationBranch;
+import com.example.orderworkflow.order.recovery.OrderRetryPolicy.Action;
 import com.example.orderworkflow.order.recovery.OrderRetryPolicy.Observation;
 import com.example.orderworkflow.order.recovery.OrderRetryPolicyConfig;
 import com.example.orderworkflow.order.repository.OrderEvidenceIntake;
@@ -104,6 +105,69 @@ class CompensationContinuationIntegrationTests {
         assertThat(tick().outcome()).isEqualTo(Outcome.WAITING);
         assertThat(snapshot()).isEqualTo(terminal);
         assertThat(evidenceRows()).isEqualTo(evidence);
+    }
+
+    @Test
+    void committedReleaseSendWithUnknownOutcomeHoldsUntilSuccessorAppliesVerifiedProof() throws Exception {
+        pending();
+        reserve();
+        enterExpiry();
+        var materialized = tick();
+        assertThat(materialized.outcome()).isEqualTo(Outcome.INTENT_CREATED);
+        var release = materialized.materialization().createdIntent();
+        assertThat(release.operation()).isEqualTo("RELEASE");
+        UUID step = jdbc.queryForObject("SELECT step_id FROM saga_steps WHERE intent_id=?", UUID.class, release.id());
+        var previous = claim;
+        var owner = new Owner(previous.token(), previous.generation());
+        assertThat(retry.enroll(step, owner, continuationTestPolicy())).isTrue();
+        var slot = retry.await(step, owner).orElseThrow();
+        var send = retry.consume(slot, owner).orElseThrow();
+
+        // A separate read sees the committed SEND, before any simulated owner response.
+        assertThat(TransactionSynchronizationManager.isActualTransactionActive()).isFalse();
+        assertThat(send.action()).isEqualTo(Action.SEND);
+        assertThat(send.intentId()).isEqualTo(release.id());
+        assertThat(send.commandId()).isEqualTo(release.commandId());
+        assertThat(send.key()).isEqualTo(release.key());
+        assertThat(send.hash()).isEqualTo(release.hash());
+        assertThat(jdbc.queryForObject("""
+                SELECT EXISTS (
+                    SELECT 1 FROM saga_attempts a JOIN saga_steps s USING(step_id)
+                    JOIN saga_intents i USING(intent_id)
+                    WHERE a.attempt_id=? AND a.kind='SEND' AND i.intent_id=? AND i.dispatch_generation=?
+                      AND i.status='DISPATCH_AUTHORIZED' AND i.dispatch_authorized_at=a.started_at
+                )
+                """, Boolean.class, send.attemptId(), release.id(), previous.generation())).isTrue();
+        assertThat(retry.consume(slot, owner)).isEmpty();
+
+        assertThat(retry.complete(step, owner, send.attemptId(), Observation.UNKNOWN, null, null)).isTrue();
+        assertThat(tick().outcome()).isEqualTo(Outcome.WAITING);
+        assertThat(obligations()).containsExactly(Map.of("type", "INVENTORY_RELEASE", "status", "OPEN",
+                "related_entity_id", reservation));
+        assertThat(outbox()).isEmpty();
+
+        jdbc.update("""
+                UPDATE sagas SET claimed_at=clock_timestamp()-interval '2 seconds',
+                    lease_until=clock_timestamp()-interval '1 second' WHERE saga_id=?
+                """, saga);
+        claim = machine.takeOverExpiredWithAuthority(order, previous.token(), previous.generation());
+        assertThat(claim).isNotNull();
+        assertThat(claim.generation()).isEqualTo(previous.generation() + 1);
+        assertThat(retry.consume(slot, owner)).isEmpty();
+
+        var proof = new InventoryEvidence(releaseProof(release));
+        assertThat(continuation.tick(order, previous, branch, Optional.of(proof)).outcome()).isEqualTo(Outcome.REJECTED);
+        assertThat(tick().outcome()).isEqualTo(Outcome.WAITING);
+        assertThat(outbox()).isEmpty();
+        assertThat(tick(proof).outcome()).isEqualTo(Outcome.EVIDENCE_APPLIED_OR_REPLAYED);
+        assertThat(persistence.findOpenObligations(order)).isEmpty();
+        assertThat(outbox()).isEmpty();
+        assertThat(tick().outcome()).isEqualTo(Outcome.TERMINAL_APPLIED);
+        assertTerminal("EXPIRED", "OrderExpired", release);
+        assertThat(tick().outcome()).isEqualTo(Outcome.WAITING);
+        assertThat(outbox()).hasSize(1);
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM saga_attempts WHERE step_id=? AND kind='SEND'",
+                Integer.class, step)).isOne();
     }
 
     @Test
@@ -265,10 +329,7 @@ class CompensationContinuationIntegrationTests {
         assertThat(created.operation()).isEqualTo("RELEASE");
         UUID step = jdbc.queryForObject("SELECT step_id FROM saga_steps WHERE intent_id=?", UUID.class, created.id());
         var owner = new Owner(claim.token(), claim.generation());
-        var shortDelay = Duration.ofNanos(1000);
-        var policy = new OrderRetryPolicyConfig("continuation-test", Collections.nCopies(4, shortDelay),
-                Duration.ZERO, shortDelay, shortDelay, shortDelay, Duration.ofSeconds(5), Duration.ofSeconds(30), shortDelay);
-        assertThat(retry.enroll(step, owner, policy)).isTrue();
+        assertThat(retry.enroll(step, owner, continuationTestPolicy())).isTrue();
         // Existing exhaustion fixture pattern. No destination call is made for these historical SEND outcomes.
         for (int send = 0; send < 5; send++) {
             var started = retry.consume(retry.await(step, owner).orElseThrow(), owner).orElseThrow();
@@ -291,6 +352,12 @@ class CompensationContinuationIntegrationTests {
         assertThat(outbox()).isEmpty();
         assertThat(tick().outcome()).isEqualTo(Outcome.TERMINAL_APPLIED);
         assertTerminal(failure ? "FAILED" : "EXPIRED", failure ? "OrderFailed" : "OrderExpired", created);
+    }
+
+    private OrderRetryPolicyConfig continuationTestPolicy() {
+        var delay = Duration.ofNanos(1000);
+        return new OrderRetryPolicyConfig("continuation-test", Collections.nCopies(4, delay),
+                Duration.ZERO, delay, delay, delay, Duration.ofSeconds(5), Duration.ofSeconds(30), delay);
     }
 
     private UUID releaseProof(Intent release) throws Exception {
