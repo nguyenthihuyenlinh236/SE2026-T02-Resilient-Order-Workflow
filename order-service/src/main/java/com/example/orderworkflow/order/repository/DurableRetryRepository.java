@@ -20,6 +20,9 @@ import com.example.orderworkflow.order.recovery.OrderRetryPolicy.Reason;
 import com.example.orderworkflow.order.recovery.OrderRetryPolicy.Slot;
 import com.example.orderworkflow.order.recovery.OrderRetryPolicy.State;
 import com.example.orderworkflow.order.recovery.OrderRetryPolicyConfig;
+import com.example.orderworkflow.order.repository.ReleaseCompensationCaller.CommittedReleaseSend;
+import com.example.orderworkflow.order.repository.ReleaseCompensationCaller.ReleaseScope;
+import com.example.orderworkflow.order.repository.ReleaseCompensationCaller.ReleaseWaiter;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.springframework.jdbc.core.JdbcTemplate;
@@ -248,6 +251,93 @@ public class DurableRetryRepository {
         return lock(stepId, owner).filter(step -> step.revision() != null && step.generation() == owner.generation()
                 && attemptId.equals(step.inFlight())).map(step -> finish(step, owner, attemptId,
                         observation, evidenceId, errorCode)).orElse(false);
+    }
+
+    private record Admission(Step step, OrderStateRepository.ReleaseIdentity identity) {}
+
+    private Optional<Admission> release(ReleaseScope scope, boolean completing) {
+        if (!TransactionAspectSupport.currentTransactionStatus().isNewTransaction()) {
+            throw new IllegalStateException("Release requires an independent transaction");
+        }
+        jdbc.queryForObject("SELECT set_config('lock_timeout','1000ms',true)", String.class);
+        return lock(scope.stepId(), scope.owner()).filter(s -> s.operation() == Operation.RELEASE
+                && s.saga().id().equals(scope.sagaId()) && s.orderId().equals(scope.orderId())
+                && s.saga().branch().equals(scope.branch().name()) && s.intentId().equals(scope.intentId())
+                && s.commandId().equals(scope.commandId()) && s.hash().equals(scope.hash())
+                && s.key().equals(scope.key()) && "NOT_STARTED".equals(s.status())
+                && s.state().fastQueries() == 0 && s.state().slowQueries() == 0
+                && s.state().sends() == (completing ? 1 : 0)
+                && s.queryCount() == 0 && s.backgroundCount() == 0 && s.state().unknownSince() == null
+                && (s.revision() == null || s.generation() == scope.owner().generation()
+                    && OrderRetryPolicyConfig.demo().equals(s.config()) && s.reason() == Reason.INITIAL))
+                .flatMap(s -> orders.releaseIdentity(s.saga(), scope, completing).map(id -> new Admission(s, id)));
+    }
+
+    private boolean releaseDue(Step s, Owner owner) {
+        return currentSlot(s, owner) && s.slot().action() == Action.SEND
+                && !s.slot().dueAt().isAfter(s.now()) && executable(s);
+    }
+
+    @Transactional(timeoutString = "${order.dispatch.transaction-timeout-seconds:5}")
+    public Optional<ReleaseWaiter> prepareRelease(ReleaseScope scope) {
+        var admission = release(scope, false);
+        if (admission.isEmpty()) return Optional.empty();
+        var s = admission.get().step();
+        if (s.waiter() != null) return Optional.empty();
+        if (s.revision() == null) {
+            // INITIAL on the fixed R1 profile is an immediately due SEND.
+            if (!enroll(s.id(), scope.owner(), OrderRetryPolicyConfig.demo())) return Optional.empty();
+            if (lock(s.id(), scope.owner()).filter(fresh -> releaseDue(fresh, scope.owner())).isEmpty()) {
+                TransactionAspectSupport.currentTransactionStatus().setRollbackOnly();
+                return Optional.empty();
+            }
+        } else if (!releaseDue(s, scope.owner())) return Optional.empty();
+        var waiter = await(s.id(), scope.owner());
+        if (waiter.isEmpty()) TransactionAspectSupport.currentTransactionStatus().setRollbackOnly();
+        return waiter.map(w -> new ReleaseWaiter(scope, w.revision(), w.nonce(), w.dueAt()));
+    }
+
+    @Transactional(timeoutString = "${order.dispatch.transaction-timeout-seconds:5}")
+    public Optional<CommittedReleaseSend> consumeRelease(ReleaseWaiter waiter) {
+        var scope = waiter.scope();
+        return release(scope, false).filter(a -> {
+            var s = a.step();
+            return releaseDue(s, scope.owner()) && s.revision() == waiter.revision()
+                    && s.waiter() != null && s.waiter().equals(waiter.nonce())
+                    && s.slot().dueAt().equals(waiter.dueAt());
+        }).map(a -> {
+            var started = start(a.step(), scope.owner());
+            var id = a.identity();
+            return new CommittedReleaseSend(waiter, started.attemptId(), id.reservation(), id.payload(),
+                    "canonical-v1", id.correlation());
+        });
+    }
+
+    @Transactional(timeoutString = "${order.dispatch.transaction-timeout-seconds:5}")
+    public boolean completeRelease(CommittedReleaseSend send, Optional<UUID> verifiedId) {
+        var scope = send.waiter().scope();
+        var admission = release(scope, true);
+        if (admission.isEmpty()) return false;
+        var s = admission.get().step();
+        var id = admission.get().identity();
+        if (!send.equals(new CommittedReleaseSend(send.waiter(), s.inFlight(), id.reservation(),
+                id.payload(), "canonical-v1", id.correlation())) || s.inFlight() == null
+                || s.revision() != send.waiter().revision()) return false;
+        boolean matching = jdbc.queryForObject("""
+                SELECT EXISTS (SELECT FROM saga_attempts a WHERE a.step_id=? AND a.attempt_id=?
+                  AND a.kind='SEND' AND a.slot_phase='SEND' AND a.slot_revision=? AND a.slot_generation=?
+                  AND a.slot_due_at=? AND a.finished_at IS NULL
+                  AND (?::uuid IS NULL OR EXISTS (SELECT FROM verified_evidence e WHERE e.evidence_id=?
+                    AND e.source_service='inventory-service' AND e.operation='RELEASE' AND e.status='RELEASED'
+                    AND e.order_id=? AND e.resource_id=? AND e.entity_id=? AND e.payment_attempt_id IS NULL
+                    AND e.hash_schema_version='canonical-v1' AND e.closure_id IS NULL
+                    AND e.intent_id=? AND e.command_id=? AND e.command_payload_hash=? AND e.evidence_hash IS NOT NULL)))
+                """, Boolean.class, s.id(), s.inFlight(), s.revision(), s.generation(), ts(send.waiter().dueAt()),
+                verifiedId.orElse(null), verifiedId.orElse(null), scope.orderId(), id.reservation(), id.reservation(),
+                scope.intentId(), scope.commandId(), scope.hash());
+        return matching && finish(s, scope.owner(), s.inFlight(),
+                verifiedId.isPresent() ? Observation.SUCCEEDED : Observation.UNKNOWN,
+                verifiedId.orElse(null), verifiedId.isPresent() ? null : "RELEASE_UNCONFIRMED");
     }
 
     private boolean currentSlot(Step step, Owner owner) {

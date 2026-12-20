@@ -70,15 +70,15 @@ class CompensationContinuationIntegrationTests {
     @Autowired CompensationIntentCoordinator intents;
     @Autowired CompensationContinuationCoordinator continuation;
     @Autowired DurableRetryRepository retry;
-    private ContinuationBranch branch = ContinuationBranch.EXPIRY;
+    ContinuationBranch branch = ContinuationBranch.EXPIRY;
 
-    private final String order = "ord-" + UUID.randomUUID();
-    private final String reservation = "res-" + order;
+    final String order = "ord-" + UUID.randomUUID();
+    final String reservation = "res-" + order;
     private final String payment = "pay-" + order;
     private final String commit = "commit-" + order;
-    private final UUID saga = UUID.randomUUID();
+    final UUID saga = UUID.randomUUID();
     private final UUID attempt = UUID.randomUUID();
-    private Claim claim;
+    Claim claim;
 
     @Test
     void verifiedReleaseClosesFailureAndReplayPreservesTheSingleTerminalEvent() throws Exception {
@@ -220,7 +220,7 @@ class CompensationContinuationIntegrationTests {
         assertThat(outbox()).isEmpty();
     }
 
-    private void takeOverForReleaseFixture() {
+    void takeOverForReleaseFixture() {
         jdbc.update("""
                 UPDATE sagas SET claimed_at=clock_timestamp()-interval '2 seconds',
                     lease_until=clock_timestamp()-interval '1 second' WHERE saga_id=?
@@ -421,20 +421,20 @@ class CompensationContinuationIntegrationTests {
                 Duration.ZERO, delay, delay, delay, Duration.ofSeconds(5), Duration.ofSeconds(30), delay);
     }
 
-    private UUID releaseProof(Intent release) throws Exception {
+    UUID releaseProof(Intent release) throws Exception {
         return accept(release, "RELEASED", json.createObjectNode().put("reservationId", reservation)
                 .put("orderId", order).put("status", "RELEASED").put("releasedAt", AT));
     }
 
-    private CompensationContinuationCoordinator.TickResult tick() {
+    CompensationContinuationCoordinator.TickResult tick() {
         return continuation.tick(order, claim, branch, Optional.empty());
     }
 
-    private CompensationContinuationCoordinator.TickResult tick(VerifiedEvidence evidence) {
+    CompensationContinuationCoordinator.TickResult tick(VerifiedEvidence evidence) {
         return continuation.tick(order, claim, branch, Optional.of(evidence));
     }
 
-    private void pending() {
+    void pending() {
         jdbc.update("INSERT INTO users(principal_id,username,password_hash,status) VALUES (?,?,?,'ACTIVE')",
                 order, order, "unused-fixture-hash");
         jdbc.update("""
@@ -449,7 +449,7 @@ class CompensationContinuationIntegrationTests {
         claim = persistence.initialClaim(order, Duration.ofSeconds(60)).orElseThrow();
     }
 
-    private void reserve() throws Exception {
+    void reserve() throws Exception {
         accept(forwardInventory("RESERVE"), "RESERVED", json.createObjectNode().put("reservationId", reservation)
                 .put("orderId", order).put("status", "RESERVED").put("reservedAt", AT).putNull("reasonCode"));
         machine.recordReservation(order, claim.token(), claim.generation(), "RESERVED", true, null);
@@ -464,13 +464,13 @@ class CompensationContinuationIntegrationTests {
         enterExpiry();
     }
 
-    private void enterExpiry() {
+    void enterExpiry() {
         jdbc.update("UPDATE orders SET expire_at=clock_timestamp() WHERE order_id=?", order);
         claim = machine.claimExpired(order, claim.token(), claim.generation());
         assertThat(claim).isNotNull();
     }
 
-    private Intent forwardInventory(String operation) {
+    Intent forwardInventory(String operation) {
         UUID id = UUID.randomUUID();
         var payload = json.createObjectNode().put("operation", operation).put("orderId", order)
                 .put("reservationId", reservation).put("intentId", id.toString());
@@ -489,7 +489,7 @@ class CompensationContinuationIntegrationTests {
         return intent;
     }
 
-    private void capture(String status) throws Exception {
+    void capture(String status) throws Exception {
         UUID obligation = jdbc.queryForObject("SELECT obligation_id FROM payment_obligations WHERE order_id=?",
                 UUID.class, order);
         UUID intentId = UUID.randomUUID();
@@ -586,7 +586,7 @@ class CompensationContinuationIntegrationTests {
         return jdbc.queryForList("SELECT type,status,related_entity_id FROM saga_obligations WHERE order_id=? ORDER BY type", order);
     }
 
-    private List<Map<String, Object>> outbox() {
+    List<Map<String, Object>> outbox() {
         return jdbc.queryForList("SELECT * FROM outbox_events WHERE order_id=?", order);
     }
 
