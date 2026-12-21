@@ -10,7 +10,7 @@ IMAGE = "postgres:16@sha256:ecbbbb0453093dc78b6b392958709fe7a7c631c1e860f0123ef4
 
 def docker(*args, data="", timeout=90):
     return subprocess.run(["docker", *args], input=data, text=True, check=True,
-                          stdout=subprocess.PIPE, timeout=timeout).stdout.strip()
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout).stdout.strip()
 
 
 class Cluster:
