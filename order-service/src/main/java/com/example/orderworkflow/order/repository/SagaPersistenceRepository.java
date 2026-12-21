@@ -62,11 +62,12 @@ public class SagaPersistenceRepository {
         jdbc.queryForList("SELECT obligation_id FROM payment_obligations WHERE order_id=? FOR UPDATE", orderId);
         jdbc.queryForList("""
                 SELECT a.attempt_id FROM payment_attempts a JOIN payment_obligations p
-                    ON p.obligation_id=a.obligation_id AND p.current_attempt_id=a.attempt_id
-                WHERE p.order_id=? FOR UPDATE OF a
+                    ON p.obligation_id=a.obligation_id
+                WHERE p.order_id=? ORDER BY a.attempt_id FOR UPDATE OF a
                 """, orderId);
         jdbc.queryForList("SELECT obligation_id FROM saga_obligations WHERE saga_id=? ORDER BY obligation_id FOR UPDATE", locked.id());
         jdbc.queryForList("SELECT intent_id FROM saga_intents WHERE saga_id=? ORDER BY intent_id FOR UPDATE", locked.id());
+        jdbc.queryForList("SELECT c_intent_id FROM closure_dispatch_bindings WHERE saga_id=? ORDER BY c_intent_id FOR UPDATE", locked.id());
         jdbc.queryForList("SELECT evidence_id FROM verified_evidence WHERE order_id=? ORDER BY evidence_id FOR UPDATE", orderId);
         if (stepId != null && jdbc.queryForList(
                 "SELECT step_id FROM saga_steps WHERE saga_id=? AND step_id=? FOR UPDATE",
@@ -215,7 +216,7 @@ public class SagaPersistenceRepository {
                     LEFT JOIN payment_attempts a ON a.obligation_id=p.obligation_id AND a.attempt_id=p.current_attempt_id
                     WHERE s.saga_id=?
                 ), verified_no_effect AS (
-                    SELECT i.intent_id FROM saga_intents i JOIN verified_evidence e ON e.intent_id=i.intent_id
+                    SELECT i.intent_id FROM saga_intents i JOIN covered_order_evidence e ON e.intent_id=i.intent_id
                     JOIN current_capture c ON e.order_id=c.order_id
                     WHERE i.saga_id=? AND i.operation='CAPTURE' AND e.operation=i.operation
                         AND e.command_id=i.command_id AND e.command_payload_hash=i.payload_hash
@@ -624,7 +625,7 @@ public class SagaPersistenceRepository {
                         AND o.saga_id=? AND o.order_id=? AND o.status='OPEN'
                         AND (NOT ? OR o.type='CAPTURE_CLOSURE')
                         AND EXISTS (
-                            SELECT 1 FROM verified_evidence e JOIN saga_intents i ON i.intent_id=e.intent_id
+                            SELECT 1 FROM covered_order_evidence e JOIN saga_intents i ON i.intent_id=e.intent_id
                             WHERE e.evidence_id=? AND e.order_id=o.order_id AND i.saga_id=o.saga_id
                               AND e.operation=i.operation AND e.command_id=i.command_id
                               AND e.command_payload_hash=i.payload_hash

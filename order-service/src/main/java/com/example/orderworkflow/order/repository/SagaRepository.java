@@ -121,32 +121,8 @@ public class SagaRepository {
 
     public record ForwardWork(UUID stepId, UUID evidenceId) { }
 
-    @Transactional(timeoutString = "${order.dispatch.transaction-timeout-seconds:5}")
-    public Optional<ForwardClaim> claimNextInitialReserve(Duration lease) {
-        applyLockTimeout();
-        var candidates = jdbc.queryForList("""
-                SELECT o.order_id FROM orders o JOIN sagas s USING(order_id)
-                JOIN saga_intents i USING(saga_id) JOIN saga_steps st USING(intent_id)
-                WHERE o.status='PENDING' AND o.expire_at>clock_timestamp()
-                  AND s.status='RUNNING' AND s.branch='SUCCESS' AND s.forward_dispatch_open AND s.claim_token IS NULL
-                  AND i.operation='RESERVE' AND i.status='AUTHORIZED' AND i.hash_schema_version='canonical-v1'
-                  AND st.saga_id=s.saga_id AND st.retry_revision IS NULL
-                  AND st.status='NOT_STARTED' AND st.attempt_count=0
-                ORDER BY o.expire_at,o.order_id LIMIT 1 FOR UPDATE OF o SKIP LOCKED
-                """, String.class);
-        return candidates.stream().findFirst().flatMap(orderId -> persistence.lock(orderId)
-                .filter(saga -> "RUNNING".equals(saga.status()) && "SUCCESS".equals(saga.branch())
-                        && saga.claim().token() == null)
-                .filter(saga -> Boolean.TRUE.equals(jdbc.queryForObject(
-                        "SELECT expire_at>? FROM orders WHERE order_id=?", Boolean.class, saga.now(), orderId)))
-                .map(saga -> new ForwardClaim(orderId, persistence.replaceClaim(saga, UUID.randomUUID(), lease))));
-    }
-
-    // Pick the latest forward stage before looking for proof. Earlier stages stay in the journal.
-    // Both applying Evidence and authorizing SEND recheck authority under the Order lock.
-    public Optional<ForwardWork> findForwardWork(String orderId, SagaPersistenceRepository.Claim claim) {
-        return jdbc.query("""
-                SELECT st.step_id,proof.evidence_id
+    // Choose the current stage before checking whether it has work. Historical stages cannot win.
+    private static final String FORWARD_STAGE = """
                 FROM orders o JOIN sagas s USING(order_id)
                 JOIN LATERAL (
                     SELECT i.* FROM saga_intents i WHERE i.saga_id=s.saga_id
@@ -170,6 +146,93 @@ public class SagaRepository {
                               AND e.payment_attempt_id=i.payment_attempt_id AND e.status IN ('SUCCEEDED','FAILED')))
                     ORDER BY e.verified_at DESC,e.evidence_id LIMIT 1
                 ) proof ON TRUE
+                """;
+
+    private static final String FIRST_FORWARD_SEND = """
+                i.status='AUTHORIZED' AND i.dispatch_generation IS NULL AND st.status='NOT_STARTED'
+                  AND st.attempt_count=0 AND st.next_attempt_at IS NULL
+                  AND NOT EXISTS (SELECT 1 FROM saga_attempts sent
+                      WHERE sent.step_id=st.step_id AND sent.kind='SEND')
+                """;
+
+    private static final String FORWARD_CLAIM_CANDIDATE = """
+                SELECT o.order_id, st.step_id, i.intent_id, s.claim_token, s.generation,
+                       proof.evidence_id
+                """ + FORWARD_STAGE + """
+                WHERE o.status='PENDING' AND s.status='RUNNING' AND s.branch='SUCCESS'
+                  AND s.forward_dispatch_open AND i.hash_schema_version='canonical-v1'
+                  AND st.retry_revision IS NULL
+                  AND NOT EXISTS (SELECT 1 FROM saga_steps recovery WHERE recovery.saga_id=s.saga_id
+                      AND recovery.retry_revision IS NOT NULL AND (recovery.retry_phase IS NOT NULL
+                          OR recovery.retry_in_flight IS NOT NULL OR recovery.retry_waiter IS NOT NULL))
+                  AND ((s.claim_token IS NULL AND i.operation='RESERVE' AND (
+                """ + FIRST_FORWARD_SEND + """
+                      )) OR (s.claim_token IS NOT NULL AND (
+                """ + FIRST_FORWARD_SEND + """
+                          OR (st.attempt_count>0 AND proof.evidence_id IS NOT NULL
+                              AND NOT EXISTS (SELECT 1 FROM payment_attempts a
+                                  WHERE a.attempt_id=i.payment_attempt_id AND a.status='FAILED' AND a.retryable)
+                              AND EXISTS (SELECT 1 FROM saga_attempts sent
+                                  WHERE sent.step_id=st.step_id AND sent.kind='SEND')))))
+                """;
+
+    private record ForwardCandidate(String orderId, UUID stepId, UUID intentId, UUID token,
+            long generation, UUID evidenceId) { }
+
+    @Transactional(timeoutString = "${order.dispatch.transaction-timeout-seconds:5}")
+    public Optional<ForwardClaim> claimNextForward(Duration lease) {
+        applyLockTimeout();
+        var observed = jdbc.query(FORWARD_CLAIM_CANDIDATE + """
+                AND o.expire_at>clock_timestamp()
+                AND (s.claim_token IS NULL OR s.lease_until<=clock_timestamp())
+                ORDER BY o.expire_at,o.order_id LIMIT 1 FOR UPDATE OF o SKIP LOCKED
+                """, SagaRepository::forwardCandidate).stream().findFirst();
+        if (observed.isEmpty()) return Optional.empty();
+        var candidate = observed.get();
+        var locked = persistence.lock(candidate.orderId(), candidate.stepId());
+        if (locked.isEmpty()) return Optional.empty();
+        var saga = locked.get();
+        var current = jdbc.query(FORWARD_CLAIM_CANDIDATE + """
+                AND o.order_id=? AND o.expire_at>? AND (s.claim_token IS NULL OR s.lease_until<=?)
+                """, SagaRepository::forwardCandidate, candidate.orderId(), saga.now(), saga.now()).stream().findFirst();
+        if (current.isEmpty() || !candidate.equals(current.get())) return Optional.empty();
+        // The fresh selection above was made after all canonical locks, including the step.
+        // replaceClaim performs the generation CAS on the locked Saga.
+        if (candidate.evidenceId() == null) {
+            var dispatch = findDispatch(candidate.stepId(), saga, DispatchMode.FIRST_FORWARD);
+            if (dispatch.isEmpty()) return Optional.empty();
+            var work = dispatch.get();
+            if (!orders.permitsDispatch(candidate.orderId(), saga, work.operation(), work.intentId(),
+                    work.attemptId(), work.payload())) return Optional.empty();
+        }
+        return Optional.of(new ForwardClaim(candidate.orderId(), persistence.replaceClaim(saga, UUID.randomUUID(), lease)));
+    }
+
+    private static ForwardCandidate forwardCandidate(java.sql.ResultSet rs, int row) throws java.sql.SQLException {
+        return new ForwardCandidate(rs.getString(1), rs.getObject(2, UUID.class), rs.getObject(3, UUID.class),
+                rs.getObject(4, UUID.class), rs.getLong(5), rs.getObject(6, UUID.class));
+    }
+
+    /** Advisory liveness for the caller's exact handle. SEND and progression still recheck under locks. */
+    @Transactional(readOnly = true, timeoutString = "${order.dispatch.transaction-timeout-seconds:5}")
+    public boolean isLiveForwardClaim(ForwardClaim handle) {
+        var claim = handle.claim();
+        return Boolean.TRUE.equals(jdbc.queryForObject("""
+                SELECT EXISTS (
+                    SELECT 1 FROM orders o JOIN sagas s USING(order_id)
+                    WHERE o.order_id=? AND o.status='PENDING' AND o.expire_at>clock_timestamp()
+                      AND s.status='RUNNING' AND s.branch='SUCCESS' AND s.forward_dispatch_open
+                      AND s.claim_token=? AND s.generation=? AND s.lease_until>clock_timestamp()
+                )
+                """, Boolean.class, handle.orderId(), claim.token(), claim.generation()));
+    }
+
+    // Pick the latest forward stage before looking for proof. Earlier stages stay in the journal.
+    // Both applying Evidence and authorizing SEND recheck authority under the Order lock.
+    public Optional<ForwardWork> findForwardWork(String orderId, SagaPersistenceRepository.Claim claim) {
+        return jdbc.query("""
+                SELECT st.step_id,proof.evidence_id
+                """ + FORWARD_STAGE + """
                 WHERE o.order_id=? AND o.status='PENDING' AND o.expire_at>clock_timestamp()
                   AND s.status='RUNNING' AND s.branch='SUCCESS' AND s.forward_dispatch_open
                   AND s.claim_token=? AND s.generation=? AND s.lease_until>clock_timestamp()
@@ -278,7 +341,9 @@ public class SagaRepository {
                   AND (st.retry_revision IS NOT NULL)=?
                   AND st.status IN ('NOT_STARTED','IN_PROGRESS') AND st.attempt_count<?
                   AND (NOT ? OR (i.operation IN ('RESERVE','CAPTURE','COMMIT') AND i.status='AUTHORIZED'
-                       AND st.status='NOT_STARTED' AND st.attempt_count=0 AND st.next_attempt_at IS NULL))
+                       AND st.status='NOT_STARTED' AND st.attempt_count=0 AND st.next_attempt_at IS NULL
+                       AND i.dispatch_generation IS NULL AND NOT EXISTS (SELECT 1 FROM saga_attempts sent
+                           WHERE sent.step_id=st.step_id AND sent.kind='SEND')))
                   AND (st.next_attempt_at IS NULL OR st.next_attempt_at<=?)
                   AND (st.attempt_count=0 OR (st.failure_class='TRANSIENT' AND st.next_attempt_at IS NOT NULL))
                   AND NOT EXISTS (SELECT 1 FROM verified_evidence e WHERE e.intent_id=i.intent_id
