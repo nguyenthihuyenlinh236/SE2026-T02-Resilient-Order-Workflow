@@ -2,11 +2,32 @@ package com.example.orderworkflow.order.service;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.time.Duration;
 import java.util.ArrayList;
+import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
+import javax.sql.DataSource;
 
 import com.example.orderworkflow.order.SchedulerTestDatabase;
+import com.example.orderworkflow.order.recovery.OrderRetryPolicyConfig;
+import com.example.orderworkflow.order.repository.CanonicalJson;
+import com.example.orderworkflow.order.repository.DurableRetryRepository;
+import com.example.orderworkflow.order.repository.DurableRetryRepository.Owner;
+import com.example.orderworkflow.order.repository.DurableRetryRepository.RecoveryDisposition;
+import com.example.orderworkflow.order.repository.OrderStateRepository;
+import com.example.orderworkflow.order.repository.SagaPersistenceRepository;
+import com.example.orderworkflow.order.repository.SagaPersistenceRepository.Intent;
+import com.example.orderworkflow.order.repository.SagaRepository;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import org.junit.jupiter.api.Test;
+import org.springframework.boot.convert.ApplicationConversionService;
+import org.springframework.context.annotation.AnnotationConfigApplicationContext;
+import org.springframework.context.annotation.Bean;
+import org.springframework.context.annotation.Configuration;
+import org.springframework.jdbc.support.JdbcTransactionManager;
+import org.springframework.transaction.annotation.EnableTransactionManagement;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.jdbc.core.JdbcTemplate;
@@ -56,6 +77,110 @@ class OrdinaryRecoveryDiscoveryIntegrationTests {
         }
     }
 
+    @Test
+    void realExpiredHintWaitsForCanonicalOrderLockAndCannotSurviveTakeoverOrRenewal() throws Exception {
+        try (var database = new SchedulerTestDatabase(); var context = new AnnotationConfigApplicationContext()) {
+            context.getBeanFactory().setConversionService(ApplicationConversionService.getSharedInstance());
+            context.registerBean(DataSource.class, database::dataSource);
+            context.register(TransactionalFixture.class, SagaPersistenceRepository.class, SagaRepository.class,
+                    OrderStateRepository.class, DurableRetryRepository.class, RecoveryCoordinator.class,
+                    OrdinaryRecoveryDiscovery.class);
+            context.refresh();
+            var jdbc = context.getBean(JdbcTemplate.class);
+            var source = context.getBean(OrdinaryRecoveryDiscovery.class);
+            var coordinator = context.getBean(RecoveryCoordinator.class);
+            var persistence = context.getBean(SagaPersistenceRepository.class);
+            var retry = context.getBean(DurableRetryRepository.class);
+            seedOrders(jdbc, 1);
+            String order = "sched-o-1";
+            var lease = Duration.ofSeconds(30);
+            UUID token = jdbc.queryForObject("SELECT claim_token FROM sagas WHERE order_id=?", UUID.class, order);
+            var owner = new Owner(token, 1);
+            UUID intentId = UUID.randomUUID();
+            var request = context.getBean(ObjectMapper.class).createObjectNode()
+                    .put("operation", "RESERVE").put("orderId", order).put("reservationId", "sched-r-1")
+                    .put("intentId", intentId.toString());
+            var intent = new Intent(intentId, "RESERVE", UUID.randomUUID(), "scheduler:reserve:1",
+                    CanonicalJson.encode(request), CanonicalJson.sha256(request), "canonical-v1");
+            assertThat(persistence.insertIntent(order, token, owner.generation(), intent)).isTrue();
+            UUID step = jdbc.queryForObject("SELECT step_id FROM saga_steps WHERE intent_id=?", UUID.class, intentId);
+            assertThat(retry.enroll(step, owner, OrderRetryPolicyConfig.demo())).isTrue();
+
+            var future = source.chunk(null, source.fence(), 20).get(0);
+            assertThat(future.waitForLease()).isPositive();
+            assertThat(persistence.renewLease(order, token, owner.generation(), lease)).isPresent();
+            var renewedRows = snapshot(jdbc);
+            assertThat(coordinator.admitOrdinaryHint(future.candidate(), null, lease).disposition())
+                    .isEqualTo(RecoveryDisposition.OWNERSHIP_REQUIRED);
+            assertThat(snapshot(jdbc)).isEqualTo(renewedRows);
+
+            // Only this lock oracle ages a fixture claim via SQL. Restart measurements use natural expiry.
+            jdbc.update("""
+                    UPDATE sagas SET claimed_at=clock_timestamp()-interval '31 seconds',
+                        lease_until=clock_timestamp()-interval '1 second' WHERE order_id=?
+                    """, order);
+            var ready = source.chunk(null, source.fence(), 20).get(0);
+            assertThat(ready.waitForLease()).isZero();
+            assertThat(TransactionSynchronizationManager.isActualTransactionActive()).isFalse();
+            var before = snapshot(jdbc);
+            try (var blocker = database.dataSource().getConnection()) {
+                blocker.setAutoCommit(false);
+                try (var lock = blocker.prepareStatement("SELECT order_id FROM orders WHERE order_id=? FOR UPDATE")) {
+                    lock.setString(1, order);
+                    try (var rows = lock.executeQuery()) {
+                        assertThat(rows.next()).isTrue();
+                        long started = System.nanoTime();
+                        assertThat(coordinator.admitOrdinaryHint(ready.candidate(), null, lease).disposition())
+                                .isEqualTo(RecoveryDisposition.DATABASE_REJECTED);
+                        System.out.printf("scheduler-lock rejectionMs=%d%n",
+                                TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started));
+                        assertThat(snapshot(jdbc)).isEqualTo(before);
+                    }
+                } finally {
+                    blocker.rollback();
+                }
+            }
+            var next = coordinator.admitOrdinaryHint(ready.candidate(), null, lease);
+            assertThat(next.disposition()).isEqualTo(RecoveryDisposition.RECOVERED);
+            assertThat(next.acquiredOwner().generation()).isEqualTo(2);
+            var recovered = snapshot(jdbc);
+            assertThat(coordinator.admitOrdinaryHint(ready.candidate(), null, lease).disposition())
+                    .isEqualTo(RecoveryDisposition.CANDIDATE_CHANGED);
+            assertThat(persistence.renewLease(order, token, owner.generation(), lease)).isEmpty();
+            assertThat(snapshot(jdbc)).isEqualTo(recovered);
+            for (String relation : new String[] {"saga_attempts", "payment_attempts", "verified_evidence", "outbox_events"}) {
+                assertThat(jdbc.queryForObject("SELECT count(*) FROM " + relation, Long.class)).isZero();
+            }
+        }
+    }
+
+    private static List<String> snapshot(JdbcTemplate jdbc) {
+        return jdbc.queryForList("""
+                SELECT to_jsonb(s)::text FROM sagas s
+                UNION ALL SELECT to_jsonb(st)::text FROM saga_steps st
+                UNION ALL SELECT to_jsonb(i)::text FROM saga_intents i ORDER BY 1
+                """, String.class);
+    }
+
+    @Configuration(proxyBeanMethods = false)
+    @EnableTransactionManagement
+    static class TransactionalFixture {
+        @Bean
+        JdbcTemplate jdbcTemplate(DataSource dataSource) {
+            return new JdbcTemplate(dataSource);
+        }
+
+        @Bean
+        JdbcTransactionManager transactionManager(DataSource dataSource) {
+            return new JdbcTransactionManager(dataSource);
+        }
+
+        @Bean
+        ObjectMapper objectMapper() {
+            return new ObjectMapper().findAndRegisterModules();
+        }
+    }
+
     private static void savePlan(JdbcTemplate jdbc, int count, String name, String statement, Object... params)
             throws Exception {
         var plan = jdbc.queryForObject("EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) " + statement, String.class, params);
@@ -66,7 +191,7 @@ class OrdinaryRecoveryDiscoveryIntegrationTests {
         System.out.printf("scheduler-explain cohort=%d page=%s %s%n", count, name, plan.replaceAll("\\s+", " "));
     }
 
-    private static void seed(JdbcTemplate jdbc, int count) {
+    private static void seedOrders(JdbcTemplate jdbc, int count) {
         jdbc.update("""
                 INSERT INTO users(principal_id,status)
                 SELECT 'sched-p-'||g,'LEGACY_PENDING' FROM generate_series(1,?) g
@@ -88,6 +213,10 @@ class OrdinaryRecoveryDiscoveryIntegrationTests {
                     clock_timestamp()+CASE WHEN g%3=0 THEN interval '-1 second' ELSE interval '20 seconds' END
                 FROM generate_series(1,?) g
                 """, count);
+    }
+
+    private static void seed(JdbcTemplate jdbc, int count) {
+        seedOrders(jdbc, count);
         jdbc.update("""
                 INSERT INTO saga_intents(intent_id,saga_id,operation,command_id,idempotency_key,request_payload,
                     saga_payload,payload_hash,hash_schema_version,issued_generation)

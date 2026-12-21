@@ -56,9 +56,12 @@ class ExpiryAwareSchedulerRestartIntegrationTests {
                     assertThat(second.exitValue()).as("%s", Files.readString(competitor.resolve("child.log"))).isZero();
                 }
 
-                Files.readAllLines(successor.resolve("child.log")).stream()
-                        .map(String::strip).filter(line -> line.contains("Ordinary recovery timer")
-                            || line.contains("Ordinary recovery hint disposition="))
+                var timerTrace = new ArrayList<>(Files.readAllLines(successor.resolve("child.log")));
+                if (second != null) timerTrace.addAll(Files.readAllLines(competitor.resolve("child.log")));
+                // The fallback alone can recover this fixture. Prove the opt-in timer actually started.
+                assertThat(timerTrace).anyMatch(line -> line.contains("Ordinary recovery timer early="));
+                timerTrace.stream().map(String::strip).filter(line -> line.contains("Ordinary recovery timer")
+                        || line.contains("Ordinary recovery hint disposition="))
                         .forEach(line -> System.out.printf("scheduler-timer age=%d %s%n", leaseAge, line));
                 assertThat(history(jdbc)).isEqualTo(history);
                 var owners = jdbc.queryForList("""
