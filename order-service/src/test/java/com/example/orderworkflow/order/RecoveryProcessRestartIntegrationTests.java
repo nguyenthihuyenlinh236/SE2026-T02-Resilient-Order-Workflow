@@ -13,6 +13,9 @@ import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
+
+import com.example.orderworkflow.order.repository.DurableRetryRepository.RecoveryDisposition;
 
 import com.example.orderworkflow.order.recovery.OrderRetryPolicy.Observation;
 import com.example.orderworkflow.order.recovery.OrderRetryPolicyConfig;
@@ -89,6 +92,20 @@ class RecoveryProcessRestartIntegrationTests {
             awaitMarker(original, "original-ready", Duration.ofSeconds(35));
             var payment = snapshot("ORD-1", "CAPTURE");
             var inventory = snapshot("ORD-2", "RESERVE");
+            var expiredCapture = snapshot("ORD-5", "CAPTURE");
+            var expiredAuthority = expiredCaptureSnapshot();
+            assertThat(expiredAuthority.authority()).containsEntry("order_status", "PENDING")
+                    .containsEntry("branch", "SUCCESS");
+            assertThat(expiredCapture.step()).containsEntry("status", "UNKNOWN");
+            assertThat(expiredAuthority.attempts()).singleElement().satisfies(attempt ->
+                    assertThat(attempt).containsEntry("attempt_id", expiredAuthority.authority().get("current_attempt_id"))
+                            .containsEntry("intent_id", expiredCapture.step().get("intent_id"))
+                            .containsEntry("final_at", null));
+            assertThat(expiredAuthority.journal()).singleElement().satisfies(entry -> {
+                assertThat(entry).containsEntry("step_id", expiredCapture.stepId()).containsEntry("kind", "SEND")
+                        .containsEntry("outcome", "UNKNOWN").containsEntry("error_code", "TIMEOUT");
+                assertThat(entry.get("finished_at")).isNotNull();
+            });
             var effects = effectSnapshot();
             assertThat(payment.step()).containsEntry("retry_phase", "PAYMENT_FAST_QUERY");
             Instant anchor = instant(payment.step(), "unknown_since");
@@ -126,6 +143,21 @@ class RecoveryProcessRestartIntegrationTests {
             long observed = System.nanoTime();
             assertThat(replacement.waitFor(10, TimeUnit.SECONDS)).isTrue();
             assertThat(replacement.exitValue()).withFailMessage(() -> readLog("replacement")).isZero();
+
+            // Recovery must leave expired PENDING/UNKNOWN for the dedicated Closure authority.
+            var observation = Files.readAllLines(directory.resolve("recovered"));
+            Instant observedDb = Instant.parse(observation.get(0));
+            assertThat(observedDb).isAfter(instant(expiredAuthority.authority(), "expire_at"))
+                    .isAfter(instant(expiredCapture.claim(), "lease_until"));
+            assertThat(snapshot("ORD-5", "CAPTURE")).isEqualTo(expiredCapture);
+            assertThat(expiredCaptureSnapshot()).isEqualTo(expiredAuthority);
+            var proof = observation.get(2).split(" ");
+            assertThat(proof).hasSize(5);
+            assertThat(proof).containsExactly("ORD-5", expiredAuthority.authority().get("saga_id").toString(),
+                    expiredCapture.stepId().toString(), "OUTSIDE_RECOVERY_SCOPE", proof[4]);
+            assertThat(Instant.parse(proof[4])).isAfterOrEqualTo(instant(expiredAuthority.authority(), "expire_at"))
+                    .isAfterOrEqualTo(instant(expiredCapture.claim(), "lease_until")).isBeforeOrEqualTo(observedDb);
+            System.out.println("expired-capture-recovery " + observation.get(2));
 
             var recoveredPayment = snapshot("ORD-1", "CAPTURE");
             var recoveredInventory = snapshot("ORD-2", "RESERVE");
@@ -191,9 +223,7 @@ class RecoveryProcessRestartIntegrationTests {
                     .containsEntry("outbox", effects.get("outbox"));
 
             var ready = Files.readAllLines(directory.resolve("replacement-ready"));
-            var result = Files.readAllLines(directory.resolve("recovered"));
             Instant readyDb = Instant.parse(ready.get(0));
-            Instant observedDb = Instant.parse(result.get(0));
             assertThat(readyDb).isBetween(launchDb, observedDb);
             System.out.printf("restart phase=%ds scan=5s lease=30s originalPid=%d exit=%d"
                             + " replacementPid=%d exit=0 stopDb=%s launchDb=%s readyDb=%s observedDb=%s"
@@ -203,7 +233,7 @@ class RecoveryProcessRestartIntegrationTests {
                     leaseAgeSeconds, original.pid(), originalExit, replacement.pid(), stopDb, launchDb,
                     readyDb, observedDb, millis(start - stop), millis(spawned - stop),
                     millis(mainObserved - stop), elapsed(launchDb, readyDb), ready.get(1),
-                    millis(observed - stop), result.get(1));
+                    millis(observed - stop), observation.get(1));
             timing("Capture", payment, recoveredPayment, stopDb, launchDb, readyDb, recoveredAt, next, observedDb);
             timing("Reserve", inventory, recoveredInventory, stopDb, launchDb, readyDb,
                     finishedReserve.get(0).finishedAt(),
@@ -394,6 +424,36 @@ class RecoveryProcessRestartIntegrationTests {
         return new Snapshot(claim, step, counters, identity, journal);
     }
 
+    private record ExpiredCaptureSnapshot(Map<String, Object> authority, List<Map<String, Object>> attempts,
+            List<Map<String, Object>> intents, List<Map<String, Object>> journal) {}
+
+    private ExpiredCaptureSnapshot expiredCaptureSnapshot() {
+        var authority = jdbc.queryForMap("""
+                SELECT o.status AS order_status,o.expire_at,s.branch,s.saga_id,p.current_attempt_id,
+                    to_jsonb(o)::text AS order_row, to_jsonb(s)::text AS saga_row,
+                    to_jsonb(p)::text AS obligation_row,
+                    (SELECT count(*) FROM verified_evidence e WHERE e.order_id=o.order_id) AS evidence_count,
+                    (SELECT count(*) FROM outbox_events e WHERE e.aggregate_id=o.order_id) AS outbox_count,
+                    (SELECT count(*) FROM order_payment_attempt_requests r WHERE r.order_id=o.order_id) AS request_count
+                FROM orders o JOIN sagas s USING(order_id) JOIN payment_obligations p USING(order_id)
+                WHERE o.order_id='ORD-5'
+                """);
+        assertThat(authority).containsEntry("outbox_count", 0L).containsEntry("request_count", 0L);
+        var attempts = jdbc.queryForList("""
+                SELECT a.* FROM payment_attempts a JOIN payment_obligations p USING(obligation_id)
+                WHERE p.order_id='ORD-5' ORDER BY a.attempt_id
+                """);
+        var saga = authority.get("saga_id");
+        var intents = jdbc.queryForList("SELECT intent_id,to_jsonb(i)::text AS intent_row FROM saga_intents i "
+                + "WHERE saga_id=? ORDER BY intent_id", saga);
+        assertThat(intents).hasSize(2);
+        var journal = jdbc.queryForList("""
+                SELECT a.* FROM saga_attempts a JOIN saga_steps st USING(step_id)
+                WHERE st.saga_id=? ORDER BY a.attempt_id
+                """, saga);
+        return new ExpiredCaptureSnapshot(authority, attempts, intents, journal);
+    }
+
     private Map<String, Object> effectSnapshot() {
         return jdbc.queryForMap("""
                 SELECT (SELECT count(*) FROM outbox_events) AS outbox,
@@ -511,12 +571,14 @@ class RecoveryProcessRestartIntegrationTests {
                     Thread.sleep(Duration.ofSeconds(60).toMillis());
                     throw new IllegalStateException("Original worker was never stopped");
                 }
-                fixture.recoverFromReplacement(directory, mainStarted);
+                fixture.recoverFromReplacement(directory, mainStarted, context.getBean(ExpiredCaptureProbe.class));
             }
         }
     }
 
     private void commitOriginalWork() {
+        // The short TTL is set at creation. It expires naturally while waiting for takeover.
+        paymentWaiter(saga("5", Duration.ofSeconds(15)));
         var payment = saga("1");
         var inventory = saga("2");
         paymentWaiter(payment);
@@ -528,10 +590,44 @@ class RecoveryProcessRestartIntegrationTests {
                 .isPresent();
     }
 
+    private record RecoveryObservation(UUID sagaId, UUID stepId, RecoveryDisposition disposition, Instant databaseTime) {
+        String trace() {
+            return "ORD-5 " + sagaId + " " + stepId + " " + disposition + " " + databaseTime;
+        }
+    }
+
+    private static final class ExpiredCaptureProbe {
+        private final AtomicReference<RecoveryObservation> observed = new AtomicReference<>();
+
+        void record(RecoveryCoordinator.Page page, JdbcTemplate db) {
+            for (var outcome : page.outcomes()) {
+                var candidate = outcome.candidate();
+                if (!"ORD-5".equals(candidate.orderId())
+                        || outcome.disposition() != RecoveryDisposition.OUTSIDE_RECOVERY_SCOPE) continue;
+                var cursor = candidate.cursor();
+                var time = db.query("""
+                        SELECT observed.sampled_at FROM saga_steps st JOIN sagas s USING(saga_id) JOIN orders o USING(order_id)
+                        CROSS JOIN (SELECT clock_timestamp() AS sampled_at) observed
+                        WHERE o.order_id='ORD-5' AND s.saga_id=? AND st.step_id=? AND st.operation='CAPTURE'
+                          AND s.generation=? AND o.expire_at<=observed.sampled_at AND s.lease_until<=observed.sampled_at
+                        """, (rs, row) -> rs.getTimestamp(1).toInstant(), cursor.sagaId(), cursor.stepId(),
+                        candidate.observedGeneration()).stream().findFirst();
+                time.ifPresent(at -> observed.compareAndSet(null,
+                        new RecoveryObservation(cursor.sagaId(), cursor.stepId(), outcome.disposition(), at)));
+            }
+        }
+    }
+
     @TestConfiguration(proxyBeanMethods = false)
     static class TimingConfiguration {
         @Bean
-        static BeanPostProcessor recoveryTiming(ObjectProvider<JdbcTemplate> jdbc) {
+        static ExpiredCaptureProbe expiredCaptureProbe() {
+            return new ExpiredCaptureProbe();
+        }
+
+        @Bean
+        static BeanPostProcessor recoveryTiming(ObjectProvider<JdbcTemplate> jdbc,
+                ObjectProvider<ExpiredCaptureProbe> expiredCaptureProbe) {
             return new BeanPostProcessor() {
                 @Override
                 public Object postProcessAfterInitialization(Object bean, String name) {
@@ -547,6 +643,9 @@ class RecoveryProcessRestartIntegrationTests {
                         Instant start = db.queryForObject("SELECT clock_timestamp()", Timestamp.class).toInstant();
                         try {
                             var page = invocation.proceed();
+                            if (page instanceof RecoveryCoordinator.Page ordinary) {
+                                expiredCaptureProbe.getObject().record(ordinary, db);
+                            }
                             var dispositions = page instanceof RecoveryCoordinator.Page ordinary
                                     ? ordinary.outcomes().stream().map(outcome -> outcome.disposition().name()).toList()
                                     : ((RecoveryCoordinator.ExhaustionPage) page).outcomes().stream()
@@ -565,7 +664,8 @@ class RecoveryProcessRestartIntegrationTests {
         }
     }
 
-    private void recoverFromReplacement(Path directory, long mainStarted) throws Exception {
+    private void recoverFromReplacement(Path directory, long mainStarted, ExpiredCaptureProbe probe)
+            throws Exception {
         Instant readyDb = dbNow();
         marker(directory, "replacement-ready", readyDb + "\n" + millis(System.nanoTime() - mainStarted));
         long deadline = System.nanoTime() + Duration.ofSeconds(42).toNanos();
@@ -577,30 +677,32 @@ class RecoveryProcessRestartIntegrationTests {
                     """, Boolean.class)) {
                 lockSamples++;
             }
-            if (snapshot("ORD-1", "CAPTURE").owner().generation() == 2
+            var observation = probe.observed.get();
+            if (observation != null && snapshot("ORD-1", "CAPTURE").owner().generation() == 2
                     && snapshot("ORD-2", "RESERVE").owner().generation() == 2 && restorationTime() != null) {
-                marker(directory, "recovered", dbNow() + "\n" + lockSamples);
+                marker(directory, "recovered", dbNow() + "\n" + lockSamples + "\n" + observation.trace());
                 return;
             }
             Thread.sleep(100);
         }
-        throw new IllegalStateException("Recovery did not commit within the polling budget");
+        throw new IllegalStateException("Recovery or exact ORD-5 expiry disposition was not observed within the polling budget");
     }
 
     private UUID paymentWaiter(Fixture saga) {
         UUID reserve = step(saga, "proof", false);
         var reserveStep = sagas.findStep(reserve).orElseThrow();
         var reserveIntent = jdbc.queryForObject("SELECT intent_id FROM saga_steps WHERE step_id=?", UUID.class, reserve);
+        String reservation = saga.id().replace("ORD-", "RES-");
         assertThat(persistence.recordVerifiedEvidence(saga.id(), new SagaPersistenceRepository.Evidence(
-                UUID.randomUUID(), reserveIntent, reserveStep.commandId(), null, "RES-1", "inventory-service",
-                "RESERVE", "RES-1", "1", "RESERVED", "{}", reserveStep.payloadHash(), "b".repeat(64),
+                UUID.randomUUID(), reserveIntent, reserveStep.commandId(), null, reservation, "inventory-service",
+                "RESERVE", reservation, "1", "RESERVED", "{}", reserveStep.payloadHash(), "b".repeat(64),
                 "canonical-v1", null, null, null, dbNow()))).isTrue();
         UUID obligation = persistence.findCurrentAttempt(saga.id()).orElseThrow().obligationId();
         UUID intentId = UUID.randomUUID();
         UUID attempt = UUID.randomUUID();
         var payload = json.createObjectNode().put("operation", "CAPTURE").put("orderId", saga.id())
                 .put("intentId", intentId.toString()).put("attemptId", attempt.toString())
-                .put("obligationId", obligation.toString()).put("ownerPrincipalId", "principal-1")
+                .put("obligationId", obligation.toString()).put("ownerPrincipalId", saga.principal())
                 .put("amount", "100.00").put("currency", "VND");
         var intent = new Intent(intentId, "CAPTURE", UUID.randomUUID(), "capture:" + saga.id(),
                 CanonicalJson.encode(payload), CanonicalJson.sha256(payload), "canonical-v1");
@@ -614,9 +716,13 @@ class RecoveryProcessRestartIntegrationTests {
         return step;
     }
 
-    private record Fixture(String id, UUID sagaId, Owner owner) {}
+    private record Fixture(String id, UUID sagaId, Owner owner, String principal) {}
 
     private Fixture saga(String suffix) {
+        return saga(suffix, Duration.ofMinutes(5));
+    }
+
+    private Fixture saga(String suffix, Duration ttl) {
         String order = "ORD-" + suffix;
         UUID saga = new UUID(0, Long.parseLong(suffix));
         String principal = "principal-" + suffix;
@@ -626,14 +732,14 @@ class RecoveryProcessRestartIntegrationTests {
                     correlation_id,created_at,updated_at,expire_at,owner_principal_id,consent_status,
                     payment_method,payment_consent_at,payment_consent_reference)
                 VALUES (?,?,?,'STORE',100,'VND',?,'corr',clock_timestamp(),clock_timestamp(),
-                    clock_timestamp()+interval '5 minutes',?,'VERIFIED','MOCK_ACCOUNT',clock_timestamp(),'consent')
-                """, order, principal, principal, "RES-" + suffix, principal);
+                    clock_timestamp()+(? * interval '1 second'),?,'VERIFIED','MOCK_ACCOUNT',clock_timestamp(),'consent')
+                """, order, principal, principal, "RES-" + suffix, ttl.toSeconds(), principal);
         jdbc.update("""
                 INSERT INTO sagas(saga_id,order_id,status,branch,current_operation,forward_dispatch_open)
                 VALUES (?,?,'RUNNING','SUCCESS','RESERVE',true)
                 """, saga, order);
         var claim = persistence.initialClaim(order, LEASE).orElseThrow();
-        return new Fixture(order, saga, new Owner(claim.token(), claim.generation()));
+        return new Fixture(order, saga, new Owner(claim.token(), claim.generation()), principal);
     }
 
     private UUID step(Fixture saga, String suffix, boolean enrolled) {
