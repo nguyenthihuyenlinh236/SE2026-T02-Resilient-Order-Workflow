@@ -181,11 +181,16 @@ class ClosureRuntimeIntegrationTests {
     @LocalServerPort int port;
 
     private HttpResponse<String> post(ObjectNode body, String key, String token, String... headers) throws Exception {
+        return postCommand(body,key,token,body.get("commandId").asText(),headers);
+    }
+
+    private HttpResponse<String> postCommand(ObjectNode body,String key,String token,String command,
+            String... headers) throws Exception {
         String path=body.has("invocationId")?"gate-invocations":"evidence";
         var req=HttpRequest.newBuilder(URI.create("https://localhost:"+port+"/internal/v1/saga/"+path))
                 .timeout(java.time.Duration.ofSeconds(6)).header("Content-Type","application/json")
                 .header("Authorization","Bearer "+token).header("X-Correlation-Id","trace")
-                .header("X-Command-Id",body.get("commandId").asText()).header("Idempotency-Key",key);
+                .header("X-Command-Id",command).header("Idempotency-Key",key);
         if (headers.length>0) req.headers(headers);
         return HTTP.send(req.POST(HttpRequest.BodyPublishers.ofString(body.toString())).build(),
                 HttpResponse.BodyHandlers.ofString());
@@ -289,6 +294,85 @@ class ClosureRuntimeIntegrationTests {
         assertEquals(0,jdbc.queryForObject("SELECT count(*) FROM outbox_events",Integer.class));
     }
 
+    @ParameterizedTest
+    @ValueSource(strings={"missingHeaders","mismatchedIntent","schema","tracing","hash","authentication","replay"})
+    void closureValidationPrecedence(String scenario) throws Exception {
+        exercise("COMMIT","validation-"+scenario);
+    }
+
+    private void assertGateError(HttpResponse<String> response,int status,String code) throws Exception {
+        assertEquals(status,response.statusCode());
+        assertEquals(code,json.readTree(response.body()).at("/error/code").asText());
+    }
+
+    private List<Long> gateCounts() {
+        return List.of("gate_invocations","closure_gate_bindings","closure_dispatch_bindings",
+                "closure_dispatch_sends","saga_attempts","saga_audit").stream()
+                .map(table -> jdbc.queryForObject("SELECT count(*) FROM "+table,Long.class)).toList();
+    }
+
+    private void verifyPrecedence(String scenario,ObjectNode gate,String key,String caller,String[] h) throws Exception {
+        var badH=gate.deepCopy().put("payloadHash","bad");
+        var mismatch=h.clone();
+        mismatch[1]=randomUUID().toString();
+        var before=gateCounts();
+        switch (scenario) {
+            case "validation-missingHeaders" -> assertGateError(post(badH,key,caller),400,"VALIDATION_ERROR");
+            case "validation-mismatchedIntent" ->
+                    assertGateError(post(badH,key,caller,mismatch),400,"HEADER_BODY_MISMATCH");
+            case "validation-schema" -> {
+                assertGateError(post(badH.deepCopy().put("generation",0),key,caller,mismatch),400,"VALIDATION_ERROR");
+                assertGateError(post(gate.deepCopy().putNull("payloadHash"),key,caller,mismatch),400,"VALIDATION_ERROR");
+                assertGateError(post(badH.deepCopy().put("claimToken","bad"),key,caller,mismatch),400,"VALIDATION_ERROR");
+                for (int i=0;i<h.length;i+=2) {
+                    var duplicate=java.util.Arrays.copyOf(mismatch,8);
+                    duplicate[6]=h[i];
+                    duplicate[7]=h[i+1];
+                    assertGateError(post(badH,key,caller,duplicate),400,"VALIDATION_ERROR");
+                }
+                mismatch[3]="bad";
+                assertGateError(post(badH,key,caller,mismatch),400,"VALIDATION_ERROR");
+            }
+            case "validation-tracing" -> {
+                String wrong=randomUUID().toString();
+                assertGateError(postCommand(badH,key,caller,"bad",h),400,"VALIDATION_ERROR");
+                assertGateError(postCommand(badH.deepCopy().put("extra",true),key,caller,wrong,h),400,"VALIDATION_ERROR");
+                assertGateError(postCommand(badH,key,caller,wrong),400,"VALIDATION_ERROR");
+                assertGateError(postCommand(badH,key,caller,wrong,h),400,"HEADER_BODY_MISMATCH");
+                mismatch[5]="bad";
+                assertGateError(post(gate,key,caller,mismatch),400,"HEADER_BODY_MISMATCH");
+            }
+            case "validation-hash" -> {
+                assertGateError(post(badH,key,caller,h),400,"INVALID_PAYLOAD_HASH");
+                assertGateError(post(gate.deepCopy().put("payloadHash","0".repeat(64)),key,caller,h),
+                        400,"INVALID_PAYLOAD_HASH");
+                for (String k : List.of("bad","0".repeat(64))) {
+                    var invalid=h.clone();
+                    invalid[5]=k;
+                    assertGateError(post(gate,key,caller,invalid),400,"INVALID_PAYLOAD_HASH");
+                }
+            }
+            case "validation-authentication" -> {
+                assertGateError(post(badH,key,randomBearer()),401,"UNAUTHENTICATED");
+                assertGateError(post(badH,key,PAYMENT_TOKEN),403,"FORBIDDEN");
+            }
+            case "validation-replay" -> {
+                var accepted=post(gate,key,caller,h);
+                assertEquals(200,accepted.statusCode());
+                assertEquals("ACCEPTED",json.readTree(accepted.body()).path("decision").asText());
+                var committed=gateCounts();
+                assertEquals(before.get(0)+1,committed.get(0));
+                assertEquals(before.get(1)+1,committed.get(1));
+                assertGateError(post(badH,key,caller,mismatch),400,"HEADER_BODY_MISMATCH");
+                assertEquals(accepted.body(),post(gate,key,caller,h).body());
+                assertEquals(committed,gateCounts());
+                return;
+            }
+            default -> throw new AssertionError("Unknown validation scenario");
+        }
+        assertEquals(before,gateCounts());
+    }
+
     private void exercise(String operation,String mode) throws Exception {
         db=jdbc;
         proof=null;
@@ -318,6 +402,10 @@ class ClosureRuntimeIntegrationTests {
                 owner.token(),7,b.destination()));
         String[] h={"X-Closure-Intent-Id",b.closureIntentId().toString(),"X-Closure-Command-Id",
                 b.closureCommandId().toString(),"X-Closure-Request-Hash",b.closureRequestHash()};
+        if (mode!=null && mode.startsWith("validation-")) {
+            verifyPrecedence(mode,gate,key,caller,h);
+            return;
+        }
         assertEquals(400,post(gate,key,caller).statusCode());
         assertEquals(403,post(gate,key,payment?INVENTORY_TOKEN:PAYMENT_TOKEN,h).statusCode());
         var duplicate=java.util.Arrays.copyOf(h,8);

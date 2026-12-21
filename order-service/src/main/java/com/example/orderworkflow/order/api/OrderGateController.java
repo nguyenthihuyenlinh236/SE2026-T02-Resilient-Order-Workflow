@@ -31,6 +31,7 @@ public class OrderGateController {
     private static final Pattern PRINTABLE = Pattern.compile("[\\x21-\\x7E]{1,512}");
     private static final Pattern IDENTIFIER = Pattern.compile("[A-Za-z0-9][A-Za-z0-9_-]{0,127}");
     private static final Pattern HASH = Pattern.compile("[0-9a-f]{64}");
+    private static final Set<String> DESTINATIONS = Set.of("inventory-service", "payment-service");
     private static final Set<String> OPERATIONS = Set.of(
             "RESERVE", "CAPTURE", "COMMIT", "RELEASE", "CANCEL", "UNDO_COMMIT", "REFUND", "CLOSURE");
     private final OrderGateAuthority authority;
@@ -50,25 +51,36 @@ public class OrderGateController {
         if (keys.size() != 1) invalid();
         String key = keys.get(0);
         ObjectNode body = object(wire);
+        boolean closure = "CLOSURE".equals(body.path("operation").textValue());
+        String claimedDestination = body.path("destinationService").textValue();
+        if (closure && claimedDestination != null && DESTINATIONS.contains(claimedDestination)
+                && !principal.serviceId().equals(claimedDestination)) {
+            throw new OrderException(403, "FORBIDDEN", "Gate caller does not match destination");
+        }
         JsonNode commandNode = body.get("commandId");
         JsonNode correlationNode = body.get("correlationId");
-        if (commandNode == null || !commandNode.isTextual() || !commandHeader.equals(commandNode.textValue())
+        boolean tracingMismatch = commandNode == null || !commandNode.isTextual()
+                || !commandHeader.equals(commandNode.textValue())
                 || (correlationNode != null && (!correlationNode.isTextual()
-                    || !correlationId.equals(correlationNode.textValue())))) {
+                    || !correlationId.equals(correlationNode.textValue())));
+        if (!closure && tracingMismatch) {
             throw new OrderException(400, "HEADER_BODY_MISMATCH", "Tracing headers do not match the body");
         }
         if (!FIELDS.equals(fieldNames(body))) invalid();
-        String commandText = commandNode.textValue();
+        String commandText = closure ? text(body, "commandId", false) : commandNode.textValue();
         if (!PRINTABLE.matcher(key).matches()) invalid();
         String orderId = text(body, "orderId", false);
         String operation = text(body, "operation", false);
         String target = text(body, "targetTransactionId", false);
-        String payloadHash = payloadHash(body);
+        // API14 §13.4: for Closure, check the JSON type now and the hash format after identity.
+        if (!body.path("payloadHash").isTextual()) invalid();
+        String payloadHash = body.get("payloadHash").textValue();
+        if (!closure && !HASH.matcher(payloadHash).matches()) invalidHash();
         String destination = text(body, "destinationService", false);
         UUID attemptId = nullableUuid(body, "attemptId");
         if (!IDENTIFIER.matcher(orderId).matches() || !IDENTIFIER.matcher(target).matches()
                 || !OPERATIONS.contains(operation)
-                || !Set.of("inventory-service", "payment-service").contains(destination)
+                || !DESTINATIONS.contains(destination)
                 || (Set.of("CAPTURE", "REFUND").contains(operation) && attemptId == null)
                 || (!Set.of("CAPTURE", "REFUND", "CLOSURE").contains(operation) && attemptId != null)) invalid();
         var invocation = new OrderGateAuthority.Invocation(
@@ -76,12 +88,15 @@ public class OrderGateController {
                 canonicalUuid(commandText), target, attemptId, payloadHash, uuid(body, "claimToken"),
                 positiveLong(body, "generation"), destination);
         String hash = null;
-        if ("CLOSURE".equals(operation)) {
+        if (closure) {
+            canonicalUuid(commandHeader);
             UUID intent = canonicalUuid(single(http, "X-Closure-Intent-Id"));
             UUID command = canonicalUuid(single(http, "X-Closure-Command-Id"));
             hash = single(http, "X-Closure-Request-Hash");
-            if (!intent.equals(invocation.intentId()) || !command.equals(invocation.commandId()))
+            if (tracingMismatch || !intent.equals(invocation.intentId())
+                    || !command.equals(invocation.commandId()))
                 throw new OrderException(400, "HEADER_BODY_MISMATCH", "Closure identity mismatch");
+            if (!HASH.matcher(payloadHash).matches()) invalidHash();
             if (!HASH.matcher(hash).matches())
                 throw new OrderException(400, "INVALID_PAYLOAD_HASH", "Invalid Closure hash");
         } else if (http.getHeader("X-Closure-Intent-Id") != null || http.getHeader("X-Closure-Command-Id") != null
@@ -129,13 +144,6 @@ public class OrderGateController {
     }
 
     private static UUID uuid(ObjectNode body, String name) { return canonicalUuid(text(body, name, false)); }
-    private static String payloadHash(ObjectNode body) {
-        JsonNode value = body.get("payloadHash");
-        if (value == null || !value.isTextual()) invalid();
-        String hash = value.textValue();
-        if (!HASH.matcher(hash).matches()) invalidHash();
-        return hash;
-    }
     private static UUID nullableUuid(ObjectNode body, String name) {
         String value = text(body, name, true);
         return value == null ? null : canonicalUuid(value);
