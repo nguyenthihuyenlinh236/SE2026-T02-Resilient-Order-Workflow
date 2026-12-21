@@ -64,6 +64,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import javax.net.ssl.SSLContext;
 import javax.net.ssl.TrustManagerFactory;
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
@@ -2104,6 +2105,7 @@ class OrderGateAuthorityIntegrationTests {
         var created = createForwardOrder();
         var lease = Duration.ofSeconds(30);
         var abandoned = runnerAt(OWNER).claimNext(lease).orElseThrow();
+        assertThat(abandoned.orderId()).isEqualTo(created.orderId());
         jdbc.update("""
                 UPDATE sagas SET claimed_at=clock_timestamp()-interval '2 seconds',
                     lease_until=clock_timestamp()-interval '1 second' WHERE order_id=?
@@ -2872,6 +2874,16 @@ class OrderGateAuthorityIntegrationTests {
                 sagas, persistence, client, client), forwardProgress);
     }
 
+    // Each JUnit invocation owns its orders, but claimNext scans the entire test database.
+    private final Set<String> fixtureOrders = java.util.concurrent.ConcurrentHashMap.newKeySet();
+
+    @AfterEach
+    void retireForwardCandidates() {
+        for (String id : fixtureOrders) {
+            jdbc.update("UPDATE sagas SET forward_dispatch_open=false WHERE order_id=? AND forward_dispatch_open", id);
+        }
+    }
+
     private Fixture createForwardOrder() {
         var owner = "owner-" + UUID.randomUUID();
         var store = "store-" + UUID.randomUUID();
@@ -2892,6 +2904,7 @@ class OrderGateAuthorityIntegrationTests {
         assertThat(result.status()).isEqualTo(202);
         String orderId = result.body().path("orderId").asText();
         String reservation = jdbc.queryForObject("SELECT reservation_id FROM orders WHERE order_id=?", String.class, orderId);
+        fixtureOrders.add(orderId);
         return new Fixture(orderId, reservation, owner, null);
     }
 
@@ -3176,6 +3189,7 @@ class OrderGateAuthorityIntegrationTests {
                 INSERT INTO sagas(saga_id,order_id,status,branch,current_operation,generation,forward_dispatch_open)
                 VALUES (?,?,'RUNNING','SUCCESS','RESERVE',6,true)
                 """, UUID.randomUUID(), id);
+        fixtureOrders.add(id);
         return new Fixture(id, reservation, owner, persistence.initialClaim(id, Duration.ofSeconds(30)).orElseThrow());
     }
 
