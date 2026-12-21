@@ -77,6 +77,7 @@ class InventoryLifecycleIntegrationTests {
         if (client.getInterceptors().stream().noneMatch(interceptor -> interceptor instanceof DefaultTraceHeader)) {
             client.getInterceptors().add(new DefaultTraceHeader());
         }
+        InventoryProofFixtureReset.clear(jdbc);
         jdbc.execute("TRUNCATE inventory_closure_tombstones, inventory_closure_journal,"
                 + " inventory_evidence_delivery, inventory_journal_proof_history, inventory_operations,"
                 + " reservation_items, reservations, inventory");
