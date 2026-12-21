@@ -69,6 +69,14 @@ public class OrderGateAuthority {
 
     @Transactional(timeoutString = "${order.gate.transaction-timeout-seconds:5}")
     public Decision decide(String caller, String key, String correlationId, Invocation request) {
+        return decide(caller,key,correlationId,request,null);
+    }
+
+    @Value("${order.closure.enabled:false}")
+    private boolean closureEnabled;
+
+    @Transactional(timeoutString = "${order.gate.transaction-timeout-seconds:5}")
+    public Decision decide(String caller, String key, String correlationId, Invocation request, String closureHash) {
         if (!TransactionAspectSupport.currentTransactionStatus().isNewTransaction()) {
             throw new IllegalStateException("Gate must commit its decision in a standalone Order transaction");
         }
@@ -83,10 +91,26 @@ public class OrderGateAuthority {
         var intent = findIntent(request.intentId(), saga.id()).orElseThrow(OrderGateAuthority::notFound);
         validateIntent(caller, request, intent);
 
+        boolean closure = "CLOSURE".equals(request.operation());
+        boolean bound = closure && (closureHash != null || closureEnabled || jdbc.queryForObject(
+                "SELECT EXISTS(SELECT FROM closure_dispatch_bindings WHERE c_intent_id=?)",Boolean.class,request.intentId()));
+        var history = new ClosureHistory(jdbc,json);
+        if (bound) {
+            if (!closureEnabled || closureHash == null) throw notFound();
+            var binding = history.load(request.intentId(),false,true);
+            if (!binding.closureRequestHash().equals(closureHash)) throw invalidHash();
+            if (!jdbc.queryForObject("SELECT EXISTS(SELECT FROM orders WHERE order_id=? AND correlation_id=?)",
+                    Boolean.class,request.orderId(),correlationId))
+                throw new OrderException(400,"HEADER_BODY_MISMATCH","Closure correlation mismatch");
+        }
         var existing = readInvocation(request.invocationId());
         if (existing.isPresent()) return replay(existing.get(), request, caller, requestHash);
 
         String reason = denialReason(request, saga, intent);
+        if (bound && reason == null && (!history.canSend(request.intentId(),request.generation())
+                || !jdbc.queryForObject("""
+                    SELECT EXISTS(SELECT FROM closure_dispatch_sends WHERE c_intent_id=? AND generation=?)
+                    """,Boolean.class,request.intentId(),request.generation()))) reason="GATE_DENIED";
         String decision = reason == null ? "ACCEPTED" : "DENIED";
         UUID decisionId = UUID.randomUUID();
         int inserted = jdbc.update("""
@@ -102,6 +126,8 @@ public class OrderGateAuthority {
                     .map(row -> replay(row, request, caller, requestHash))
                     .orElseThrow(() -> conflict("Target transaction already has a Gate decision"));
         }
+        if (bound) jdbc.update("INSERT INTO closure_gate_bindings(invocation_id,c_intent_id) VALUES (?,?)",
+                request.invocationId(),request.intentId());
         jdbc.update("""
                 INSERT INTO saga_audit(audit_id,saga_id,order_id,actor_type,actor_id,action,new_state,reason_code,
                     correlation_id,happened_at)
@@ -131,6 +157,10 @@ public class OrderGateAuthority {
                     WHERE i.intent_id=? AND e.command_id=i.command_id AND e.command_payload_hash=i.payload_hash
                       AND e.evidence_hash IS NOT NULL AND e.status NOT IN ('UNKNOWN','IN_PROGRESS','EFFECT_UNRESOLVED'))
                 """, Boolean.class, request.intentId()))) return "GATE_DENIED";
+        if (jdbc.queryForObject("""
+                SELECT EXISTS(SELECT FROM closure_dispatch_bindings b JOIN closure_dispatch_sends USING(c_intent_id)
+                    WHERE b.o_intent_id=?)
+                """,Boolean.class,request.intentId())) return "GATE_DENIED";
         return orders.permitsDispatch(request.orderId(), saga, intent.operation(), request.intentId(),
                 intent.attemptId(), intent.payload()) ? null : "GATE_DENIED";
     }
@@ -171,6 +201,9 @@ public class OrderGateAuthority {
     }
 
     private Decision replay(Existing row, Invocation request, String caller, String requestHash) {
+        if ("CLOSURE".equals(request.operation()) && !jdbc.queryForObject("""
+                SELECT EXISTS(SELECT FROM closure_gate_bindings WHERE invocation_id=? AND c_intent_id=?)
+                """,Boolean.class,request.invocationId(),request.intentId())) throw notFound();
         if (!caller.equals(row.destination())) throw notFound();
         if (!request.intentId().equals(row.intentId()) || !request.targetTransactionId().equals(row.targetTransactionId())
                 || !requestHash.equals(row.requestHash())) throw conflict("Gate invocation already has a different snapshot");

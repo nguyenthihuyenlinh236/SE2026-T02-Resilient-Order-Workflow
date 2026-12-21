@@ -59,7 +59,7 @@ class OrderDemoProfileTests {
     void demoStartsWithFlywaySchemaAndUsableCatalogSeed() {
         assertThat(jdbc.queryForObject("""
                 SELECT version FROM flyway_schema_history WHERE success ORDER BY installed_rank DESC LIMIT 1
-                """, String.class)).isEqualTo("013");
+                """, String.class)).isEqualTo("014");
         assertThat(jdbc.queryForObject("""
                 SELECT count(*) FROM product_catalog WHERE store_id = 'STORE-001'
                 """, Integer.class)).isEqualTo(3);

@@ -32,6 +32,10 @@ final class ClosureBindingLookup {
     }
 
     Optional<Binding> match(Binding expected) {
+        return match(expected, false);
+    }
+
+    Optional<Binding> match(Binding expected, boolean preparing) {
         if (expected == null || expected.original() == null) return Optional.empty();
         Target t = expected.original();
         if (!identifier(t.closureId()) || !identifier(t.orderId())
@@ -71,7 +75,8 @@ final class ClosureBindingLookup {
                    AND c.payload_hash=i.payload_hash AND i.payload_hash=?
                    AND c.hash_schema_version='canonical-v1' AND i.hash_schema_version='canonical-v1'
                    AND i.status='DISPATCH_AUTHORIZED' AND i.dispatch_generation IS NOT NULL
-                   AND c.status='DISPATCH_AUTHORIZED' AND c.dispatch_generation IS NOT NULL
+                   AND ((c.status='DISPATCH_AUTHORIZED' AND c.dispatch_generation IS NOT NULL)
+                        OR (? AND c.status='AUTHORIZED' AND c.dispatch_generation IS NULL))
                    AND c.request_payload=jsonb_build_object(
                        'closureId',c.request_payload->'closureId','orderId',o.order_id,
                        'intentId',i.intent_id,'commandId',i.command_id,'operation',i.operation,
@@ -97,7 +102,7 @@ final class ClosureBindingLookup {
                 """, (rs, row) -> originalMatches(rs.getString("body"), t, rs.getString("store_id"),
                         rs.getBigDecimal("amount"), rs.getString("currency")),
                 expected.closureIntentId(), expected.closureCommandId(), key,
-                CanonicalJson.encode(body), t.intentId(), t.commandId(), t.operation(), t.payloadHash());
+                CanonicalJson.encode(body), t.intentId(), t.commandId(), t.operation(), t.payloadHash(), preparing);
         return originals.size() == 1 && originals.get(0)
                 ? Optional.of(expected) : Optional.empty();
     }

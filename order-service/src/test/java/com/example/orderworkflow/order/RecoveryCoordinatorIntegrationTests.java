@@ -80,7 +80,7 @@ class RecoveryCoordinatorIntegrationTests {
     void reset() {
         jdbc.execute("DROP TRIGGER IF EXISTS reject_recovery ON saga_steps");
         jdbc.execute("DROP FUNCTION IF EXISTS reject_recovery()");
-        jdbc.execute("TRUNCATE order_payment_attempt_requests, saga_audit,saga_obligations,verified_evidence,gate_invocations,"
+        jdbc.execute("TRUNCATE closure_evidence_bindings, closure_gate_bindings, closure_dispatch_sends, closure_dispatch_bindings, order_payment_attempt_requests, saga_audit,saga_obligations,verified_evidence,gate_invocations,"
                 + "saga_attempts,saga_steps,saga_intents,payment_attempts,payment_obligations,"
                 + "sagas,outbox_events,order_items,order_idempotency,idempotency_records,orders,users,product_catalog");
         jdbc.execute("CREATE SCHEMA IF NOT EXISTS recovery_test_clock");
@@ -606,6 +606,7 @@ class RecoveryCoordinatorIntegrationTests {
         assertThat(persistence.recordClosureEvidence(f.id(), proof, new ClosureJournal("closure-" + commit.id(),
                 "closure:inventory-service:COMMIT:" + commit.commandId() + ":" + reservation + ":v1",
                 f.owner().generation(), at, null))).isTrue();
+        com.example.orderworkflow.order.DownstreamClosureFixture.observe(jdbc, proof.id());
     }
 
     private long audits(Fixture f) {
