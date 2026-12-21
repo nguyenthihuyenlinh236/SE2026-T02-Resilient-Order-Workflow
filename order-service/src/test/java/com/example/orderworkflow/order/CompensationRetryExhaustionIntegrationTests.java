@@ -794,6 +794,7 @@ class CompensationRetryExhaustionIntegrationTests {
         String key = "closure:inventory-service:COMMIT:" + commit.command() + ":" + resource + ":v1";
         assertThat(persistence.recordClosureEvidence(fixture.order(), evidence,
                 new ClosureJournal("closure-" + commit.id(), key, generation, at, null))).isTrue();
+        com.example.orderworkflow.order.DownstreamClosureFixture.observe(jdbc, id);
         return id;
     }
 

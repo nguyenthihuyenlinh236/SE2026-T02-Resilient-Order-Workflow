@@ -119,6 +119,13 @@ class InternalOrderSecurity {
         @Override
         protected void doFilterInternal(HttpServletRequest request, HttpServletResponse response, FilterChain chain)
                 throws ServletException, IOException {
+            if (!("POST".equals(request.getMethod()) && "/internal/v1/saga/gate-invocations".equals(request.getServletPath()))
+                    && (request.getHeader("X-Closure-Intent-Id") != null
+                    || request.getHeader("X-Closure-Command-Id") != null
+                    || request.getHeader("X-Closure-Request-Hash") != null)) {
+                OrderSecurity.writeError(json, response, 400, "VALIDATION_ERROR", "Unexpected Closure headers");
+                return;
+            }
             // The allowlist above has only GET and POST. A command header is required for POST.
             String correlation = tracingIdentifier(request, CORRELATION);
             String command = tracingIdentifier(request, COMMAND);
