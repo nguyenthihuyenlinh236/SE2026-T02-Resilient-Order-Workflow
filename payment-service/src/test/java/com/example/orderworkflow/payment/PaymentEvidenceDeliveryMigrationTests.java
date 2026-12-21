@@ -127,7 +127,7 @@ class PaymentEvidenceDeliveryMigrationTests {
         var journalBefore = jdbc.queryForMap("SELECT * FROM operation_journal WHERE journal_id = ?", journal);
         var proof = jdbc.queryForMap("SELECT * FROM payment_journal_proof_history WHERE journal_id = ?", journal);
 
-        assertThat(migrations().load().migrate().migrationsExecuted).isOne();
+        assertThat(migrations().target("009").load().migrate().migrationsExecuted).isOne();
 
         assertThat(jdbc.queryForMap("SELECT * FROM operation_journal WHERE journal_id = ?", journal))
                 .isEqualTo(journalBefore);

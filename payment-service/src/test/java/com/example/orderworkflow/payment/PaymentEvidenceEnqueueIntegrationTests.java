@@ -101,6 +101,53 @@ class PaymentEvidenceEnqueueIntegrationTests {
         if (jdbc != null) jdbc.execute("DROP SCHEMA IF EXISTS " + schema + " CASCADE");
     }
 
+    @Test
+    void closureGetRejectsIncompleteSnapshotAndWrongLookupDoesNotExposeIt() {
+        var command = command();
+        jdbc.update("""
+                INSERT INTO payment_closure_proof_history
+                    (intent_id,command_id,attempt_id,resource_version,evidence_id,snapshot)
+                VALUES (?,?,?,1,?,'{"status":"EFFECT_UNRESOLVED"}'::jsonb)
+                """, command.intentId(), command.commandId(), command.attemptId(), UUID.randomUUID().toString());
+        var effects = transactional(new PaymentEffectRepository(jdbc, mode), PaymentEffectRepository.class);
+        assertThat(effects.findExactProof(command.intentId(), BigInteger.ONE, "CAPTURE", UUID.randomUUID())).isEmpty();
+        assertThatThrownBy(() -> effects.findExactProof(command.intentId(), BigInteger.ONE, "CAPTURE", command.commandId()))
+                .isInstanceOf(IllegalStateException.class);
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM payment_closure_proof_history", Integer.class)).isOne();
+        verifyNoInteractions(gate);
+    }
+
+    @Test
+    void preAttemptClosureVersionMakesCaptureUseVersionTwoForGetAndDelivery() {
+        seedAccount(175);
+        var command = command();
+        // Storage fixture only. Owner journal/Gate binding is covered by the future runtime cohort.
+        String closureSnapshot = "{\"status\":\"EFFECT_UNRESOLVED\"}";
+        jdbc.update("""
+                INSERT INTO payment_closure_proof_history
+                    (intent_id,command_id,attempt_id,resource_version,evidence_id,snapshot)
+                VALUES (?,?,?,1,?,CAST(? AS jsonb))
+                """, command.intentId(), command.commandId(), command.attemptId(),
+                UUID.randomUUID().toString(), closureSnapshot);
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM payment_attempts", Integer.class)).isZero();
+        var before = jdbc.queryForMap("SELECT * FROM payment_closure_proof_history");
+        var capture = service(true, cohort(command));
+        capture.captureWithGate(command, grant(command));
+        var claim = deliveryClaims().claimNext(Queue.DUE).orElseThrow();
+        var effects = transactional(new PaymentEffectRepository(jdbc, mode), PaymentEffectRepository.class);
+        var envelope = effects.findDeliveryEnvelope(claim).orElseThrow();
+        assertThat(envelope.path("resourceVersion").bigIntegerValue()).isEqualTo(BigInteger.TWO);
+        var proof = effects.findCaptureProof(command.intentId(), BigInteger.TWO, "CAPTURE", command.commandId())
+                .orElseThrow().deepCopy();
+        ((ObjectNode) proof).remove(List.of("commandKey", "result", "closure", "tombstone"));
+        assertThat(envelope).isEqualTo(proof);
+        assertThat(effects.findCaptureProof(command.intentId(), BigInteger.TWO, "CAPTURE", UUID.randomUUID())).isEmpty();
+        capture.captureWithGate(command, grant(command));
+        assertThat(jdbc.queryForMap("SELECT * FROM payment_closure_proof_history")).isEqualTo(before);
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM payment_proof_versions", Integer.class)).isEqualTo(2);
+        verify(gate).requireAccepted(eq(command), any(UUID.class), any(UUID.class));
+    }
+
     @ParameterizedTest
     @ValueSource(ints = {175, 50})
     void enqueuesFinalCaptureOnceAndExactReplayKeepsDeliveryState(int openingBalance) {
