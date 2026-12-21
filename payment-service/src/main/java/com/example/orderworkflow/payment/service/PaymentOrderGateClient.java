@@ -103,9 +103,17 @@ public class PaymentOrderGateClient {
                 || originalHash == null || !originalHash.matches("[0-9a-f]{64}")) {
             throw new PaymentException(400, "INVALID_PAYLOAD_HASH", "Invalid Capture Closure hash");
         }
+        Duration remaining = timeout;
+        for (Object resource : org.springframework.transaction.support.TransactionSynchronizationManager
+                .getResourceMap().values()) {
+            if (resource instanceof org.springframework.jdbc.datasource.ConnectionHolder holder && holder.hasTimeout()) {
+                Duration transactionRemaining = Duration.ofMillis(holder.getTimeToLiveInMillis());
+                if (transactionRemaining.compareTo(remaining) < 0) remaining = transactionRemaining;
+            }
+        }
         return send(new GateCall(orderId, closureIntentId, closureCommandId, originalAttemptId,
                 originalHash, claimToken, generation, correlationId, closureHash),
-                UUID.randomUUID(), UUID.randomUUID(), timeout);
+                UUID.randomUUID(), UUID.randomUUID(), remaining);
     }
 
     private AcceptedDecision send(GateCall command, UUID invocationId, UUID targetTransactionId, Duration remaining) {

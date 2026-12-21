@@ -102,6 +102,71 @@ class PaymentEvidenceEnqueueIntegrationTests {
     }
 
     @Test
+    void ownerClosureCommitsProofAndTombstoneThenReplaysWithoutAnotherGate() {
+        var command = command();
+        var binding = closureBinding(command);
+        var accepted = new PaymentOrderGateClient.AcceptedDecision(UUID.randomUUID(), UUID.randomUUID(),
+                UUID.randomUUID(), Instant.now(), command.generation());
+        org.mockito.Mockito.when(gate.requireCaptureClosureAccepted(any(), any(), any(), any(), any(), any(),
+                any(), org.mockito.ArgumentMatchers.anyLong(), any())).thenReturn(accepted);
+        var owner = closureOwner();
+        var first = owner.close(binding, command.claimToken(), command.generation(), command.correlationId());
+        assertThat(first.path("status").asText()).isEqualTo("NO_EFFECT");
+        var effects = transactional(new PaymentEffectRepository(jdbc, mode), PaymentEffectRepository.class);
+        assertThat(effects.findExactProof(command.intentId(), BigInteger.ONE, "CAPTURE", command.commandId()))
+                .contains(first);
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM closure_tombstones", Integer.class)).isOne();
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM payment_closure_decisions", Integer.class)).isOne();
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM payment_attempts", Integer.class)).isZero();
+        assertThat(owner.close(binding, UUID.randomUUID(), command.generation()+1, command.correlationId())).isEqualTo(first);
+        verify(gate).requireCaptureClosureAccepted(any(), any(), any(), any(), any(), any(), any(),
+                org.mockito.ArgumentMatchers.anyLong(), any());
+        verifyNoMoreInteractions(gate);
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void ownerClosureRollsBackAllLocalWritesOnGateOrProofFailure(boolean failProof) {
+        var command = command();
+        var binding = closureBinding(command);
+        if (failProof) {
+            org.mockito.Mockito.when(gate.requireCaptureClosureAccepted(any(), any(), any(), any(), any(), any(),
+                    any(), org.mockito.ArgumentMatchers.anyLong(), any()))
+                    .thenReturn(new PaymentOrderGateClient.AcceptedDecision(UUID.randomUUID(), UUID.randomUUID(),
+                            UUID.randomUUID(), Instant.now(), command.generation()));
+            jdbc.execute("ALTER TABLE payment_closure_proof_history ADD CONSTRAINT reject_fixture CHECK (false)");
+        } else {
+            org.mockito.Mockito.when(gate.requireCaptureClosureAccepted(any(), any(), any(), any(), any(), any(),
+                    any(), org.mockito.ArgumentMatchers.anyLong(), any()))
+                    .thenThrow(new PaymentException(503, "SERVICE_UNAVAILABLE", "Lost ACCEPTED fixture"));
+        }
+        assertThatThrownBy(() -> closureOwner().close(binding, command.claimToken(), command.generation(),
+                command.correlationId())).isInstanceOf(RuntimeException.class);
+        // Fresh connections after the owner transaction has rolled back.
+        for (String table : List.of("payment_obligations", "payment_closure_bindings", "closure_journal",
+                "closure_tombstones", "payment_closure_proof_history", "payment_closure_decisions", "payment_proof_versions")) {
+            assertThat(jdbc.queryForObject("SELECT count(*) FROM " + table, Integer.class)).as(table).isZero();
+        }
+    }
+
+    private com.example.orderworkflow.payment.repository.PaymentClosureBindings.Binding closureBinding(CanonicalCaptureCommand c) {
+        return new com.example.orderworkflow.payment.repository.PaymentClosureBindings.Binding(
+                "CLOSE-1", UUID.randomUUID(), UUID.randomUUID(), c.intentId(), c.commandId(), c.orderId(),
+                c.obligationId(), c.attemptId(), c.ownerPrincipalId(), c.idempotencyKey(),
+                "closure:payment-service:CAPTURE:" + c.commandId() + ":" + c.attemptId() + ":v1",
+                c.payloadHash(), "c".repeat(64));
+    }
+
+    private com.example.orderworkflow.payment.service.PaymentCaptureClosureService closureOwner() {
+        var bindings = new com.example.orderworkflow.payment.repository.PaymentClosureBindings(jdbc);
+        var effects = new PaymentEffectRepository(jdbc, mode);
+        var store = new com.example.orderworkflow.payment.repository.PaymentClosureStore(jdbc, bindings);
+        return transactional(new com.example.orderworkflow.payment.service.PaymentCaptureClosureService(
+                jdbc, effects, bindings, store, gate),
+                com.example.orderworkflow.payment.service.PaymentCaptureClosureService.class);
+    }
+
+    @Test
     void closureGetRejectsIncompleteSnapshotAndWrongLookupDoesNotExposeIt() {
         var command = command();
         jdbc.update("""

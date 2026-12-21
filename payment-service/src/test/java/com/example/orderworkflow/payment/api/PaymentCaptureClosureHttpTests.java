@@ -1,0 +1,63 @@
+package com.example.orderworkflow.payment.api;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verifyNoInteractions;
+import com.example.orderworkflow.payment.service.PaymentCaptureClosureService;
+import com.example.orderworkflow.payment.service.PaymentException;
+import org.junit.jupiter.api.Test;
+import org.springframework.mock.web.MockHttpServletRequest;
+import org.springframework.mock.web.MockHttpServletResponse;
+
+class PaymentCaptureClosureHttpTests {
+    @Test
+    void dispatcherServletRunsAuthBeforeClosureValidation() throws Exception {
+        var owner = mock(PaymentCaptureClosureService.class);
+        var mvc = org.springframework.test.web.servlet.setup.MockMvcBuilders
+                .standaloneSetup(new PaymentCaptureClosureController(owner))
+                .setControllerAdvice(new PaymentErrorHandler())
+                .addInterceptors(new PaymentOrderAuthentication("a".repeat(43))).build();
+        mvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders
+                .post("/internal/v1/operation-closures").contentType("application/json").content("{}"))
+                .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.status().isUnauthorized());
+        mvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders
+                .post("/internal/v1/operation-closures").contentType("application/json").content("{}")
+                .header("Authorization", "Bearer " + "a".repeat(43))
+                .header("X-Correlation-Id", "test-closure").header("X-Command-Id", java.util.UUID.randomUUID().toString())
+                .header("Idempotency-Key", "closure-test"))
+                .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.status().isBadRequest());
+        verifyNoInteractions(owner);
+    }
+
+    @Test
+    void missingOrDuplicateCredentialFailsBeforeValidationOrOwnerReplay() {
+        var auth = new PaymentOrderAuthentication("a".repeat(43));
+        var request = new MockHttpServletRequest("POST", "/internal/v1/operation-closures");
+        assertThatThrownBy(() -> auth.preHandle(request, new MockHttpServletResponse(), new Object()))
+                .isInstanceOfSatisfying(PaymentException.class, e -> assertThat(e.status()).isEqualTo(401));
+        request.addHeader("Authorization", "Bearer " + "a".repeat(43));
+        request.addHeader("Authorization", "Bearer " + "a".repeat(43));
+        assertThatThrownBy(() -> auth.preHandle(request, new MockHttpServletResponse(), new Object()))
+                .isInstanceOfSatisfying(PaymentException.class, e -> assertThat(e.status()).isEqualTo(401));
+    }
+
+    @Test
+    void missingClosureBindingCannotReachOwner() {
+        var owner = mock(PaymentCaptureClosureService.class);
+        var controller = new PaymentCaptureClosureController(owner);
+        var request = new MockHttpServletRequest("POST", "/internal/v1/operation-closures");
+        assertThatThrownBy(() -> controller.close(request, "{}".getBytes(java.nio.charset.StandardCharsets.UTF_8)))
+                .isInstanceOfSatisfying(PaymentException.class, e -> assertThat(e.status()).isEqualTo(400));
+        verifyNoInteractions(owner);
+    }
+
+    @Test
+    void endpointRequiresExplicitOptIn() {
+        var condition = PaymentCaptureClosureController.class.getAnnotation(
+                org.springframework.boot.autoconfigure.condition.ConditionalOnProperty.class);
+        assertThat(condition.name()).containsExactly("payment.capture-closure.enabled");
+        assertThat(condition.havingValue()).isEqualTo("true");
+        assertThat(condition.matchIfMissing()).isFalse();
+    }
+}
