@@ -1027,5 +1027,47 @@
       "config": "Node 24.22.3, npm 11.19.1; in-memory checkout fixture and mocked timer/transport",
       "tested_base": "e976f3011cf34f596ab9e4e8752928207f986664",
       "tested_checkout": "32548eb5ceae2d20f9676277dbb9c52bd2f7ffe2"
-    }
+    },
+  {
+    "id": "order-gate-concurrent-invocation-fencing",
+    "requirements": [
+      "AC-09.2"
+    ],
+    "owner": "nguyenthihuyenlinh236",
+    "source": "#49/#212 integrated via 91e1541164daf2947ca44a0ca9c849e3967679b2 (final HEAD b6fb8cb8e85897dee34f003f5ed7d9b200d3be41)",
+    "source_sha": "b6fb8cb8e85897dee34f003f5ed7d9b200d3be41",
+    "scope": "component",
+    "provenance": "independent-log",
+    "expected": "Under two concurrent HTTPS Gate requests competing on one Order row, exact duplicate replays immutable decision, conflicting invocation/target is denied without a second decision, and stale generation receives no new authority; non-Gate state stays unchanged.",
+    "actual": "Hosted Gate suite 75/75 PASS, 0 failures/errors/skips, includes four new parameterized scenarios: exact duplicate 200/200 ACCEPTED; distinct invocation same target and same invocation different target each 200/409; two old-claim POSTs after takeover 200/200 DENIED STALE_GENERATION. One persisted winning decision and one audit per case; winning replay body and non-Gate full-row snapshot match. Both final Maven runs each 1072 PASS/1085 discovered,13 skipped,0 failures/errors; one execution reference retained.",
+    "status": "PASS",
+    "evidence_url": "https://github.com/nguyenthihuyenlinh236/SE2026-T02-Resilient-Order-Workflow/actions/runs/50611043104/job/156167240171",
+    "limitations": "Real Order HTTPS and PostgreSQL 16 with simulated Payment caller and committed SEND fixture; no Payment effect/debit, Closure race/tombstone, wrong SUCCEEDED Evidence amount/currency or Confirm/Refund guard, full Gate/audit snapshot, live runtime/HP, or SLA. Takeover precedes the two old-claim POSTs, not a concurrent takeover race; 404 does not establish NO_EFFECT. No rerun; owner local reports separate.",
+    "blocker": "Full cross-service AC-09.2 runtime evidence and live Closure/HP remain blocked.",
+    "test": "OrderGateAuthorityIntegrationTests#concurrentHttpsGateDecisionsRemainImmutable (4 parameters)",
+    "command": "mvn -B clean verify",
+    "config": "Hosted Java 17 / PostgreSQL 16 Testcontainers, real Order HTTPS, simulated Payment clients; default Maven suite; isolated concurrent fixture",
+    "tested_base": "3bdb27c53a0e88d2c3a81796a117951165b1d90b",
+    "tested_checkout": "90fd040c366526b7209bf09795fced73bf80bf73"
+  },
+  {
+    "id": "order-gate-before-decision-rollback-b0-contention",
+    "requirements": [
+      "AC-13.3"
+    ],
+    "owner": "nguyenthihuyenlinh236",
+    "source": "#49/#202 integrated via b33154eb5c5dbe4c9a5f50202210cd6d616380c0 (final HEAD 71dbc4d5eff24d4dcc9858433bba43bfa3dc55e4); F01 corrected local report at 5067d05e9067814e99c91d493bc6a51716c97aac",
+    "source_sha": "5067d05e9067814e99c91d493bc6a51716c97aac",
+    "scope": "fixture",
+    "provenance": "reported",
+    "expected": "Observe a blocked Gate before decision with destination transaction active, bounded timeout with rollback and unchanged independent snapshots; exact Reserve retry can progress while two Payment B0 slots are held, overflow fails closed and no duplicate reservation/proof/delivery.",
+    "actual": "Owner reports corrected opt-in GateContentionIntegrationTests 2/2 PASS including tracked-child cleanup regression, nested Payment owner 1/1; separate original local72/72 at 0b08f06 after initial failure. Before-decision Gate timeout Reserve503, independent snapshots unchanged; same-key retry Reserve200/ACCEPTED before B0 release, overflow503, one Reserve/proof/delivery, two receipts ACCEPTED/DUPLICATE same receivedAt. Final hosted Maven 1052/1065 PASS,13 skipped,0 failure/error, baseline Gate71/71, both opt-in tests SKIPPED; hosted evidence is separate.",
+    "status": "PASS",
+    "evidence_url": "https://github.com/nguyenthihuyenlinh236/SE2026-T02-Resilient-Order-Workflow/pull/202#issuecomment-7869161304",
+    "limitations": "Opt-in owner-reported evidence on corrected source; two test blobs unchanged in final merge, not proof of a local opt-in run at final HEAD or hosted checkout. Final default CI skipped both tests. Isolated real HTTPS/PG16 fixture with seeded Payment prerequisite/experimental adapter, no F02 sender, no lost-ACCEPTED-after-commit oracle from this selector, no NO_EFFECT inference, Closure, generalized production capacity/SLA or runtime AC/HP. F01 only tracked descendants; no guarantee detached child or forced-survivor regression.",
+    "blocker": "Full cross-service AC-13.3 runtime and Closure/HP acceptance remain blocked.",
+    "test": "GateContentionIntegrationTests#rollbackBeforeDecisionAndRetryDuringPaymentProofSaturation (+ F01 reapsTrackedChildAfterParentExit reliability regression)",
+    "command": "mvn -B -pl order-service,inventory-service,payment-service -am -DskipTests clean package; mvn -B -pl order-service -am -Dtest=GateContentionIntegrationTests,OrderGateAuthorityIntegrationTests -Dtest.gate.contention=true -Dsurefire.failIfNoSpecifiedTests=false test",
+    "config": "Owner-reported opt-in Java17/PG16 Alpine, three isolated DBs/HTTPS, Hikari4 Tomcat8 B0 two slots per owner, F01 experimental 200ms lock/400ms statement/1s tx; local corrected source 5067d05, exact corrected local checkout/base/JAR artifact not independently established; final hosted checkout 43ca6a7f5fc9be8e8f77d2453b464595a17be492 separately default CI."
+  }
 ]
