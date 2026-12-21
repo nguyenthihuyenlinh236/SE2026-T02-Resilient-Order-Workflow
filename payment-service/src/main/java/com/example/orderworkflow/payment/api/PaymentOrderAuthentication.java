@@ -50,6 +50,16 @@ class PaymentOrderAuthentication implements WebMvcConfigurer, HandlerInterceptor
             throw new PaymentException(401, "UNAUTHENTICATED", "Order service authentication is required");
         }
 
+        boolean closurePost = "POST".equals(request.getMethod())
+                && (request.getContextPath() + "/internal/v1/operation-closures").equals(request.getRequestURI());
+        if (!closurePost) {
+            for (String header : java.util.List.of("X-Closure-Intent-Id", "X-Closure-Command-Id", "X-Closure-Request-Hash")) {
+                if (request.getHeaders(header).hasMoreElements()) {
+                    throw new PaymentException(400, "VALIDATION_ERROR", "Closure headers are not permitted on this route");
+                }
+            }
+        }
+
         String correlation = requireSingleHeader(request, CORRELATION, TRACING);
         request.setAttribute(VERIFIED_CORRELATION, correlation);
         response.setHeader(CORRELATION, correlation);

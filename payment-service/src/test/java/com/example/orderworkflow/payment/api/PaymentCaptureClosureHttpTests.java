@@ -12,6 +12,40 @@ import org.springframework.mock.web.MockHttpServletResponse;
 
 class PaymentCaptureClosureHttpTests {
     @Test
+    void misplacedClosureHeadersFailAfterAuthenticationBeforeLookup() throws Exception {
+        var owner = mock(PaymentCaptureClosureService.class);
+        var effects = mock(com.example.orderworkflow.payment.repository.PaymentEffectRepository.class);
+        var mvc = org.springframework.test.web.servlet.setup.MockMvcBuilders
+                .standaloneSetup(new PaymentCaptureClosureController(owner), new PaymentJournalProofController(effects))
+                .setControllerAdvice(new PaymentErrorHandler())
+                .addInterceptors(new PaymentOrderAuthentication("a".repeat(43))).build();
+        var names = java.util.List.of("X-Closure-Intent-Id", "X-Closure-Command-Id", "X-Closure-Request-Hash");
+        for (String path : java.util.List.of("/internal/v1/operation-closures/C1",
+                "/internal/v1/journal-proofs/00000000-0000-4000-8000-000000000001/versions/1?operation=CAPTURE&commandId=00000000-0000-4000-8000-000000000002")) {
+            for (int selection=0; selection<4; selection++) {
+                var selected = selection==3 ? names : java.util.List.of(names.get(selection));
+                for (boolean authenticated : java.util.List.of(false,true)) {
+                    var request = org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get(path)
+                            .header("X-Correlation-Id", "test");
+                    for (String name : selected) request.header(name, "unexpected");
+                    if (authenticated) request.header("Authorization", "Bearer " + "a".repeat(43));
+                    mvc.perform(request).andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers
+                            .status().is(authenticated ? 400 : 401));
+                }
+            }
+        }
+        for (String name : names) {
+            var request = new MockHttpServletRequest("POST", "/internal/v1/payments/capture");
+            request.addHeader("Authorization", "Bearer " + "a".repeat(43));
+            request.addHeader(name, "unexpected");
+            assertThatThrownBy(() -> new PaymentOrderAuthentication("a".repeat(43))
+                    .preHandle(request, new MockHttpServletResponse(), new Object()))
+                    .isInstanceOfSatisfying(PaymentException.class, e -> assertThat(e.status()).isEqualTo(400));
+        }
+        verifyNoInteractions(owner, effects);
+    }
+
+    @Test
     void journalGetAuthenticatesAndReturnsOnlyContractFields() throws Exception {
         var owner = mock(PaymentCaptureClosureService.class);
         var json = new com.fasterxml.jackson.databind.ObjectMapper();

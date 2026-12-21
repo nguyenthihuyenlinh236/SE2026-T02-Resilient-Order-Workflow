@@ -338,6 +338,41 @@ class PaymentEvidenceEnqueueIntegrationTests {
         verifyNoInteractions(gate);
     }
 
+    @ParameterizedTest
+    @ValueSource(strings = {"NO_EFFECT", "FOUND", "NO_EFFECT_WITH_PRIOR", "FOUND_WITH_PRIOR"})
+    void finalReplayWithoutDecisionFailsBeforeGate(String scenario) {
+        var command = scenario.startsWith("FOUND") ? enqueueCapture() : command();
+        var binding = closureBinding(command);
+        if (scenario.endsWith("WITH_PRIOR")) {
+            // Persist a prior unresolved observation with its own valid decision.
+            new TransactionTemplate(transactions).executeWithoutResult(tx -> {
+                new PaymentEffectRepository(jdbc, mode).lockClosureScope(command.orderId(), command.obligationId(),
+                        command.ownerPrincipalId(), command.attemptId());
+                var bindings = new com.example.orderworkflow.payment.repository.PaymentClosureBindings(jdbc);
+                bindings.bindNew(binding);
+                new com.example.orderworkflow.payment.repository.PaymentClosureStore(jdbc, bindings).append(binding,
+                        new PaymentOrderGateClient.AcceptedDecision(UUID.randomUUID(), UUID.randomUUID(),
+                                UUID.randomUUID(), Instant.now(), command.generation()), "EFFECT_UNRESOLVED", null);
+            });
+        }
+        acceptClosure(command);
+        var owner = closureOwner();
+        owner.close(binding, command.claimToken(), command.generation(), command.correlationId());
+        org.mockito.Mockito.clearInvocations(gate);
+        new TransactionTemplate(transactions).executeWithoutResult(tx -> {
+            jdbc.execute("ALTER TABLE payment_closure_decisions DISABLE TRIGGER payment_closure_decisions_append_only");
+            jdbc.update("DELETE FROM payment_closure_decisions WHERE resource_version=(SELECT max(resource_version) FROM payment_closure_decisions)");
+            var before = jdbc.queryForList("SELECT to_jsonb(p)::text FROM payment_closure_proof_history p ORDER BY resource_version");
+            var journal = jdbc.queryForList("SELECT to_jsonb(j)::text FROM closure_journal j");
+            assertThatThrownBy(() -> owner.close(binding, command.claimToken(), command.generation(), command.correlationId()))
+                    .isInstanceOfSatisfying(PaymentException.class, e -> assertThat(e.status()).isEqualTo(503));
+            verifyNoInteractions(gate);
+            assertThat(jdbc.queryForList("SELECT to_jsonb(p)::text FROM payment_closure_proof_history p ORDER BY resource_version")).isEqualTo(before);
+            assertThat(jdbc.queryForList("SELECT to_jsonb(j)::text FROM closure_journal j")).isEqualTo(journal);
+            tx.setRollbackOnly();
+        });
+    }
+
     @Test
     void ownerClosureCommitsProofAndTombstoneThenReplaysWithoutAnotherGate() {
         var command = command();

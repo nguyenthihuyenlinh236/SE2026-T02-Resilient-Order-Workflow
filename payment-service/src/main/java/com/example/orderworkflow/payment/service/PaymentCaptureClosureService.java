@@ -51,23 +51,35 @@ public class PaymentCaptureClosureService {
                         new PaymentException(503, "SERVICE_UNAVAILABLE", "Closure proof unavailable"));
     }
 
+    private static PaymentException unavailable() {
+        return new PaymentException(503, "SERVICE_UNAVAILABLE", "Closure final history cannot be verified");
+    }
+
     @Transactional(timeoutString = "${payment.capture-closure.transaction-timeout-seconds:5}")
     public JsonNode close(Binding b, UUID claimToken, long generation, String correlationId) {
         effects.lockClosureScope(b.orderId(), b.obligationId(), b.owner(), b.attemptId());
         boolean existing = bindings.matchesExisting(b);
         if (existing) {
-            var versions = jdbc.queryForList("""
-                    SELECT p.resource_version FROM payment_closure_decisions d
-                    JOIN payment_closure_proof_history p ON p.intent_id=d.original_intent_id
-                        AND p.resource_version=d.resource_version
-                    JOIN closure_journal j ON j.closure_id=d.closure_id
-                    WHERE d.closure_id=? AND j.status IN ('EFFECT_FOUND','NO_EFFECT')
-                    ORDER BY p.resource_version DESC LIMIT 1
-                    """, BigDecimal.class, b.closureId());
-            if (!versions.isEmpty()) {
-                return effects.findExactProof(b.originalIntent(), versions.get(0).toBigIntegerExact(),
-                        "CAPTURE", b.originalCommand()).orElseThrow();
+            // Read journal independently: missing decision must not turn final replay into a new invocation.
+            var journals = jdbc.queryForList("SELECT status FROM closure_journal WHERE closure_id=?",
+                    String.class, b.closureId());
+            if (journals.size() != 1) throw unavailable();
+            if (java.util.Set.of("EFFECT_FOUND", "NO_EFFECT").contains(journals.get(0))) {
+                var versions = jdbc.queryForList("""
+                        SELECT resource_version FROM payment_closure_proof_history
+                        WHERE intent_id=? ORDER BY resource_version DESC LIMIT 1
+                        """, BigDecimal.class, b.originalIntent());
+                if (versions.size() != 1) throw unavailable();
+                try {
+                    var proof = effects.findExactProof(b.originalIntent(), versions.get(0).toBigIntegerExact(),
+                            "CAPTURE", b.originalCommand()).orElseThrow(PaymentCaptureClosureService::unavailable);
+                    if (!journals.get(0).equals(proof.path("status").asText())) throw unavailable();
+                    return proof;
+                } catch (IllegalStateException e) {
+                    throw unavailable();
+                }
             }
+            if (!"EFFECT_UNRESOLVED".equals(journals.get(0))) throw unavailable();
         } else {
             bindings.bindNew(b);
         }
