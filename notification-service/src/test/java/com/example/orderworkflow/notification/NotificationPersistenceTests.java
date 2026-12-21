@@ -1,20 +1,26 @@
 package com.example.orderworkflow.notification;
 
+import static com.example.orderworkflow.notification.QuarantineProbeFixture.*;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
+import java.sql.Connection;
 import java.sql.DriverManager;
 import java.sql.SQLException;
 import java.time.OffsetDateTime;
+import java.util.Collections;
 import java.util.HexFormat;
 import java.util.List;
+import java.util.Locale;
+import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Consumer;
 
 import javax.crypto.Cipher;
 import javax.crypto.KeyGenerator;
@@ -22,6 +28,7 @@ import javax.crypto.spec.GCMParameterSpec;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import org.flywaydb.core.Flyway;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -81,6 +88,242 @@ class NotificationPersistenceTests {
     @Autowired TaskRepository tasks;
     @Autowired NotificationIntakeService intake;
     @Autowired PlatformTransactionManager transactions;
+
+    private static final String SIGNATURE =
+            "notification.probe_quarantine_reference(text,text,bigint,text,integer,text,jsonb,uuid)";
+
+    @Test
+    void probePrivilegesOnFreshSchema() throws SQLException {
+        assertThat(jdbc.sql("""
+                SELECT count(*) FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
+                WHERE n.nspname = 'notification' AND proname = 'probe_quarantine_reference'
+                """).query(Integer.class).single()).isOne();
+        assertThat(jdbc.sql("""
+                SELECT pg_get_userbyid(proowner) = 'notification_migrator' AND prosecdef
+                  AND prorettype = 'smallint'::regtype AND proconfig @> ARRAY['search_path=pg_catalog, pg_temp']
+                  AND NOT EXISTS (SELECT FROM aclexplode(proacl) WHERE grantee = 0)
+                  AND has_function_privilege(current_user, p.oid, 'EXECUTE')
+                FROM pg_proc p WHERE p.oid = ?::regprocedure
+                """).param(SIGNATURE).query(Boolean.class).single()).isTrue();
+        for (String privilege : List.of("SELECT", "UPDATE", "DELETE", "TRUNCATE", "INSERT")) {
+            assertThat(jdbc.sql("SELECT has_table_privilege(current_user,'notification.notification_quarantine',?)")
+                    .param(privilege).query(Boolean.class).single()).isEqualTo(privilege.equals("INSERT"));
+        }
+        try (var admin = DriverManager.getConnection(POSTGRES.getJdbcUrl(), POSTGRES.getUsername(),
+                POSTGRES.getPassword()); var s = admin.createStatement()) {
+            s.execute("CREATE ROLE untrusted_probe NOLOGIN");
+            s.execute("GRANT USAGE ON SCHEMA notification TO untrusted_probe");
+            s.execute("SET ROLE untrusted_probe");
+            assertThatThrownBy(() -> s.execute("""
+                    SELECT notification.probe_quarantine_reference(NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL)
+                    """)).isInstanceOf(SQLException.class).extracting("SQLState").isEqualTo("42501");
+        }
+    }
+
+    @Test
+    void probeUpgradePreservesV004HistoryAndRows() throws SQLException {
+        String url = POSTGRES.getJdbcUrl().replace("/notification_db", "/notification_probe_upgrade");
+        try (var admin = DriverManager.getConnection(POSTGRES.getJdbcUrl(), POSTGRES.getUsername(),
+                POSTGRES.getPassword()); var s = admin.createStatement()) {
+            s.execute("CREATE DATABASE notification_probe_upgrade OWNER notification_migrator");
+        }
+        var cfg = Flyway.configure().dataSource(url, MIGRATOR, MIGRATOR_PASSWORD).defaultSchema("notification");
+        assertThat(cfg.target("004").load().migrate().migrationsExecuted).isEqualTo(4);
+        var db = JdbcClient.create(new DriverManagerDataSource(url, MIGRATOR, MIGRATOR_PASSWORD));
+        db.sql("""
+                INSERT INTO notification.notification_quarantine
+                    (quarantine_id, reason, raw_body_ref, encrypted_raw_body, fingerprint, byte_size,
+                     amqp_metadata, observed_at, recorded_at, retain_until)
+                SELECT gen_random_uuid(), 'OVERSIZED', ref, bytes, repeat('a',64), 1, '{}', now(), now(), now()+interval '1 day'
+                FROM (VALUES ('legacy',null::bytea),(NULL,'a'::bytea)) AS v(ref,bytes)
+                """).update();
+        String rows = "SELECT to_jsonb(q)::text FROM notification.notification_quarantine q ORDER BY quarantine_id";
+        String sums = "SELECT checksum FROM notification.flyway_schema_history WHERE success AND version <= '004' ORDER BY version";
+        var before = db.sql(rows).query(String.class).list();
+        var history = db.sql(sums).query(Integer.class).list();
+        assertThat(history).hasSize(4);
+        assertThat(before).hasSize(2);
+        var latest = cfg.target("latest").load();
+        assertThat(latest.migrate().migrationsExecuted).isOne();
+        latest.validate();
+        assertThat(db.sql("""
+                SELECT version FROM notification.flyway_schema_history
+                WHERE success AND type = 'SQL' ORDER BY installed_rank
+                """).query(String.class).list()).containsExactly("001", "002", "003", "004", "005");
+        assertThat(db.sql(rows).query(String.class).list()).isEqualTo(before);
+        assertThat(db.sql(sums).query(Integer.class).list()).isEqualTo(history);
+    }
+
+    private static Connection appConnection() throws SQLException {
+        return DriverManager.getConnection(POSTGRES.getJdbcUrl(), APP, APP_PASSWORD);
+    }
+
+    @Test
+    void probeGoldenVectorAcrossCommitRollbackAndTempShadow() throws Exception {
+        var f = create("{}", null, 2, Map.of());
+        var e = f.evidence();
+        assertThat(e.w()).isEqualTo("214a340c39f690fa3bdfac401a22ccafb5060d7a503a84ae9bf516a004afd1b2");
+        assertThat(e.id().toString()).isEqualTo("214a340c-39f6-80fa-bbdf-ac401a22ccaf");
+        assertThat(e.locator()).isEqualTo("qobj/v1/" + e.w() + ".bin");
+        String golden = """
+                {
+                  "body_event_status":"MISSING","body_event_id":null,"broker_id_relation":"MISSING",
+                  "stable_property_digest":"3de83c7165d81ddca058addbab1be2a79e79c15d3bdbcde8954005eb476b0464",
+                  "consumer":"notification.order-events.v1",
+                  "exchange":{"value":"ex","kind":"SAFE"},
+                  "routing_key":{"kind":"SAFE","value":"route"},
+                  "content_type":{"kind":"NULL","value":""},
+                  "content_encoding":{"kind":"NULL","value":""},
+                  "amqp_type":{"kind":"NULL","value":""},
+                  "delivery_mode":{"kind":"INT","value":"2"},
+                  "message_id":{"kind":"NULL","value":""},
+                  "correlation_id":{"kind":"NULL","value":""},
+                  "expiration":{"kind":"NULL","value":""},
+                  "header.schemaVersion":{"kind":"ABSENT","value":""}
+                }
+                """;
+        assertThat(f.stable()).isEqualTo(JSON.readTree(golden));
+        try (var writer = appConnection(); var reader = appConnection(); var s = reader.createStatement()) {
+            s.execute("CREATE TEMP TABLE notification_quarantine(dummy text)");
+            s.execute("SET search_path=pg_temp,public");
+            writer.setAutoCommit(false);
+            Object[] args = f.arguments();
+            args[6] = golden;
+            assertThat(probe(reader, args)).isZero();
+            f.insert(writer, e.locator(), f.metadata());
+            assertThat(probe(reader, args)).isZero();
+            assertThat(probe(writer, args)).isZero();
+            writer.rollback();
+            assertThat(probe(reader, args)).isZero();
+            f.insert(writer, e.locator(), f.metadata());
+            assertThat(probe(reader, args)).isZero();
+            writer.commit();
+            assertThat(probe(reader, args)).isOne();
+            assertThat(JSON.readTree(migrator().sql("""
+                    SELECT amqp_metadata::text FROM notification.notification_quarantine WHERE quarantine_id = ?
+                    """).param(e.id()).query(String.class).single())).isEqualTo(f.metadata());
+            String collision = e.w().substring(0, 32) + "0".repeat(32);
+            Object[] wrong = {collision, "a".repeat(64), 3L, EVENT, 1, "other", "{}", UUID.randomUUID()};
+            for (int i = 0; i < args.length; i++) {
+                var changed = args.clone();
+                changed[i] = wrong[i];
+                assertThat(probe(reader, changed)).isZero();
+                if (i != 3) {
+                    changed[i] = null;
+                    assertThat(probe(reader, changed)).isZero();
+                }
+            }
+            for (String bad : List.of("null", "[]", "42", "true", "\"text\"")) {
+                var changed = args.clone();
+                changed[6] = bad;
+                assertThat(probe(reader, changed)).isZero();
+            }
+            for (String bad : List.of("", e.w().toUpperCase(Locale.ROOT), "a".repeat(63), "g".repeat(64))) {
+                var changed = args.clone();
+                changed[0] = bad;
+                assertThat(probe(reader, changed)).isZero();
+            }
+            assertThat(probe(reader, args)).isOne();
+        }
+    }
+
+    @Test
+    void probeRoundTripsWireCaseAndFilteredFields() throws Exception {
+        String raw = "{\"eventId\":\"" + EVENT + "\"}";
+        try (var app = appConnection()) {
+            for (var f : List.of(create(raw, EVENT, Integer.MIN_VALUE, Map.of("schemaVersion", Long.MAX_VALUE)),
+                    create(raw, EVENT.toLowerCase(Locale.ROOT), Integer.MAX_VALUE, Map.of("schemaVersion", Long.MIN_VALUE)),
+                    create("{}", EVENT, null, Map.of("schemaVersion", "1")),
+                    create("null", "", 1, Map.of("schemaVersion", "")),
+                    create("{", "bad", 2, Map.of("schemaVersion", " ")),
+                    create(raw, null, 0, Collections.singletonMap("schemaVersion", null)))) {
+                f.insert(app, f.evidence().locator(), f.metadata());
+                assertThat(probe(app, f.arguments())).isOne();
+                if (f.evidence().body().eventId() != null) {
+                    var changed = f.arguments();
+                    changed[3] = EVENT.toLowerCase(Locale.ROOT);
+                    assertThat(probe(app, changed)).isZero();
+                    changed[3] = null;
+                    assertThat(probe(app, changed)).isZero();
+                }
+            }
+        }
+    }
+
+    @Test
+    void probeRejectsNoncanonicalInputEvenWhenStoredIdentically() throws SQLException {
+        // V001 allows arbitrary metadata objects. Equality alone would accept these rows.
+        List<Consumer<ObjectNode>> corruptions = List.of(
+                s -> s.remove("expiration"),
+                s -> s.put("extra", true),
+                s -> s.put("consumer", "another"),
+                s -> s.put("body_event_id", ""),
+                s -> s.put("body_event_status", "UNIQUE"),
+                s -> s.put("body_event_status", "missing"),
+                s -> s.put("broker_id_relation", "MATCH"),
+                s -> s.put("stable_property_digest", "A".repeat(64)),
+                s -> s.put("stable_property_digest", 0),
+                s -> s.putNull("exchange"),
+                s -> s.putArray("routing_key"),
+                s -> s.withObject("/exchange").put("kind", "safe"),
+                s -> s.withObject("/exchange").put("value", "a".repeat(129)),
+                s -> s.withObject("/exchange").put("value", "bad value"),
+                s -> s.withObject("/exchange").put("extra", ""),
+                s -> s.withObject("/exchange").remove("value"),
+                s -> s.withObject("/expiration").put("value", "x"),
+                s -> s.withObject("/message_id").put("kind", "SAFE").put("value", "not-uuid"),
+                s -> s.withObject("/correlation_id").put("kind", "REDACTED_SHA256").put("value", "abc"),
+                s -> s.withObject("/delivery_mode").put("value", 2),
+                s -> s.withObject("/delivery_mode").put("value", "02"),
+                s -> s.withObject("/delivery_mode").put("value", "-0"),
+                s -> s.withObject("/delivery_mode").put("value", "2147483648"),
+                s -> s.withObject("/header.schemaVersion").put("kind", "INT").put("value", "9223372036854775808"),
+                s -> s.withObject("/header.schemaVersion").put("kind", "INVALID").put("value", "INT:1"),
+                s -> s.putObject("header").set("schemaVersion", s.remove("header.schemaVersion")));
+        try (var app = appConnection()) {
+            for (int i = 0; i < corruptions.size(); i++) {
+                var f = create("{\"case\":" + i + "}", null, 2, Map.of());
+                corruptions.get(i).accept(f.stable());
+                f.insert(app, f.evidence().locator(), f.metadata());
+                assertThat(probe(app, f.arguments())).as("invalid shape %d", i).isZero();
+            }
+        }
+    }
+
+    @Test
+    void probeRejectsWrongStorageAndDistinctCanonicalTuples() throws SQLException {
+        try (var app = appConnection()) {
+            for (String scenario : List.of("inline", "legacy", "locator", "namespace", "extra", "format",
+                    "identity", "key", "token", "digest", "empty", "status", "bad-key")) {
+                var f = create("{\"case\":\"" + scenario + "\"}", null, 2, Map.of());
+                ObjectNode metadata = f.metadata().deepCopy();
+                ObjectNode outer = metadata.withObject("/" + NAMESPACE);
+                String locator = f.evidence().locator();
+                var args = f.arguments();
+                switch (scenario) {
+                    case "inline" -> locator = null;
+                    case "legacy" -> metadata.removeAll();
+                    case "locator" -> locator += ".other";
+                    case "namespace" -> metadata.set("other", metadata.remove(NAMESPACE));
+                    case "extra" -> outer.put("other", 1);
+                    case "format" -> outer.put("format_version", "2");
+                    case "identity" -> outer.put("write_identity", f.evidence().w().substring(0, 32) + "1".repeat(32));
+                    case "key" -> outer.put("key_id", "other");
+                    case "token" -> outer.put("write_attempt_id", UUID.randomUUID().toString());
+                    case "digest" -> outer.withObject("/stable").put("stable_property_digest", "0".repeat(64));
+                    case "empty" -> outer.withObject("/stable/expiration").put("kind", "EMPTY");
+                    case "status" -> outer.withObject("/stable").put("body_event_status", "INVALID");
+                    case "bad-key" -> {
+                        args[5] = "bad.key";
+                        outer.put("key_id", "bad.key");
+                    }
+                    default -> throw new AssertionError(scenario);
+                }
+                f.insert(app, locator, metadata);
+                assertThat(probe(app, args)).as(scenario).isZero();
+            }
+        }
+    }
 
     @Test
     void freshMigrationHasValidChecksumAndSeparateLeastPrivilegeRoles() throws SQLException {
@@ -285,7 +528,7 @@ class NotificationPersistenceTests {
         String quarantineBefore = upgrade.sql(quarantineSql).param("id", quarantineId).query(String.class).single();
 
         Flyway latest = configuration.target("latest").load();
-        assertThat(latest.migrate().migrationsExecuted).isEqualTo(3);
+        assertThat(latest.migrate().migrationsExecuted).isEqualTo(4);
         latest.validate();
         assertThat(latest.migrate().migrationsExecuted).isZero();
         assertThat(upgrade.sql(checksumSql).query(Integer.class).single()).isEqualTo(checksum);
