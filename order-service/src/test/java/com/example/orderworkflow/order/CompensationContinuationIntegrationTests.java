@@ -70,15 +70,15 @@ class CompensationContinuationIntegrationTests {
     @Autowired CompensationIntentCoordinator intents;
     @Autowired CompensationContinuationCoordinator continuation;
     @Autowired DurableRetryRepository retry;
-    private ContinuationBranch branch = ContinuationBranch.EXPIRY;
+    ContinuationBranch branch = ContinuationBranch.EXPIRY;
 
-    private final String order = "ord-" + UUID.randomUUID();
-    private final String reservation = "res-" + order;
+    final String order = "ord-" + UUID.randomUUID();
+    final String reservation = "res-" + order;
     private final String payment = "pay-" + order;
     private final String commit = "commit-" + order;
-    private final UUID saga = UUID.randomUUID();
+    final UUID saga = UUID.randomUUID();
     private final UUID attempt = UUID.randomUUID();
-    private Claim claim;
+    Claim claim;
 
     @Test
     void verifiedReleaseClosesFailureAndReplayPreservesTheSingleTerminalEvent() throws Exception {
@@ -168,6 +168,67 @@ class CompensationContinuationIntegrationTests {
         assertThat(outbox()).hasSize(1);
         assertThat(jdbc.queryForObject("SELECT count(*) FROM saga_attempts WHERE step_id=? AND kind='SEND'",
                 Integer.class, step)).isOne();
+    }
+
+    @Test
+    void materializedReleaseSurvivesTakeoverAndRecoveryInvalidatesAbandonedWaiter() throws Exception {
+        pending();
+        reserve();
+        enterExpiry();
+        var release = tick().materialization().createdIntent();
+        assertThat(release.operation()).isEqualTo("RELEASE");
+        UUID step = jdbc.queryForObject("SELECT step_id FROM saga_steps WHERE intent_id=?", UUID.class, release.id());
+        assertThat(jdbc.queryForMap("""
+                SELECT st.retry_revision, st.retry_waiter, i.dispatch_authorized_at
+                FROM saga_steps st JOIN saga_intents i USING(intent_id) WHERE st.step_id=?
+                """, step)).containsEntry("retry_revision", null).containsEntry("retry_waiter", null)
+                .containsEntry("dispatch_authorized_at", null);
+
+        // The first claimant stopped after materialization, before registering retry state.
+        Claim materializer = claim;
+        takeOverForReleaseFixture();
+        var enrollingOwner = new Owner(claim.token(), claim.generation());
+        var staleOwner = new Owner(materializer.token(), materializer.generation());
+        assertThat(retry.enroll(step, staleOwner, continuationTestPolicy())).isFalse();
+        assertThat(tick().outcome()).isEqualTo(Outcome.WAITING);
+        assertThat(retry.enroll(step, enrollingOwner, continuationTestPolicy())).isTrue();
+        var abandoned = retry.await(step, enrollingOwner).orElseThrow();
+
+        // A second stop leaves a live waiter but no committed SEND; recovery fences the old nonce.
+        takeOverForReleaseFixture();
+        var successor = new Owner(claim.token(), claim.generation());
+        assertThat(retry.consume(abandoned, enrollingOwner)).isEmpty();
+        assertThat(retry.recover(step, successor)).isTrue();
+        assertThat(retry.consume(abandoned, successor)).isEmpty();
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM saga_attempts WHERE step_id=?", Integer.class, step))
+                .isZero();
+        assertThat(outbox()).isEmpty();
+
+        var fresh = retry.await(step, successor).orElseThrow();
+        assertThat(fresh.revision()).isGreaterThan(abandoned.revision());
+        assertThat(fresh.nonce()).isNotEqualTo(abandoned.nonce());
+        var send = retry.consume(fresh, successor).orElseThrow();
+        assertThat(send.action()).isEqualTo(Action.SEND);
+        assertThat(send.intentId()).isEqualTo(release.id());
+        assertThat(send.commandId()).isEqualTo(release.commandId());
+        assertThat(send.key()).isEqualTo(release.key());
+        assertThat(send.hash()).isEqualTo(release.hash());
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM saga_attempts WHERE step_id=? AND kind='SEND'",
+                Integer.class, step)).isOne();
+        assertThat(obligations()).containsExactly(Map.of("type", "INVENTORY_RELEASE", "status", "OPEN",
+                "related_entity_id", reservation));
+        assertThat(outbox()).isEmpty();
+    }
+
+    void takeOverForReleaseFixture() {
+        jdbc.update("""
+                UPDATE sagas SET claimed_at=clock_timestamp()-interval '2 seconds',
+                    lease_until=clock_timestamp()-interval '1 second' WHERE saga_id=?
+                """, saga);
+        var previous = claim;
+        claim = machine.takeOverExpiredWithAuthority(order, previous.token(), previous.generation());
+        assertThat(claim).isNotNull();
+        assertThat(claim.generation()).isEqualTo(previous.generation() + 1);
     }
 
     @Test
@@ -360,20 +421,20 @@ class CompensationContinuationIntegrationTests {
                 Duration.ZERO, delay, delay, delay, Duration.ofSeconds(5), Duration.ofSeconds(30), delay);
     }
 
-    private UUID releaseProof(Intent release) throws Exception {
+    UUID releaseProof(Intent release) throws Exception {
         return accept(release, "RELEASED", json.createObjectNode().put("reservationId", reservation)
                 .put("orderId", order).put("status", "RELEASED").put("releasedAt", AT));
     }
 
-    private CompensationContinuationCoordinator.TickResult tick() {
+    CompensationContinuationCoordinator.TickResult tick() {
         return continuation.tick(order, claim, branch, Optional.empty());
     }
 
-    private CompensationContinuationCoordinator.TickResult tick(VerifiedEvidence evidence) {
+    CompensationContinuationCoordinator.TickResult tick(VerifiedEvidence evidence) {
         return continuation.tick(order, claim, branch, Optional.of(evidence));
     }
 
-    private void pending() {
+    void pending() {
         jdbc.update("INSERT INTO users(principal_id,username,password_hash,status) VALUES (?,?,?,'ACTIVE')",
                 order, order, "unused-fixture-hash");
         jdbc.update("""
@@ -388,7 +449,7 @@ class CompensationContinuationIntegrationTests {
         claim = persistence.initialClaim(order, Duration.ofSeconds(60)).orElseThrow();
     }
 
-    private void reserve() throws Exception {
+    void reserve() throws Exception {
         accept(forwardInventory("RESERVE"), "RESERVED", json.createObjectNode().put("reservationId", reservation)
                 .put("orderId", order).put("status", "RESERVED").put("reservedAt", AT).putNull("reasonCode"));
         machine.recordReservation(order, claim.token(), claim.generation(), "RESERVED", true, null);
@@ -403,13 +464,13 @@ class CompensationContinuationIntegrationTests {
         enterExpiry();
     }
 
-    private void enterExpiry() {
+    void enterExpiry() {
         jdbc.update("UPDATE orders SET expire_at=clock_timestamp() WHERE order_id=?", order);
         claim = machine.claimExpired(order, claim.token(), claim.generation());
         assertThat(claim).isNotNull();
     }
 
-    private Intent forwardInventory(String operation) {
+    Intent forwardInventory(String operation) {
         UUID id = UUID.randomUUID();
         var payload = json.createObjectNode().put("operation", operation).put("orderId", order)
                 .put("reservationId", reservation).put("intentId", id.toString());
@@ -428,7 +489,7 @@ class CompensationContinuationIntegrationTests {
         return intent;
     }
 
-    private void capture(String status) throws Exception {
+    void capture(String status) throws Exception {
         UUID obligation = jdbc.queryForObject("SELECT obligation_id FROM payment_obligations WHERE order_id=?",
                 UUID.class, order);
         UUID intentId = UUID.randomUUID();
@@ -525,7 +586,7 @@ class CompensationContinuationIntegrationTests {
         return jdbc.queryForList("SELECT type,status,related_entity_id FROM saga_obligations WHERE order_id=? ORDER BY type", order);
     }
 
-    private List<Map<String, Object>> outbox() {
+    List<Map<String, Object>> outbox() {
         return jdbc.queryForList("SELECT * FROM outbox_events WHERE order_id=?", order);
     }
 
