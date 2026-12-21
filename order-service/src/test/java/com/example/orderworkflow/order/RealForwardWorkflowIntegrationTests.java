@@ -35,6 +35,7 @@ import org.junit.jupiter.api.io.CleanupMode;
 import org.junit.jupiter.api.io.TempDir;
 import org.springframework.boot.SpringApplication;
 import org.springframework.boot.web.servlet.context.ServletWebServerApplicationContext;
+import org.springframework.context.ConfigurableApplicationContext;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.datasource.DriverManagerDataSource;
 import org.springframework.security.crypto.password.PasswordEncoder;
@@ -43,6 +44,7 @@ import org.testcontainers.containers.PostgreSQLContainer;
 /** Opt-in real JAR composition. The driver lives on the fixture classpath only. */
 @EnabledIfSystemProperty(named = "test.real.forward.workflow", matches = "true")
 class RealForwardWorkflowIntegrationTests {
+    private static final Duration DISPATCH_INTERVAL = Duration.ofSeconds(20);
     private static final Duration HTTP = Duration.ofSeconds(5);
     private static final String OWNER = "forward-fixture-owner";
     private static final String TRACE = "real-forward-45";
@@ -240,18 +242,7 @@ class RealForwardWorkflowIntegrationTests {
             // The isolated owner boot needs an exact cohort. Leave one polling interval for each
             // owner to start, and independently assert readiness before its first effect.
             try (AutoCloseable cleanup = this::stopOwners;
-                    var context = SpringApplication.run(OrderServiceApplication.class,
-                            "--order.forward-runner.enabled=true",
-                            "--order.forward-runner.inventory-origin=" + inventoryOrigin,
-                            "--order.forward-runner.payment-origin=" + paymentOrigin,
-                            "--order.forward-runner.http-timeout=5s",
-                            "--order.forward-dispatcher.enabled=true",
-                            "--order.forward-dispatcher.interval=20s",
-                            "--order.forward-dispatcher.lease=180s",
-                            "--order.forward-dispatcher.drain=15s",
-                            "--order.forward-dispatcher.capacity=2",
-                            "--order.evidence.proof.inventory.base-url=" + inventoryOrigin,
-                            "--order.evidence.proof.payment.base-url=" + paymentOrigin)) {
+                    var context = startDispatcher(inventoryOrigin, paymentOrigin, 0)) {
                 var orderOrigin = origin(((ServletWebServerApplicationContext) context).getWebServer().getPort());
                 var db = context.getBean(JdbcTemplate.class);
                 verifyDatabase(db, env.get("SPRING_DATASOURCE_URL"), "test");
@@ -364,25 +355,86 @@ class RealForwardWorkflowIntegrationTests {
                 assertThat(count(inventory, "inventory_journal_proof_history")).isEqualTo(2);
                 assertThat(gateCount(db, commit)).isOne();
 
-                evidence(json, db, inventory, orderOrigin, inventoryOrigin, commit, "inventory", "COMMITTED");
-                await("autonomous Confirm", () -> "CONFIRMED".equals(db.queryForObject(
-                        "SELECT status FROM orders WHERE order_id=?", String.class, orderId)));
-                assertThat(db.queryForObject("""
-                        SELECT count(*) FROM orders o JOIN sagas s USING(order_id)
-                        JOIN outbox_events e ON e.aggregate_id=o.order_id
-                        WHERE o.order_id=? AND o.status='CONFIRMED' AND o.updated_at<o.expire_at
-                          AND s.status='COMPLETED' AND e.event_type='OrderConfirmed'
-                          AND o.xmin=s.xmin AND s.xmin=e.xmin
-                        """, Integer.class, orderId)).isOne();
-                assertThat(count(db, "outbox_events")).isOne();
-                assertThat(count(db, "verified_evidence")).isEqualTo(3);
-                assertThat(count(db, "payment_attempts")).isOne();
-                assertThat(sagas.findSteps(reserve.sagaId()).stream().map(SagaStep::operation))
-                        .containsExactlyInAnyOrder("RESERVE", "CAPTURE", "COMMIT");
-                assertThat(debits(payment)).isOne();
-                System.out.printf("forward45 CONFIRMED trace=%s order=%s debit=1 stock=%s outbox=1%n",
-                        TRACE, orderId, stock);
+                // Keep both owners live with the same Order origin. Close Order after real COMMIT
+                // and before its sender delivers Evidence, then expire the old lease while Order is down.
+                var persisted = new JdbcTemplate(new DriverManagerDataSource(env.get("SPRING_DATASOURCE_URL"),
+                        env.get("SPRING_DATASOURCE_USERNAME"), env.get("SPRING_DATASOURCE_PASSWORD")));
+                context.close();
+                persisted.update("""
+                        UPDATE sagas SET claimed_at=clock_timestamp()-interval '2 seconds',
+                            lease_until=clock_timestamp()-interval '1 second' WHERE order_id=?
+                        """, orderId);
+                try (var resumed = startDispatcher(inventoryOrigin, paymentOrigin, orderOrigin.getPort())) {
+                    var resumedDb = resumed.getBean(JdbcTemplate.class);
+                    verifyDatabase(resumedDb, env.get("SPRING_DATASOURCE_URL"), "test");
+                    // Let the first discovery tick see the expired claim with no verified COMMIT proof.
+                    Thread.sleep(DISPATCH_INTERVAL.plusSeconds(1).toMillis());
+                    assertPending(resumedDb, orderId);
+                    assertThat(count(resumedDb, "verified_evidence")).isEqualTo(2);
+                    assertThat(count(resumedDb, "saga_attempts")).isEqualTo(3);
+                    assertThat(resumedDb.queryForObject("SELECT generation FROM sagas WHERE order_id=?",
+                            Long.class, orderId)).isEqualTo(successorGeneration);
+                    System.out.println("forward45 restarted while waiting for original COMMIT Evidence; no resend");
+                    var envelope = evidence(json, resumedDb, inventory, orderOrigin, inventoryOrigin,
+                            commit, "inventory", "COMMITTED");
+                    await("autonomous Confirm", () -> "CONFIRMED".equals(resumedDb.queryForObject(
+                            "SELECT status FROM orders WHERE order_id=?", String.class, orderId)));
+                    assertThat(resumedDb.queryForObject("""
+                            SELECT count(*) FROM orders o JOIN sagas s USING(order_id)
+                            JOIN outbox_events e ON e.aggregate_id=o.order_id
+                            WHERE o.order_id=? AND o.status='CONFIRMED' AND o.updated_at<o.expire_at
+                              AND s.status='COMPLETED' AND e.event_type='OrderConfirmed'
+                              AND o.xmin=s.xmin AND s.xmin=e.xmin
+                            """, Integer.class, orderId)).isOne();
+                    replayCommitEvidence(json, orderOrigin, envelope);
+                    assertThat(count(resumedDb, "outbox_events")).isOne();
+                    assertThat(count(resumedDb, "saga_attempts")).isEqualTo(3);
+                    assertThat(gateCount(resumedDb, commit)).isOne();
+                    assertThat(inventory.queryForMap("SELECT on_hand_quantity,reserved_quantity,sold_quantity FROM inventory"))
+                            .isEqualTo(stock);
+                    assertThat(count(inventory, "inventory_operations")).isEqualTo(2);
+                    assertThat(count(resumedDb, "verified_evidence")).isEqualTo(3);
+                    assertThat(count(resumedDb, "payment_attempts")).isOne();
+                    assertThat(resumed.getBean(SagaRepository.class).findSteps(reserve.sagaId()).stream().map(SagaStep::operation))
+                            .containsExactlyInAnyOrder("RESERVE", "CAPTURE", "COMMIT");
+                    assertThat(debits(payment)).isOne();
+                    System.out.printf("forward45 CONFIRMED trace=%s order=%s debit=1 stock=%s outbox=1%n",
+                            TRACE, orderId, stock);
+                    assertThat(resumedDb.queryForObject("SELECT generation FROM sagas WHERE order_id=?",
+                            Long.class, orderId)).isEqualTo(successorGeneration + 1);
+                }
             }
+        }
+
+        private ConfigurableApplicationContext startDispatcher(
+                URI inventoryOrigin, URI paymentOrigin, int port) {
+            return SpringApplication.run(OrderServiceApplication.class,
+                    "--server.port=" + port,
+                    "--order.forward-runner.enabled=true",
+                    "--order.forward-runner.inventory-origin=" + inventoryOrigin,
+                    "--order.forward-runner.payment-origin=" + paymentOrigin,
+                    "--order.forward-runner.http-timeout=5s",
+                    "--order.forward-dispatcher.enabled=true",
+                    "--order.forward-dispatcher.interval=" + DISPATCH_INTERVAL,
+                    "--order.forward-dispatcher.lease=180s",
+                    "--order.forward-dispatcher.drain=15s",
+                    "--order.forward-dispatcher.capacity=2",
+                    "--order.evidence.proof.inventory.base-url=" + inventoryOrigin,
+                    "--order.evidence.proof.payment.base-url=" + paymentOrigin);
+        }
+
+        private void replayCommitEvidence(ObjectMapper json, URI orderOrigin, JsonNode envelope) throws Exception {
+            var replay = send(HttpRequest.newBuilder(orderOrigin.resolve("/internal/v1/saga/evidence"))
+                    .timeout(HTTP).header("Content-Type", "application/json")
+                    .header("Authorization", "Bearer " + env.get("ORDER_INTERNAL_INVENTORY_TOKEN"))
+                    .header("X-Correlation-Id", TRACE)
+                    .header("X-Command-Id", envelope.path("commandId").asText())
+                    .header("Idempotency-Key", "evidence:inventory-service:COMMIT:"
+                            + envelope.path("evidenceId").asText() + ":v1")
+                    .POST(HttpRequest.BodyPublishers.ofString(envelope.toString())).build());
+            assertThat(replay.statusCode()).isEqualTo(202);
+            assertThat(json.readTree(replay.body()).path("disposition").asText()).isEqualTo("DUPLICATE");
+            System.out.println("forward45 duplicate COMMIT Evidence returned 202 DUPLICATE");
         }
 
         private void stopOwners() throws Exception {
@@ -484,7 +536,7 @@ class RealForwardWorkflowIntegrationTests {
                     .header("Content-Type", "application/json").header("X-CSRF-TOKEN", csrf);
         }
 
-        private void evidence(ObjectMapper json, JdbcTemplate db, JdbcTemplate ownerDb, URI orderOrigin, URI ownerOrigin,
+        private JsonNode evidence(ObjectMapper json, JdbcTemplate db, JdbcTemplate ownerDb, URI orderOrigin, URI ownerOrigin,
                 SagaStep step, String owner, String status) throws Exception {
             var business = json.readTree(step.requestPayload());
             String intent = business.path("intentId").asText();
@@ -538,6 +590,7 @@ class RealForwardWorkflowIntegrationTests {
                     """, Integer.class, UUID.fromString(intent), status)).isOne();
             System.out.printf("forward45 %s proof=200 status=%s intent=%s command=%s evidence=%s sender=DELIVERED stored=200%n",
                     step.operation(), status, intent, step.commandId(), body.path("evidenceId").asText());
+            return envelope;
         }
 
         private HttpResponse<String> send(HttpRequest request) throws Exception {
