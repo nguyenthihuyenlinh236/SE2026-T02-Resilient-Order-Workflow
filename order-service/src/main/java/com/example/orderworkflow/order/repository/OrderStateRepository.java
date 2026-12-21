@@ -737,6 +737,55 @@ public class OrderStateRepository {
         return true;
     }
 
+    record ReleaseIdentity(String reservation, String payload, String correlation) {}
+
+    // Called only after the canonical saga and step locks. Completion may already have a late proof.
+    Optional<ReleaseIdentity> releaseIdentity(SagaPersistenceRepository.LockedSaga saga,
+            ReleaseCompensationCaller.ReleaseScope scope, boolean completing) {
+        var order = facts(scope.orderId());
+        var resource = order.reservation();
+        if (!"COMPENSATING".equals(saga.status()) || !"RESERVED".equals(order.reservationStatus())
+                || !("FAILURE".equals(saga.branch()) && "COMPENSATING".equals(order.status())
+                    || "EXPIRY".equals(saga.branch()) && "EXPIRING".equals(order.status()))
+                || !canRestoreAfterExhaustion(saga, order, scope.stepId())
+                || unresolvedDispatch(saga.id(), "RESERVE").isPresent()
+                || inventoryProof(order.orderId(), resource, "RESERVE", "RESERVED").isEmpty()
+                || inventoryProof(order.orderId(), resource, "RESERVE", "REJECTED").isPresent()
+                || inventoryProof(order.orderId(), resource, "COMMIT", "COMMITTED").isPresent()
+                || !persistence.hasOpenCompensationBinding(saga, order.orderId(), scope.commandId(),
+                        scope.key(), scope.hash())) return Optional.empty();
+
+        var expected = json.createObjectNode().put("operation", "RELEASE").put("orderId", scope.orderId())
+                .put("reservationId", resource).put("intentId", scope.intentId().toString())
+                .put("commandId", scope.commandId().toString());
+        var preimage = json.createArrayNode().add("RELEASE").add(scope.orderId()).add(resource)
+                .add(scope.intentId().toString()).add(scope.commandId().toString());
+        if (!("inventory:release:" + scope.orderId() + ":" + resource + ":v1").equals(scope.key())
+                || !CanonicalJson.sha256(preimage).equals(scope.hash())) return Optional.empty();
+        String payload = CanonicalJson.encode(expected);
+        boolean matches = jdbc.queryForObject("""
+                SELECT EXISTS (SELECT FROM saga_steps st JOIN saga_intents i USING(intent_id)
+                  JOIN orders o ON o.order_id=?
+                  WHERE st.step_id=? AND i.saga_id=st.saga_id AND i.intent_id=? AND i.operation='RELEASE'
+                    AND i.payment_attempt_id IS NULL AND st.correlation_id=o.correlation_id
+                    AND st.failure_class='NONE' AND NOT EXISTS (SELECT FROM sagas sg WHERE sg.saga_id=i.saga_id AND sg.forward_dispatch_open)
+                    AND o.reservation_verified AND o.unknown_operation IS NULL
+                    AND i.request_payload=?::jsonb AND i.saga_payload=i.request_payload
+                    AND st.saga_payload=i.request_payload
+                    AND ((? AND i.status='DISPATCH_AUTHORIZED' AND i.dispatch_generation=?
+                            AND i.dispatch_authorized_at IS NOT NULL)
+                      OR (NOT ? AND i.status='AUTHORIZED' AND i.dispatch_authorized_at IS NULL
+                            AND NOT EXISTS (SELECT FROM verified_evidence e WHERE e.intent_id=i.intent_id)
+                            AND NOT EXISTS (SELECT FROM saga_attempts a WHERE a.step_id=st.step_id)))
+                    AND NOT EXISTS (SELECT FROM saga_intents x WHERE x.saga_id=i.saga_id
+                        AND x.intent_id<>i.intent_id AND x.operation IN ('RELEASE','CANCEL','UNDO_COMMIT'))
+                    AND (SELECT count(*) FROM saga_obligations b WHERE b.saga_id=i.saga_id
+                        AND b.status='OPEN' AND b.type LIKE 'INVENTORY_%')=1)
+                """, Boolean.class, scope.orderId(), scope.stepId(), scope.intentId(), payload,
+                completing, scope.owner().generation(), completing);
+        return matches ? Optional.of(new ReleaseIdentity(resource, payload, order.correlationId())) : Optional.empty();
+    }
+
     private boolean canRestoreAfterExhaustion(SagaPersistenceRepository.LockedSaga saga, Facts order,
             UUID resolvedStep) {
         var safety = captureSafety(saga, order);
