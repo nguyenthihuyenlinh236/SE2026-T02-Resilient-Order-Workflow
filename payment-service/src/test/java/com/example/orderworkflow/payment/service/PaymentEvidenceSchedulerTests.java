@@ -30,7 +30,7 @@ class PaymentEvidenceSchedulerTests {
                 PREFIX + "scheduler.enabled=true", PREFIX + "fixture-sender-enabled=true",
                 PREFIX + "fixture-enqueue-enabled=true", PREFIX + "fixture-capture-cohort=" + PAIR,
                 PREFIX + "order-origin=https://127.0.0.1:8443", PREFIX + "ssl-bundle=test",
-                PREFIX + "scheduler.database=" + DB, PREFIX + "scheduler.fixture-id=" + MARKER,
+                "spring.flyway.enabled=false", "spring.sql.init.mode=never",
                 "ORDER_INTERNAL_PAYMENT_TOKEN=" + "a".repeat(43));
     }
 
@@ -52,13 +52,14 @@ class PaymentEvidenceSchedulerTests {
             "!spring.profiles.active=payment-evidence-it,prod", "!spring.profiles.active=prod",
             "!spring.lifecycle.timeout-per-shutdown-phase=9s", "!ORDER_INTERNAL_PAYMENT_TOKEN=bad"})
     void invalidBeforeConnecting(String entry) {
-        var db = mock(DataSource.class);
         enabled().withPropertyValues(entry.startsWith("!") ? entry.substring(1) : PREFIX + entry)
-                .withBean(DataSource.class, () -> db)
+                .withInitializer(ctx -> ctx.getBeanFactory().registerSingleton("dataSource",
+                        new PaymentEvidenceSchedulerConfiguration.FixtureDatabase(1, DB, "fixture_0123456789abcdef",
+                                "unused", "1", 1, 1, PAIR)))
                 .withBean(PaymentEvidenceSender.class, () -> mock(PaymentEvidenceSender.class))
                 .run(c -> {
                     assertThat(c).hasFailed();
-                    org.mockito.Mockito.verifyNoInteractions(db);
+                    assertThat(c.getStartupFailure()).hasMessage("Invalid isolated Payment Evidence scheduler configuration");
                 });
     }
 
@@ -108,6 +109,7 @@ class PaymentEvidenceSchedulerTests {
         var entered = new CountDownLatch(1);
         var release = new CountDownLatch(1);
         var callbacks = new AtomicInteger();
+        var interrupts = new AtomicInteger();
         var thread = new java.util.concurrent.atomic.AtomicReference<Thread>();
         var worker = new PaymentEvidenceScheduler(sender(() -> {
             thread.set(Thread.currentThread());
@@ -116,7 +118,7 @@ class PaymentEvidenceSchedulerTests {
                 try {
                     release.await();
                 } catch (InterruptedException ignored) {
-                    // Simulate a driver that cannot be cancelled.
+                    interrupts.incrementAndGet(); // Driver ignores interruption.
                 }
             }
         }), () -> {});
@@ -124,10 +126,23 @@ class PaymentEvidenceSchedulerTests {
         try {
             assertThat(entered.await(3, TimeUnit.SECONDS)).isTrue();
             long start = System.nanoTime();
+            var concurrent = new Thread(() -> worker.stop(callbacks::incrementAndGet));
+            concurrent.start();
             worker.stop(callbacks::incrementAndGet);
-            worker.stop(callbacks::incrementAndGet);
+            concurrent.join(1500);
+            assertThat(concurrent.isAlive()).isFalse();
             assertThat(TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start)).isBetween(9900L, 11500L);
-            assertThat(callbacks.get()).isEqualTo(2);
+            assertThat(interrupts.get()).isOne();
+            worker.stop(callbacks::incrementAndGet);
+            var interrupted = new Thread(() -> {
+                Thread.currentThread().interrupt();
+                worker.stop(() -> {
+                    if (Thread.currentThread().isInterrupted()) callbacks.incrementAndGet();
+                });
+            });
+            interrupted.start();
+            interrupted.join(1500);
+            assertThat(callbacks.get()).isEqualTo(4);
             assertThat(worker.isRunning()).isFalse();
             assertThatThrownBy(worker::start).isInstanceOf(IllegalStateException.class);
         } finally {
@@ -136,6 +151,7 @@ class PaymentEvidenceSchedulerTests {
         }
         thread.get().join(2000);
         assertThat(thread.get().isAlive()).isFalse();
+        assertThat(interrupts.get()).isOne();
         worker.start();
         worker.stop();
     }

@@ -8,7 +8,7 @@ import org.slf4j.LoggerFactory;
 import org.springframework.context.SmartLifecycle;
 
 /** One fixed-delay task. Only the sender owns claims and retries. */
-final class PaymentEvidenceScheduler implements SmartLifecycle {
+final class PaymentEvidenceScheduler implements SmartLifecycle, org.springframework.beans.factory.DisposableBean {
     private static final Logger LOG = LoggerFactory.getLogger(PaymentEvidenceScheduler.class);
     private final PaymentEvidenceSender sender;
     private final Runnable verifyDatabase;
@@ -18,6 +18,8 @@ final class PaymentEvidenceScheduler implements SmartLifecycle {
     private boolean running;
     private boolean starting;
     private boolean cancelStart;
+    private boolean destroyed;
+    private boolean escalated;
     private long stopAt;
 
     PaymentEvidenceScheduler(PaymentEvidenceSender sender, Runnable verifyDatabase) {
@@ -33,6 +35,7 @@ final class PaymentEvidenceScheduler implements SmartLifecycle {
     @Override
     public void start() {
         synchronized (admission) {
+            if (destroyed) throw new IllegalStateException("Payment Evidence scheduler destroyed");
             if (running) return;
             if (starting || (executor != null && !executor.isTerminated())) {
                 throw new IllegalStateException("Payment Evidence worker still starting or draining");
@@ -54,6 +57,7 @@ final class PaymentEvidenceScheduler implements SmartLifecycle {
                 try {
                     task = lane.scheduleWithFixedDelay(() -> poll(lane), 500, 500, TimeUnit.MILLISECONDS);
                     executor = lane;
+                    escalated = false;
                     running = true;
                 } catch (RuntimeException failure) {
                     lane.shutdownNow();
@@ -82,8 +86,25 @@ final class PaymentEvidenceScheduler implements SmartLifecycle {
     @Override
     public boolean isRunning() {
         synchronized (admission) {
-            return running;
+            // Spring must call stop even if an epoch is still verifying its database.
+            return running || (starting && !cancelStart);
         }
+    }
+
+    @Override
+    public void destroy() {
+        synchronized (admission) {
+            destroyed = true;
+        }
+        stop();
+    }
+
+    private void escalate(ScheduledThreadPoolExecutor lane) {
+        synchronized (admission) {
+            if (executor != lane || escalated || lane.isTerminated()) return;
+            escalated = true;
+        }
+        lane.shutdownNow();
     }
 
     @Override
@@ -114,11 +135,11 @@ final class PaymentEvidenceScheduler implements SmartLifecycle {
         try {
             if (!lane.awaitTermination(deadline - TimeUnit.SECONDS.toNanos(1) - System.nanoTime(),
                     TimeUnit.NANOSECONDS)) {
-                lane.shutdownNow();
+                escalate(lane);
                 lane.awaitTermination(deadline - System.nanoTime(), TimeUnit.NANOSECONDS);
             }
         } catch (InterruptedException interrupted) {
-            lane.shutdownNow();
+            escalate(lane);
             Thread.currentThread().interrupt();
         }
         if (!lane.isTerminated()) LOG.warn("Payment Evidence worker has not terminated");
