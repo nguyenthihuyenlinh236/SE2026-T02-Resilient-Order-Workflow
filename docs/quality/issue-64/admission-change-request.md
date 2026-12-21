@@ -1,15 +1,27 @@
 # CR-H06-64-01 · Rào ghi bền vững cho quarantine ngoài DB
 
-**PENDING · Chỉ đề xuất.** Không cấp quyền DDL, chạy fixture, publish hoặc ACK.
+**APPROVED · Thiết kế và hợp đồng.** [Quyết định của Linh ngày 21/12/2026](https://github.com/nguyenthihuyenlinh236/SE2026-T02-Resilient-Order-Workflow/issues/64#issuecomment-7913598735).
+Checkpoint này chỉ tích hợp tài liệu. Sau khi contract merge, phải xác minh lại SHA,
+G0, WIP, sole writer và giả định đã review trước checkpoint migration riêng sau V005.
+Không bật production, external publish hay ACK. T03 fresh và T17 integration vẫn HOLD.
 Theo [mẫu CR](../issue-67/change-request-and-evidence.md) và [AGENTS §13](../../../AGENTS.md).
 
 | Trường | Hồ sơ |
 |---|---|
 | Người yêu cầu và điều phối | Vũ Thị Hà (@vuha410), H06 [#64](https://github.com/nguyenthihuyenlinh236/SE2026-T02-Resilient-Order-Workflow/issues/64) |
 | Nguồn | [Thiết kế](https://github.com/nguyenthihuyenlinh236/SE2026-T02-Resilient-Order-Workflow/issues/64#issuecomment-7882182115), [phản chứng Lan Anh](https://github.com/nguyenthihuyenlinh236/SE2026-T02-Resilient-Order-Workflow/issues/64#issuecomment-7887787466), [GO soạn CR](https://github.com/nguyenthihuyenlinh236/SE2026-T02-Resilient-Order-Workflow/issues/64#issuecomment-7887924552) |
-| Timeline UTC | Nhận GO 2026-12-20 13:53:51Z. Đánh giá impact tại commit đề xuất ngày 2026-12-20. Phản hồi, quyết định, lịch triển khai và SLA TBD. |
-| Thẩm quyền | Lan Anh review delta DB, Linh quyết định và điều phối tích hợp contract. Chưa có quyết định phê duyệt admission. |
+| Timeline UTC | Nhận GO 2026-12-20 13:53:51Z. Đánh giá impact tại commit đề xuất ngày 2026-12-20. Phê duyệt lúc 2026-12-21 13:28:31Z. Lịch triển khai và SLA TBD. |
+| Thẩm quyền | Lan Anh review delta DB. Linh xác nhận focused independent review PASS và duyệt contract sau [#223](https://github.com/nguyenthihuyenlinh236/SE2026-T02-Resilient-Order-Workflow/pull/223). |
 | Implementation / verification | Chưa có revision triển khai admission. Toàn bộ ma trận dưới đây NOT_RUN. #209 chỉ PASS component. V005 là probe độc lập. |
+
+### Truy vết quyết định
+
+Bản duyệt tại [dev c7f266d](https://github.com/nguyenthihuyenlinh236/SE2026-T02-Resilient-Order-Workflow/blob/c7f266d2465f76a92bd2212a3a381af1739d02a5/docs/quality/issue-64/admission-change-request.md),
+blob `de2ee14ef2359527724152a97f99010243298eae`. [DB15](../../architecture/15-database-design.md)
+§7.3 quy định ranh giới xử lý raw vượt L. §14.4 quy định fence, ACL, snapshot và R/F.
+[SD-12](../../architecture/11-sequence-diagrams.md#sd-12--rabbitmq-hoặc-notification-gián-đoạn)
+thể hiện hai đường ghi và các điểm dừng. T23 kiểm quyền, T25 kiểm hai thứ tự khóa.
+Quyết định không nâng acceptance hoặc chốt provider, L, retention hay SLA.
 
 ## Phản chứng trên dev be18ea52dd906e805ce18cca72ad2a0079a67ddc
 
@@ -23,7 +35,7 @@ B vẫn INSERT được external ref cùng locator, UUID khác, ciphertext NULL.
 Khóa UUID ở hai hàm riêng, probe trước ghi hoặc unique sau publish đều để hở đường B.
 Giữ baseline và pause là phương án an toàn trong lúc chờ quyết định.
 
-## Văn bản đề nghị bổ sung vào DB15 §7.3 sau đoạn L503
+## Nội dung đã duyệt cho DB15 §7.3
 
 Đối với raw vượt L, không dispatch nghiệp vụ, không tạo Inbox/Task. Giữ nguyên bytes
 và tách eventId trong body khỏi messageId của broker theo API14 §8.2 và F02.
@@ -31,7 +43,7 @@ Chỉ xét ACK sau khi xác nhận finalize đã commit đúng lần ghi, kiểm
 và delivery vẫn thuộc đúng channel đang sống. Khi không đủ bằng chứng, pause và giữ
 unacked. Không dùng W để gộp delivery. Không thay quy tắc hai hash và giao dịch Inbox/Task.
 
-## Văn bản đề nghị bổ sung vào DB15 §14.4 sau L875
+## Nội dung đã duyệt cho DB15 §14.4
 
 **Mô hình.** Thêm bảng private `notification.quarantine_admission` do migrator sở hữu.
 Các trường bắt buộc trừ event_id. Không cấp quyền bảng cho app.
@@ -107,7 +119,7 @@ không takeover, không ACK chỉ vì W trùng. DB không thể vô hiệu hóa 
 - FR-10, AC-08.3/4, MQ16 §7 L149, MQ-07/10 và Q04 Policy A. Giữ raw mã hóa,
   không overwrite conflict, không effect thứ hai, không lộ raw/token trong log.
   Không đổi API/event, routing, producer, inline payload, Task hay worker #65.
-  Cần cập nhật mô hình DB và sơ đồ luồng Notification sau phê duyệt. Provider, L,
+  Phạm vi tài liệu gồm DB15 §7.3, §14.4 và SD-12. Provider, L,
   cửa sổ retention, quyền restore và SLA vẫn TBD. HP1/2 BLOCKED, CP4-B FROZEN.
 - Ước lượng theo ba đợt phụ thuộc, thời lượng TBD. Sau review, phê duyệt và tích hợp
   contract mới lập migration bổ sung, tiếp theo kiểm guard với mọi writer, sau cùng
