@@ -12,12 +12,18 @@ import com.example.orderworkflow.order.repository.SagaRepository;
 import com.example.orderworkflow.order.repository.SagaRepository.ForwardClaim;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.ArrayDeque;
+import java.util.HashSet;
+import java.util.LinkedHashMap;
+import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import org.junit.jupiter.api.Test;
 import org.springframework.boot.test.context.runner.ApplicationContextRunner;
+import org.springframework.test.util.ReflectionTestUtils;
 
 class ForwardDispatcherTests {
     private static final Duration LEASE = Duration.ofSeconds(30);
@@ -126,6 +132,144 @@ class ForwardDispatcherTests {
             dispatcher.stop();
         }
         verify(runner, never()).runOnce(stale);
+    }
+
+    @Test
+    void shortLeaseFiveOrdersAllSendInSixtyTicks() {
+        var simulation = new DispatchSimulation(Duration.ofMillis(1500), 4, "A", "B", "C", "D", "E");
+        simulation.runTicks(60);
+
+        System.out.printf("F02 60 ticks: SEND=%s, claims=%s, peakCached=%d%n",
+                simulation.sends, simulation.generations, simulation.peakCached);
+        assertThat(simulation.sends).containsExactly(
+                Map.entry("A", 1), Map.entry("B", 1), Map.entry("C", 1), Map.entry("D", 1), Map.entry("E", 1));
+        assertThat(simulation.claimsOnDifferentTicks).isZero();
+        assertThat(simulation.invalidActions).isZero();
+        assertThat(simulation.peakCached).isLessThanOrEqualTo(4);
+    }
+
+    @Test
+    void proofContinuationGetsATurnWhileNewOrdersAreEligible() {
+        var simulation = new DispatchSimulation(Duration.ofSeconds(30), 4, "A", "B", "C", "D", "E");
+        simulation.runTicks(1);
+        simulation.proofs.add("A");
+        simulation.runTicks(1);
+        assertThat(simulation.advanced).containsExactly("A");
+        assertThat(simulation.sends).containsExactly(Map.entry("A", 1));
+        simulation.runTicks(10);
+        assertThat(simulation.sends).containsKeys("B", "C", "D", "E");
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(ints = {1, 2})
+    void fullCacheServesContinuationAndAdmitsNewWorkWhenSpaceOpens(int capacity) {
+        var simulation = new DispatchSimulation(Duration.ofSeconds(30), capacity, "A", "B", "C");
+        simulation.runTicks(6);
+        assertThat(simulation.sends).hasSize(capacity);
+        assertThat(simulation.peakCached).isEqualTo(capacity);
+
+        simulation.proofs.add("A");
+        simulation.runTicks(6);
+        assertThat(simulation.advanced).containsExactly("A");
+        assertThat(simulation.sends).hasSize(capacity + 1);
+        assertThat(simulation.peakCached).isEqualTo(capacity);
+        assertThat(simulation.invalidActions).isZero();
+    }
+
+    @Test
+    void repeatedTakeoversDoNotQueueSupersededGenerations() {
+        var simulation = new DispatchSimulation(Duration.ofMillis(1500), 4, "A", "B");
+        // Simulate an authoritative guard that withholds SEND until after several lease turns.
+        simulation.sendAfter = Instant.EPOCH.plusMillis(10_100);
+        simulation.runTicks(60);
+
+        assertThat(simulation.generations).containsExactly(Map.entry("A", 6), Map.entry("B", 1));
+        assertThat(simulation.sends).containsExactly(Map.entry("A", 1), Map.entry("B", 1));
+        assertThat(simulation.duplicateCachedOrders).isFalse();
+        assertThat(simulation.invalidActions).isZero();
+        assertThat(simulation.peakCached).isLessThanOrEqualTo(4);
+    }
+
+    @Test
+    void ttlExpiryBetweenDiscoveryAndExecutionDoesNotRunTheClaim() {
+        var simulation = new DispatchSimulation(Duration.ofMillis(1500), 1, "A");
+        simulation.expireOnClaim = true;
+        simulation.runTicks(3);
+
+        assertThat(simulation.generations).containsExactly(Map.entry("A", 1));
+        assertThat(simulation.sends).isEmpty();
+        verify(runner, never()).runOnce(org.mockito.ArgumentMatchers.any());
+    }
+
+    private final class DispatchSimulation {
+        private final Instant start = Instant.EPOCH;
+        private Instant now = start;
+        private Instant ttl = start.plusSeconds(90);
+        private final ArrayDeque<ForwardClaim> cache = new ArrayDeque<>();
+        private final Map<String, ForwardClaim> owners = new LinkedHashMap<>();
+        private final Map<String, Integer> generations = new LinkedHashMap<>();
+        private final Map<String, Instant> acquiredAt = new LinkedHashMap<>();
+        private final Map<String, Integer> sends = new LinkedHashMap<>();
+        private final ForwardDispatcher dispatcher;
+        private final Set<String> proofs = new HashSet<>();
+        private final Set<String> advanced = new HashSet<>();
+        private Instant sendAfter = Instant.EPOCH;
+        private boolean duplicateCachedOrders;
+        private boolean expireOnClaim;
+        private int peakCached;
+        private int invalidActions;
+        private int claimsOnDifferentTicks;
+
+        DispatchSimulation(Duration lease, int capacity, String... orders) {
+            dispatcher = new ForwardDispatcher(runner, sagas, Duration.ofSeconds(1), lease, Duration.ofSeconds(1), capacity);
+            ReflectionTestUtils.setField(dispatcher, "running", true);
+            when(runner.claimNext(lease)).thenAnswer(invocation -> {
+                for (String order : orders) {
+                    if (sends.containsKey(order) || !now.isBefore(ttl)) continue;
+                    var old = owners.get(order);
+                    if (old != null && live(old)) continue;
+                    int generation = generations.merge(order, 1, Integer::sum);
+                    var handle = new ForwardClaim(order, new Claim(UUID.randomUUID(), generation, now.plus(lease)));
+                    owners.put(order, handle);
+                    acquiredAt.put(order, now);
+                    if (expireOnClaim) ttl = now;
+                    return Optional.of(handle);
+                }
+                return Optional.empty();
+            });
+            when(sagas.isLiveForwardClaim(org.mockito.ArgumentMatchers.any()))
+                    .thenAnswer(invocation -> live(invocation.getArgument(0)));
+            when(runner.runOnce(org.mockito.ArgumentMatchers.any())).thenAnswer(invocation -> {
+                ForwardClaim handle = invocation.getArgument(0);
+                if (!live(handle)) {
+                    invalidActions++;
+                    return ForwardRunner.Outcome.WAITING;
+                }
+                if (sends.containsKey(handle.orderId())) {
+                    if (!proofs.contains(handle.orderId())) return ForwardRunner.Outcome.WAITING;
+                    advanced.add(handle.orderId());
+                    return ForwardRunner.Outcome.ADVANCED;
+                }
+                if (now.isBefore(sendAfter)) return ForwardRunner.Outcome.WAITING;
+                if (!now.equals(acquiredAt.get(handle.orderId()))) claimsOnDifferentTicks++;
+                sends.merge(handle.orderId(), 1, Integer::sum);
+                return ForwardRunner.Outcome.OBSERVED;
+            });
+        }
+
+        private boolean live(ForwardClaim handle) {
+            return !advanced.contains(handle.orderId()) && now.isBefore(ttl) && now.isBefore(handle.claim().leaseUntil())
+                    && handle.equals(owners.get(handle.orderId()));
+        }
+
+        private void runTicks(int count) {
+            for (int tick = 0; tick < count; tick++) {
+                ReflectionTestUtils.invokeMethod(dispatcher, "tick", cache);
+                peakCached = Math.max(peakCached, cache.size());
+                duplicateCachedOrders |= cache.stream().map(ForwardClaim::orderId).distinct().count() != cache.size();
+                now = now.plusMillis(1010);
+            }
+        }
     }
 
     private ForwardDispatcher dispatcher(Duration drain) {

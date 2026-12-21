@@ -22,6 +22,7 @@ final class ForwardDispatcher implements SmartLifecycle {
     private final int capacity;
     private final Object admission = new Object();
     private volatile boolean running;
+    private boolean discoveryTurn = true;
     private ScheduledThreadPoolExecutor executor;
     private ScheduledFuture<?> task;
 
@@ -45,6 +46,7 @@ final class ForwardDispatcher implements SmartLifecycle {
             // Handles are a bounded cache of claims this execution actually acquired.
             // A restart starts with an empty cache and never reconstitutes old authority.
             var claims = new ArrayDeque<ForwardClaim>();
+            discoveryTurn = true;
             executor = new ScheduledThreadPoolExecutor(1, action -> {
                 var thread = new Thread(action, "order-forward-dispatcher");
                 thread.setDaemon(true);
@@ -58,24 +60,56 @@ final class ForwardDispatcher implements SmartLifecycle {
 
     private void tick(ArrayDeque<ForwardClaim> claims) {
         if (!admit()) return;
+        // Alternate when both kinds of work are available; use the other turn if idle.
+        boolean triedDiscovery = discoveryTurn && claims.size() < capacity;
+        if (triedDiscovery && discoverAndRun(claims)) {
+            discoveryTurn = false;
+            return;
+        }
+
+        // A discarded handle uses no action slot. Each discard shrinks this bounded queue.
+        while (admit() && !claims.isEmpty()) {
+            if (runClaim(claims, claims.removeFirst())) {
+                discoveryTurn = true;
+                return;
+            }
+        }
+
+        if (!triedDiscovery && admit() && discoverAndRun(claims)) {
+            discoveryTurn = false;
+        }
+    }
+
+    private boolean discoverAndRun(ArrayDeque<ForwardClaim> claims) {
         try {
-            if (claims.size() < capacity) runner.claimNext(lease).ifPresent(claims::addLast);
+            var claimed = runner.claimNext(lease);
+            if (claimed.isEmpty()) return false;
+
+            // A successor must run on this tick. Drop any superseded local handle
+            // for this Order before the new handle can enter the continuation queue.
+            var handle = claimed.get();
+            claims.removeIf(previous -> previous.orderId().equals(handle.orderId()));
+            if (admit()) runClaim(claims, handle);
+            return true;
         } catch (RuntimeException failure) {
             LOG.warn("Forward discovery failed ({})", failure.getClass().getSimpleName());
+            return false;
         }
-        if (claims.isEmpty() || !admit()) return;
+    }
 
-        var handle = claims.removeFirst();
+    private boolean runClaim(ArrayDeque<ForwardClaim> claims, ForwardClaim handle) {
         boolean retain = true;
         try {
             retain = sagas.isLiveForwardClaim(handle);
-            if (retain && admit()) runner.runOnce(handle);
+            if (!retain) return false;
+            if (admit()) runner.runOnce(handle);
         } catch (RuntimeException failure) {
             LOG.warn("Forward action failed ({})", failure.getClass().getSimpleName());
         } finally {
-            // A transient database error or WAITING outcome cannot invalidate a persisted claim.
+            // A transient read failure or WAITING outcome cannot invalidate a persisted claim.
             if (retain) claims.addLast(handle);
         }
+        return true;
     }
 
     private boolean admit() {
