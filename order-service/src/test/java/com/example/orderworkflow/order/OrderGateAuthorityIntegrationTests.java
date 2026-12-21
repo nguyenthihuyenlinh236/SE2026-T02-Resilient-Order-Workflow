@@ -341,7 +341,7 @@ class OrderGateAuthorityIntegrationTests {
     }
 
     @Test
-    void expiredUnknownCaptureAllowsOnlyTechnicalClosure() throws Exception {
+    void expiredUnknownCaptureRejectsLegacyUnboundClosure() throws Exception {
         var f = order();
         var capture = capture(f);
         send(step(capture.intent()), f.claim());
@@ -364,9 +364,9 @@ class OrderGateAuthorityIntegrationTests {
                 "intentId", capture.intent().id().toString(), "commandId", capture.intent().commandId().toString(),
                 "attemptId", attempt.toString(), "obligationId", obligation.toString(),
                 "ownerPrincipalId", f.owner(), "payloadHash", HASH));
-        send(step(closure), current);
+        assertThatThrownBy(() -> send(step(closure), current)).hasMessageContaining("no current dispatch right");
         assertThat(decide(invocation(f, closure, current, "tx-closure", PAYMENT, attempt)).decision())
-                .isEqualTo("ACCEPTED");
+                .isEqualTo("DENIED");
         assertThat(machine.claimExpired(f.orderId(), current.token(), current.generation())).isNull();
         assertThat(jdbc.queryForObject("SELECT branch FROM sagas WHERE order_id=?", String.class, f.orderId()))
                 .isEqualTo("SUCCESS");
@@ -1791,9 +1791,8 @@ class OrderGateAuthorityIntegrationTests {
         assertThat(evidence.intake(PAYMENT, evidenceKey(closed), wire(closed), facts ->
                 Optional.of(new JournalSnapshot(facts, capture.intent().key(), null, journal,
                         tombstone(capture, 8)))).disposition()).isEqualTo(Disposition.ACCEPTED);
-        var expiry = machine.claimExpired(f.orderId(), current.token(), current.generation());
-        assertThat(expiry).isNotNull();
-        assertThat(expiry.generation()).isEqualTo(current.generation() + 1);
+        // This in-process legacy snapshot lacks a C/decision binding. It is historical only.
+        assertThat(machine.claimExpired(f.orderId(), current.token(), current.generation())).isNull();
     }
 
     private Tombstone tombstone(Capture c, long generation) {

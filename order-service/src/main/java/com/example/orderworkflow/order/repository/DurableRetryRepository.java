@@ -104,6 +104,24 @@ public class DurableRetryRepository {
     }
 
     private boolean recoverLocked(Step step, Owner owner) {
+        if (step.operation() == Operation.CLOSURE && step.generation() == owner.generation()
+                && step.waiter() != null) return false;
+        return resumeLocked(step, owner);
+    }
+
+    private boolean resumeLocked(Step step, Owner owner) {
+        var proof = confirmedEffect(step);
+        if (proof.isPresent()) {
+            if (step.generation() > owner.generation()) return false;
+            if (step.inFlight() != null) {
+                return step.generation() < owner.generation() && finish(step, owner, step.inFlight(),
+                        Observation.SUCCEEDED, proof.get(), null);
+            }
+            if (step.slot() == null) return false;
+            store(step, step.revision() + 1, owner.generation(),
+                    new Decision(Reason.FINAL_OUTCOME, null, step.state().unknownSince()));
+            return true;
+        }
         if (step.inFlight() != null) {
             // A current holder can still be sending. Only a fenced successor can resolve the gap.
             return step.generation() != owner.generation() && finish(step, owner, step.inFlight(),
@@ -200,7 +218,8 @@ public class DurableRetryRepository {
         if (found.isEmpty()) return result(RecoveryDisposition.CANDIDATE_CHANGED);
         var step = found.get();
         if (step.generation() > saga.claim().generation()) return result(RecoveryDisposition.CANDIDATE_CHANGED);
-        if (finalEvidence(step)) return result(RecoveryDisposition.FINAL_EVIDENCE);
+        // A corroborated EFFECT_FOUND still needs to drain C under the ownership checks below.
+        if (evidence(step, null, null)) return result(RecoveryDisposition.FINAL_EVIDENCE);
         if (current) {
             if (step.generation() == currentOwner.generation()) {
                 if (step.inFlight() != null) return result(RecoveryDisposition.CURRENT_IN_FLIGHT);
@@ -208,7 +227,7 @@ public class DurableRetryRepository {
                     return result(RecoveryDisposition.LIVE_WAITER);
                 }
             }
-            return result(recoverLocked(step, currentOwner) ? RecoveryDisposition.RECOVERED : RecoveryDisposition.NO_CHANGE);
+            return result(resumeLocked(step, currentOwner) ? RecoveryDisposition.RECOVERED : RecoveryDisposition.NO_CHANGE);
         }
         if (step.slot() == null && step.inFlight() == null) return result(RecoveryDisposition.NO_CHANGE);
         var claim = persistence.replaceClaim(saga, UUID.randomUUID(), lease);
@@ -259,7 +278,16 @@ public class DurableRetryRepository {
         return action == Action.PAYMENT_FAST_QUERY || action == Action.PAYMENT_SLOW_QUERY;
     }
 
+    @org.springframework.beans.factory.annotation.Value("${order.closure.enabled:false}")
+    private boolean closureEnabled;
+
     private boolean executable(Step step) {
+        if (step.operation() == Operation.CLOSURE) {
+            if (!closureEnabled) return false;
+            var history = new ClosureHistory(jdbc, json);
+            history.load(step.intentId(), false, true);
+            if (!history.canSend(step.intentId(), step.saga().claim().generation())) return false;
+        }
         Action action = step.slot().action();
         if (action == Action.SEND) {
             return step.state().sends() < 5 && sagas.findDurableDispatch(step.id(), step.saga())
@@ -352,7 +380,10 @@ public class DurableRetryRepository {
             // R1 reaches background SEND only after the shared SEND budget is exhausted.
             decision = new Decision(decision.reason(), null, decision.unknownSince());
         }
-        if (finalEvidence(step) && decision.slot() != null) {
+        // A delayed transport observation must not leave a verified pair awaiting another proof.
+        if (observation == Observation.UNKNOWN && confirmedEffect(step).isPresent()) {
+            decision = new Decision(Reason.FINAL_OUTCOME, null, decision.unknownSince());
+        } else if (decision.slot() != null && finalEvidence(step)) {
             decision = new Decision(Reason.AWAIT_VERIFIED_EVIDENCE, null, decision.unknownSince());
         }
         jdbc.update("""
@@ -421,7 +452,40 @@ public class DurableRetryRepository {
     }
 
     private boolean finalEvidence(Step step) {
-        return evidence(step, null, null);
+        return evidence(step, null, null) || confirmedEffect(step).isPresent();
+    }
+
+    // Only the C retry is complete. Its receipt cannot stand in for the independent O result.
+    private Optional<UUID> confirmedEffect(Step step) {
+        if (step.operation() != Operation.CLOSURE) return Optional.empty();
+        return jdbc.query("""
+                SELECT c.evidence_id FROM closure_dispatch_bindings b
+                JOIN closure_evidence_bindings l USING(c_intent_id)
+                JOIN verified_evidence c ON c.evidence_id=l.evidence_id
+                JOIN verified_evidence o ON o.intent_id=b.o_intent_id AND o.command_id=b.o_command_id
+                    AND o.command_payload_hash=b.original_payload_hash AND o.operation=b.original_operation
+                    AND o.order_id=b.order_id AND o.source_service=b.destination_service
+                    AND o.payment_attempt_id IS NOT DISTINCT FROM b.attempt_id
+                WHERE b.c_intent_id=? AND b.c_command_id=? AND b.closure_key=? AND b.original_payload_hash=?
+                  AND b.order_id=? AND c.status='EFFECT_FOUND' AND c.closure_closed_at IS NOT NULL
+                  AND c.order_id=b.order_id AND c.operation=b.original_operation
+                  AND c.payment_attempt_id IS NOT DISTINCT FROM b.attempt_id
+                  AND c.resource_id IS NOT DISTINCT FROM b.resource_id
+                  AND c.evidence_hash IS NOT NULL AND o.evidence_hash IS NOT NULL AND o.closure_id IS NULL
+                  AND ((o.resource_id=b.resource_id AND o.entity_id=b.resource_id AND (
+                         (o.operation='COMMIT' AND o.status='COMMITTED' AND c.closure_effect_id=o.payload->>'commitId')
+                      OR (o.operation='RESERVE' AND o.status='RESERVED' AND c.closure_effect_id=b.resource_id)
+                      OR (o.operation='CANCEL' AND o.status='CANCELLATION_RECORDED' AND c.closure_effect_id=b.resource_id)))
+                    OR (o.operation='CAPTURE' AND o.status='SUCCEEDED' AND o.entity_id=b.attempt_id::text
+                        AND o.payload->>'debitEvidence'='POSTED' AND c.closure_effect_id=o.payload->>'paymentId'
+                        AND (o.resource_id IS NULL OR o.resource_id=c.closure_effect_id)))
+                  AND NOT EXISTS (SELECT FROM closure_evidence_bindings other
+                      JOIN verified_evidence conflicting USING(evidence_id)
+                      WHERE other.c_intent_id=b.c_intent_id AND conflicting.status='EFFECT_FOUND'
+                        AND conflicting.closure_effect_id IS DISTINCT FROM c.closure_effect_id)
+                ORDER BY c.closure_generation DESC,c.evidence_id LIMIT 1
+                """, (rs, n) -> rs.getObject(1, UUID.class), step.intentId(), step.commandId(), step.key(),
+                step.hash(), step.orderId()).stream().findFirst();
     }
 
     private boolean verifiedOutcome(Step step, UUID id, Observation observation) {
@@ -436,12 +500,19 @@ public class DurableRetryRepository {
             case CAPTURE, REFUND -> "SUCCEEDED";
             case CLOSURE -> "NO_EFFECT";
         };
-        return evidence(step, id, expected);
+        return evidence(step, id, expected) || confirmedEffect(step).filter(id::equals).isPresent();
     }
 
     private boolean evidence(Step step, UUID id, String status) {
+        if (step.operation()==Operation.CLOSURE) {
+            return jdbc.queryForObject("""
+                    SELECT EXISTS(SELECT FROM covered_order_evidence e JOIN closure_evidence_bindings l USING(evidence_id)
+                    WHERE l.c_intent_id=? AND e.status='NO_EFFECT' AND (?::uuid IS NULL OR e.evidence_id=?)
+                      AND (?::text IS NULL OR e.status=?))
+                    """,Boolean.class,step.intentId(),id,id,status,status);
+        }
         return Boolean.TRUE.equals(jdbc.queryForObject("""
-                SELECT EXISTS(SELECT 1 FROM verified_evidence WHERE intent_id=? AND command_id=?
+                SELECT EXISTS(SELECT 1 FROM covered_order_evidence WHERE intent_id=? AND command_id=?
                     AND command_payload_hash=? AND evidence_hash IS NOT NULL
                     AND status NOT IN ('UNKNOWN','IN_PROGRESS','EFFECT_UNRESOLVED','EFFECT_FOUND')
                     AND (?::uuid IS NULL OR evidence_id=?) AND (?::text IS NULL OR status=?))
