@@ -84,8 +84,11 @@ final class OrdinaryRecoveryHintQueue {
                                 break;
                             }
                             ready.put(candidate, sampledBy);
-                        } else if (future.size() < settings.futureCapacity()
-                                && hint.waitForLease().compareTo(fallback) < 0) {
+                        } else if (hint.waitForLease().compareTo(fallback) < 0) {
+                            if (future.size() == settings.futureCapacity()) {
+                                classified = false;
+                                break;
+                            }
                             // Convert a DB-relative duration conservatively at receipt.
                             future.put(candidate, sampledBy + hint.waitForLease().toNanos());
                         }

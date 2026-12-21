@@ -29,6 +29,7 @@ import static org.mockito.ArgumentMatchers.nullable;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoMoreInteractions;
 import static org.mockito.Mockito.when;
 
 class OrdinaryRecoveryHintQueueTests {
@@ -37,6 +38,63 @@ class OrdinaryRecoveryHintQueueTests {
     private final AtomicLong clock = new AtomicLong();
     private final OrdinaryRecoveryDiscovery source = mock(OrdinaryRecoveryDiscovery.class);
     private final List<RecoveryCandidate> admitted = new ArrayList<>();
+
+    @Test
+    void fullFutureQueueResumesBeforeUnretainedKeyWithinSameFence() {
+        var queue = singleFutureSlot();
+        when(source.fence()).thenReturn(id(6));
+        when(source.chunk(null, id(6), 2)).thenReturn(List.of(future(1, 4), future(2, 1)));
+        when(source.chunk(id(1), id(6), 2)).thenReturn(List.of(ready(2), skip(3)));
+        when(source.chunk(id(3), id(6), 2)).thenReturn(List.of(skip(4), skip(5)));
+        when(source.chunk(id(5), id(6), 2)).thenReturn(List.of(skip(6)));
+
+        tick(queue);
+        assertThat(admitted).isEmpty();
+        verify(source).chunk(null, id(6), 2);
+        verify(source).fence();
+        verifyNoMoreInteractions(source);
+
+        clock.set(Duration.ofSeconds(4).toNanos());
+        queue.execute(() -> true, false, FALLBACK, this::admit, c -> {});
+        assertThat(admitted).containsExactly(candidate(1));
+        clock.set(FALLBACK.toNanos());
+        tick(queue);
+        verify(source).chunk(id(1), id(6), 2);
+        verify(source).chunk(id(3), id(6), 2);
+        assertThat(admitted).containsExactly(candidate(1), candidate(2));
+        tick(queue);
+        verify(source).chunk(id(5), id(6), 2);
+        verify(source).fence();
+        verifyNoMoreInteractions(source);
+        assertThat(admitted).containsExactly(candidate(1), candidate(2));
+    }
+
+    @Test
+    void fullFutureQueueStillClassifiesCachedAndOutOfWindowHints() {
+        var queue = singleFutureSlot();
+        when(source.fence()).thenReturn(id(4));
+        when(source.chunk(null, id(4), 2)).thenReturn(List.of(future(1, 4), future(2, 5)));
+        when(source.chunk(id(2), id(4), 2)).thenReturn(List.of(future(3, 6), skip(4)));
+        tick(queue);
+        tick(queue);
+        verify(source, times(2)).chunk(id(2), id(4), 2);
+        clock.set(FALLBACK.toNanos());
+        queue.execute(() -> true, false, FALLBACK, this::admit, c -> {});
+        assertThat(admitted).containsExactly(candidate(1));
+    }
+
+    private OrdinaryRecoveryHintQueue singleFutureSlot() {
+        return new OrdinaryRecoveryHintQueue(source,
+                new OrdinaryRecoveryHintQueue.Settings(2, 2, 4, 1, 2, 4, BUDGET, BUDGET), clock::get);
+    }
+
+    private static OrdinaryRecoveryDiscovery.Hint future(int n, int seconds) {
+        return new OrdinaryRecoveryDiscovery.Hint(id(n), candidate(n), Duration.ofSeconds(seconds));
+    }
+
+    private static OrdinaryRecoveryDiscovery.Hint skip(int n) {
+        return new OrdinaryRecoveryDiscovery.Hint(id(n), null, Duration.ZERO);
+    }
 
     @Test
     void preservesFirstUnadmittedKeyAndWrapsOnlyAfterFence() {
