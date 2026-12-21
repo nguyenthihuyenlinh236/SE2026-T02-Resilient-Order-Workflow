@@ -7,6 +7,7 @@ import org.slf4j.LoggerFactory;
 import org.springframework.context.SmartLifecycle;
 
 final class InventoryEvidenceDeliveryWorker implements SmartLifecycle {
+    static final long SHUTDOWN_SECONDS = 7;
     private static final Logger LOG = LoggerFactory.getLogger(InventoryEvidenceDeliveryWorker.class);
     private final Object lock = new Object();
     private final Runnable verifyAdmission;
@@ -97,7 +98,7 @@ final class InventoryEvidenceDeliveryWorker implements SmartLifecycle {
                 running = false;
                 long now = System.nanoTime();
                 grace = now + TimeUnit.SECONDS.toNanos(6);
-                deadline = now + TimeUnit.SECONDS.toNanos(7);
+                deadline = now + TimeUnit.SECONDS.toNanos(SHUTDOWN_SECONDS);
                 epoch.shutdown();
             }
             gracefulUntil = grace;

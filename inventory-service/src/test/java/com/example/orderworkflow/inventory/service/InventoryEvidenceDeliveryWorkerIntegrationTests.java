@@ -36,7 +36,10 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.springframework.beans.factory.config.DestructionAwareBeanPostProcessor;
+import org.springframework.beans.factory.support.DefaultListableBeanFactory;
 import org.springframework.boot.WebApplicationType;
+import org.springframework.context.event.ContextClosedEvent;
 import org.springframework.boot.builder.SpringApplicationBuilder;
 import org.springframework.boot.test.context.runner.ApplicationContextRunner;
 import org.springframework.jdbc.core.JdbcTemplate;
@@ -184,16 +187,26 @@ class InventoryEvidenceDeliveryWorkerIntegrationTests {
         assertThat(starts.get()).isEqualTo(2);
     }
 
+    @ParameterizedTest
+    @ValueSource(strings = {"0s", "-1s", "6999ms", "7", "junk", ""})
+    void shortOrInvalidShutdownPhaseFailsBeforeWorkerRegistration(String timeout) {
+        var runner = new ApplicationContextRunner()
+                .withUserConfiguration(InventoryEvidenceSchedulingConfiguration.class)
+                .withInitializer(context -> context.getEnvironment()
+                        .setActiveProfiles(InventoryEvidenceSchedulingConfiguration.PROFILE))
+                .withPropertyValues("spring.lifecycle.timeout-per-shutdown-phase=" + timeout);
+        runner.run(context -> assertThat(context).doesNotHaveBean(InventoryEvidenceDeliveryWorker.class));
+        runner.withPropertyValues(PREFIX + "autonomous-enabled=true", PREFIX + "fixture-sender-enabled=true",
+                        PREFIX + "fixture-enqueue-enabled=true", "spring.flyway.enabled=false", "spring.sql.init.mode=never")
+                .run(context -> assertThat(context.getStartupFailure())
+                        .hasStackTraceContaining("spring.lifecycle.timeout-per-shutdown-phase"));
+    }
+
     @Test
-    void dedicatedPostgresAndHttpsDeliverAutomaticallyAcrossContexts() throws Exception {
-        String localPort = System.getenv("INVENTORY_AUTONOMOUS_TEST_PG_PORT");
-        if (localPort != null) {
-            exercise(Integer.parseInt(localPort), "agent", "");
-        } else {
-            try (var postgres = new PostgreSQLContainer<>("postgres:16")) {
-                postgres.start();
-                exercise(postgres.getMappedPort(5432), postgres.getUsername(), postgres.getPassword());
-            }
+    void dedicatedPostgresAndBlockedHttpsDrainBeforeContextDestroysDependencies() throws Exception {
+        try (var postgres = new PostgreSQLContainer<>("postgres:16")) {
+            postgres.start();
+            exercise(postgres.getMappedPort(5432), postgres.getUsername(), postgres.getPassword());
         }
     }
 
@@ -225,6 +238,8 @@ class InventoryEvidenceDeliveryWorkerIntegrationTests {
             relay.setHttpsConfigurator(new HttpsConfigurator(tls));
             var posts = new AtomicInteger();
             var gets = new AtomicInteger();
+            var postBlocked = new CountDownLatch(1);
+            var releasePost = new CountDownLatch(1);
             var envelope = new AtomicReference<String>();
             relay.createContext("/internal/v1/saga/evidence", exchange -> {
                 try (exchange) {
@@ -235,7 +250,12 @@ class InventoryEvidenceDeliveryWorkerIntegrationTests {
                     if ("POST".equals(exchange.getRequestMethod())) {
                         posts.incrementAndGet();
                         envelope.set(new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8));
-                        exchange.sendResponseHeaders(503, -1);
+                        postBlocked.countDown();
+                        try {
+                            releasePost.await(10, TimeUnit.SECONDS);
+                        } catch (InterruptedException interrupted) {
+                            Thread.currentThread().interrupt();
+                        }
                     } else {
                         gets.incrementAndGet();
                         var json = new ObjectMapper();
@@ -289,17 +309,56 @@ class InventoryEvidenceDeliveryWorkerIntegrationTests {
                         .isTrue();
                 admission.verifyDatabase(pool);
                 Flyway.configure().dataSource(pool).load().migrate();
-                try (var first = application(pool, admission, keyFile)) {
-                    jdbc.update("""
-                            INSERT INTO inventory(product_id, sku, store_id, product_name, on_hand_quantity)
-                            VALUES (?, 'SKU', 'STORE', 'Item', 10)
-                            """, UUID.randomUUID());
-                    var command = new CommandIdentity("RESERVE", "ORD-1", "RES-1", UUID.randomUUID().toString(),
-                            UUID.randomUUID().toString(), "reserve:ORD-1:v1", "a".repeat(64), "canonical-v1");
-                    first.getBean(InventoryForwardService.class).reserve(new Reserve(command, "b".repeat(64),
-                            new ReserveRequest("ORD-1", "RES-1", "STORE", List.of(new Item("SKU", 3))),
-                            new Fence("original-trace", UUID.randomUUID(), 1)));
-                    await(Duration.ofSeconds(8), () -> posts.get() == 1);
+                try (var closingPool = pool(url, name, secret)) {
+                    var closingAdmission = new Admission(closingPool, url, identity, origin, "harness", token,
+                            keys.getCertificate("fixture"));
+                    var destroyed = new AtomicReference<String>();
+                    var closeStarted = new CountDownLatch(1);
+                    try (var first = application(closingPool, closingAdmission, keyFile, context -> {
+                        context.addApplicationListener(event -> {
+                            if (event instanceof ContextClosedEvent) closeStarted.countDown();
+                        });
+                        var registry = (DefaultListableBeanFactory) context.getBeanFactory();
+                        registry.registerDisposableBean("dataSource", closingPool::close);
+                        registry.addBeanPostProcessor(new DestructionAwareBeanPostProcessor() {
+                            @Override
+                            public void postProcessBeforeDestruction(Object bean, String beanName) {
+                                if (bean instanceof InventoryEvidenceHttpsClient) {
+                                    var state = new JdbcTemplate(closingPool).queryForObject(
+                                            "SELECT state || ':' || next_action FROM inventory_evidence_delivery",
+                                            String.class);
+                                    destroyed.set(state);
+                                }
+                            }
+                        });
+                    })) {
+                        jdbc.update("""
+                                INSERT INTO inventory(product_id, sku, store_id, product_name, on_hand_quantity)
+                                VALUES (?, 'SKU', 'STORE', 'Item', 10)
+                                """, UUID.randomUUID());
+                        var command = new CommandIdentity("RESERVE", "ORD-1", "RES-1", UUID.randomUUID().toString(),
+                                UUID.randomUUID().toString(), "reserve:ORD-1:v1", "a".repeat(64), "canonical-v1");
+                        first.getBean(InventoryForwardService.class).reserve(new Reserve(command, "b".repeat(64),
+                                new ReserveRequest("ORD-1", "RES-1", "STORE", List.of(new Item("SKU", 3))),
+                                new Fence("original-trace", UUID.randomUUID(), 1)));
+                        var worker = first.getBean(InventoryEvidenceDeliveryWorker.class);
+                        assertThat(postBlocked.await(8, TimeUnit.SECONDS)).isTrue();
+                        var closer = java.util.concurrent.Executors.newSingleThreadExecutor();
+                        try {
+                            var closed = closer.submit(first::close);
+                            assertThat(closeStarted.await(2, TimeUnit.SECONDS)).isTrue();
+                            assertThat(closed.isDone()).isFalse();
+                            assertThat(closingPool.isClosed()).isFalse();
+                            assertThat(destroyed.get()).isNull();
+                            closed.get(8, TimeUnit.SECONDS);
+                            assertThat(worker.isRunning()).isFalse();
+                            assertThat(destroyed.get()).isEqualTo("PENDING:GET");
+                            assertThat(closingPool.isClosed()).isTrue();
+                        } finally {
+                            releasePost.countDown();
+                            closer.shutdownNow();
+                        }
+                    }
                 }
                 var before = businessSnapshot(jdbc);
                 var secondAdmission = new Admission(second, url, identity, origin, "harness", token,
@@ -332,6 +391,12 @@ class InventoryEvidenceDeliveryWorkerIntegrationTests {
 
     private static org.springframework.context.ConfigurableApplicationContext application(
             HikariDataSource pool, Admission admission, Path keyFile) {
+        return application(pool, admission, keyFile, context -> {});
+    }
+
+    private static org.springframework.context.ConfigurableApplicationContext application(
+            HikariDataSource pool, Admission admission, Path keyFile,
+            org.springframework.context.ApplicationContextInitializer<org.springframework.context.ConfigurableApplicationContext> fixture) {
         return new SpringApplicationBuilder(InventoryServiceApplication.class).web(WebApplicationType.NONE)
                 .profiles(InventoryEvidenceSchedulingConfiguration.PROFILE)
                 .initializers(context -> {
@@ -344,7 +409,9 @@ class InventoryEvidenceDeliveryWorkerIntegrationTests {
                             "fixtureOrderGate", OrderGateClient.class, () -> mock(OrderGateClient.class),
                             definition -> definition.setPrimary(true));
                 })
+                .initializers(fixture)
                 .run("--spring.flyway.enabled=false", "--spring.sql.init.mode=never",
+                        "--spring.lifecycle.timeout-per-shutdown-phase=7s",
                         "--management.health.rabbit.enabled=false",
                         "--" + PREFIX + "autonomous-enabled=true", "--" + PREFIX + "fixture-sender-enabled=true",
                         "--" + PREFIX + "fixture-enqueue-enabled=true",

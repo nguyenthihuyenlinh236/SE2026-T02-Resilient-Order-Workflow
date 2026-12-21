@@ -3,6 +3,7 @@ package com.example.orderworkflow.inventory.service;
 import com.zaxxer.hikari.HikariDataSource;
 import java.net.URI;
 import java.sql.SQLException;
+import java.time.Duration;
 import java.security.KeyStore;
 import java.security.KeyStoreException;
 import java.security.cert.Certificate;
@@ -10,6 +11,8 @@ import java.util.Objects;
 import java.util.regex.Pattern;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.beans.factory.config.ConfigurableListableBeanFactory;
+import org.springframework.boot.autoconfigure.context.LifecycleProperties;
+import org.springframework.boot.context.properties.bind.Binder;
 import org.springframework.boot.ssl.SslBundles;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Condition;
@@ -27,6 +30,7 @@ import javax.sql.DataSource;
 @Conditional(InventoryEvidenceSchedulingConfiguration.Enabled.class)
 class InventoryEvidenceSchedulingConfiguration {
     static final String PREFIX = "inventory.evidence-delivery.";
+    static final String PHASE_TIMEOUT = "spring.lifecycle.timeout-per-shutdown-phase";
     static final String PROFILE = "inventory-evidence-autonomous-it";
 
     static final class Enabled implements Condition {
@@ -47,6 +51,14 @@ class InventoryEvidenceSchedulingConfiguration {
                 || environment.containsProperty("spring.flyway.user")
                 || environment.containsProperty("spring.flyway.password"))) {
             throw denied();
+        }
+        if (autonomous) {
+            var configuredTimeout = Binder.get(environment).bind(PHASE_TIMEOUT, Duration.class);
+            var timeout = configuredTimeout.orElseGet(() -> new LifecycleProperties().getTimeoutPerShutdownPhase());
+            if ((environment.containsProperty(PHASE_TIMEOUT) && !configuredTimeout.isBound())
+                    || timeout.compareTo(Duration.ofSeconds(InventoryEvidenceDeliveryWorker.SHUTDOWN_SECONDS)) < 0) {
+                throw new IllegalStateException(PHASE_TIMEOUT + " must be at least 7s for Inventory Evidence");
+            }
         }
         return autonomous;
     }
