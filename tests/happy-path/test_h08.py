@@ -237,6 +237,16 @@ class HarnessTests(unittest.TestCase):
                                  command_id=k, verified=True, attempt_id="a")
                             for k in ("RESERVE", "CAPTURE", "COMMIT", "CONFIRM")]
         evidence.hp1(trace)
+        for value in (False, None, 0, 1, "false", "FAIL", "BLOCKED", "NOT_RUN"):
+            for index, effect in enumerate(trace["effects"][:3]):
+                with self.subTest(operation=effect["kind"], verified=value):
+                    effects = trace["effects"].copy()
+                    effects[index] = dict(effect, verified=value)
+                    with self.assertRaisesRegex(ValueError, "^authority$"):
+                        evidence.hp1(dict(trace, effects=effects))
+            with self.subTest(replay_unchanged=value), self.assertRaisesRegex(ValueError, "^terminal$"):
+                evidence.hp1(dict(trace, replay_unchanged=value))
+
         for bad in [dict(owner_poll="BLOCKED"), dict(owner_poll="NOT_RUN"), dict(owner_poll="FAIL"), dict(debits=2), dict(confirmed_at=trace["expire_at"]),
                     dict(effects=trace["effects"][::-1])]:
             with self.assertRaises(ValueError):

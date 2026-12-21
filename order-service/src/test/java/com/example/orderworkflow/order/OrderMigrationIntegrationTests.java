@@ -378,8 +378,9 @@ class OrderMigrationIntegrationTests {
 
             var after = configuration.target(MigrationVersion.LATEST).load();
             after.migrate();
-            assertThat(after.info().current().getVersion()).isEqualTo(MigrationVersion.fromVersion("13"));
+            assertThat(after.info().current().getVersion()).isEqualTo(MigrationVersion.fromVersion("14"));
             after.validate();
+            assertThat(count(statement, "SELECT count(*) FROM information_schema.tables WHERE table_schema=current_schema() AND table_name IN ('closure_dispatch_bindings','closure_dispatch_sends','closure_gate_bindings','closure_evidence_bindings')")).isEqualTo(4);
 
             assertThat(attemptState(statement)).isEqualTo(state);
             assertThat(count(statement, "SELECT count(*) FROM order_payment_attempt_requests")).isZero();

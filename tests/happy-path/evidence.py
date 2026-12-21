@@ -18,11 +18,11 @@ def hp1(trace):
     for effect in steps:
         require(effect["order_id"] == trace["order_id"] and
                 effect["correlation_id"] == trace["correlation_id"], "trace")
-    require(all(e["gate"] == "ACCEPTED" and e["command_id"] and e["verified"]
+    require(all(e["gate"] == "ACCEPTED" and e["command_id"] and e["verified"] is True
                 for e in steps[:3]), "authority")
     require(steps[1]["attempt_id"] and steps[1]["attempt_id"] == trace["attempt_id"], "attempt")
     require(trace["debits"] == trace["commits"] == trace["outbox_count"] == 1, "uniqueness")
-    require(trace["status"] == "CONFIRMED" and trace["event_id"] and trace["replay_unchanged"], "terminal")
+    require(trace["status"] == "CONFIRMED" and trace["event_id"] and trace["replay_unchanged"] is True, "terminal")
     require(datetime.fromisoformat(trace["confirmed_at"]) < datetime.fromisoformat(trace["expire_at"]), "TTL")
 
 

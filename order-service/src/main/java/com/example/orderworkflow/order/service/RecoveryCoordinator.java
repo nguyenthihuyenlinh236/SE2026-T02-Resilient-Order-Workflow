@@ -12,6 +12,7 @@ import com.example.orderworkflow.order.repository.DurableRetryRepository.Owner;
 import com.example.orderworkflow.order.repository.DurableRetryRepository.RecoveryCandidate;
 import com.example.orderworkflow.order.repository.DurableRetryRepository.RecoveryCursor;
 import com.example.orderworkflow.order.repository.DurableRetryRepository.RecoveryDisposition;
+import com.example.orderworkflow.order.repository.DurableRetryRepository.RecoveryResult;
 import com.example.orderworkflow.order.repository.DurableRetryRepository.StoppedExecution;
 import com.example.orderworkflow.order.repository.OrderStateRepository;
 import com.example.orderworkflow.order.repository.OrderStateRepository.ExhaustionCandidate;
@@ -78,6 +79,17 @@ public class RecoveryCoordinator {
             count++;
         }
         return new Page(List.copyOf(outcomes), null, Map.copyOf(acquired));
+    }
+
+    RecoveryResult admitOrdinaryHint(RecoveryCandidate candidate, Owner current, Duration lease) {
+        if (TransactionSynchronizationManager.isActualTransactionActive()) {
+            throw new IllegalStateException("Recovery admission requires committed discovery state");
+        }
+        try {
+            return retry.recoverCandidate(candidate, current, null, lease);
+        } catch (DataAccessException rejected) {
+            return new RecoveryResult(RecoveryDisposition.DATABASE_REJECTED, null);
+        }
     }
 
     public enum ExhaustionDisposition { SKIPPED, RESTORED, NO_CHANGE, DATABASE_REJECTED }

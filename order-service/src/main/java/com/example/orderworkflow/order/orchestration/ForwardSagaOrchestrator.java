@@ -9,7 +9,7 @@ import java.util.Optional;
 import java.util.UUID;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
 
-/** An explicitly constructed component. There is no production scheduler. */
+/** Performs one authorized forward SEND outside Order transactions. */
 public final class ForwardSagaOrchestrator {
     private final SagaRepository saga;
     private final SagaPersistenceRepository persistence;

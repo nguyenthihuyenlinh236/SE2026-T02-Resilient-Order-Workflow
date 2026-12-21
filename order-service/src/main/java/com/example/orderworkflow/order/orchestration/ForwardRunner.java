@@ -9,7 +9,7 @@ import java.util.Optional;
 import java.util.concurrent.Semaphore;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
 
-/** Caller-driven forward work. Recovery owns expired leases and all retry/query scheduling. */
+/** Caller-driven forward work. Recovery owns enrolled retry and query scheduling. */
 public final class ForwardRunner {
     public enum Outcome { BUSY, WAITING, OBSERVED, UNRESOLVED, ADVANCED }
 
@@ -29,7 +29,7 @@ public final class ForwardRunner {
         requireOutsideTransaction();
         if (!lane.tryAcquire()) return Optional.empty();
         try {
-            return saga.claimNextInitialReserve(lease);
+            return saga.claimNextForward(lease);
         } finally {
             lane.release();
         }
