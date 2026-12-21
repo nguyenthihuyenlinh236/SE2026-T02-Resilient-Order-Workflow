@@ -45,21 +45,37 @@ Các trường bắt buộc trừ event_id. Không cấp quyền bảng cho app.
 | binding bất biến | fingerprint SHA-256, byte_size bigint dương, event_id nullable đúng status, stable JSONB F02 gồm consumer, tuple có kiểu, digest và quan hệ broker, key_id, format_version 2. Giữ wire case, không fallback broker. |
 | state và audit | RESERVED với reserved_at, committed_at NULL. Chỉ chuyển một lần sang COMMITTED và điền committed_at. Lưu terminal fence, không TTL, release, reuse, chuyển chủ hay xóa. |
 
-**Thẩm quyền.** Chỉ cấp EXECUTE đúng chữ ký admit/finalize được duyệt, revoke PUBLIC
+**Thẩm quyền.** Chỉ cấp EXECUTE đúng chữ ký admit, finalize và helper kiểm fence cho từng role được duyệt, revoke PUBLIC
 cùng transaction, SQL tĩnh, định danh schema đầy đủ, search_path cố định pg_catalog, pg_temp.
 Role finalize riêng NOLOGIN chỉ có quyền tối thiểu để khóa/đọc binding, INSERT ref và
 chuyển trạng thái. App không là thành viên, không SET ROLE, không tự thay guard.
-Mọi INSERT vào quarantine phải qua guard DB chạy với quyền invoker để thấy effective role.
-Nếu raw_body_ref khác NULL, từ chối trừ bên trong finalize của role riêng với reservation
-chính xác, bất kể UUID, reason, namespace hay metadata khai báo. Không tin session flag.
-Chặn UPDATE/DELETE/bypass bằng phân quyền, không cấp thêm quyền bảng cho app.
-Mọi inline INSERT vẫn dùng XOR cũ nhưng phải lấy cùng khóa UUID rồi kiểm lại fence,
-từ chối UUID đã giữ. Cấm writer đặc quyền ngoài quy trình, kể cả import/restore khi đang phục vụ.
+Guard của mọi INSERT vào quarantine chạy `SECURITY INVOKER`. Guard kiểm tra effective
+role (`current_user`) trước khi gọi helper. Nếu `raw_body_ref` khác NULL, chỉ đường
+finalize của role riêng với reservation chính xác được ghi. Từ chối direct INSERT cả
+khi đổi UUID, reason, namespace, metadata hoặc đặt session flag. Không chuyển quyết định
+này vào helper đặc quyền. Chặn UPDATE/DELETE và writer ngoài quy trình, kể cả import/restore
+khi đang phục vụ.
+
+**Inline và quyền đọc fence.** Giữ XOR cũ. Guard không đọc trực tiếp bảng admission.
+Helper `SECURITY DEFINER` chỉ nhận UUID của row và trả boolean cho biết có fence
+RESERVED hoặc COMMITTED hay không. Không trả trạng thái cụ thể, row, binding hay token.
+Owner riêng NOLOGIN chỉ cần USAGE schema và SELECT cột `quarantine_id` trên bảng private
+vì mọi fence đều được giữ. Dùng SQL tĩnh, tên bảng đầy đủ schema và
+`search_path = pg_catalog, pg_temp`. Revoke PUBLIC và cấp `notification_app` chỉ EXECUTE
+đúng chữ ký helper trong cùng transaction. App không được SELECT bảng hoặc SET ROLE
+sang owner. Kết quả helper gọi riêng không cấp quyền ghi và không thay thế guard.
+
+**Snapshot sau khóa.** Với READ COMMITTED, guard inline và R đều lấy cùng advisory
+lock cấp transaction theo UUID, giữ tới commit/rollback. Sau khi lấy được khóa, guard
+gọi helper bằng statement riêng. Guard và helper dùng VOLATILE để truy vấn fence thấy
+snapshot mới sau khi chờ, không dùng snapshot của INSERT bên ngoài, kết quả trước khóa
+hoặc gộp lấy khóa và đọc trong một statement. Chỉ cho inline đi tiếp khi helper trả
+false. Có fence, NULL, lỗi, timeout hoặc không bảo đảm snapshot mới thì từ chối.
 
 **R — nhận quyền.** READ COMMITTED, lock_timeout và statement_timeout hữu hạn.
 Dùng chung transaction advisory lock theo UUID dẫn xuất (inline dùng UUID row), kể cả khi
-chưa có row. Va chạm khóa chỉ làm tăng chờ. Đọc lại bằng statement mới sau lock,
-kể cả trong đường inline. Kiểm tra fence, ref lịch sử theo UUID **hoặc** full W **hoặc**
+chưa có row. Va chạm khóa chỉ làm tăng chờ. Sau khóa, R dùng statement mới trong
+hàm VOLATILE để kiểm tra fence, ref lịch sử theo UUID **hoặc** full W **hoặc**
 locator kể cả khác PK, token đã dùng và tính hợp lệ namespace. Không chứng minh sạch,
 timeout hoặc conflict thì HOLD chung. Nếu sạch, INSERT RESERVED. Chỉ owner sống nhận
 xác nhận commit của lần cấp mới mới được I/O. Rollback chắc chắn trước cấp quyền cho
@@ -125,6 +141,9 @@ khi thiếu bằng chứng. Phải đạt toàn bộ oracle trước khi đề n
 | T16 | Restart mất token hoặc key, object sai version/hash. Không takeover, không ACK. |
 | T17 A/B | Khi chưa có admission tin cậy, A fresh và B redelivery mất object đã có ref đều phải tới guard. Locator vẫn vắng, 0 temp/write/link/publish/DML/ACK. A không có row mới, B giữ nguyên full row kể cả legacy, token mới/probe 0 hoặc MATCH_OWN. Đóng channel thấy giao lại. Chỉ A sạch sau admission mới chuyển sang T03. |
 | T18 | Crash sau publish hoặc sau F trước ACK, restore lệch DB/object/fence. Cô lập namespace, không ghi lại hoặc ACK theo W. |
-| T23 | Fresh và upgrade có legacy ref, thử quyền app, SET ROLE, session flag và direct INSERT khác UUID cùng locator. Chặn external ngoài finalize, inline độc lập vẫn hoạt động. |
+| T23 | NOT_RUN · Fresh và upgrade có legacy ref. Kết nối thực bằng `notification_app`, kiểm session_user và current_user. SELECT bảng fence và SET ROLE đặc quyền bị từ chối, EXECUTE helper đúng chữ ký thành công, PUBLIC không có EXECUTE. Inline sạch commit đúng một row XOR. Direct external INSERT khác UUID cùng locator bị chặn cả khi giả session flag. Dùng kết nối kiểm toán riêng xác nhận không phát sinh ref hoặc thay đổi fence. |
 | T24 | Temp/object không thấy ref nhưng có pending, UNKNOWN, backup hoặc hold. Bảo vệ orphan, không xóa. |
-| T25 | Hai connection PG với barrier trước và sau R commit. Lần lượt thử B direct external khác UUID cùng locator, inline cùng UUID, cùng W khác token, hai W đụng UUID, stale writer và R UNKNOWN. Direct luôn bị chặn. Inline thắng trước R thì R dừng. R thắng thì inline chờ rồi bị từ chối. Chỉ một owner được I/O, loser không ACK. R UNKNOWN không I/O, rollback chắc chắn mới được tranh lại. |
+| T25 | NOT_RUN · Hai kết nối READ COMMITTED đăng nhập `notification_app`, A gọi admit, B ghi trực tiếp. Dùng barrier và xác nhận bên chờ bị bên giữ khóa chặn bằng pg_blocking_pids trước khi cho commit. |
+| T25 · R trước | A giữ RESERVED chưa commit, B INSERT inline cùng UUID phải chờ. Sau A commit, B thấy fence mới và bị từ chối. Kết nối kiểm toán xác nhận một RESERVED, không có row inline. Ở hai lượt độc lập, B thử direct external khác UUID cùng locator trước hoặc sau R commit. Cả hai đều bị từ chối, không tạo ref. |
+| T25 · Inline trước | B giữ INSERT inline chưa commit, A phải chờ cùng khóa. Sau B commit, A đọc lại thấy row, dừng trước RESERVED và I/O. Giữ nguyên đúng một row inline, không có fence mới. |
+| T25 · Xung đột | Thử cùng W khác token, hai W đụng UUID và stale writer. Chỉ owner có R commit xác nhận được I/O, loser không ACK. R UNKNOWN không I/O, rollback chắc chắn mới được tranh lại. |
