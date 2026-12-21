@@ -27,6 +27,7 @@ import org.testcontainers.junit.jupiter.Testcontainers;
 @SpringBootTest(properties = {"spring.flyway.enabled=true", "spring.sql.init.mode=never",
         "management.health.rabbit.enabled=false"})
 class ClosureBindingLookupIntegrationTests {
+    boolean originalOnly;
     @Container static final PostgreSQLContainer<?> POSTGRES = new PostgreSQLContainer<>("postgres:16-alpine");
 
     @DynamicPropertySource
@@ -40,7 +41,7 @@ class ClosureBindingLookupIntegrationTests {
     @Autowired ObjectMapper json;
     @Autowired OrderGateAuthority gate;
     private final UUID saga = randomUUID();
-    private final UUID token = randomUUID();
+    final UUID token = randomUUID();
     private final UUID closure = randomUUID();
     private final UUID command = randomUUID();
     private final String order = "ORD-" + randomUUID();
@@ -245,7 +246,7 @@ class ClosureBindingLookupIntegrationTests {
         return seed(op, conflict, null);
     }
 
-    private Binding seed(String op, String conflict, String change) {
+    Binding seed(String op, String conflict, String change) {
         String reservation = "RES-" + randomUUID();
         jdbc.update("""
                 INSERT INTO users(principal_id,username,password_hash,status)
@@ -320,7 +321,7 @@ class ClosureBindingLookupIntegrationTests {
         Target t = json.convertValue(body, Target.class);
         String closureKey = "closure:" + owner + ":" + t.operation() + ":" + t.commandId() + ":"
                 + (payment ? t.attemptId() : t.resourceId()) + ":v1";
-        intent(closure, command, "CLOSURE", closureKey, body, t.payloadHash());
+        if (!originalOnly) intent(closure, command, "CLOSURE", closureKey, body, t.payloadHash());
         return new Binding(closure, command, owner, closureKey, CanonicalJson.sha256(body), t);
     }
 
