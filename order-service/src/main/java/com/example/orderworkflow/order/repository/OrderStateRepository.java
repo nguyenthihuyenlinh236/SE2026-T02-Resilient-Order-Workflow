@@ -396,7 +396,11 @@ public class OrderStateRepository {
                     && !order.expiry().after(saga.now()) && capture == SagaPersistenceRepository.CaptureResolution.UNKNOWN
                     && "CAPTURE".equals(payload.path("operation").asText()) && order.attempt() != null
                     && order.attempt().toString().equals(payload.path("attemptId").asText());
-            return (compensation || technical) && closureTargetMatches(order, payload);
+            return (compensation || technical) && closureTargetMatches(order, payload)
+                    && jdbc.queryForObject("""
+                          SELECT EXISTS(SELECT FROM closure_dispatch_bindings
+                            WHERE saga_id=? AND c_intent_id=? AND o_intent_id::text=?)
+                          """, Boolean.class, saga.id(), intentId, payload.path("intentId").asText());
         }
         boolean lateRefund = "LATE_REFUND".equals(saga.branch()) && "EXPIRED".equals(order.status())
                 && "REFUND".equals(operation);
@@ -421,7 +425,7 @@ public class OrderStateRepository {
         return Boolean.TRUE.equals(jdbc.queryForObject("""
                 SELECT EXISTS(SELECT 1 FROM saga_intents i WHERE i.saga_id=? AND i.operation='COMMIT'
                   AND (i.status='LEGACY_UNVERIFIED' OR i.dispatch_authorized_at IS NOT NULL)
-                  AND NOT EXISTS (SELECT 1 FROM verified_evidence e JOIN sagas s ON s.saga_id=i.saga_id
+                  AND NOT EXISTS (SELECT 1 FROM covered_order_evidence e JOIN sagas s ON s.saga_id=i.saga_id
                     JOIN orders o ON o.order_id=s.order_id WHERE e.intent_id=i.intent_id
                       AND e.order_id=o.order_id AND e.command_id=i.command_id AND e.command_payload_hash=i.payload_hash
                       AND e.operation='COMMIT' AND e.source_service='inventory-service'
@@ -731,6 +735,55 @@ public class OrderStateRepository {
                 resolved.step(), resolved.intent(), resolved.attempt(), obligationId,
                 order.correlationId(), saga.now(), evidenceId));
         return true;
+    }
+
+    record ReleaseIdentity(String reservation, String payload, String correlation) {}
+
+    // Called only after the canonical saga and step locks. Completion may already have a late proof.
+    Optional<ReleaseIdentity> releaseIdentity(SagaPersistenceRepository.LockedSaga saga,
+            ReleaseCompensationCaller.ReleaseScope scope, boolean completing) {
+        var order = facts(scope.orderId());
+        var resource = order.reservation();
+        if (!"COMPENSATING".equals(saga.status()) || !"RESERVED".equals(order.reservationStatus())
+                || !("FAILURE".equals(saga.branch()) && "COMPENSATING".equals(order.status())
+                    || "EXPIRY".equals(saga.branch()) && "EXPIRING".equals(order.status()))
+                || !canRestoreAfterExhaustion(saga, order, scope.stepId())
+                || unresolvedDispatch(saga.id(), "RESERVE").isPresent()
+                || inventoryProof(order.orderId(), resource, "RESERVE", "RESERVED").isEmpty()
+                || inventoryProof(order.orderId(), resource, "RESERVE", "REJECTED").isPresent()
+                || inventoryProof(order.orderId(), resource, "COMMIT", "COMMITTED").isPresent()
+                || !persistence.hasOpenCompensationBinding(saga, order.orderId(), scope.commandId(),
+                        scope.key(), scope.hash())) return Optional.empty();
+
+        var expected = json.createObjectNode().put("operation", "RELEASE").put("orderId", scope.orderId())
+                .put("reservationId", resource).put("intentId", scope.intentId().toString())
+                .put("commandId", scope.commandId().toString());
+        var preimage = json.createArrayNode().add("RELEASE").add(scope.orderId()).add(resource)
+                .add(scope.intentId().toString()).add(scope.commandId().toString());
+        if (!("inventory:release:" + scope.orderId() + ":" + resource + ":v1").equals(scope.key())
+                || !CanonicalJson.sha256(preimage).equals(scope.hash())) return Optional.empty();
+        String payload = CanonicalJson.encode(expected);
+        boolean matches = jdbc.queryForObject("""
+                SELECT EXISTS (SELECT FROM saga_steps st JOIN saga_intents i USING(intent_id)
+                  JOIN orders o ON o.order_id=?
+                  WHERE st.step_id=? AND i.saga_id=st.saga_id AND i.intent_id=? AND i.operation='RELEASE'
+                    AND i.payment_attempt_id IS NULL AND st.correlation_id=o.correlation_id
+                    AND st.failure_class='NONE' AND NOT EXISTS (SELECT FROM sagas sg WHERE sg.saga_id=i.saga_id AND sg.forward_dispatch_open)
+                    AND o.reservation_verified AND o.unknown_operation IS NULL
+                    AND i.request_payload=?::jsonb AND i.saga_payload=i.request_payload
+                    AND st.saga_payload=i.request_payload
+                    AND ((? AND i.status='DISPATCH_AUTHORIZED' AND i.dispatch_generation=?
+                            AND i.dispatch_authorized_at IS NOT NULL)
+                      OR (NOT ? AND i.status='AUTHORIZED' AND i.dispatch_authorized_at IS NULL
+                            AND NOT EXISTS (SELECT FROM verified_evidence e WHERE e.intent_id=i.intent_id)
+                            AND NOT EXISTS (SELECT FROM saga_attempts a WHERE a.step_id=st.step_id)))
+                    AND NOT EXISTS (SELECT FROM saga_intents x WHERE x.saga_id=i.saga_id
+                        AND x.intent_id<>i.intent_id AND x.operation IN ('RELEASE','CANCEL','UNDO_COMMIT'))
+                    AND (SELECT count(*) FROM saga_obligations b WHERE b.saga_id=i.saga_id
+                        AND b.status='OPEN' AND b.type LIKE 'INVENTORY_%')=1)
+                """, Boolean.class, scope.orderId(), scope.stepId(), scope.intentId(), payload,
+                completing, scope.owner().generation(), completing);
+        return matches ? Optional.of(new ReleaseIdentity(resource, payload, order.correlationId())) : Optional.empty();
     }
 
     private boolean canRestoreAfterExhaustion(SagaPersistenceRepository.LockedSaga saga, Facts order,
@@ -1259,7 +1312,7 @@ public class OrderStateRepository {
         if (attemptId == null) return false;
         return Boolean.TRUE.equals(jdbc.queryForObject("""
                 SELECT COUNT(DISTINCT e.status)>1
-                FROM verified_evidence e JOIN saga_intents i ON i.intent_id=e.intent_id
+                FROM covered_order_evidence e JOIN saga_intents i ON i.intent_id=e.intent_id
                 WHERE e.order_id=? AND e.payment_attempt_id=? AND i.payment_attempt_id=e.payment_attempt_id
                   AND e.operation='CAPTURE' AND i.operation=e.operation AND e.source_service='payment-service'
                   AND e.command_id=i.command_id AND e.command_payload_hash=i.payload_hash
@@ -1392,7 +1445,14 @@ public class OrderStateRepository {
                   AND (?::text IS NULL OR i.operation=?) AND (?::uuid IS NULL OR i.intent_id=?)
                   AND (i.status IN ('DISPATCH_AUTHORIZED','LEGACY_UNVERIFIED')
                        OR i.status='CLOSED' AND i.dispatch_authorized_at IS NOT NULL)
-                  AND NOT EXISTS (SELECT 1 FROM verified_evidence e WHERE e.intent_id=i.intent_id AND e.order_id=o.order_id
+                  -- Closure observations identify O. C can resolve only through the explicit link.
+                  -- EFFECT_FOUND does not remove the independent requirement to resolve O.
+                  AND NOT (i.operation='CLOSURE' AND EXISTS (
+                    SELECT FROM closure_evidence_bindings l JOIN covered_order_evidence ce USING(evidence_id)
+                    JOIN closure_dispatch_bindings b ON b.c_intent_id=l.c_intent_id
+                    WHERE l.c_intent_id=i.intent_id AND ce.intent_id=b.o_intent_id AND ce.order_id=o.order_id
+                      AND ce.status IN ('NO_EFFECT','EFFECT_FOUND') AND ce.closure_closed_at IS NOT NULL))
+                  AND NOT EXISTS (SELECT 1 FROM covered_order_evidence e WHERE e.intent_id=i.intent_id AND e.order_id=o.order_id
                     AND (?::uuid IS NULL OR e.evidence_id=?)
                     AND e.command_id=i.command_id AND e.command_payload_hash=i.payload_hash
                     AND e.evidence_hash IS NOT NULL AND e.operation=i.operation
@@ -1407,8 +1467,6 @@ public class OrderStateRepository {
                           AND e.entity_id=i.payment_attempt_id::text AND e.source_service='payment-service' AND (e.status IN ('SUCCEEDED','NO_EFFECT')
                           OR (e.status='FAILED' AND e.payload->>'debitEvidence'='NO_DEBIT')))
                       OR (i.operation='REFUND' AND e.source_service='payment-service' AND e.status='SUCCEEDED')
-                      OR (i.operation='CLOSURE' AND e.status='NO_EFFECT'
-                          AND e.source_service IN ('inventory-service','payment-service'))
                     ))
                 ORDER BY i.created_at,i.intent_id LIMIT 1
                 """, (rs, n) -> new IntentIdentity(rs.getObject(1, UUID.class), rs.getString(2), rs.getString(3)),

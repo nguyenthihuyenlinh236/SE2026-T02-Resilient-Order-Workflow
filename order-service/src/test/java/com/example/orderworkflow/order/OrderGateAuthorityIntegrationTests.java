@@ -341,7 +341,7 @@ class OrderGateAuthorityIntegrationTests {
     }
 
     @Test
-    void expiredUnknownCaptureAllowsOnlyTechnicalClosure() throws Exception {
+    void expiredUnknownCaptureRejectsLegacyUnboundClosure() throws Exception {
         var f = order();
         var capture = capture(f);
         send(step(capture.intent()), f.claim());
@@ -364,9 +364,9 @@ class OrderGateAuthorityIntegrationTests {
                 "intentId", capture.intent().id().toString(), "commandId", capture.intent().commandId().toString(),
                 "attemptId", attempt.toString(), "obligationId", obligation.toString(),
                 "ownerPrincipalId", f.owner(), "payloadHash", HASH));
-        send(step(closure), current);
+        assertThatThrownBy(() -> send(step(closure), current)).hasMessageContaining("no current dispatch right");
         assertThat(decide(invocation(f, closure, current, "tx-closure", PAYMENT, attempt)).decision())
-                .isEqualTo("ACCEPTED");
+                .isEqualTo("DENIED");
         assertThat(machine.claimExpired(f.orderId(), current.token(), current.generation())).isNull();
         assertThat(jdbc.queryForObject("SELECT branch FROM sagas WHERE order_id=?", String.class, f.orderId()))
                 .isEqualTo("SUCCESS");
@@ -1791,9 +1791,8 @@ class OrderGateAuthorityIntegrationTests {
         assertThat(evidence.intake(PAYMENT, evidenceKey(closed), wire(closed), facts ->
                 Optional.of(new JournalSnapshot(facts, capture.intent().key(), null, journal,
                         tombstone(capture, 8)))).disposition()).isEqualTo(Disposition.ACCEPTED);
-        var expiry = machine.claimExpired(f.orderId(), current.token(), current.generation());
-        assertThat(expiry).isNotNull();
-        assertThat(expiry.generation()).isEqualTo(current.generation() + 1);
+        // This in-process legacy snapshot lacks a C/decision binding. It is historical only.
+        assertThat(machine.claimExpired(f.orderId(), current.token(), current.generation())).isNull();
     }
 
     private Tombstone tombstone(Capture c, long generation) {
@@ -2009,6 +2008,154 @@ class OrderGateAuthorityIntegrationTests {
         assertThat(stored.idempotencyKey()).isEqualTo(reserve.key());
         assertThat(stored.payloadHash()).isEqualTo(reserve.hash());
         assertThat(persistence.findCurrentAttempt(f.orderId()).orElseThrow().attemptId()).isNull();
+    }
+
+    @Test
+    void restartedForwardRunnersRecoverExpiredClaimBeforeFirstSend() throws Exception {
+        var created = createForwardOrder();
+        var reserve = forwardIntent(created, "RESERVE");
+        UUID stepId = step(reserve);
+        var lease = Duration.ofSeconds(30);
+        var abandoned = runnerAt(OWNER).claimNext(lease).orElseThrow();
+        assertThat(abandoned.orderId()).isEqualTo(created.orderId());
+        assertThat(sagas.findAttempts(stepId)).isEmpty();
+
+        var left = runnerAt(OWNER);
+        var right = runnerAt(OWNER);
+        assertThat(left.claimNext(lease)).isEmpty(); // The original owner's lease is still live.
+        jdbc.update("""
+                UPDATE sagas SET claimed_at=clock_timestamp()-interval '2 seconds',
+                    lease_until=clock_timestamp()-interval '1 second' WHERE order_id=?
+                """, created.orderId());
+        assertThat(jdbc.queryForObject("SELECT expire_at>clock_timestamp() FROM orders WHERE order_id=?",
+                Boolean.class, created.orderId())).isTrue();
+
+        var start = new CountDownLatch(1);
+        var workers = Executors.newFixedThreadPool(2);
+        try {
+            var a = workers.submit(() -> {
+                assertThat(start.await(5, TimeUnit.SECONDS)).isTrue();
+                return left.claimNext(lease);
+            });
+            var b = workers.submit(() -> {
+                assertThat(start.await(5, TimeUnit.SECONDS)).isTrue();
+                return right.claimNext(lease);
+            });
+            start.countDown();
+            var resumed = java.util.stream.Stream.concat(a.get(10, TimeUnit.SECONDS).stream(),
+                    b.get(10, TimeUnit.SECONDS).stream()).toList();
+            assertThat(resumed).as("exactly one successor after lease expiry").hasSize(1);
+            var successor = resumed.get(0);
+            assertThat(successor.orderId()).isEqualTo(created.orderId());
+            assertThat(successor.claim().token()).isNotEqualTo(abandoned.claim().token());
+            assertThat(successor.claim().generation()).isEqualTo(abandoned.claim().generation() + 1);
+            assertThat(left.runOnce(abandoned)).isEqualTo(Outcome.WAITING);
+            assertThat(sagas.findAttempts(stepId)).isEmpty();
+            assertThat(left.runOnce(successor)).isEqualTo(Outcome.UNRESOLVED);
+            assertThat(right.runOnce(successor)).isEqualTo(Outcome.WAITING);
+            assertThat(sagas.findAttempts(stepId)).hasSize(1);
+            assertThat(forwardIntent(created, "RESERVE")).isEqualTo(reserve);
+            assertThat(jdbc.queryForObject("SELECT count(*) FROM outbox_events WHERE aggregate_id=?",
+                    Integer.class, created.orderId())).isZero();
+        } finally {
+            workers.shutdownNow();
+        }
+    }
+
+    @Test
+    void restartedForwardRunnerWaitsForOriginalProofWithoutResending() throws Exception {
+        var created = createForwardOrder();
+        var reserve = forwardIntent(created, "RESERVE");
+        UUID stepId = step(reserve);
+        var lease = Duration.ofSeconds(30);
+        var first = runnerAt(OWNER);
+        var abandoned = first.claimNext(lease).orElseThrow();
+        assertThat(first.runOnce(abandoned)).isEqualTo(Outcome.UNRESOLVED);
+        assertThat(sagas.findAttempts(stepId)).hasSize(1);
+        jdbc.update("""
+                UPDATE sagas SET claimed_at=clock_timestamp()-interval '2 seconds',
+                    lease_until=clock_timestamp()-interval '1 second' WHERE order_id=?
+                """, created.orderId());
+
+        var restarted = runnerAt(OWNER);
+        assertThat(restarted.claimNext(lease)).isEmpty();
+        assertThat(sagas.findAttempts(stepId)).hasSize(1);
+        assertThat(persistence.findCurrentAttempt(created.orderId()).orElseThrow().attemptId()).isNull();
+        UUID verified = acceptForwardEvidence(created, reserve, INVENTORY, null, created.reservation(), "RESERVED",
+                json.createObjectNode().put("reservationId", created.reservation()).put("orderId", created.orderId())
+                        .put("status", "RESERVED").put("reservedAt", Instant.now().toString()).putNull("reasonCode"));
+        assertThat(forwardProgress.advance(created.orderId(), abandoned.claim().token(),
+                abandoned.claim().generation(), verified)).isFalse();
+        var resumed = restarted.claimNext(lease);
+        assertThat(resumed).as("expired claim with verified original Evidence").isPresent();
+        var successor = resumed.orElseThrow();
+        assertThat(successor.claim().generation()).isEqualTo(abandoned.claim().generation() + 1);
+        assertThat(successor.claim().token()).isNotEqualTo(abandoned.claim().token());
+        assertThat(restarted.runOnce(successor)).isEqualTo(Outcome.ADVANCED);
+        assertThat(persistence.findCurrentAttempt(created.orderId()).orElseThrow().attemptId()).isNotNull();
+        assertThat(sagas.findAttempts(stepId)).hasSize(1);
+        assertThat(forwardIntent(created, "RESERVE")).isEqualTo(reserve);
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM outbox_events WHERE aggregate_id=?",
+                Integer.class, created.orderId())).isZero();
+    }
+
+    @Test
+    void expiredForwardLeaseCannotBeTakenAtOrderTtl() {
+        var created = createForwardOrder();
+        var lease = Duration.ofSeconds(30);
+        var abandoned = runnerAt(OWNER).claimNext(lease).orElseThrow();
+        jdbc.update("""
+                UPDATE sagas SET claimed_at=clock_timestamp()-interval '2 seconds',
+                    lease_until=clock_timestamp()-interval '1 second' WHERE order_id=?
+                """, created.orderId());
+        jdbc.update("UPDATE orders SET expire_at=clock_timestamp() WHERE order_id=?", created.orderId());
+
+        assertThat(runnerAt(OWNER).claimNext(lease)).isEmpty();
+        assertThat(jdbc.queryForObject("SELECT generation FROM sagas WHERE order_id=?",
+                Long.class, created.orderId())).isEqualTo(abandoned.claim().generation());
+        assertThat(sagas.findAttempts(step(forwardIntent(created, "RESERVE")))).isEmpty();
+    }
+
+    @ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
+    void expiredForwardTakeoverRechecksTtlAfterLockAndRollsBackOnTimeout(boolean timeout) throws Exception {
+        var created = createForwardOrder();
+        var lease = Duration.ofSeconds(30);
+        var abandoned = runnerAt(OWNER).claimNext(lease).orElseThrow();
+        jdbc.update("""
+                UPDATE sagas SET claimed_at=clock_timestamp()-interval '2 seconds',
+                    lease_until=clock_timestamp()-interval '1 second' WHERE order_id=?
+                """, created.orderId());
+        if (!timeout) {
+            jdbc.update("UPDATE orders SET expire_at=clock_timestamp()+interval '1 second' WHERE order_id=?",
+                    created.orderId());
+        }
+        var restarted = runnerAt(OWNER);
+        var worker = Executors.newSingleThreadExecutor();
+        try {
+            var pending = new TransactionTemplate(transactions).execute(status -> {
+                // Hold the Saga lock so discovery can lock Order, but must wait before reading DB time.
+                jdbc.queryForList("SELECT saga_id FROM sagas WHERE order_id=? FOR UPDATE", created.orderId());
+                var task = worker.submit(() -> restarted.claimNext(lease));
+                if (timeout) {
+                    assertThatThrownBy(() -> task.get(5, TimeUnit.SECONDS))
+                            .hasCauseInstanceOf(org.springframework.dao.DataAccessException.class)
+                            .hasRootCauseInstanceOf(org.postgresql.util.PSQLException.class);
+                } else {
+                    jdbc.execute("SELECT pg_sleep(1.2)");
+                    assertThat(task.isDone()).isFalse();
+                }
+                return task;
+            });
+            if (!timeout) assertThat(pending.get(5, TimeUnit.SECONDS)).isEmpty();
+        } finally {
+            worker.shutdownNow();
+        }
+        assertThat(jdbc.queryForMap("SELECT claim_token,generation FROM sagas WHERE order_id=?", created.orderId()))
+                .containsEntry("claim_token", abandoned.claim().token())
+                .containsEntry("generation", abandoned.claim().generation());
+        assertThat(sagas.findAttempts(step(forwardIntent(created, "RESERVE")))).isEmpty();
+        if (timeout) assertThat(restarted.claimNext(lease)).isPresent();
     }
 
     @ParameterizedTest
