@@ -32,10 +32,15 @@ class ExpiryAwareSchedulerRestartIntegrationTests {
                 Process original = launch(database, initial, "original", processes);
                 await(original, initial, "original-ready", 35);
                 var history = history(jdbc);
+                // The shared restart fixture also seeds expired Capture. It must never be taken over.
+                String expiredSagaSql = "SELECT to_jsonb(s)::text FROM sagas s WHERE order_id='ORD-5'";
+                var expiredSaga = jdbc.queryForObject(expiredSagaSql, String.class);
                 var oldOwners = jdbc.queryForList("""
-                        SELECT order_id,claim_token,generation,lease_until FROM sagas ORDER BY order_id
+                        SELECT order_id,claim_token,generation,lease_until FROM sagas
+                        WHERE order_id <> 'ORD-5' ORDER BY order_id
                         """);
-                Instant minExpiry = instant(jdbc, "SELECT min(lease_until) FROM sagas");
+                assertThat(oldOwners).hasSize(3);
+                Instant minExpiry = instant(jdbc, "SELECT min(lease_until) FROM sagas WHERE order_id <> 'ORD-5'");
                 Instant faultAt = minExpiry.minusSeconds(30 - leaseAge);
                 while (instant(jdbc, "SELECT clock_timestamp()").isBefore(faultAt)) Thread.sleep(25);
                 Instant stopDb = instant(jdbc, "SELECT clock_timestamp()");
@@ -64,8 +69,11 @@ class ExpiryAwareSchedulerRestartIntegrationTests {
                         || line.contains("Ordinary recovery hint disposition="))
                         .forEach(line -> System.out.printf("scheduler-timer age=%d %s%n", leaseAge, line));
                 assertThat(history(jdbc)).isEqualTo(history);
+                assertThat(expiredSaga.equals(jdbc.queryForObject(expiredSagaSql, String.class)))
+                        .as("expired Capture Saga unchanged").isTrue();
                 var owners = jdbc.queryForList("""
-                        SELECT order_id,claim_token,generation,claimed_at FROM sagas ORDER BY order_id
+                        SELECT order_id,claim_token,generation,claimed_at FROM sagas
+                        WHERE order_id <> 'ORD-5' ORDER BY order_id
                         """);
                 assertThat(owners).hasSize(3);
                 for (int i = 0; i < owners.size(); i++) {
