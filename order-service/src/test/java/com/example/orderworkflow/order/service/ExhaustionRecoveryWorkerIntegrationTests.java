@@ -349,6 +349,7 @@ public class ExhaustionRecoveryWorkerIntegrationTests {
         assertThat(persistence.recordClosureEvidence(f.id(), proof, new ClosureJournal("closure-" + commit.id(),
                 "closure:inventory-service:COMMIT:" + commit.commandId() + ":" + reservation + ":v1",
                 f.owner().generation(), at, null))).isTrue();
+        com.example.orderworkflow.order.DownstreamClosureFixture.observe(jdbc, proof.id());
     }
 
     private long audits(Fixture f) {

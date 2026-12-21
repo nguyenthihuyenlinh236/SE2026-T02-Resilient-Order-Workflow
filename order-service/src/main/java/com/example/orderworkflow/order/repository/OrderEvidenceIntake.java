@@ -50,6 +50,8 @@ public class OrderEvidenceIntake {
     private static final Set<String> CLOSURE_STATUSES = Set.of("NO_EFFECT", "EFFECT_FOUND", "EFFECT_UNRESOLVED");
     private static final Set<String> NON_FINAL = Set.of("UNKNOWN", "IN_PROGRESS", "EFFECT_UNRESOLVED", "EFFECT_FOUND");
 
+    @org.springframework.beans.factory.annotation.Value("${order.closure.enabled:false}")
+    private boolean closureEnabled;
     private final JdbcTemplate jdbc;
     private final SagaPersistenceRepository persistence;
     private final ObjectMapper json;
@@ -72,7 +74,11 @@ public class OrderEvidenceIntake {
             String commandPayloadHash, long generation) {}
 
     public record JournalSnapshot(Facts facts, String commandKey, ObjectNode result,
-            ClosureJournal closure, Tombstone tombstone) {}
+            ClosureJournal closure, Tombstone tombstone, String closureHash) {
+        public JournalSnapshot(Facts facts, String key, ObjectNode result, ClosureJournal closure, Tombstone tombstone) {
+            this(facts,key,result,closure,tombstone,null);
+        }
+    }
 
     @FunctionalInterface
     public interface OwnerJournal {
@@ -106,9 +112,6 @@ public class OrderEvidenceIntake {
             java.util.function.Function<Facts, byte[]> owner) {
         var request = parse(caller, key, wire, commandHeader);
         return intake(request, pending -> {
-            if (CLOSURE_STATUSES.contains(pending.facts().status())) {
-                throw unavailable("Trusted closure request proof is unavailable");
-            }
             return EvidenceProofVerifier.verify(json, pending.facts(), pending.envelope(), owner.apply(pending.facts()));
         }, true);
     }
@@ -117,6 +120,8 @@ public class OrderEvidenceIntake {
         if (TransactionSynchronizationManager.isActualTransactionActive()) {
             throw new IllegalStateException("Evidence journal lookup must run outside an Order transaction");
         }
+        if (http && !closureEnabled && CLOSURE_STATUSES.contains(request.facts().status()))
+            throw unavailable("Closure intake disabled");
         var prior = readIdentity(request.facts().sourceService(), request.evidenceId());
         if (prior.isPresent()) return replay(request, prior.get());
         var journal = owner.apply(request);
@@ -198,6 +203,19 @@ public class OrderEvidenceIntake {
                     ? persistence.recordIntakeEvidenceLocked(f.orderId(), evidence, null, saga)
                     : persistence.recordIntakeEvidenceLocked(f.orderId(), evidence, journal.closure(), saga);
             if (!inserted) throw conflict();
+            if (journal.closure()!=null && (http || closureEnabled)) {
+                var history=new ClosureHistory(jdbc,json);
+                var pair=history.load(f.intentId(),true,false);
+                var c=journal.closure();
+                if (!pair.closureRequestHash().equals(journal.closureHash())) throw badHash();
+                if (!pair.original().closureId().equals(c.id()) || !pair.closureKey().equals(c.key())) throw conflict();
+                if (!history.accepted(pair.closureIntentId(),c.generation())) throw unavailable("No accepted Closure history");
+                jdbc.update("""
+                        INSERT INTO closure_evidence_bindings(evidence_id,c_intent_id,closure_generation,
+                            resource_version,closure_request_hash,closed_generation) VALUES (?,?,?,?,?,?)
+                        """,evidence.id(),pair.closureIntentId(),c.generation(),f.resourceVersion().toString(),
+                        journal.closureHash(),journal.tombstone()==null ? null : journal.tombstone().generation());
+            }
         } catch (SagaPersistenceRepository.EvidenceConflictException racedVersion) {
             throw conflict();
         } catch (IllegalArgumentException invalidClosure) {
