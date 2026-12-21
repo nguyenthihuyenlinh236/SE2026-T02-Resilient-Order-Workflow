@@ -102,6 +102,243 @@ class PaymentEvidenceEnqueueIntegrationTests {
     }
 
     @Test
+    void ownerReplayOfAttemptOnePreservesSuccessfulAttemptTwo() {
+        seedAccount(50);
+        var first = command();
+        var capture = service(true, cohort(first));
+        capture.captureWithGate(first, grant(first));
+        acceptClosure(first);
+        var binding = closureBinding(first);
+        var owner = closureOwner();
+        var historical = owner.close(binding, first.claimToken(), first.generation(), first.correlationId());
+        jdbc.update("UPDATE mock_accounts SET balance=200");
+        UUID attempt = UUID.randomUUID();
+        var second = new CanonicalCaptureCommand(UUID.randomUUID(), first.correlationId(), UUID.randomUUID(),
+                UUID.randomUUID(), 2, "b".repeat(64), first.orderId(), first.obligationId(), attempt,
+                first.ownerPrincipalId(), first.amount(), first.currency(),
+                "payment:capture:" + first.obligationId() + ":" + attempt + ":v1");
+        service(true, cohort(second)).captureWithGate(second,
+                new CanonicalCaptureService.VerifiedAttempt(second.ownerPrincipalId(), second.payloadHash(), 2));
+        String before = snapshot();
+        org.mockito.Mockito.clearInvocations(gate);
+        assertThat(owner.close(binding, UUID.randomUUID(), 3, first.correlationId())).isEqualTo(historical);
+        assertThat(owner.read(binding.closureId())).isEqualTo(historical);
+        assertThat(snapshot()).isEqualTo(before);
+        assertThat(jdbc.queryForObject("SELECT successful_attempt_id FROM payment_obligations", UUID.class))
+                .isEqualTo(second.attemptId());
+        assertThat(jdbc.queryForObject("SELECT attempt_id FROM payment_ledger", UUID.class)).isEqualTo(second.attemptId());
+        verifyNoInteractions(gate);
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void captureAndClosureSerializeThroughObligationGuard(boolean closureFirst) throws Exception {
+        seedAccount(175);
+        var command = command();
+        var binding = closureBinding(command);
+        var owner = closureOwner();
+        var capture = service(true, cohort(command));
+        acceptClosure(command);
+        // Create only the identity guard so both contenders lock the same durable row.
+        new TransactionTemplate(transactions).executeWithoutResult(tx ->
+                new PaymentEffectRepository(jdbc, mode).lockClosureScope(command.orderId(), command.obligationId(),
+                        command.ownerPrincipalId(), command.attemptId()));
+        var workers = Executors.newSingleThreadExecutor();
+        var started = new java.util.concurrent.CountDownLatch(1);
+        try {
+            var future = new TransactionTemplate(transactions).execute(tx -> {
+                jdbc.queryForObject("SELECT obligation_id FROM payment_obligations FOR UPDATE", UUID.class);
+                int holderPid = jdbc.queryForObject("SELECT pg_backend_pid()", Integer.class);
+                if (closureFirst) owner.close(binding, command.claimToken(), command.generation(), command.correlationId());
+                else capture.captureWithGate(command, grant(command));
+                var waiting = workers.submit(() -> {
+                    started.countDown();
+                    if (closureFirst) return capture.captureWithGate(command, grant(command));
+                    return owner.close(binding, command.claimToken(), command.generation(), command.correlationId());
+                });
+                try {
+                    assertThat(started.await(5, TimeUnit.SECONDS)).isTrue();
+                    org.awaitility.Awaitility.await().atMost(java.time.Duration.ofSeconds(3)).until(() ->
+                            jdbc.queryForObject("""
+                                    SELECT EXISTS(SELECT 1 FROM pg_stat_activity
+                                      WHERE pid <> ? AND ?=ANY(pg_blocking_pids(pid)))
+                                    """, Boolean.class, holderPid, holderPid));
+                } catch (InterruptedException ex) {
+                    Thread.currentThread().interrupt();
+                    throw new IllegalStateException(ex);
+                }
+                return waiting;
+            });
+            if (closureFirst) {
+                assertThatThrownBy(() -> future.get(10, TimeUnit.SECONDS))
+                        .hasCauseInstanceOf(IllegalStateException.class)
+                        .hasRootCauseMessage("Capture Attempt is closed for this generation");
+                assertThat(jdbc.queryForObject("SELECT count(*) FROM payment_ledger", Integer.class)).isZero();
+                assertThat(jdbc.queryForObject("SELECT count(*) FROM closure_tombstones", Integer.class)).isOne();
+            } else {
+                assertThat(future.get(10, TimeUnit.SECONDS).path("status").asText()).isEqualTo("EFFECT_FOUND");
+                assertThat(jdbc.queryForObject("SELECT count(*) FROM payment_ledger", Integer.class)).isOne();
+                assertThat(jdbc.queryForObject("SELECT count(*) FROM closure_tombstones", Integer.class)).isZero();
+            }
+        } finally {
+            workers.shutdownNow();
+        }
+    }
+
+    @Test
+    void staleGenerationDeniedByGateRollsBackOwnerGuardAndBinding() {
+        var command = command();
+        org.mockito.Mockito.when(gate.requireCaptureClosureAccepted(any(), any(), any(), any(), any(), any(),
+                any(), org.mockito.ArgumentMatchers.anyLong(), any()))
+                .thenThrow(new PaymentException(409, "GATE_DENIED", "STALE_GENERATION"));
+        assertThatThrownBy(() -> closureOwner().close(closureBinding(command), command.claimToken(),
+                command.generation(), command.correlationId()))
+                .isInstanceOfSatisfying(PaymentException.class, e -> assertThat(e.code()).isEqualTo("GATE_DENIED"));
+        for (String table : List.of("payment_obligations", "payment_closure_bindings", "closure_journal",
+                "closure_tombstones", "payment_closure_proof_history", "payment_closure_decisions")) {
+            assertThat(jdbc.queryForObject("SELECT count(*) FROM " + table, Integer.class)).as(table).isZero();
+        }
+    }
+
+    @Test
+    void closureProofSurvivesRealPostgresRestart() throws Exception {
+        org.junit.jupiter.api.Assumptions.assumeTrue(postgres != null, "External database must not be restarted");
+        var command = command();
+        acceptClosure(command);
+        var binding = closureBinding(command);
+        var original = closureOwner().close(binding, command.claimToken(), command.generation(), command.correlationId());
+        postgres.getDockerClient().restartContainerCmd(postgres.getContainerId()).exec();
+        var ports = postgres.getDockerClient().inspectContainerCmd(postgres.getContainerId()).exec()
+                .getNetworkSettings().getPorts().getBindings();
+        String port = ports.get(com.github.dockerjava.api.model.ExposedPort.tcp(5432))[0].getHostPortSpec();
+        url = "jdbc:postgresql://" + postgres.getHost() + ":" + port + "/" + postgres.getDatabaseName();
+        var dataSource = (DriverManagerDataSource) jdbc.getDataSource();
+        dataSource.setUrl(url + "?currentSchema=" + schema);
+        org.awaitility.Awaitility.await().atMost(java.time.Duration.ofSeconds(30)).ignoreExceptions()
+                .untilAsserted(() -> assertThat(closureOwner().read(binding.closureId())).isEqualTo(original));
+        org.mockito.Mockito.clearInvocations(gate);
+        assertThat(closureOwner().close(binding, UUID.randomUUID(), command.generation()+1,
+                command.correlationId())).isEqualTo(original);
+        verifyNoInteractions(gate);
+    }
+
+    @Test
+    void expiredOwnerTransactionAfterLockWaitCannotCallGateOrPersistBinding() throws Exception {
+        var command = command();
+        new TransactionTemplate(transactions).executeWithoutResult(tx ->
+                new PaymentEffectRepository(jdbc, mode).lockClosureScope(command.orderId(), command.obligationId(),
+                        command.ownerPrincipalId(), command.attemptId()));
+        var workers = Executors.newSingleThreadExecutor();
+        var pending = new java.util.concurrent.CompletableFuture<Integer>();
+        try {
+            var result = new TransactionTemplate(transactions).execute(tx -> {
+                jdbc.queryForObject("SELECT obligation_id FROM payment_obligations FOR UPDATE", UUID.class);
+                int holder = jdbc.queryForObject("SELECT pg_backend_pid()", Integer.class);
+                var future = workers.submit(() -> {
+                    var bounded = new TransactionTemplate(transactions);
+                    bounded.setTimeout(1);
+                    return bounded.execute(inner -> {
+                        pending.complete(jdbc.queryForObject("SELECT pg_backend_pid()", Integer.class));
+                        return closureOwner().close(closureBinding(command), command.claimToken(),
+                                command.generation(), command.correlationId());
+                    });
+                });
+                int blocked = pending.orTimeout(5, TimeUnit.SECONDS).join();
+                org.awaitility.Awaitility.await().atMost(java.time.Duration.ofSeconds(3)).until(() ->
+                        jdbc.queryForObject("SELECT ?=ANY(pg_blocking_pids(?))", Boolean.class, holder, blocked));
+                // Wait for the bounded query to fail while the winning lock remains held.
+                assertThatThrownBy(() -> future.get(4, TimeUnit.SECONDS))
+                        .isInstanceOf(java.util.concurrent.ExecutionException.class);
+                return future;
+            });
+            assertThat(result.isDone()).isTrue();
+            assertThat(jdbc.queryForObject("SELECT count(*) FROM payment_closure_bindings", Integer.class)).isZero();
+            assertThat(jdbc.queryForObject("SELECT count(*) FROM closure_journal", Integer.class)).isZero();
+            verifyNoInteractions(gate);
+        } finally {
+            workers.shutdownNow();
+        }
+    }
+
+    private void acceptClosure(CanonicalCaptureCommand command) {
+        org.mockito.Mockito.when(gate.requireCaptureClosureAccepted(any(), any(), any(), any(), any(), any(),
+                any(), org.mockito.ArgumentMatchers.anyLong(), any())).thenAnswer(invocation ->
+                new PaymentOrderGateClient.AcceptedDecision(UUID.randomUUID(), UUID.randomUUID(),
+                        UUID.randomUUID(), Instant.now(), invocation.getArgument(7)));
+    }
+
+    @Test
+    void committedCaptureClosureFindsExactEffectWithoutAnotherDebit() {
+        var command = enqueueCapture();
+        var before = jdbc.queryForList("SELECT to_jsonb(l)::text FROM payment_ledger l");
+        var balance = jdbc.queryForMap("SELECT balance,version FROM mock_accounts");
+        var pointer = jdbc.queryForObject("SELECT successful_attempt_id FROM payment_obligations", UUID.class);
+        acceptClosure(command);
+        var proof = closureOwner().close(closureBinding(command), command.claimToken(),
+                command.generation(), command.correlationId());
+        assertThat(proof.path("status").asText()).isEqualTo("EFFECT_FOUND");
+        assertThat(proof.path("resourceVersion").intValue()).isEqualTo(2);
+        assertThat(proof.at("/closure/effectId").asText()).isEqualTo(
+                jdbc.queryForObject("SELECT payment_id FROM payment_attempts", String.class));
+        assertThat(jdbc.queryForList("SELECT to_jsonb(l)::text FROM payment_ledger l")).isEqualTo(before);
+        assertThat(jdbc.queryForMap("SELECT balance,version FROM mock_accounts")).isEqualTo(balance);
+        assertThat(jdbc.queryForObject("SELECT successful_attempt_id FROM payment_obligations", UUID.class)).isEqualTo(pointer);
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM closure_tombstones", Integer.class)).isZero();
+        var reader = transactional(new PaymentEffectRepository(jdbc, mode), PaymentEffectRepository.class);
+        assertThat(reader.findExactProof(command.intentId(), BigInteger.TWO, "CAPTURE", command.commandId())).contains(proof);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"UNKNOWN", "IN_PROGRESS"})
+    void ownerClosurePreservesDurableUnresolvedAttempt(String state) {
+        seedAccount(175);
+        var command = command();
+        var effects = new PaymentEffectRepository(jdbc, mode);
+        new TransactionTemplate(transactions).executeWithoutResult(tx -> {
+            effects.prepareCapture(command, command.ownerPrincipalId(), command.payloadHash(), 1,
+                    new PaymentEffectRepository.Invocation(command.commandId(), command.intentId(),
+                            UUID.randomUUID().toString(), command.generation()));
+            jdbc.update("UPDATE payment_attempts SET status=? WHERE attempt_id=?", state, command.attemptId());
+        });
+        var before = jdbc.queryForMap("SELECT * FROM payment_attempts");
+        acceptClosure(command);
+        var proof = closureOwner().close(closureBinding(command), command.claimToken(),
+                command.generation(), command.correlationId());
+        assertThat(proof.path("status").asText()).isEqualTo("EFFECT_UNRESOLVED");
+        assertThat(proof.at("/closure/closedAt").isNull()).isTrue();
+        assertThat(proof.path("tombstone").isNull()).isTrue();
+        assertThat(jdbc.queryForMap("SELECT * FROM payment_attempts")).isEqualTo(before);
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM closure_tombstones", Integer.class)).isZero();
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM payment_ledger", Integer.class)).isZero();
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void legacyClosureRejectsConflictOrUnverifiableBindingWithoutWrites(boolean conflictingHash) {
+        var command = command();
+        var binding = closureBinding(command);
+        var tx = new TransactionTemplate(transactions);
+        tx.executeWithoutResult(state -> {
+            new PaymentEffectRepository(jdbc, mode).lockClosureScope(command.orderId(), command.obligationId(),
+                    command.ownerPrincipalId(), command.attemptId());
+            jdbc.update("""
+                    INSERT INTO closure_journal(closure_id,idempotency_key,obligation_id,operation,
+                        attempt_id,command_id,request_hash,status)
+                    VALUES (?,?,?,'CAPTURE',?,?,?,'EFFECT_UNRESOLVED')
+                    """, binding.closureId(), binding.closureKey(), binding.obligationId(), binding.attemptId(),
+                    binding.originalCommand(), conflictingHash ? "d".repeat(64) : binding.closureHash());
+        });
+        var before = jdbc.queryForMap("SELECT * FROM closure_journal");
+        assertThatThrownBy(() -> closureOwner().close(binding, command.claimToken(), command.generation(),
+                command.correlationId())).isInstanceOfSatisfying(PaymentException.class,
+                        e -> assertThat(e.status()).isEqualTo(conflictingHash ? 409 : 503));
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM payment_closure_bindings", Integer.class)).isZero();
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM payment_closure_decisions", Integer.class)).isZero();
+        assertThat(jdbc.queryForMap("SELECT * FROM closure_journal")).isEqualTo(before);
+        verifyNoInteractions(gate);
+    }
+
+    @Test
     void ownerClosureCommitsProofAndTombstoneThenReplaysWithoutAnotherGate() {
         var command = command();
         var binding = closureBinding(command);
@@ -121,7 +358,27 @@ class PaymentEvidenceEnqueueIntegrationTests {
         assertThat(owner.close(binding, UUID.randomUUID(), command.generation()+1, command.correlationId())).isEqualTo(first);
         verify(gate).requireCaptureClosureAccepted(any(), any(), any(), any(), any(), any(), any(),
                 org.mockito.ArgumentMatchers.anyLong(), any());
+        assertThat(owner.read(binding.closureId())).isEqualTo(first);
         verifyNoMoreInteractions(gate);
+        var tx = new TransactionTemplate(transactions);
+        tx.executeWithoutResult(state -> {
+            jdbc.execute("ALTER TABLE payment_closure_decisions DISABLE TRIGGER payment_closure_decisions_append_only");
+            jdbc.update("DELETE FROM payment_closure_decisions");
+            assertThatThrownBy(() -> effects.findExactProof(command.intentId(), BigInteger.ONE, "CAPTURE", command.commandId()))
+                    .isInstanceOf(IllegalStateException.class);
+            state.setRollbackOnly();
+        });
+        tx.executeWithoutResult(state -> {
+            jdbc.execute("ALTER TABLE payment_closure_proof_history DISABLE TRIGGER payment_closure_proof_history_append_only");
+            jdbc.update("""
+                    UPDATE payment_closure_proof_history
+                    SET snapshot=jsonb_set(snapshot,'{closure,closureRequestHash}',to_jsonb(repeat('d',64)))
+                    """);
+            assertThatThrownBy(() -> effects.findExactProof(command.intentId(), BigInteger.ONE, "CAPTURE", command.commandId()))
+                    .isInstanceOf(IllegalStateException.class);
+            state.setRollbackOnly();
+        });
+        assertThat(effects.findExactProof(command.intentId(), BigInteger.ONE, "CAPTURE", command.commandId())).contains(first);
     }
 
     @ParameterizedTest
@@ -198,6 +455,20 @@ class PaymentEvidenceEnqueueIntegrationTests {
         var before = jdbc.queryForMap("SELECT * FROM payment_closure_proof_history");
         var capture = service(true, cohort(command));
         capture.captureWithGate(command, grant(command));
+        assertThatThrownBy(() -> new TransactionTemplate(transactions).executeWithoutResult(tx -> {
+            UUID duplicateJournal = UUID.randomUUID();
+            jdbc.update("""
+                    INSERT INTO operation_journal
+                    SELECT ?,owner_service,operation,command_id,intent_id,'OLD-WRITER',idempotency_key || ':fixture',
+                           request_hash,hash_schema_version,response_snapshot,final_status,completed_at
+                    FROM operation_journal WHERE intent_id=?
+                    """, duplicateJournal, command.intentId());
+            jdbc.update("""
+                    INSERT INTO payment_journal_proof_history
+                    SELECT ?,intent_id,command_id,operation,attempt_id,1,'OLD-WRITER-PROOF',observed_at,evidence_hash,result
+                    FROM payment_journal_proof_history WHERE intent_id=?
+                    """, duplicateJournal, command.intentId());
+        })).isInstanceOf(org.springframework.dao.DuplicateKeyException.class);
         var claim = deliveryClaims().claimNext(Queue.DUE).orElseThrow();
         var effects = transactional(new PaymentEffectRepository(jdbc, mode), PaymentEffectRepository.class);
         var envelope = effects.findDeliveryEnvelope(claim).orElseThrow();
@@ -517,7 +788,10 @@ class PaymentEvidenceEnqueueIntegrationTests {
 
     private <T> T transactional(T target, Class<T> type) {
         var proxy = new ProxyFactory(target);
-        proxy.addAdvice(new TransactionInterceptor(transactions, new AnnotationTransactionAttributeSource()));
+        var attributes = new AnnotationTransactionAttributeSource();
+        var environment = new org.springframework.core.env.StandardEnvironment();
+        attributes.setEmbeddedValueResolver(environment::resolveRequiredPlaceholders);
+        proxy.addAdvice(new TransactionInterceptor(transactions, attributes));
         return type.cast(proxy.getProxy());
     }
 

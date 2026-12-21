@@ -29,7 +29,29 @@ public class PaymentCaptureClosureService {
         this.gate = gate;
     }
 
-    @Transactional(timeout = 5)
+    @Transactional(readOnly = true, timeout = 2)
+    public JsonNode read(String closureId) {
+        var rows = jdbc.queryForList("""
+                SELECT b.original_intent_id,b.original_command_id,p.resource_version
+                FROM payment_closure_bindings b
+                JOIN payment_closure_proof_history p ON p.intent_id=b.original_intent_id
+                    AND p.command_id=b.original_command_id
+                WHERE b.closure_id=? ORDER BY p.resource_version DESC LIMIT 1
+                """, closureId);
+        if (rows.isEmpty()) {
+            if (!jdbc.queryForList("SELECT closure_id FROM closure_journal WHERE closure_id=?", closureId).isEmpty()) {
+                throw new PaymentException(503, "SERVICE_UNAVAILABLE", "Closure proof cannot be verified");
+            }
+            throw new PaymentException(404, "INTENT_OR_RESOURCE_NOT_FOUND", "Closure journal not found");
+        }
+        var row = rows.get(0);
+        return effects.findExactProof((UUID) row.get("original_intent_id"),
+                ((BigDecimal) row.get("resource_version")).toBigIntegerExact(), "CAPTURE",
+                (UUID) row.get("original_command_id")).orElseThrow(() ->
+                        new PaymentException(503, "SERVICE_UNAVAILABLE", "Closure proof unavailable"));
+    }
+
+    @Transactional(timeoutString = "${payment.capture-closure.transaction-timeout-seconds:5}")
     public JsonNode close(Binding b, UUID claimToken, long generation, String correlationId) {
         effects.lockClosureScope(b.orderId(), b.obligationId(), b.owner(), b.attemptId());
         boolean existing = bindings.matchesExisting(b);

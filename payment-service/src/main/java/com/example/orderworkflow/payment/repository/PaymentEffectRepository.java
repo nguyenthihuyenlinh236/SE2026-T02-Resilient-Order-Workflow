@@ -470,6 +470,54 @@ public class PaymentEffectRepository {
             if (!captureEvidenceHash(fields).equals(proof.path("evidenceHash").asText())) {
                 throw new IllegalStateException("Historical Closure proof hash mismatch");
             }
+            var authority = captureJdbc().queryForList("""
+                    SELECT p.snapshot::text FROM payment_closure_proof_history p
+                    JOIN payment_closure_decisions d ON d.original_intent_id=p.intent_id
+                        AND d.resource_version=p.resource_version
+                    JOIN payment_closure_bindings b ON b.closure_id=d.closure_id
+                        AND b.original_intent_id=p.intent_id AND b.original_command_id=p.command_id
+                        AND b.attempt_id=p.attempt_id
+                    JOIN payment_obligations o ON o.obligation_id=b.obligation_id
+                        AND o.order_id=b.order_id AND o.owner_principal_id=b.owner_principal_id
+                    JOIN closure_journal j ON j.closure_id=b.closure_id AND j.idempotency_key=b.closure_key
+                        AND j.obligation_id=b.obligation_id AND j.attempt_id=b.attempt_id
+                        AND j.command_id=b.original_command_id AND j.request_hash=b.closure_hash
+                        AND j.operation='CAPTURE'
+                    WHERE p.intent_id=? AND p.resource_version=? AND p.command_id=?
+                      AND p.snapshot->>'orderId'=b.order_id
+                      AND p.snapshot->>'commandKey'=b.original_key
+                      AND p.snapshot->>'commandPayloadHash'=b.original_hash
+                      AND p.snapshot->'resourceId'='null'::jsonb
+                      AND p.snapshot->'amount'='null'::jsonb AND p.snapshot->'currency'='null'::jsonb
+                      AND p.snapshot->'closure'->>'closureId'=b.closure_id
+                      AND p.snapshot->'closure'->>'closureKey'=b.closure_key
+                      AND p.snapshot->'closure'->>'closureRequestHash'=b.closure_hash
+                      AND p.snapshot->'closure'->'generation'=to_jsonb(d.generation)
+                      AND (
+                        (p.snapshot->>'status'='EFFECT_UNRESOLVED'
+                          AND p.snapshot->'closure'->'closedAt'='null'::jsonb
+                          AND p.snapshot->'closure'->'effectId'='null'::jsonb
+                          AND p.snapshot->'tombstone'='null'::jsonb)
+                        OR
+                        (p.snapshot->>'status'=j.status AND j.status IN ('NO_EFFECT','EFFECT_FOUND')
+                          AND (p.snapshot->'closure'->>'closedAt')::timestamptz=j.closed_at
+                          AND p.snapshot->'closure'->'effectId'=coalesce(to_jsonb(j.effect_id),'null'::jsonb)
+                          AND ((j.status='EFFECT_FOUND' AND p.snapshot->'tombstone'='null'::jsonb)
+                            OR (j.status='NO_EFFECT' AND EXISTS (
+                              SELECT 1 FROM closure_tombstones t WHERE t.closure_id=b.closure_id
+                                AND t.obligation_id=b.obligation_id AND t.attempt_id=b.attempt_id
+                                AND t.command_id=b.original_command_id AND t.request_hash=b.closure_hash
+                                AND t.closed_generation=d.generation AND t.no_effect_at=j.closed_at
+                                AND p.snapshot->'tombstone'=jsonb_build_object(
+                                  'intentId',b.original_intent_id,'commandId',b.original_command_id,
+                                  'attemptId',b.attempt_id,'resourceId',NULL,
+                                  'commandPayloadHash',b.original_hash,'closedGeneration',d.generation)
+                            ))))
+                      )
+                    """, String.class, intentId, new java.math.BigDecimal(version), commandId);
+            if (authority.size() != 1) {
+                throw new IllegalStateException("Historical Closure authority is incomplete or inconsistent");
+            }
             return Optional.of(proof);
         } catch (java.io.IOException e) {
             throw new IllegalStateException("Invalid Closure proof snapshot", e);

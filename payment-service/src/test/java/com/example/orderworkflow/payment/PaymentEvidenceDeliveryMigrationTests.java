@@ -136,6 +136,37 @@ class PaymentEvidenceDeliveryMigrationTests {
         assertThat(jdbc.queryForObject("SELECT count(*) FROM payment_evidence_delivery", Integer.class)).isZero();
     }
 
+    @Test
+    void upgradeToSharedNamespacePreservesLegacyProofAndPendingDelivery() {
+        migrations().target("009").load().migrate();
+        UUID journal = seedProof("UPGRADE");
+        insertPending(journal, "upgrade-b0");
+        String snapshot = """
+                SELECT to_jsonb(j)::text AS journal,to_jsonb(p)::text AS proof,to_jsonb(d)::text AS delivery
+                FROM operation_journal j JOIN payment_journal_proof_history p USING(journal_id)
+                JOIN payment_evidence_delivery d USING(journal_id) WHERE journal_id=?
+                """;
+        var before = jdbc.queryForMap(snapshot, journal);
+        migrations().target("011").load().migrate();
+        assertThat(jdbc.queryForMap(snapshot, journal)).isEqualTo(before);
+        assertThat(jdbc.queryForObject("""
+                SELECT count(*) FROM payment_proof_versions v JOIN payment_journal_proof_history p
+                USING(intent_id,command_id,attempt_id,resource_version,evidence_id)
+                """, Integer.class)).isOne();
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM payment_closure_bindings", Integer.class)).isZero();
+        assertThatThrownBy(() -> jdbc.update("""
+                INSERT INTO payment_closure_proof_history
+                    (intent_id,command_id,attempt_id,resource_version,evidence_id,snapshot)
+                SELECT intent_id,command_id,attempt_id,resource_version,'COLLISION','{}'::jsonb
+                FROM payment_journal_proof_history WHERE journal_id=?
+                """, journal)).isInstanceOf(org.springframework.dao.DuplicateKeyException.class);
+        assertThat(jdbc.queryForMap(snapshot, journal)).isEqualTo(before);
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM payment_closure_proof_history", Integer.class)).isZero();
+        // A V009 writer still inserts through the database trigger after cutover.
+        seedProof("OLD-WRITER");
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM payment_proof_versions", Integer.class)).isEqualTo(2);
+    }
+
     private FluentConfiguration migrations() {
         return Flyway.configure().dataSource(database).defaultSchema(schema);
     }

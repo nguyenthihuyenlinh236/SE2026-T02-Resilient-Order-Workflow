@@ -12,6 +12,36 @@ import org.springframework.mock.web.MockHttpServletResponse;
 
 class PaymentCaptureClosureHttpTests {
     @Test
+    void journalGetAuthenticatesAndReturnsOnlyContractFields() throws Exception {
+        var owner = mock(PaymentCaptureClosureService.class);
+        var json = new com.fasterxml.jackson.databind.ObjectMapper();
+        var proof = json.createObjectNode().put("status", "NO_EFFECT").putNull("reasonCode");
+        proof.putObject("closure").putNull("effectId").put("closedAt", "2026-12-21T00:00:00Z");
+        org.mockito.Mockito.when(owner.read("C1")).thenReturn(proof);
+        var mvc = org.springframework.test.web.servlet.setup.MockMvcBuilders
+                .standaloneSetup(new PaymentCaptureClosureController(owner))
+                .setControllerAdvice(new PaymentErrorHandler())
+                .addInterceptors(new PaymentOrderAuthentication("a".repeat(43))).build();
+        mvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders
+                .get("/internal/v1/operation-closures/C1"))
+                .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.status().isUnauthorized());
+        verifyNoInteractions(owner);
+        var result = mvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders
+                .get("/internal/v1/operation-closures/C1")
+                .header("Authorization", "Bearer " + "a".repeat(43)).header("X-Correlation-Id", "get-closure"))
+                .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.status().isOk())
+                .andReturn();
+        assertThat(json.readTree(result.getResponse().getContentAsString())).isEqualTo(json.readTree(
+                "{\"closureId\":\"C1\",\"status\":\"NO_EFFECT\",\"effectId\":null,\"reasonCode\":null,\"closedAt\":\"2026-12-21T00:00:00Z\"}"));
+        org.mockito.Mockito.verify(owner).read("C1");
+        mvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders
+                .get("/internal/v1/operation-closures/C1").param("claimToken", "forbidden")
+                .header("Authorization", "Bearer " + "a".repeat(43)).header("X-Correlation-Id", "get-closure"))
+                .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.status().isBadRequest());
+        org.mockito.Mockito.verifyNoMoreInteractions(owner);
+    }
+
+    @Test
     void dispatcherServletRunsAuthBeforeClosureValidation() throws Exception {
         var owner = mock(PaymentCaptureClosureService.class);
         var mvc = org.springframework.test.web.servlet.setup.MockMvcBuilders

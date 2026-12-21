@@ -49,11 +49,19 @@ public class PaymentClosureBindings {
 
     public void bindNew(Binding b) {
         if (matchesExisting(b)) return;
-        if (!jdbc.queryForList("""
-                SELECT closure_id FROM closure_journal
+        var legacy = jdbc.queryForList("""
+                SELECT closure_id=? AND idempotency_key=? AND obligation_id=? AND operation='CAPTURE'
+                    AND attempt_id=? AND command_id=? AND request_hash=? AS exact_identity
+                FROM closure_journal
                 WHERE closure_id=? OR idempotency_key=? OR command_id=?
                     OR (obligation_id=? AND attempt_id=?)
-                """, b.closureId(), b.closureKey(), b.originalCommand(), b.obligationId(), b.attemptId()).isEmpty()) {
+                """, Boolean.class, b.closureId(), b.closureKey(), b.obligationId(), b.attemptId(),
+                b.originalCommand(), b.closureHash(), b.closureId(), b.closureKey(), b.originalCommand(),
+                b.obligationId(), b.attemptId());
+        if (legacy.contains(false)) {
+            throw new PaymentException(409, "IDEMPOTENCY_KEY_CONFLICT", "Historical Closure identity mismatch");
+        }
+        if (!legacy.isEmpty()) {
             throw new PaymentException(503, "SERVICE_UNAVAILABLE", "Historical Closure binding cannot be verified");
         }
         jdbc.update("""
