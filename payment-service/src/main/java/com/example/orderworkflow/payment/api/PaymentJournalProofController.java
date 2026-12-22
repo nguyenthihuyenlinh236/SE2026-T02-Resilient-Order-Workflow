@@ -42,7 +42,7 @@ public class PaymentJournalProofController {
             throw new PaymentException(400, "VALIDATION_ERROR", "Invalid historical journal proof lookup");
         }
         try {
-            return effects.findCaptureProof(UUID.fromString(intentId), new BigInteger(resourceVersion), operation[0],
+            return effects.findExactProof(UUID.fromString(intentId), new BigInteger(resourceVersion), operation[0],
                     UUID.fromString(command[0])).orElseThrow(() ->
                             new PaymentException(404, "INTENT_OR_RESOURCE_NOT_FOUND", "No matching journal proof"));
         } catch (DataAccessException | TransactionException | IllegalStateException e) {

@@ -3,11 +3,15 @@ package com.example.orderworkflow.inventory.service;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
 
 import com.example.orderworkflow.inventory.InventoryServiceApplication;
 import com.example.orderworkflow.inventory.api.InventoryDtos.Item;
 import com.example.orderworkflow.inventory.api.InventoryDtos.ReserveRequest;
+import com.example.orderworkflow.inventory.repository.InventoryClosureBindings.Binding;
+import com.example.orderworkflow.inventory.repository.InventoryJournalProofs;
 import com.example.orderworkflow.inventory.repository.InventoryOperations.CommandIdentity;
+import com.example.orderworkflow.inventory.service.ForwardInventoryEnvelope.Commit;
 import com.example.orderworkflow.inventory.service.ForwardInventoryEnvelope.Fence;
 import com.example.orderworkflow.inventory.service.ForwardInventoryEnvelope.Reserve;
 import com.example.orderworkflow.inventory.service.InventoryEvidenceSchedulingConfiguration.Admission;
@@ -17,12 +21,17 @@ import com.sun.net.httpserver.HttpsConfigurator;
 import com.sun.net.httpserver.HttpsServer;
 import com.zaxxer.hikari.HikariConfig;
 import com.zaxxer.hikari.HikariDataSource;
+import java.math.BigInteger;
 import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.security.KeyStore;
 import java.sql.DriverManager;
+import java.security.MessageDigest;
 import java.time.Duration;
+import java.time.Instant;
+import java.util.HexFormat;
+import java.util.TreeMap;
 import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
@@ -241,6 +250,7 @@ class InventoryEvidenceDeliveryWorkerIntegrationTests {
             var postBlocked = new CountDownLatch(1);
             var releasePost = new CountDownLatch(1);
             var envelope = new AtomicReference<String>();
+            var getPath = new AtomicReference<String>();
             relay.createContext("/internal/v1/saga/evidence", exchange -> {
                 try (exchange) {
                     if (!("Bearer " + token).equals(exchange.getRequestHeaders().getFirst("Authorization"))) {
@@ -250,13 +260,19 @@ class InventoryEvidenceDeliveryWorkerIntegrationTests {
                     if ("POST".equals(exchange.getRequestMethod())) {
                         posts.incrementAndGet();
                         envelope.set(new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8));
+                        if (posts.get() > 1) {
+                            // The relay stored the Commit envelope but the POST receipt is uncertain.
+                            exchange.sendResponseHeaders(503, -1);
+                            return;
+                        }
                         postBlocked.countDown();
                         try {
                             releasePost.await(10, TimeUnit.SECONDS);
                         } catch (InterruptedException interrupted) {
                             Thread.currentThread().interrupt();
                         }
-                    } else {
+                    } else if ("GET".equals(exchange.getRequestMethod())) {
+                        getPath.set(exchange.getRequestURI().getPath());
                         gets.incrementAndGet();
                         var json = new ObjectMapper();
                         var proof = json.readTree(envelope.get());
@@ -363,7 +379,10 @@ class InventoryEvidenceDeliveryWorkerIntegrationTests {
                 var before = businessSnapshot(jdbc);
                 var secondAdmission = new Admission(second, url, identity, origin, "harness", token,
                         keys.getCertificate("fixture"));
-                try (var restarted = application(pool, admission, keyFile);
+                try (var restarted = application(pool, admission, keyFile, context ->
+                        context.getEnvironment().getPropertySources().addFirst(
+                                new org.springframework.core.env.MapPropertySource("closureFixture",
+                                        java.util.Map.of("inventory.closure.owner-enabled", "true"))));
                         var peer = application(second, secondAdmission, keyFile)) {
                     await(Duration.ofSeconds(8), () -> "DELIVERED".equals(jdbc.queryForObject(
                             "SELECT state FROM inventory_evidence_delivery", String.class)));
@@ -372,11 +391,96 @@ class InventoryEvidenceDeliveryWorkerIntegrationTests {
                     assertThat(jdbc.queryForObject("SELECT attempt_count FROM inventory_evidence_delivery", Long.class))
                             .isEqualTo(2L);
                     assertThat(businessSnapshot(jdbc)).isEqualTo(before);
+
+                    verifyAutonomousCommitAfterUnresolved(restarted, jdbc, envelope, getPath);
+                    assertThat(posts.get()).isEqualTo(2);
+                    assertThat(gets.get()).isEqualTo(2);
                 }
             }
         } finally {
             relay.stop(0);
         }
+    }
+
+    // Continue with the reservation whose delivery has drained. Neither worker is driven by the test.
+    private static void verifyAutonomousCommitAfterUnresolved(
+            org.springframework.context.ConfigurableApplicationContext context, JdbcTemplate jdbc,
+            AtomicReference<String> envelope, AtomicReference<String> getPath) throws Exception {
+        var owner = context.getBean(InventoryClosureService.class);
+        var proofs = context.getBean(InventoryJournalProofs.class);
+        var forward = context.getBean(InventoryForwardService.class);
+        var gate = context.getBean("fixtureOrderGate", OrderGateClient.class);
+        var intent = UUID.randomUUID();
+        var command = UUID.randomUUID();
+        var binding = new Binding(UUID.randomUUID().toString(), UUID.randomUUID(), UUID.randomUUID(),
+                intent, command, "ORD-1", "COMMIT", "RES-1", "inventory:commit:ORD-1:RES-1:v1",
+                "closure:inventory-service:COMMIT:" + command + ":RES-1:v1",
+                "c".repeat(64), "d".repeat(64), "canonical-v1");
+        var token = UUID.randomUUID();
+        when(gate.requireClosureAccepted("ORD-1", binding.closureIntentId(), binding.closureCommandId(),
+                binding.originalHash(), binding.closureHash(), token, 7L, "closure-trace"))
+                .thenReturn(new OrderGateClient.AcceptedDecision(UUID.randomUUID(), UUID.randomUUID().toString(),
+                        UUID.randomUUID(), Instant.now(), 7L));
+        var v1 = owner.close(binding, token, 7, "closure-trace");
+        assertThat(v1.path("status").asText()).isEqualTo("EFFECT_UNRESOLVED");
+        assertThat(v1.path("resourceVersion").intValue()).isOne();
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM inventory_evidence_delivery", Integer.class)).isOne();
+
+        var identity = new CommandIdentity("COMMIT", "ORD-1", "RES-1", command.toString(), intent.toString(),
+                binding.originalKey(), binding.originalHash(), binding.hashVersion());
+        var commit = new Commit(identity, "COM-1", new Fence("commit-trace", UUID.randomUUID(), 8));
+        var saved = forward.commit(commit);
+        assertThat(saved.status()).isEqualTo("COMMITTED");
+        var v2 = proofs.findExact(intent, BigInteger.TWO, "COMMIT", command).orElseThrow();
+        assertThat(v2.path("resourceVersion").intValue()).isEqualTo(2);
+        assertThat(v2.path("commandKey").asText()).isEqualTo(binding.originalKey());
+        assertThat(v2.path("result").path("commitId").asText()).isEqualTo(saved.commitId());
+        assertThat(proofs.findExact(intent, BigInteger.TWO, "COMMIT", UUID.randomUUID())).isEmpty();
+        assertThat(proofs.findExact(intent, BigInteger.TWO, "RESERVE", command)).isEmpty();
+
+        await(Duration.ofSeconds(10), () -> jdbc.queryForObject("""
+                SELECT count(*) FROM inventory_evidence_delivery WHERE state='DELIVERED'
+                """, Integer.class) == 2);
+        var json = new ObjectMapper();
+        var posted = json.reader().with(com.fasterxml.jackson.databind.DeserializationFeature.USE_BIG_INTEGER_FOR_INTS)
+                .readTree(envelope.get());
+        assertThat(posted.size()).isEqualTo(16);
+        posted.fields().forEachRemaining(field ->
+                assertThat(field.getValue()).isEqualTo(v2.get(field.getKey())));
+        assertThat(posted.path("operation").asText()).isEqualTo("COMMIT");
+        assertThat(posted.path("status").asText()).isEqualTo("COMMITTED");
+        assertThat(posted.path("intentId").asText()).isEqualTo(intent.toString());
+        assertThat(posted.path("commandId").asText()).isEqualTo(command.toString());
+        assertThat(posted.path("resourceId").asText()).isEqualTo("RES-1");
+        assertThat(posted.path("commandPayloadHash").asText()).isEqualTo(binding.originalHash());
+        assertThat(posted.path("resourceVersion").intValue()).isEqualTo(2);
+        var canonical = new TreeMap<String, Object>();
+        posted.fields().forEachRemaining(field -> canonical.put(field.getKey(), field.getValue()));
+        canonical.remove("evidenceHash");
+        var hash = HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(json.writeValueAsBytes(canonical)));
+        assertThat(posted.path("evidenceHash").asText()).isEqualTo(hash);
+        assertThat(getPath.get()).isEqualTo("/internal/v1/saga/evidence/" + v2.path("evidenceId").asText());
+
+        var beforeReplay = businessSnapshot(jdbc);
+        assertThat(forward.commit(new Commit(identity, "COM-1", new Fence("retry", UUID.randomUUID(), 9))))
+                .isEqualTo(saved);
+        assertThat(businessSnapshot(jdbc)).isEqualTo(beforeReplay);
+        assertThat(proofs.findExact(intent, BigInteger.ONE, "COMMIT", command)).contains(v1);
+        assertThat(proofs.findExact(intent, BigInteger.TWO, "COMMIT", command)).contains(v2);
+        assertThat(jdbc.queryForMap("""
+                SELECT reserved_quantity, sold_quantity FROM inventory WHERE sku='SKU'
+                """)).containsEntry("reserved_quantity", 0).containsEntry("sold_quantity", 3);
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM inventory_operations WHERE operation='COMMIT'",
+                Integer.class)).isOne();
+        assertThat(jdbc.queryForMap("""
+                SELECT d.state, d.attempt_count, d.confirmation_source, d.next_action, d.claim_token, d.lease_until,
+                       p.evidence_hash, p.evidence_id FROM inventory_evidence_delivery d
+                JOIN inventory_journal_proof_history p USING (operation_id)
+                WHERE p.intent_id=? AND p.resource_version=2 AND p.command_id=? AND p.operation='COMMIT'
+                """, intent, command)).containsEntry("state", "DELIVERED").containsEntry("attempt_count", 2L)
+                .containsEntry("confirmation_source", "GET").containsEntry("next_action", null)
+                .containsEntry("claim_token", null).containsEntry("lease_until", null)
+                .containsEntry("evidence_hash", hash).containsEntry("evidence_id", v2.path("evidenceId").asText());
     }
 
     private static HikariDataSource pool(String url, String user, String password) {

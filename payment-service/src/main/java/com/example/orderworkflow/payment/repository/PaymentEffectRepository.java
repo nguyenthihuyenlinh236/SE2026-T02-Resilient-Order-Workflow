@@ -332,11 +332,22 @@ public class PaymentEffectRepository {
         UUID journalId = (UUID) journal.get("journal_id");
         String evidenceId = UUID.randomUUID().toString();
         var observedAt = (java.sql.Timestamp) journal.get("completed_at");
-        // This slice only records Capture's immutable final outcome. The unique stream key
-        // rejects a second binding for the same Attempt instead of assigning another version.
-        int version = 1;
+        var prior = captureJdbc().queryForList("""
+                SELECT intent_id, command_id, attempt_id, resource_version FROM payment_proof_versions
+                WHERE intent_id = ? OR attempt_id = ?
+                ORDER BY resource_version DESC
+                """, command.intentId(), command.attemptId());
+        for (var row : prior) {
+            if (!command.intentId().equals(row.get("intent_id"))
+                    || !command.commandId().equals(row.get("command_id"))
+                    || !command.attemptId().equals(row.get("attempt_id"))) {
+                throw new IllegalStateException("Capture proof stream identity mismatch");
+            }
+        }
+        var version = prior.isEmpty() ? BigInteger.ONE
+                : ((java.math.BigDecimal) prior.get(0).get("resource_version")).toBigIntegerExact().add(BigInteger.ONE);
         var fields = captureEvidenceFields(journal, command.intentId(), command.commandId(), command.attemptId(),
-                evidenceId, BigInteger.ONE, observedAt, command.payloadHash());
+                evidenceId, version, observedAt, command.payloadHash());
         var result = PROOF_JSON.createObjectNode()
                 .put("paymentId", (String) journal.get("payment_id"))
                 .put("debitEvidence", (String) journal.get("debit_evidence"))
@@ -347,7 +358,7 @@ public class PaymentEffectRepository {
                          evidence_id, observed_at, evidence_hash, result)
                     VALUES (?, ?, ?, 'CAPTURE', ?, ?, ?, ?, ?, CAST(? AS jsonb))
                     """, journalId, command.intentId(), command.commandId(), command.attemptId(),
-                    version, evidenceId, observedAt, captureEvidenceHash(fields), result.toString()));
+                    new java.math.BigDecimal(version), evidenceId, observedAt, captureEvidenceHash(fields), result.toString()));
         // Fixture allowlist entries are exact Order/Attempt pairs in the form orderId:attemptId.
         if (captureDeliveryCohort.contains(command.orderId() + ":" + command.attemptId())
                 && ("SUCCEEDED".equals(journal.get("final_status")) || "NO_DEBIT".equals(journal.get("debit_evidence")))) {
@@ -362,7 +373,7 @@ public class PaymentEffectRepository {
     @Transactional(propagation = Propagation.REQUIRES_NEW, readOnly = true, timeout = 1)
     public Optional<JsonNode> findDeliveryEnvelope(Claim claim) {
         var envelopes = captureJdbc().query("""
-                SELECT p.intent_id, p.command_id, p.attempt_id, p.evidence_id, p.observed_at, p.evidence_hash,
+                SELECT p.intent_id, p.command_id, p.attempt_id, p.evidence_id, p.observed_at, p.evidence_hash, p.resource_version,
                        j.request_hash, j.final_status, j.response_snapshot->>'orderId' AS order_id,
                        j.response_snapshot->>'paymentId' AS payment_id, j.response_snapshot->>'reasonCode' AS reason_code,
                        j.response_snapshot->>'amount' AS amount, j.response_snapshot->>'currency' AS currency
@@ -375,7 +386,7 @@ public class PaymentEffectRepository {
                 JOIN payment_obligations o ON o.obligation_id = a.obligation_id
                 WHERE d.journal_id = ? AND d.state = 'IN_FLIGHT' AND d.claim_token = ?
                   AND d.next_action = ? AND d.lease_until > clock_timestamp()
-                  AND p.operation = 'CAPTURE' AND p.resource_version = 1 AND p.observed_at = j.completed_at
+                  AND p.operation = 'CAPTURE' AND p.observed_at = j.completed_at
                   AND j.hash_schema_version = 'canonical-v1' AND j.request_hash = a.payload_hash
                   AND j.idempotency_key = a.idempotency_key
                   AND j.idempotency_key = 'payment:capture:' || a.obligation_id || ':' || a.attempt_id || ':v1'
@@ -403,7 +414,7 @@ public class PaymentEffectRepository {
             if (!evidenceId.matches("[A-Za-z0-9][A-Za-z0-9_-]{0,127}")) return null;
             var fields = captureEvidenceFields(journalFields, row.getObject("intent_id", UUID.class),
                     row.getObject("command_id", UUID.class), row.getObject("attempt_id", UUID.class),
-                    evidenceId, BigInteger.ONE, row.getTimestamp("observed_at"), row.getString("request_hash"));
+                    evidenceId, row.getBigDecimal("resource_version").toBigIntegerExact(), row.getTimestamp("observed_at"), row.getString("request_hash"));
             String hash = captureEvidenceHash(fields);
             if (!hash.equals(row.getString("evidence_hash"))) return null;
             var envelope = PROOF_JSON.createObjectNode();
@@ -421,6 +432,95 @@ public class PaymentEffectRepository {
             return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(preimage));
         } catch (JsonProcessingException | NoSuchAlgorithmException e) {
             throw new IllegalStateException("Cannot hash Capture proof", e);
+        }
+    }
+
+    @Transactional(readOnly = true, timeout = 2)
+    public Optional<JsonNode> findExactProof(UUID intentId, BigInteger version, String operation, UUID commandId) {
+        if (!"CAPTURE".equals(operation)) return findCaptureProof(intentId, version, operation, commandId);
+        var closure = captureJdbc().queryForList("""
+                SELECT snapshot::text, evidence_id, attempt_id FROM payment_closure_proof_history
+                WHERE intent_id = ? AND resource_version = ? AND command_id = ?
+                """, intentId, new java.math.BigDecimal(version), commandId);
+        var capture = findCaptureProof(intentId, version, operation, commandId);
+        if (closure.isEmpty()) return capture;
+        if (capture.isPresent() || closure.size() != 1) {
+            throw new IllegalStateException("Ambiguous historical proof");
+        }
+        try {
+            var row = closure.get(0);
+            var proof = PROOF_JSON.readTree((String) row.get("snapshot"));
+            if (!intentId.toString().equals(proof.path("intentId").asText())
+                    || !commandId.toString().equals(proof.path("commandId").asText())
+                    || !operation.equals(proof.path("operation").asText())
+                    || !"payment-service".equals(proof.path("sourceService").asText())
+                    || !version.equals(proof.path("resourceVersion").bigIntegerValue())
+                    || !row.get("evidence_id").equals(proof.path("evidenceId").asText())
+                    || !row.get("attempt_id").toString().equals(proof.path("attemptId").asText())
+                    || !proof.path("closure").isObject() || !proof.path("result").isNull()) {
+                throw new IllegalStateException("Historical Closure proof binding mismatch");
+            }
+            var fields = new TreeMap<String, Object>();
+            for (String name : java.util.List.of("evidenceId", "sourceService", "orderId", "intentId", "operation",
+                    "commandId", "attemptId", "resourceId", "status", "reasonCode", "amount", "currency",
+                    "resourceVersion", "observedAt", "commandPayloadHash")) {
+                if (!proof.has(name)) throw new IllegalStateException("Incomplete Closure proof");
+                fields.put(name, proof.get(name));
+            }
+            if (!captureEvidenceHash(fields).equals(proof.path("evidenceHash").asText())) {
+                throw new IllegalStateException("Historical Closure proof hash mismatch");
+            }
+            var authority = captureJdbc().queryForList("""
+                    SELECT p.snapshot::text FROM payment_closure_proof_history p
+                    JOIN payment_closure_decisions d ON d.original_intent_id=p.intent_id
+                        AND d.resource_version=p.resource_version
+                    JOIN payment_closure_bindings b ON b.closure_id=d.closure_id
+                        AND b.original_intent_id=p.intent_id AND b.original_command_id=p.command_id
+                        AND b.attempt_id=p.attempt_id
+                    JOIN payment_obligations o ON o.obligation_id=b.obligation_id
+                        AND o.order_id=b.order_id AND o.owner_principal_id=b.owner_principal_id
+                    JOIN closure_journal j ON j.closure_id=b.closure_id AND j.idempotency_key=b.closure_key
+                        AND j.obligation_id=b.obligation_id AND j.attempt_id=b.attempt_id
+                        AND j.command_id=b.original_command_id AND j.request_hash=b.closure_hash
+                        AND j.operation='CAPTURE'
+                    WHERE p.intent_id=? AND p.resource_version=? AND p.command_id=?
+                      AND p.snapshot->>'orderId'=b.order_id
+                      AND p.snapshot->>'commandKey'=b.original_key
+                      AND p.snapshot->>'commandPayloadHash'=b.original_hash
+                      AND p.snapshot->'resourceId'='null'::jsonb
+                      AND p.snapshot->'amount'='null'::jsonb AND p.snapshot->'currency'='null'::jsonb
+                      AND p.snapshot->'closure'->>'closureId'=b.closure_id
+                      AND p.snapshot->'closure'->>'closureKey'=b.closure_key
+                      AND p.snapshot->'closure'->>'closureRequestHash'=b.closure_hash
+                      AND p.snapshot->'closure'->'generation'=to_jsonb(d.generation)
+                      AND (
+                        (p.snapshot->>'status'='EFFECT_UNRESOLVED'
+                          AND p.snapshot->'closure'->'closedAt'='null'::jsonb
+                          AND p.snapshot->'closure'->'effectId'='null'::jsonb
+                          AND p.snapshot->'tombstone'='null'::jsonb)
+                        OR
+                        (p.snapshot->>'status'=j.status AND j.status IN ('NO_EFFECT','EFFECT_FOUND')
+                          AND (p.snapshot->'closure'->>'closedAt')::timestamptz=j.closed_at
+                          AND p.snapshot->'closure'->'effectId'=coalesce(to_jsonb(j.effect_id),'null'::jsonb)
+                          AND ((j.status='EFFECT_FOUND' AND p.snapshot->'tombstone'='null'::jsonb)
+                            OR (j.status='NO_EFFECT' AND EXISTS (
+                              SELECT 1 FROM closure_tombstones t WHERE t.closure_id=b.closure_id
+                                AND t.obligation_id=b.obligation_id AND t.attempt_id=b.attempt_id
+                                AND t.command_id=b.original_command_id AND t.request_hash=b.closure_hash
+                                AND t.closed_generation=d.generation AND t.no_effect_at=j.closed_at
+                                AND p.snapshot->'tombstone'=jsonb_build_object(
+                                  'intentId',b.original_intent_id,'commandId',b.original_command_id,
+                                  'attemptId',b.attempt_id,'resourceId',NULL,
+                                  'commandPayloadHash',b.original_hash,'closedGeneration',d.generation)
+                            ))))
+                      )
+                    """, String.class, intentId, new java.math.BigDecimal(version), commandId);
+            if (authority.size() != 1) {
+                throw new IllegalStateException("Historical Closure authority is incomplete or inconsistent");
+            }
+            return Optional.of(proof);
+        } catch (java.io.IOException e) {
+            throw new IllegalStateException("Invalid Closure proof snapshot", e);
         }
     }
 
