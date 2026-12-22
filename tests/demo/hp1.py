@@ -1,5 +1,13 @@
 """Local Linux rehearsal for #66. No production credentials or shared volumes."""
 import argparse
+from datetime import datetime
+import fcntl
+import http.client
+import re
+import shlex
+import signal
+import ssl
+import uuid
 import hashlib
 import json
 import os
@@ -96,15 +104,163 @@ def verify():
             "BLOCKED: thiếu checkout thật #249. Không chạy mock.")
 
 
+def active():
+    pointer = STATE / "current"
+    if pointer.is_file():
+        name = pointer.read_text().strip()
+        require(re.fullmatch("run-[0-9a-f]{32}", name), "Run ID không hợp lệ")
+        return STATE / name
+
+
+def screen(folder):
+    path = folder / "screen.json"
+    return json.loads(path.read_text()) if path.is_file() else {}
+
+
+def status():
+    folder = active()
+    if not folder:
+        print("STOPPED")
+        return
+    print(folder.name)
+    result = folder / "result.txt"
+    if result.is_file():
+        print(result.read_text().strip())
+        if (folder / "evidence.txt").is_file():
+            print((folder / "evidence.txt").read_text().strip())
+        return
+    info = screen(folder)
+    print(info.get("phase", "Đang đợi JVM, PostgreSQL, Order và Inventory"), info.get("orderId", ""))
+    if info.get("origin"):
+        print(info["origin"])
+    if info.get("phase") in ("LOGIN", "CUSTOMER", "PENDING"):
+        # Never follow a status file to a remote address.
+        require(re.fullmatch(r"https://127\.0\.0\.1:[0-9]{1,5}", info["origin"]), "Sai origin")
+        context = ssl.create_default_context(cafile=str(folder / "frontend.pem"))
+        connection = http.client.HTTPSConnection(info["origin"][8:], timeout=4, context=context)
+        try:
+            connection.request("GET", "/api/v1/auth/csrf")
+            require(connection.getresponse().status == 200, "Order/CSRF không sẵn sàng")
+        finally:
+            connection.close()
+        print("Frontend → Order HTTPS 200. Payment đợi cohort sau Reserve.")
+    progress(folder)
+
+
+def progress(folder):
+    logs = list(folder.glob("junit-*/workflow.log"))
+    if logs:
+        for line in logs[0].read_text(errors="replace").splitlines():
+            if line.startswith("forward45 ") and ("readiness=200" in line or "Gate=ACCEPTED" in line):
+                print(line)
+
+
+def finish(folder, code, elapsed):
+    output = (folder / "maven.log").read_text(errors="replace")
+    lines = [line for line in output.splitlines() if line.startswith("forward45 ")
+             and not line.startswith("forward45 browser ")]
+    info = screen(folder)
+    order = info.get("orderId", "")
+    passed = (code == 0 and info.get("phase") == "GET/UI CONFIRMED" and order
+              and "Tests run: 1, Failures: 0, Errors: 0, Skipped: 0" in output
+              and any("CONFIRMED trace=" in s and f"order={order} " in s for s in lines)
+              and any("autonomous Order restart unchanged" in s for s in lines))
+    if passed:
+        lines.append(f"Create → UI CONFIRMED: {info['time']/1000 - datetime.fromisoformat(info['createdAt']).timestamp():.2f}s")
+        (folder / "evidence.txt").write_text("\n".join(lines) + "\n")
+    label = "PASS" if passed else ("STOPPED" if (folder / "stop").exists() else "FAIL")
+    (folder / "result.txt").write_text(f"{label} tổng {elapsed:.1f}s. Pha cuối: {info.get('phase', 'bootstrap')}")
+    status()
+    require(passed or label == "STOPPED", f"Kiểm tra log riêng tại {folder}")
+
+
+def start():
+    verify()
+    require(os.getenv("DISPLAY"), "Cần phiên đồ họa Linux X11 (DISPLAY)")
+    folder = STATE / ("run-" + uuid.uuid4().hex)
+    folder.mkdir()
+    shutil.copyfile(MANIFEST, folder / "manifest.json")
+    # The #249 driver clears ambient variables. Pass only the local X11 display to the observer.
+    launcher = folder / "present"
+    auth = os.environ.get("XAUTHORITY", str(Path.home() / ".Xauthority"))
+    argv = ["env", f"DISPLAY={os.environ['DISPLAY']}", f"XAUTHORITY={auth}", f"ROW_RUN={folder}",
+            shutil.which("node"), str(ROOT / "tests/demo/manual.mjs")]
+    launcher.write_text("#!/bin/sh\nexec " + shlex.join(argv) + "\n")
+    launcher.chmod(0o700)
+    tmp = STATE / "current.tmp"
+    tmp.write_text(folder.name)
+    tmp.replace(STATE / "current")
+    print(f"Run {folder}. Đợi LOGIN rồi mở login.json riêng tư. Không chiếu mật khẩu.", flush=True)
+    before = time.monotonic()
+    with (folder / "maven.log").open("w") as log:
+        proc = subprocess.Popen(["mvn", "-o", "-B", "-ntp", "-pl", "order-service",
+            "-Dtest=" + TEST, "-Dtest.real.forward.workflow=true", "-Dtest.browser.checkout=true",
+            "-Dcheckout.node=" + str(launcher), "-Djava.io.tmpdir=" + str(folder), "test"],
+            cwd=ROOT, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
+        phase = None
+        try:
+            while proc.poll() is None and not (folder / "stop").exists():
+                age = time.monotonic() - before
+                info = screen(folder)
+                if info.get("phase") != phase:
+                    phase = info.get("phase")
+                    print(f"{age:.1f}s", phase, info.get("origin", ""), info.get("orderId", ""), flush=True)
+                if age > 320 or (not phase and age > 100):
+                    print("Hết thời gian khởi động/chạy")
+                    break
+                time.sleep(0.5)
+        except KeyboardInterrupt:
+            (folder / "stop").touch()
+        finally:
+            if proc.poll() is None:
+                os.killpg(proc.pid, signal.SIGTERM)
+                try:
+                    proc.wait(timeout=12)
+                except subprocess.TimeoutExpired:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                    proc.wait(timeout=5)
+            (folder / "login.json").unlink(missing_ok=True)
+    finish(folder, proc.returncode, time.monotonic() - before)
+
+
+def stop():
+    folder = active()
+    if folder and not (folder / "result.txt").exists():
+        (folder / "stop").touch()
+        for _ in range(45):
+            if (folder / "result.txt").exists():
+                break
+            time.sleep(0.5)
+        require((folder / "result.txt").exists(), "Không xác nhận được dừng. Kiểm tra terminal gốc.")
+    print("STOPPED. Kiểm tra docker ps trước khi chạy lại.")
+
+
+def reset():
+    folder = active()
+    if folder:
+        require((folder / "result.txt").exists(), "Chưa xác nhận stop")
+        (STATE / "current").unlink()
+    print("Đã bỏ chọn run cũ, giữ evidence. Start tiếp theo tạo DB mới.")
+
+
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("action", choices=["prepare", "verify"])
+    actions = dict(prepare=prepare, verify=verify, start=start, status=status, stop=stop, reset=reset)
+    parser.add_argument("action", choices=actions)
+    parser.add_argument("--confirm", action="store_true")
     args = parser.parse_args()
     os.umask(0o077)
     STATE.mkdir(parents=True, exist_ok=True)
     started = time.monotonic()
     try:
-        {"prepare": prepare, "verify": verify}[args.action]()
+        require(args.action != "reset" or args.confirm, "Dùng reset --confirm sau stop")
+        with (STATE / "lock").open("a") as lock:
+            if args.action not in ("status", "stop"):
+                try:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    raise RuntimeError("Đã có phiên prepare/start. Xem status hoặc stop.")
+            actions[args.action]()
     finally:
         print(f"{args.action}: {time.monotonic() - started:.1f}s")
 
