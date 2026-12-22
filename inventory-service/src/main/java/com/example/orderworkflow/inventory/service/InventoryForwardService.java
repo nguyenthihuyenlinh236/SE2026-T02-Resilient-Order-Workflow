@@ -125,6 +125,22 @@ public class InventoryForwardService {
                     "Reservation belongs to another Order");
         }
 
+        var locked = repository.lockReservation(
+                identity.orderId(), identity.reservationId())
+                .orElseThrow(() -> new InventoryException(
+                        404, "RESERVATION_NOT_FOUND", "Reservation is not yet known"));
+
+        if (!reservation.status().equals(locked.status())
+                || !reservation.storeId().equals(locked.storeId())) {
+            throw new InventoryException(409, "RESERVATION_STATE_CHANGED",
+                    "Reservation changed before lock admission");
+        }
+
+        if ("RESERVED".equals(locked.status())) {
+            repository.lockReservationStock(
+                    identity.reservationId(), locked.storeId());
+        }
+
         if ("COMMITTED".equals(reservation.status())) {
             throw new InventoryException(409, "RESERVATION_COMMITTED",
                     "Committed stock requires Undo Commit");

@@ -149,6 +149,7 @@ class Fixture:
         class Handler(BaseHTTPRequestHandler):
             def do_POST(self):
                 body = self.rfile.read(int(self.headers["Content-Length"]))
+                fixture.gate_requests = getattr(fixture, "gate_requests", 0) + 1
                 mode = fixture.mode
                 if mode == "timeout":
                     time.sleep(5)

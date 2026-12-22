@@ -172,6 +172,56 @@ class ReleaseFixture(Fixture):
                 "Missing real stale-generation denial")
 
         print("PASS RELEASE stale generation", flush=True)
+        import subprocess
+
+        before = self.snapshot()
+        decisions = len(self.decisions)
+
+        requests = getattr(self, "gate_requests", 0)
+
+        locker = subprocess.Popen(
+            [
+                self.args.psql, "-X", "-qAt",
+                "-h", "127.0.0.1",
+                "-p", str(self.args.pg_port),
+                "-U", self.args.pg_user,
+                "-d", self.inventory_db,
+                "-v", "ON_ERROR_STOP=1"
+            ],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            text=True
+        )
+
+        try:
+            locker.stdin.write(
+                "BEGIN;\n"
+                "SELECT sku FROM inventory "
+                "WHERE store_id='STORE' AND sku='SKU' "
+                "FOR UPDATE;\n"
+            )
+            locker.stdin.flush()
+
+            require(locker.stdout.readline().strip() == "SKU",
+                    "SKU lock was not acquired")
+
+            code, response = self.post(path, key, body)
+
+            require(code == 503,
+                    f"SKU contention: {code} {response}")
+            require(getattr(self, "gate_requests", 0) == requests,
+                    "HTTP Gate request occurred before SKU lock admission")
+            require(len(self.decisions) == decisions,
+                    "Gate decision occurred before SKU lock admission")
+            require(self.snapshot() == before,
+                    "SKU contention changed Inventory")
+
+        finally:
+            locker.terminate()
+            locker.wait(timeout=10)
+
+        print("PASS RELEASE SKU contention rollback before Gate",
+              flush=True)
 
         before = self.snapshot()
 
