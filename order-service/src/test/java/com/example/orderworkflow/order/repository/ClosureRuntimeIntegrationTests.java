@@ -28,7 +28,7 @@ import java.net.URI;
 import java.net.http.*;
 import java.nio.file.*;
 import java.security.*;
-import java.util.Base64;
+import static com.example.orderworkflow.order.repository.ClosureTestTls.*;
 import javax.net.ssl.*;
 import com.sun.net.httpserver.HttpsServer;
 import com.example.orderworkflow.order.repository.DurableRetryRepository.Owner;
@@ -45,10 +45,6 @@ class ClosureRuntimeIntegrationTests {
     private static final String PAYMENT = "payment-service";
     private static final String INVENTORY_TOKEN = randomBearer();
     private static final String PAYMENT_TOKEN = randomBearer();
-    private static final String TLS_PASSWORD = UUID.randomUUID().toString();
-    private static final Path KEYSTORE = makeKeyStore();
-    private static final HttpClient HTTP = makeClient();
-
     private static final com.sun.net.httpserver.HttpsServer OWNER = proofServer();
     private static final java.util.concurrent.ExecutorService OWNER_THREADS = java.util.concurrent.Executors.newCachedThreadPool();
     @org.junit.jupiter.api.BeforeAll
@@ -132,44 +128,6 @@ class ClosureRuntimeIntegrationTests {
             });
             return server;
         } catch (Exception e) { throw new ExceptionInInitializerError(e); }
-    }
-    private static String randomBearer() {
-        byte[] secret = new byte[32];
-        new SecureRandom().nextBytes(secret);
-        return Base64.getUrlEncoder().withoutPadding().encodeToString(secret);
-    }
-
-    private static Path makeKeyStore() {
-        try {
-            Path dir = Files.createTempDirectory("order-gate-tls");
-            Path store = dir.resolve("localhost.p12");
-            dir.toFile().deleteOnExit();
-            store.toFile().deleteOnExit();
-            var keytool = Path.of(System.getProperty("java.home"), "bin", "keytool");
-            var process = new ProcessBuilder(keytool.toString(), "-genkeypair", "-alias", "localhost",
-                    "-keyalg", "RSA", "-dname", "CN=localhost", "-ext", "SAN=dns:localhost",
-                    "-keystore", store.toString(), "-storetype", "PKCS12", "-storepass", TLS_PASSWORD,
-                    "-validity", "2", "-noprompt").redirectErrorStream(true).start();
-            process.getInputStream().readAllBytes();
-            if (process.waitFor() != 0) throw new IllegalStateException("Could not create Gate test certificate");
-            return store;
-        } catch (Exception error) {
-            throw new IllegalStateException("Could not set up Gate HTTPS test", error);
-        }
-    }
-
-    private static HttpClient makeClient() {
-        try (var stream = Files.newInputStream(KEYSTORE)) {
-            var store = KeyStore.getInstance("PKCS12");
-            store.load(stream, TLS_PASSWORD.toCharArray());
-            var trust = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm());
-            trust.init(store);
-            var tls = SSLContext.getInstance("TLS");
-            tls.init(null, trust.getTrustManagers(), null);
-            return HttpClient.newBuilder().sslContext(tls).build();
-        } catch (Exception error) {
-            throw new IllegalStateException("Could not trust Gate HTTPS test certificate", error);
-        }
     }
     static volatile JdbcTemplate db;
     static volatile byte[] proof;
