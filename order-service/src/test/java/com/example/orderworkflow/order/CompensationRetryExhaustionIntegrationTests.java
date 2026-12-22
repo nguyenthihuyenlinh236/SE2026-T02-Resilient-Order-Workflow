@@ -312,7 +312,7 @@ class CompensationRetryExhaustionIntegrationTests {
         assertThat(retry.complete(step, owner, send, Observation.valueOf(value), null, null)).isTrue();
         var report = new ReconciliationReadModel(jdbc, json).find(fixture.order()).orElseThrow();
         assertThat(report.required("unresolved").booleanValue()).isTrue();
-        assertThat(report.required("failedRefund").booleanValue()).isFalse();
+        assertThat(report.required("hasVerifiedRefundFailure").booleanValue()).isFalse();
         var scheduled = java.util.stream.StreamSupport.stream(report.required("steps").spliterator(), false)
                 .filter(node -> step.toString().equals(node.path("stepId").asText())).findFirst().orElseThrow();
         assertThat(scheduled.required("sendCount").intValue()).isEqualTo(5);
@@ -848,6 +848,40 @@ class CompensationRetryExhaustionIntegrationTests {
     }
 
     @Test
+    void reconciliationCapsHistoryBeforeAggregationAndDoesNotExposePrivateAuditState() {
+        var reader = new ReconciliationReadModel(jdbc, json);
+        var target = order();
+        var other = order();
+        String canary = "private-" + UUID.randomUUID();
+        jdbc.update("""
+                INSERT INTO saga_audit(audit_id,saga_id,order_id,actor_type,actor_id,action,correlation_id,
+                    old_state,new_state,happened_at,evidence_ids)
+                SELECT gen_random_uuid(),?,?,'WORKER',?,'RECOVERY','trace',
+                    jsonb_build_object('private',?::text),jsonb_build_object('private',?::text),
+                    transaction_timestamp(),array_fill(gen_random_uuid(),ARRAY[21])
+                FROM generate_series(1,21)
+                """, target.saga(), target.order(), canary, canary, canary);
+        assertThatThrownBy(() -> reader.find(target.order(), -1)).isInstanceOf(IllegalArgumentException.class);
+        var first = reader.find(target.order()).orElseThrow();
+        var second = reader.find(target.order(), 1).orElseThrow();
+        assertThat(first.required("audit").size()).isEqualTo(20);
+        assertThat(first.at("/hasMore/audit").booleanValue()).isTrue();
+        assertThat(first.at("/audit/0/evidenceIds").size()).isEqualTo(20);
+        assertThat(first.at("/audit/0/evidenceIdsTruncated").booleanValue()).isTrue();
+        assertThat(second.required("audit").size()).isOne();
+        assertThat(second.at("/hasMore/audit").booleanValue()).isFalse();
+        assertThat(first.toString().contains(canary) || second.toString().contains(canary)).isFalse();
+        assertThat(first.equals(reader.find(target.order(), 0).orElseThrow())).isTrue();
+        var ids = new java.util.ArrayList<>(first.findValuesAsText("auditId"));
+        ids.addAll(second.findValuesAsText("auditId"));
+        assertThat(ids).isEqualTo(jdbc.queryForList("""
+                SELECT audit_id::text FROM saga_audit WHERE order_id=? ORDER BY happened_at,saga_audit.audit_id
+                """, String.class, target.order()));
+        assertThat(reader.find(other.order()).orElseThrow().required("audit").size()).isZero();
+        assertThat(reader.find(target.order(), Integer.MAX_VALUE).orElseThrow().required("audit").size()).isZero();
+    }
+
+    @Test
     void reconciliationIsOrderScopedAndReportsFinalRefundWithoutExposingAuthority() {
         var reader = new ReconciliationReadModel(jdbc, json);
         var other = order();
@@ -861,7 +895,7 @@ class CompensationRetryExhaustionIntegrationTests {
         assertThat(view.required("paymentAttempts").size()).isOne();
         assertThat(view.at("/paymentObligation/successfulAttemptId").asText())
                 .isEqualTo(view.at("/paymentAttempts/0/attemptId").asText());
-        assertThat(view.path("failedRefund").asBoolean()).isTrue();
+        assertThat(view.path("hasVerifiedRefundFailure").asBoolean()).isTrue();
         assertThat(view.path("unresolved").asBoolean()).isTrue();
         assertThat(view.path("steps").findValuesAsText("reason")).contains("MANUAL_INTERVENTION");
         assertThat(view.path("evidence").findValuesAsText("evidenceId")).containsOnlyOnce(proof.toString());
@@ -874,7 +908,7 @@ class CompensationRetryExhaustionIntegrationTests {
         for (String field : java.util.List.of("steps", "obligations", "audit", "evidence")) {
             assertThat(untouched.required(field).size()).isZero();
         }
-        assertThat(untouched.required("failedRefund").booleanValue()).isFalse();
+        assertThat(untouched.required("hasVerifiedRefundFailure").booleanValue()).isFalse();
     }
 
     @Test
