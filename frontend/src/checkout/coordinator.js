@@ -96,7 +96,7 @@ export function createCoordinator({ request, pendingByPrincipal = new Map(), key
     timer = setTimeout(next, 0);
   }
 
-  async function send(operation) {
+  async function send(operation, replay = false) {
     const owner = session;
     const epoch = scope;
     if (!owner?.csrf || mutation || operation.owner !== owner.principalId) return;
@@ -127,6 +127,8 @@ export function createCoordinator({ request, pendingByPrincipal = new Map(), key
         pendingByPrincipal.delete(owner.principalId);
         return { kind: 'accepted', body, operation: operation.kind };
       }
+      // A rejected replay says nothing about the original Create's effect.
+      if (operation.kind === 'create' && replay) return { kind: 'uncertain', status: response.status };
       if (operation.kind === 'attempt' && (response.status === 410
           || response.status === 409 && body?.error?.code === 'ATTEMPT_ALREADY_OPEN')) {
         pendingByPrincipal.delete(owner.principalId);
@@ -157,7 +159,7 @@ export function createCoordinator({ request, pendingByPrincipal = new Map(), key
     pending: () => !!session && pendingByPrincipal.has(session.principalId),
     retryPending() {
       const operation = session && pendingByPrincipal.get(session.principalId);
-      if (operation) return send(operation);
+      if (operation) return send(operation, true);
     },
     create({ storeId, lines, consent }) {
       if (consent !== true || typeof storeId !== 'string' || !storeId.trim() || lines.length < 1 || lines.length > 100

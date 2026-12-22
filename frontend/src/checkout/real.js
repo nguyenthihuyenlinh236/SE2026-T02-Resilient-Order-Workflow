@@ -36,9 +36,11 @@ export function matchesOrder(order, { admission, storeId, lines }) {
   if (order.items.some(item => cents(item.unitPrice) * BigInt(item.quantity) !== cents(item.lineTotal))
       || order.items.reduce((sum, item) => sum + cents(item.lineTotal), 0n) !== cents(order.totalAmount)
       || new Set(order.attempts.map(a => a.attemptId)).size !== order.attempts.length) return false;
+  const successes = order.attempts.filter(a => a.status === 'SUCCEEDED');
+  if (successes.length > 1 || successes.some(a => a.retryable)) return false;
   return order.status !== 'CONFIRMED' || (!order.canRetryPayment && order.obligationId !== null
     && order.reservationStatus === 'COMMITTED'
-    && order.attempts.some(a => a.attemptId === order.currentAttemptId && a.status === 'SUCCEEDED'));
+    && successes.some(a => a.attemptId === order.currentAttemptId));
 }
 
 const messages = {
@@ -129,17 +131,10 @@ export function createRealCheckout({ principalId, csrf, request, pending, orders
 
   function uncertain(status) {
     const panel = summary('Chưa xác nhận được yêu cầu', status === 403);
-    panel.append(element('p', messages[status] ?? 'Chưa nhận được phản hồi hợp lệ. Đơn có thể đã được tạo.', { role: 'alert' }));
-    if (status === 409) {
-      panel.append(button('Bỏ yêu cầu xung đột và sửa giỏ hàng', () => {
-        pending.delete(principalId);
-        orders.delete(principalId);
-        current = undefined;
-        leave();
-      }));
-    } else {
-      panel.append(button('Gửi lại cùng yêu cầu', () => submit(true), 'primary'));
-    }
+    const message = status === 400 ? 'Lần gửi lại bị từ chối. Chưa rõ kết quả lần gửi trước.'
+      : messages[status] ?? 'Chưa nhận được phản hồi hợp lệ. Đơn có thể đã được tạo.';
+    panel.append(element('p', message, { role: 'alert' }),
+      button('Gửi lại cùng yêu cầu', () => submit(true), 'primary'));
   }
 
   async function submit(retry) {
@@ -170,7 +165,7 @@ export function createRealCheckout({ principalId, csrf, request, pending, orders
     const label = element('label', undefined, { class: 'consent' });
     label.append(box, 'Tôi đồng ý thanh toán bằng số dư mô phỏng (MOCK_BALANCE).');
     const send = button('Đặt hàng', () => {
-      if (box.disabled || !box.checked || busy || !send.isConnected) return;
+      if (!active || flow.pending() || box.disabled || !box.checked || busy || !send.isConnected) return;
       send.disabled = true;
       current = { ...draft, trace: crypto.randomUUID() };
       orders.set(principalId, current);
