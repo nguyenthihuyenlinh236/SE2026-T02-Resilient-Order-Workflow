@@ -6,7 +6,7 @@ import fcntl
 import http.client
 import re
 import shlex
-import signal
+import lifecycle as life
 import ssl
 import uuid
 import hashlib
@@ -114,11 +114,13 @@ def verify():
 
 def active():
     pointer = STATE / "current"
-    if pointer.is_file():
-        name = pointer.read_text().strip()
+    require(not pointer.is_symlink(), "Sai current")
+    if pointer.exists():
+        name = pointer.read_text().partition(" ")[0]
         require(re.fullmatch("run-[0-9a-f]{32}", name), "Run ID không hợp lệ")
         folder = STATE / name
-        require(folder.is_dir() and not folder.is_symlink(), "Thư mục run không hợp lệ")
+        require(folder.is_dir() and not folder.is_symlink()
+                and folder.stat().st_uid == os.getuid() and not folder.stat().st_mode & 0o077, "Thư mục run không hợp lệ")
         return folder
 
 
@@ -130,12 +132,12 @@ def screen(folder):
 def status():
     folder = active()
     if not folder:
-        print("STOPPED")
+        print("Không có run")
         return
     print(folder.name)
     result = folder / "result.txt"
     if result.is_file():
-        print(result.read_text().strip())
+        print(life.verified(folder))
         if (folder / "evidence.txt").is_file():
             print((folder / "evidence.txt").read_text().strip())
         return
@@ -165,7 +167,7 @@ def progress(folder):
                 print(line)
 
 
-def finish(folder, code, elapsed):
+def business(folder, code):
     output = (folder / "maven.log").read_text(errors="replace")
     lines = [line for line in output.splitlines() if line.startswith("forward45 ")
              and not line.startswith("forward45 browser ")]
@@ -182,14 +184,95 @@ def finish(folder, code, elapsed):
         lines.append(f"Create → DB CONFIRMED: {(confirmed - created).total_seconds():.2f}s")
         lines.append(f"Create → UI CONFIRMED: {info['time']/1000 - created.timestamp():.2f}s")
         (folder / "evidence.txt").write_text("\n".join(lines) + "\n")
-    label = "PASS" if passed else ("STOPPED" if (folder / "stop").exists() else "FAIL")
-    (folder / "result.txt").write_text(f"{label} tổng {elapsed:.1f}s. Pha cuối: {info.get('phase', 'bootstrap')}")
-    status()
-    require(passed or label == "STOPPED", f"Kiểm tra log riêng tại {folder}")
+    return bool(passed)
+
+
+def monitor(folder, proc, engine, facts, bootstrap=100, runtime=320):
+    before = time.monotonic()
+    phase = None
+    while proc.poll() is None:
+        if (folder / "stop").exists():
+            return "STOP_REQUESTED"
+        age = time.monotonic() - before
+        info = screen(folder)
+        if info.get("phase") != phase:
+            phase = info.get("phase")
+            print(f"{age:.1f}s", phase, info.get("origin", ""), info.get("orderId", ""), flush=True)
+        if age > runtime:
+            return "RUNTIME_TIMEOUT"
+        if not phase and age > bootstrap:
+            return "BOOTSTRAP_TIMEOUT"
+        if not facts.get("binding"):
+            output = (folder / "maven.log").read_text(errors="replace")
+            if life.RYUK.search(output):
+                facts["binding"] = life.bind(output, engine)
+        time.sleep(.25)
+    return "EXIT"
+
+
+def execute(folder, argv, engine, **limits):
+    proc = None
+    facts = dict(cleanup="UNKNOWN", lifecycle="LAUNCH_ERROR", business="INCOMPLETE")
+    errors = (OSError, ValueError, RuntimeError, subprocess.SubprocessError)
+    try:
+        with (folder / "maven.log").open("w") as log:
+            proc = subprocess.Popen(argv, cwd=ROOT, stdout=log, stderr=subprocess.STDOUT,
+                                    start_new_session=True)
+            facts.update(launcher=proc.pid, ticks=life.identity(proc.pid)[1], lifecycle="INSPECTION_ERROR")
+            facts["lifecycle"] = monitor(folder, proc, engine, facts, **limits)
+    except KeyboardInterrupt:
+        facts["lifecycle"] = "INTERRUPTED"
+    except errors as error:
+        facts["error"] = type(error).__name__
+    finally:
+        try:
+            if proc:
+                life.drain(proc)
+                facts.update(exit=proc.returncode, children="DRAINED")
+                binding = facts.get("binding")
+                output = (folder / "maven.log").read_text(errors="replace")
+                require(binding and set(life.RYUK.findall(output)) == {binding["ryuk"]},
+                        "Thiếu binding Ryuk duy nhất")
+                life.empty(binding, wait=8)
+                require(not life.has_children(), "Còn tiến trình")
+                if "error" not in facts:
+                    facts["cleanup"] = "PASS"
+        except errors as error:
+            facts["inspection"] = str(error) if isinstance(error, RuntimeError) else type(error).__name__
+        finally:
+            (folder / "login.json").unlink(missing_ok=True)
+    return facts
+
+
+def finish(folder, facts):
+    label = "BLOCKED"
+    if facts["lifecycle"] == "EXIT":
+        facts["business"] = "FAIL"
+        try:
+            if business(folder, facts["exit"]):
+                facts["business"] = "PASS"
+        except (KeyError, ValueError, OSError, StopIteration, IndexError, TypeError):
+            facts["error"] = "Incomplete oracle"
+    if facts["cleanup"] == "PASS":
+        label = "STOPPED" if facts["lifecycle"] in ("STOP_REQUESTED", "INTERRUPTED") else "FAIL"
+        if facts["business"] == "PASS":
+            info = screen(folder)
+            if all(info.get(flag) is True and (folder / name).is_file()
+                   and not (folder / name).is_symlink() and (folder / name).stat().st_size
+                   for flag, name in (("pendingShot", "PENDING.png"), ("confirmedShot", "CONFIRMED.png"))):
+                label = "PASS"
+            else:
+                facts["error"] = "Missing screenshot"
+    life.publish(folder, label, **facts)
+    print(label, facts["lifecycle"], "cleanup", facts["cleanup"], facts.get("inspection", facts.get("error", "")))
+    require(label in ("PASS", "STOPPED"), f"Kiểm tra cleanup.json và log riêng tại {folder}")
 
 
 def start():
+    require(not active(), "Cần xác minh cleanup và reset --confirm trước")
     verify()
+    life.supervise()
+    engine = life.daemon()
     require(os.getenv("DISPLAY"), "Cần phiên đồ họa Linux X11 (DISPLAY)")
     folder = STATE / ("run-" + uuid.uuid4().hex)
     folder.mkdir()
@@ -201,59 +284,37 @@ def start():
             shutil.which("node"), str(ROOT / "tests/demo/manual.mjs")]
     launcher.write_text("#!/bin/sh\nexec " + shlex.join(argv) + "\n")
     launcher.chmod(0o700)
-    tmp = STATE / "current.tmp"
-    tmp.write_text(folder.name)
-    tmp.replace(STATE / "current")
+    life.atomic(STATE / "current", folder.name)
     print(f"Run {folder}. Đợi LOGIN rồi mở login.json riêng tư. Không chiếu mật khẩu.", flush=True)
-    before = time.monotonic()
-    # JVM temp data (including TLS keys) belongs to just this run.
-    with tempfile.TemporaryDirectory(dir=folder, prefix="private-") as work, (folder / "maven.log").open("w") as log:
-        proc = subprocess.Popen(["mvn", "-o", "-B", "-ntp", "-pl", "order-service",
-            "-Dtest=" + TEST, "-Dtest.real.forward.workflow=true", "-Dtest.browser.checkout=true",
-            "-Dcheckout.node=" + str(launcher), "-Djava.io.tmpdir=" + work, "test"],
-            cwd=ROOT, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
-        phase = None
-        try:
-            while proc.poll() is None and not (folder / "stop").exists():
-                age = time.monotonic() - before
-                info = screen(folder)
-                if info.get("phase") != phase:
-                    phase = info.get("phase")
-                    print(f"{age:.1f}s", phase, info.get("origin", ""), info.get("orderId", ""), flush=True)
-                if age > 320 or (not phase and age > 100):
-                    print("Hết thời gian khởi động/chạy")
-                    break
-                time.sleep(0.5)
-        except KeyboardInterrupt:
-            (folder / "stop").touch()
-        finally:
-            if proc.poll() is None:
-                os.killpg(proc.pid, signal.SIGTERM)
-                try:
-                    proc.wait(timeout=12)
-                except subprocess.TimeoutExpired:
-                    os.killpg(proc.pid, signal.SIGKILL)
-                    proc.wait(timeout=5)
-            (folder / "login.json").unlink(missing_ok=True)
-    finish(folder, proc.returncode, time.monotonic() - before)
+    work = tempfile.mkdtemp(dir=folder, prefix="private-")
+    facts = execute(folder, ["mvn", "-o", "-B", "-ntp", "-pl", "order-service",
+        "-Dtest=" + TEST, "-Dtest.real.forward.workflow=true", "-Dtest.browser.checkout=true",
+        "-Dcheckout.node=" + str(launcher), "-Djava.io.tmpdir=" + work, "test"], engine)
+    if facts["cleanup"] == "PASS":
+        shutil.rmtree(work)
+    finish(folder, facts)
 
 
 def stop():
     folder = active()
-    if folder and not (folder / "result.txt").exists():
-        (folder / "stop").touch()
-        for _ in range(45):
-            if (folder / "result.txt").exists():
+    if not folder:
+        print("Không có run")
+        return
+    if not (folder / "result.txt").exists():
+        life.atomic(folder / "stop", "")
+        for _ in range(90):
+            if " " in (STATE / "current").read_text():
                 break
-            time.sleep(0.5)
-        require((folder / "result.txt").exists(), "Không xác nhận được dừng. Kiểm tra terminal gốc.")
-    print("STOPPED. Kiểm tra docker ps trước khi chạy lại.")
+            time.sleep(.5)
+    result = life.verified(folder)
+    print(result, "cleanup PASS")
+    require(result != "FAIL", "Run thất bại, xem cleanup.json")
 
 
 def reset():
     folder = active()
     if folder:
-        require((folder / "result.txt").exists(), "Chưa xác nhận stop")
+        life.verified(folder)
         (STATE / "current").unlink()
     print("Đã bỏ chọn run cũ, giữ evidence. Start tiếp theo tạo DB mới.")
 
@@ -271,6 +332,7 @@ def main():
     started = time.monotonic()
     try:
         require(args.action != "reset" or args.confirm, "Dùng reset --confirm sau stop")
+        require(not (STATE / "lock").is_symlink(), "Sai lock")
         with (STATE / "lock").open("a") as lock:
             if args.action not in ("status", "stop"):
                 try:
