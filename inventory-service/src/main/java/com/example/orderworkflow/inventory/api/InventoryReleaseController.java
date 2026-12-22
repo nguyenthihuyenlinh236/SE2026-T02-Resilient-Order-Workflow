@@ -75,12 +75,7 @@ public class InventoryReleaseController {
         var canonical = ForwardInventoryEnvelope.validateRelease(
                 body, command, correlation, key, reservationId);
 
-        if (!releaseEnabled) {
-            throw new InventoryException(409, "GATE_DENIED",
-                    "Canonical Release is disabled");
-        }
-
-        return forward.release(canonical);
+        return forward.release(canonical, releaseEnabled);
     }
 
     @PostMapping("/api/v1/inventory/reservations/{reservationId}/release")

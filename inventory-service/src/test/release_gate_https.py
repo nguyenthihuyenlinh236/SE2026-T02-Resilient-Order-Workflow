@@ -3,6 +3,10 @@ import argparse
 import hashlib
 import tempfile
 from pathlib import Path
+from concurrent.futures import ThreadPoolExecutor
+from threading import Barrier
+import json
+from urllib.request import Request, urlopen
 
 from forward_gate_https import Fixture, canonical, quote, require, uid
 
@@ -169,9 +173,79 @@ class ReleaseFixture(Fixture):
 
         print("PASS RELEASE stale generation", flush=True)
 
-        result = self.verify_effect(
-            path, key, body, "RELEASED"
-        )
+        before = self.snapshot()
+
+        for mode in ("timeout", "drop"):
+            self.mode = mode
+            count = len(self.decisions)
+            code, response = self.post(path, key, body)
+
+            require(code == 503,
+                    f"{mode}: {code} {response}")
+            require(self.snapshot() == before,
+                    f"{mode}: owner rollback failed")
+
+            if mode == "timeout":
+                require(len(self.decisions) == count,
+                        "Timeout reached Order")
+            else:
+                require(len(self.decisions) == count + 1
+                        and self.decisions[-1][1]["decision"] == "ACCEPTED",
+                        "Missing lost ACCEPTED")
+
+        lost = self.decisions[-1][1]["invocationId"]
+        lost_target = self.sql(self.order_db, f"""
+            SELECT target_transaction_id FROM gate_invocations
+            WHERE invocation_id={quote(lost)} AND decision='ACCEPTED'
+        """)
+        require(bool(lost_target), "Lost decision not durable")
+
+        self.mode = "pass"
+        count = len(self.decisions)
+        barrier = Barrier(2)
+
+        def concurrent_release():
+            barrier.wait(timeout=5)
+            return self.post(path, key, body)
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            first = pool.submit(concurrent_release)
+            second = pool.submit(concurrent_release)
+            a = first.result(timeout=20)
+            b = second.result(timeout=20)
+
+        require(a == b and a[0] == 200
+                and a[1]["status"] == "RELEASED",
+                f"Concurrent RELEASE mismatch: {a}, {b}")
+
+        require(len(self.decisions) == count + 1
+                and self.decisions[-1][1]["decision"] == "ACCEPTED",
+                "Concurrent RELEASE did not use exactly one Gate decision")
+
+        retry = self.decisions[-1][1]["invocationId"]
+        retry_target = self.sql(self.order_db, f"""
+            SELECT target_transaction_id FROM gate_invocations
+            WHERE invocation_id={quote(retry)} AND decision='ACCEPTED'
+        """)
+        require(retry != lost and retry_target
+                and retry_target != lost_target,
+                "Retry reused lost Gate identity")
+
+        result = a[1]
+
+        journal_count = self.sql(self.inventory_db, """
+            SELECT count(*) FROM inventory_operations
+            WHERE operation='RELEASE'
+        """)
+        proof_count = self.sql(self.inventory_db, """
+            SELECT count(*) FROM inventory_journal_proof_history
+            WHERE operation='RELEASE'
+        """)
+        require(journal_count == proof_count == "1",
+                "Concurrent RELEASE duplicated journal or proof")
+
+        print("PASS RELEASE timeout, lost ACCEPTED, rollback, "
+              "fresh concurrent retry, one Gate/journal/proof", flush=True)
 
         require(set(result) == {
             "reservationId", "orderId", "status", "releasedAt"
@@ -239,9 +313,73 @@ class ReleaseFixture(Fixture):
         print("PASS RELEASE stock, guard, conflict, takeover, "
               "restart replay and historical Reserve proof", flush=True)
 
-        proof = self.verify_proof_intake(
-            body, "RELEASE", key, result
-        )
+        self.release_enabled = False
+        self.restart_inventory()
+
+        require(self.post(path, key, body) == (200, result),
+                "Flag OFF blocked immutable RELEASE replay")
+        require(self.snapshot() == after
+                and len(self.decisions) == decisions,
+                "Flag OFF replay mutated Inventory or reached Gate")
+
+        print("PASS RELEASE flag-OFF immutable replay", flush=True)
+
+        proof = self.read_proof(body, "RELEASE")
+        require(len(proof) == 20 and proof["result"] == result
+                and proof["commandKey"] == key
+                and proof["resourceVersion"] == 1
+                and proof["commandPayloadHash"] == body["payloadHash"],
+                "Invalid exact RELEASE proof")
+
+        envelope = {
+            k: v for k, v in proof.items()
+            if k not in ("result", "commandKey", "closure", "tombstone")
+        }
+        preimage = {
+            k: v for k, v in envelope.items() if k != "evidenceHash"
+        }
+        require(len(envelope) == 16
+                and hashlib.sha256(canonical(preimage).encode()).hexdigest()
+                == envelope["evidenceHash"],
+                "Invalid RELEASE Evidence hash")
+
+        def submit_evidence():
+            request = Request(
+                f"https://localhost:{self.order_port}/internal/v1/saga/evidence",
+                canonical(envelope).encode(),
+                {
+                    "Content-Type": "application/json",
+                    "Authorization": f"Bearer {self.outbound}",
+                    "X-Command-Id": body["commandId"],
+                    "X-Correlation-Id": "trace",
+                    "Idempotency-Key":
+                        f"evidence:inventory-service:RELEASE:{proof['evidenceId']}:v1"
+                }
+            )
+            with urlopen(request, context=self.tls, timeout=15) as response:
+                return response.status, json.load(response)
+
+        code, first = submit_evidence()
+        require(code == 202 and first["disposition"] == "ACCEPTED"
+                and first["evidenceId"] == proof["evidenceId"],
+                f"RELEASE intake failed: {first}")
+
+        code, duplicate = submit_evidence()
+        require(code == 202 and duplicate["disposition"] == "DUPLICATE"
+                and duplicate["evidenceId"] == first["evidenceId"]
+                and duplicate["receivedAt"] == first["receivedAt"],
+                f"RELEASE duplicate receipt mismatch: {duplicate}")
+
+        covered = self.sql(self.order_db, f"""
+            SELECT count(*) FROM covered_order_evidence
+            WHERE intent_id='{body["intentId"]}'
+        """)
+        require(covered == "1", "Duplicate covered RELEASE evidence")
+        require(self.read_proof(body, "RELEASE") == proof,
+                "Evidence intake changed historical RELEASE proof")
+
+        print("PASS RELEASE Evidence ACCEPTED/DUPLICATE, "
+              "immutable receipt, one covered evidence", flush=True)
 
         require(proof["status"] == "RELEASED"
                 and proof["resourceId"] == self.reservation

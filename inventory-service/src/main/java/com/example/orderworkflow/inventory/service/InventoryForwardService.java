@@ -96,12 +96,18 @@ public class InventoryForwardService {
     }
 
     @Transactional(propagation = Propagation.REQUIRES_NEW)
-    public JsonNode release(ForwardInventoryEnvelope.Release command) {
+    public JsonNode release(ForwardInventoryEnvelope.Release command,
+            boolean releaseEnabled) {
         var identity = command.identity();
         var fence = command.fence();
 
         var replay = operations.replay(identity, JsonNode.class);
         if (replay.isPresent()) return replay.get();
+
+        if (!releaseEnabled) {
+            throw new InventoryException(409, "GATE_DENIED",
+                    "Canonical Release is disabled");
+        }
 
         repository.setLocalLockTimeout(lockTimeoutMs);
         repository.lockOrder(identity.orderId());
