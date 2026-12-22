@@ -4,6 +4,7 @@ import static java.util.UUID.randomUUID;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import com.example.orderworkflow.order.ClosureDiscoveryProbe;
 import com.example.orderworkflow.order.repository.ClosureBindingLookup.Binding;
 import com.example.orderworkflow.order.repository.ClosureBindingLookup.Target;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -131,6 +132,36 @@ class ClosureRuntimeIntegrationTests {
     }
     static volatile JdbcTemplate db;
     static volatile byte[] proof;
+    @Test
+    void existingClosureDiscovery() throws Exception {
+        db = jdbc;
+        proof = null;
+        var fixture = new ClosureBindingLookupIntegrationTests();
+        fixture.jdbc = jdbc;
+        fixture.json = json;
+        fixture.originalOnly = true;
+        var original = fixture.seed("CAPTURE", null, null).original();
+        var owner = new Owner(fixture.token, 7);
+        var step = runtime.prepare(original.orderId(), original.intentId(), owner);
+        assertEquals("DRAIN", ClosureDiscoveryProbe.lane(jdbc, step));
+        var slot = retry.await(step, owner).orElseThrow();
+        assertEquals("DRAIN", ClosureDiscoveryProbe.lane(jdbc, step));
+        var sent = runtime.execute(slot, owner).orElseThrow();
+        assertEquals(200, sent.httpStatus());
+        // Simulate a branch change before recording the receipt. Discovery must remain read-only.
+        jdbc.update("UPDATE sagas SET branch='FAILURE',forward_dispatch_open=false WHERE order_id=?",
+                original.orderId());
+        var before = jdbc.queryForMap("SELECT * FROM saga_steps WHERE step_id=?", step);
+        assertEquals(sent.attemptId(), before.get("retry_in_flight"));
+        assertEquals("DRAIN", ClosureDiscoveryProbe.lane(jdbc, step));
+        assertEquals("DRAIN", ClosureDiscoveryProbe.lane(jdbc, step));
+        assertEquals(before, jdbc.queryForMap("SELECT * FROM saga_steps WHERE step_id=?", step));
+        assertEquals(1, jdbc.queryForObject("""
+                SELECT count(*) FROM closure_dispatch_sends d JOIN closure_dispatch_bindings b USING(c_intent_id)
+                WHERE b.o_intent_id=?
+                """, Integer.class, original.intentId()));
+    }
+
     @Autowired JdbcTemplate jdbc;
     @Autowired ClosureRuntime runtime;
     @Autowired com.example.orderworkflow.order.service.OrderStateMachine machine;
