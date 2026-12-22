@@ -25,17 +25,28 @@ final class CaptureClosureWorker implements SmartLifecycle {
 
     @Override public synchronized void start() {
         if (isRunning()) return;
-        executor=Executors.newSingleThreadScheduledExecutor(r -> new Thread(r,"capture-closure"));
-        executor.scheduleWithFixedDelay(this::scan,0,5,TimeUnit.SECONDS);
+        if (executor!=null && !executor.isTerminated()) {
+            throw new IllegalStateException("Previous Closure executor still stopping");
+        }
+        var lane=Executors.newSingleThreadScheduledExecutor(r -> new Thread(r,"capture-closure"));
+        executor=lane;
+        lane.scheduleWithFixedDelay(() -> scan(lane),0,5,TimeUnit.SECONDS);
     }
 
-    private void scan() {
+    // Grant one operation at a time under the same monitor as shutdown.
+    // Already admitted calls may finish; never hold the monitor across JDBC or HTTP.
+    private synchronized boolean permit(ScheduledExecutorService lane) {
+        return executor==lane && !lane.isShutdown();
+    }
+
+    private void scan(ScheduledExecutorService lane) {
         try {
+            if (!permit(lane)) return;
             if (fence==null) fence=caller.fence();
-            if (fence==null) return;
+            if (fence==null || !permit(lane)) return;
             var rows=caller.page(cursor,fence);
             for (var row:rows) {
-                if (!isRunning()) return;
+                if (!permit(lane)) return;
                 if (row.lane()==null) {
                     cursor=row.id();
                     owners.remove(cursor);
@@ -46,7 +57,8 @@ final class CaptureClosureWorker implements SmartLifecycle {
                     var work=caller.admit(row,owners.remove(row.id()));
                     if (work!=null) {
                         owners.put(work.row().id(),work.owner());
-                        caller.send(work);
+                        // Leave an already committed start in-flight for canonical recovery.
+                        if (permit(lane)) caller.send(work);
                         return;
                     }
                 } finally {
@@ -65,16 +77,21 @@ final class CaptureClosureWorker implements SmartLifecycle {
         return service!=null && !service.isShutdown();
     }
 
-    @Override public synchronized void stop() {
-        if (!isRunning()) return;
-        executor.shutdown();
+    @Override public void stop() {
+        final ScheduledExecutorService lane;
+        synchronized (this) {
+            lane=executor;
+            if (lane==null || lane.isTerminated()) return;
+            lane.shutdown();
+        }
         try {
-            if (!executor.awaitTermination(20,TimeUnit.SECONDS)) {
-                executor.shutdownNow();
-                if (!executor.awaitTermination(5,TimeUnit.SECONDS)) LOG.error("Closure shutdown timeout");
+            if (!lane.awaitTermination(20,TimeUnit.SECONDS)) {
+                lane.shutdownNow();
+                if (!lane.awaitTermination(5,TimeUnit.SECONDS)) LOG.error("Closure shutdown timeout");
             }
         } catch (InterruptedException interrupted) {
-            executor.shutdownNow();
+            lane.shutdownNow();
+            if (!lane.isTerminated()) LOG.warn("Closure shutdown interrupted before termination");
             Thread.currentThread().interrupt();
         }
     }
