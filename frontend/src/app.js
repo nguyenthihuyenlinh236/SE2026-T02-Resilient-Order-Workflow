@@ -32,6 +32,8 @@ if (mode === 'catalog-scaffold') {
 
 function startSession() {
   const session = createSession();
+  const pending = new Map();
+  const orders = new Map();
   let disposeShop;
   let generation = 0;
 
@@ -48,7 +50,9 @@ function startSession() {
 
   function showPrincipal(principal) {
     disposeShop?.();
+    const customer = principal.roles.includes('CUSTOMER');
     disposeShop = mountShop({ screen, navigation, notify, request: session.request,
+      checkout: customer ? { ...session.checkout(principal), pending, orders } : undefined,
       displayName: principal.displayName, store: 'DEMO-STORE', logout,
       onExpired: () => void openLogin('Phiên đã hết hạn. Vui lòng đăng nhập lại.'),
     });

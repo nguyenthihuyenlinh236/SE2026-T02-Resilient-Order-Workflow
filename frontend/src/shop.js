@@ -1,8 +1,9 @@
+import { createRealCheckout } from './checkout/real.js';
 import { createCart } from './cart.js';
 import { createCatalog, validStore } from './catalog.js';
 import { button, cartView, catalogView, element } from './views.js';
 
-export function mountShop({ screen, navigation, notify, request, displayName, store, logout, onExpired, openCheckout }) {
+export function mountShop({ screen, navigation, notify, request, displayName, store, logout, onExpired, openCheckout, checkout }) {
   const cart = createCart();
   const client = createCatalog(request);
   const currencies = new Map();
@@ -14,12 +15,29 @@ export function mountShop({ screen, navigation, notify, request, displayName, st
   let controller;
   let active = true;
 
+  const real = checkout && createRealCheckout({
+    ...checkout, screen, notify, onExpired,
+    enter() {
+      controller?.abort();
+      if (status === 'loading') status = 'idle';
+      navigation.replaceChildren(element('span', displayName), button('Đăng xuất', logout));
+      notify('');
+    },
+    back() { view = 'cart'; render(true); },
+    accepted(store) {
+      for (const line of cart.list(store)) cart.remove(store, line.sku);
+    },
+  });
+
   function nav() {
     const toggle = button(view === 'cart' ? 'Danh mục' : 'Giỏ hàng (' + cart.list(storeId).length + ')', () => {
       view = view === 'cart' ? 'catalog' : 'cart';
-      render(true);
+      notify('');
+      if (view === 'catalog' && status === 'idle') void load(storeId);
+      else render(true);
     });
     navigation.replaceChildren(element('span', displayName), toggle);
+    if (real?.hasOrder()) navigation.append(button('Đơn vừa đặt', real.resume));
     if (logout) navigation.append(button('Đăng xuất', logout));
   }
 
@@ -36,7 +54,7 @@ export function mountShop({ screen, navigation, notify, request, displayName, st
       })
       : cartView({
         lines: cart.list(storeId), currency: currencies.get(storeId) ?? 'VND',
-        back() { view = 'catalog'; render(true); },
+        back() { view = 'catalog'; if (status === 'idle') void load(storeId); else render(true); },
         update(line, count) {
           cart.set(storeId, line, count);
           render(true);
@@ -48,6 +66,9 @@ export function mountShop({ screen, navigation, notify, request, displayName, st
           notify('Đã xóa sản phẩm.');
         },
       });
+    if (view === 'cart' && real && cart.list(storeId).length) {
+      real.addConsent(content, { lines: cart.list(storeId), storeId, currency: currencies.get(storeId) });
+    }
     if (view === 'cart' && openCheckout && cart.list(storeId).length) {
       const lines = cart.list(storeId);
       const checkout = button('Xem checkout mẫu', () => openCheckout({
@@ -97,10 +118,12 @@ export function mountShop({ screen, navigation, notify, request, displayName, st
     render();
   }
 
-  void load(storeId);
+  if (real?.hasPending()) real.resume();
+  else void load(storeId);
   return () => {
     active = false;
     controller?.abort();
+    real?.dispose();
     cart.clear();
     client.clear();
   };
