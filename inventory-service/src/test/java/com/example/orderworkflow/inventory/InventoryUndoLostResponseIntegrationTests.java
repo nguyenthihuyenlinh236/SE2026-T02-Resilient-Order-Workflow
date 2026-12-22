@@ -57,7 +57,15 @@ class InventoryUndoLostResponseIntegrationTests {
 
     @Test
     void lostUndoResponseReplaysCommittedJournalWithoutSecondEffect() {
-        resetFixture();
+        // This single-test class owns a fresh PostgreSQL container; Flyway creates its schema.
+        // Assert isolation instead of truncating immutable Closure history.
+        for (String table : List.of("inventory", "inventory_order_guards", "reservations", "reservation_items",
+                "inventory_operations", "inventory_journal_proof_history", "inventory_evidence_delivery",
+                "inventory_closure_bindings", "inventory_closure_journal", "inventory_closure_tombstones",
+                "inventory_closure_proof_versions", "inventory_proof_versions")) {
+            assertThat(jdbc.queryForObject("SELECT count(*) FROM " + table, Long.class))
+                    .as("Fresh fixture table %s", table).isZero();
+        }
 
         jdbc.update("INSERT INTO inventory(product_id, sku, store_id, product_name, on_hand_quantity)"
                 + " VALUES (?, 'A', 'STORE', 'A', 10)", UUID.randomUUID());
@@ -130,16 +138,6 @@ class InventoryUndoLostResponseIntegrationTests {
         } catch (com.fasterxml.jackson.core.JsonProcessingException e) {
             throw new AssertionError(e);
         }
-    }
-
-    private void resetFixture() {
-        // V011 adds two mutually referencing tables, with the journal also referencing the Order guard.
-        boolean hasClosure = Boolean.TRUE.equals(jdbc.queryForObject(
-                "SELECT to_regclass('inventory_closure_journal') IS NOT NULL", Boolean.class));
-        String closureTables = hasClosure ? "inventory_closure_tombstones, inventory_closure_journal, " : "";
-        jdbc.execute("TRUNCATE " + closureTables
-                + "inventory_evidence_delivery, inventory_journal_proof_history, inventory_operations,"
-                + " reservation_items, reservations, inventory_order_guards, inventory");
     }
 
     private String snapshot() {
