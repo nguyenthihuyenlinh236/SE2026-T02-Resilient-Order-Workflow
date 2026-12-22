@@ -8,7 +8,7 @@ Không dùng bản build từ branch khác. Sau khi đổi revision, build sạc
 ```sh
 python3 -B tests/happy-path/run.py plan --seed 32
 python3 -B -m unittest discover -s tests/happy-path -v
-docker pull postgres:16
+docker pull postgres:16-alpine
 docker pull rabbitmq:4.4.1-management@sha256:096d7dbf919aa460f19c26ae553e2fd970cc3f468710402a4a980a8944de6173
 mvn -B clean verify
 python3 -B tests/happy-path/run.py smoke --timeout 90 > /tmp/h08-smoke.json
@@ -101,3 +101,53 @@ cung cấp regression khi đã tích hợp. #62/#69 là hạ tầng, không ph�
 Snapshot từng DB dùng transaction `REPEATABLE READ READ ONLY` theo helper H08 hiện có. Ghép bản ghi ở ngoài DB bằng identity đã kiểm, lưu SHA/run ID, schema, nguồn query và thời điểm chụp. Không lưu cookie, token, secret hoặc raw thông tin khách hàng. Thiếu observation thì giữ NOT_RUN/BLOCKED.
 
 Baseline chuẩn bị `fe6e032954d9deb7aa6c5d5bf91781e3f6896626`. Payment vẫn cần route effect đã được xác minh, F02 và xác nhận phạm vi riêng trước mọi Capture SEND hoặc Commit effect. H08 CLI và Reserve tests giữ nguyên. HP1/HP2 BLOCKED, CP4-B FROZEN.
+
+## Thu quan sát H08 sau #238 và #237 (Refs #32)
+
+Theo [điều phối của Linh](https://github.com/nguyenthihuyenlinh236/SE2026-T02-Resilient-Order-Workflow/issues/32#issuecomment-7938927151),
+`plan` mô tả seed dùng chung với `seed_stack`, các nhóm dữ liệu và oracle dự kiến.
+Theo [GO cho phần độc lập](https://github.com/nguyenthihuyenlinh236/SE2026-T02-Resilient-Order-Workflow/issues/32#issuecomment-7939980059),
+thêm `--queue-capacity BYTES` để provision/check topology trên broker mới của lượt
+chạy và thu quan sát trong `smoke` hoặc `contract`. Ví dụ dưới dùng 1 MiB riêng
+cho fixture. Không đặt giới hạn production.
+
+```sh
+python3 -B tests/happy-path/run.py smoke --seed 32 --queue-capacity 1048576
+python3 -B tests/happy-path/run.py contract --seed 32 --queue-capacity 1048576
+```
+
+Đọc `observations.seed` và (với contract) `observations.pending`. Mỗi mốc
+ghi thời gian và số dòng theo DB, queue và counter quan sát được. Seed phải
+khớp tồn kho, số dư và không có giao dịch. Sau replay/conflict, dùng lại phiên
+owner đọc PENDING một lần thành công trong deadline. Đối chiếu `owner_reads`
+với Create và GET đã kiểm, xác nhận đúng một Order và một intent Reserve
+chưa dispatch cùng correlation, không Gate/effect/Outbox. Hai lượt đều yêu cầu
+queue rỗng và không consumer. `delivery_ack` và `oracles` giữ NOT_RUN.
+`observation_plan` mô tả kế hoạch, không phải bằng chứng thực thi.
+
+Với HP2, oracle cần hai quan sát `delivery` và `ack` có cùng `event_id`,
+`channel_session` (riêng cho từng lần mở channel) và `tag` nguyên dương.
+ACK riêng lẻ phải có `multiple=false`. `broker_ack_delta` đếm ACK gắn với
+delivery, không lấy từ `message_stats.ack`. Chưa nối nguồn trace này.
+
+`hp1` và `hp2` vẫn trả BLOCKED trước khi tạo tài nguyên. Không đưa envelope,
+session, header xác thực hoặc dữ liệu thô vào report.
+
+| Ranh giới sau khi được phép nối runtime | Quan sát cần giữ cùng run ID và SHA |
+|---|---|
+| HP1 HTTPS | Dùng lại CSRF, login, Create 202 và phiên owner của H08. Đưa opener HTTPS hiện có, port của Order và snapshot Create vào `poll_owner`. GET có deadline, kiểm no-store và correlation. Giữ lịch sử trạng thái, kể cả nhánh thất bại. Không dùng assertion PENDING của contract hiện tại cho lần đọc terminal. |
+| HP1 DB | `database(env, service)` đọc toàn bộ cohort riêng từng DB. Ghép Order và SEND/Gate/proof theo order, intent, command, attempt với journal Inventory/Payment, stock và ledger. Không đếm dòng JOIN thành số effect. Chỉ so write_xid trong cùng snapshot Order trước khi publisher cập nhật. Giữ kiểm auth/owner/consent, conflict và replay của contract riêng. |
+| HP2 | Từ terminal thật, đối chiếu eventId, hash và envelope Outbox với hai quan sát publish/consume độc lập. Ghép Inbox → Task → receipt theo inbox_id và notification_id. Lấy `queue_sample` trước và sau trên broker riêng. Counter thiếu là unknown. Không suy ACK từng event hoặc thứ tự commit từ counter queue, không dùng Outbox thay cho wire. |
+
+Chỉ dùng `capture_commit_assertions`, `hp1`, `hp2` trong `evidence.py` khi có đủ
+trace thật đã chuẩn hóa. Adapter không tự điền proof, timeline hay kết quả replay.
+Các snapshot DB không đồng thời. HP2 còn cần snapshot Order/Outbox sau publish,
+khi lỗi và sau recovery, cùng bằng chứng ACK theo delivery và effect mock.
+
+[“Autonomous” #238](https://github.com/nguyenthihuyenlinh236/SE2026-T02-Resilient-Order-Workflow/pull/238)
+dùng cohort và credential riêng. Cần Linh #45 xác nhận cách gắn fixture H08 với
+các Gate, dispatcher, Attempt và luồng proof thực, gồm readiness của baseline
+Capture kết hợp. Không dùng seed demo làm bằng chứng đủ điều kiện.
+[#237](https://github.com/nguyenthihuyenlinh236/SE2026-T02-Resilient-Order-Workflow/pull/237)
+chỉ xác minh installer cô lập. Chưa có quyền nối Publisher, consumer và worker
+vào terminal H08. Quan sát độc lập dừng ở PENDING và queue rỗng.
