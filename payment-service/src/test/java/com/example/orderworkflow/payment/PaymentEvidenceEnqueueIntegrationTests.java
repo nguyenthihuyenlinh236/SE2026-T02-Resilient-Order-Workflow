@@ -549,7 +549,7 @@ class PaymentEvidenceEnqueueIntegrationTests {
                 command.correlationId())).isInstanceOf(org.springframework.dao.DataAccessException.class);
         for (String table : List.of("closure_journal", "closure_tombstones", "payment_closure_decisions",
                 "payment_closure_bindings", "payment_closure_proof_history", "payment_proof_versions",
-                "payment_evidence_delivery", "payment_ledger")) {
+                "payment_evidence_delivery", "payment_ledger", "payment_obligations")) {
             assertThat(jdbc.queryForObject("SELECT count(*) FROM " + table, Integer.class)).as(table).isZero();
         }
     }
@@ -792,9 +792,10 @@ class PaymentEvidenceEnqueueIntegrationTests {
     }
 
     @ParameterizedTest
-    @ValueSource(strings = {"POST", "GET"})
-    void reclaimPreservesActionAndRejectsExpiredOrReplacedToken(String savedAction) {
-        var command = enqueueCapture();
+    @org.junit.jupiter.params.provider.CsvSource({
+            "POST,false", "GET,false", "POST,true", "GET,true"})
+    void reclaimPreservesActionAndRejectsExpiredOrReplacedToken(String savedAction, boolean closure) {
+        var command = closure ? enqueueClosureForRecovery() : enqueueCapture();
         // Seed a previously persisted action independently of the sender transitions.
         jdbc.update("UPDATE payment_evidence_delivery SET next_action = ?", savedAction);
         var claims = deliveryClaims();
@@ -835,9 +836,14 @@ class PaymentEvidenceEnqueueIntegrationTests {
         assertThat(snapshot()).isEqualTo(delivered);
     }
 
-    @Test
-    void reclaimedWorkerCanRetryAndHoldWhileExpiredTokenCannotChangeDelivery() {
-        enqueueCapture();
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void reclaimedWorkerCanRetryAndHoldWhileExpiredTokenCannotChangeDelivery(boolean closure) {
+        if (closure) {
+            enqueueClosureForRecovery();
+        } else {
+            enqueueCapture();
+        }
         var claims = deliveryClaims();
         var first = claims.claimNext(Queue.DUE).orElseThrow();
         jdbc.update("UPDATE payment_evidence_delivery SET lease_until = clock_timestamp() - interval '1 second'");
@@ -864,6 +870,79 @@ class PaymentEvidenceEnqueueIntegrationTests {
                 SELECT state, next_action, attempt_count, last_failure_code FROM payment_evidence_delivery
                 """)).containsEntry("state", "HELD").containsEntry("next_action", "GET")
                 .containsEntry("attempt_count", 3L).containsEntry("last_failure_code", "GET_INVALID_PROOF");
+    }
+
+    @Test
+    void closureHistoricalProofSurvivesDeliveryTakeover() {
+        var command = enqueueClosureForRecovery();
+        var claims = deliveryClaims();
+        var effects = transactional(
+                new PaymentEffectRepository(jdbc, mode, true, cohort(command)),
+                PaymentEffectRepository.class);
+
+        String historySql = """
+                SELECT to_jsonb(p)::text
+                FROM payment_closure_proof_history p
+                WHERE intent_id = ? AND resource_version = 1
+                """;
+
+        String before = jdbc.queryForObject(
+                historySql, String.class, command.intentId());
+
+        var first = claims.claimNext(Queue.DUE).orElseThrow();
+        var envelope = effects.findDeliveryEnvelope(first).orElseThrow();
+
+        assertThat(envelope.size()).isEqualTo(16);
+        assertThat(envelope.path("status").asText()).isEqualTo("NO_EFFECT");
+
+        jdbc.update("""
+                UPDATE payment_evidence_delivery
+                SET lease_until = clock_timestamp() - interval '1 second'
+                WHERE delivery_id = ?
+                """, first.deliveryId());
+
+        var reclaimed = claims.claimNext(Queue.EXPIRED).orElseThrow();
+
+        assertThat(reclaimed.deliveryId()).isEqualTo(first.deliveryId());
+        assertThat(reclaimed.token()).isNotEqualTo(first.token());
+        assertThat(effects.findDeliveryEnvelope(reclaimed)).contains(envelope);
+
+        assertThat(complete(claims, first, Instant.now())).isFalse();
+        assertThat(complete(claims, reclaimed, Instant.now())).isTrue();
+
+        assertThat(jdbc.queryForObject(
+                historySql, String.class, command.intentId())).isEqualTo(before);
+
+        assertThat(jdbc.queryForObject(
+                "SELECT count(*) FROM payment_proof_versions",
+                Integer.class)).isOne();
+        assertThat(jdbc.queryForObject(
+                "SELECT count(*) FROM payment_evidence_delivery",
+                Integer.class)).isOne();
+        assertThat(jdbc.queryForObject(
+                "SELECT count(*) FROM payment_ledger",
+                Integer.class)).isZero();
+
+        assertThat(claims.claimNext(Queue.DUE)).isEmpty();
+    }
+
+    private CanonicalCaptureCommand enqueueClosureForRecovery() {
+        var command = command();
+        acceptClosure(command);
+        var proof = closureOwner(cohort(command)).close(
+                closureBinding(command), command.claimToken(),
+                command.generation(), command.correlationId());
+
+        assertThat(proof.path("status").asText()).isEqualTo("NO_EFFECT");
+        assertThat(jdbc.queryForObject("""
+                SELECT count(*) FROM payment_evidence_delivery
+                WHERE journal_id IS NULL
+                  AND closure_original_intent_id = ?
+                  AND closure_resource_version = 1
+                """, Integer.class, command.intentId())).isOne();
+        assertThat(jdbc.queryForObject(
+                "SELECT count(*) FROM payment_ledger", Integer.class)).isZero();
+        return command;
     }
 
     private CanonicalCaptureCommand enqueueCapture() {

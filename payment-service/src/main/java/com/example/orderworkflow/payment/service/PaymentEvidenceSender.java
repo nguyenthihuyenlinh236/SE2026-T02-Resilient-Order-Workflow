@@ -155,7 +155,8 @@ public class PaymentEvidenceSender {
         if (reply.status() == 200) {
             try {
                 var stored = decode(reply.body());
-                if (stored.size() == 2 && evidence.equals(stored.get("evidence"))) {
+                var expected = JSON.readTree(evidence.toString());
+                if (stored.size() == 2 && expected.equals(stored.get("evidence"))) {
                     claims.completeGet(claim, receivedAt(stored));
                     return;
                 }

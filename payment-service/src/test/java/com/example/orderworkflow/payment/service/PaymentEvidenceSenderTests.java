@@ -246,6 +246,101 @@ class PaymentEvidenceSenderTests {
         }
     }
 
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void matchingGetAcceptsLocalIntegerNode(boolean longNode) throws Exception {
+        var claim = prepare(Action.GET);
+        var local = json.createObjectNode();
+        local.setAll((com.fasterxml.jackson.databind.node.ObjectNode) envelope);
+
+        if (longNode) {
+            local.put("resourceVersion", 1L);
+        } else {
+            local.put("resourceVersion", 1);
+        }
+
+        local.putNull("resourceId");
+        local.putNull("amount");
+        local.put("status", "NO_EFFECT");
+
+        when(proofs.findDeliveryEnvelope(claim))
+                .thenReturn(Optional.of(local));
+
+        when(client.exchange(claim, local))
+                .thenReturn(new Reply(200, bytes(
+                        "{\"evidence\":" + local
+                                + ",\"receivedAt\":\"" + RECEIVED + "\"}")));
+
+        assertThat(sender.runOnce()).isTrue();
+
+        verify(claims).completeGet(claim, Instant.parse(RECEIVED));
+        verify(claims, org.mockito.Mockito.never()).hold(any(), any());
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"2", "1.0", "\"1\"", "null"})
+    void changedGetResourceVersionStillHolds(String version) throws Exception {
+        var claim = prepare(Action.GET);
+        var changed = json.createObjectNode();
+        changed.setAll((com.fasterxml.jackson.databind.node.ObjectNode) envelope);
+        changed.set("resourceVersion", json.readTree(version));
+
+        when(client.exchange(claim, envelope))
+                .thenReturn(new Reply(200, bytes(
+                        "{\"evidence\":" + changed
+                                + ",\"receivedAt\":\"" + RECEIVED + "\"}")));
+
+        assertThat(sender.runOnce()).isTrue();
+
+        verify(claims).hold(claim, Failure.GET_INVALID_PROOF);
+        verify(claims, org.mockito.Mockito.never()).completeGet(any(), any());
+    }
+
+
+    @ParameterizedTest
+    @ValueSource(strings = {
+            "missing", "extra", "hash", "identity", "duplicate", "trailing"
+    })
+    void exactGetProofRejectsStructuralAndWireMismatch(String kind) throws Exception {
+        var claim = prepare(Action.GET);
+        var local = envelope.deepCopy();
+        var expected = (com.fasterxml.jackson.databind.node.ObjectNode) local;
+        expected.put("evidenceHash", "a".repeat(64));
+
+        when(proofs.findDeliveryEnvelope(claim))
+                .thenReturn(Optional.of(expected));
+
+        var changed = expected.deepCopy();
+
+        switch (kind) {
+            case "missing" -> changed.remove("operation");
+            case "extra" -> changed.put("unexpected", true);
+            case "hash" -> changed.put("evidenceHash", "b".repeat(64));
+            case "identity" -> changed.put("commandId", UUID.randomUUID().toString());
+            default -> { }
+        }
+
+        String body = "{\"evidence\":" + changed
+                + ",\"receivedAt\":\"" + RECEIVED + "\"}";
+
+        if (kind.equals("duplicate")) {
+            body = body.replace("\"resourceVersion\":1",
+                    "\"resourceVersion\":1,\"resourceVersion\":1");
+            assertThat(body).contains("\"resourceVersion\":1,\"resourceVersion\":1");
+        } else if (kind.equals("trailing")) {
+            body += "{}";
+        }
+
+        when(client.exchange(claim, expected))
+                .thenReturn(new Reply(200, bytes(body)));
+
+        assertThat(sender.runOnce()).isTrue();
+
+        verify(claims).hold(claim, Failure.GET_INVALID_PROOF);
+        verify(claims, org.mockito.Mockito.never()).completeGet(any(), any());
+    }
+
     private Claim prepare(Action action) {
         var claim = new Claim(UUID.randomUUID(), UUID.randomUUID(), "original-correlation", action, 1,
                 Instant.now().plusSeconds(15));
