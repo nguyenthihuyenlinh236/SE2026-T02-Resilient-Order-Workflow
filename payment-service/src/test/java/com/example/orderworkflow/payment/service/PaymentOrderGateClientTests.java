@@ -140,6 +140,126 @@ class PaymentOrderGateClientTests {
         verify(http).sendAsync(any(HttpRequest.class), any(HttpResponse.BodyHandler.class));
     }
 
+    @Test
+    @SuppressWarnings("unchecked")
+    void captureClosureBindsOriginalAttemptAndHashWithFreshGateIdentityForEachTransaction() {
+        UUID closureIntent = UUID.randomUUID();
+        UUID closureCommand = UUID.randomUUID();
+        var closureHash = "b".repeat(64);
+        when(http.sendAsync(any(HttpRequest.class), any(HttpResponse.BodyHandler.class))).thenAnswer(call -> {
+            HttpRequest request = call.getArgument(0);
+            var body = new ObjectMapper().readTree(readBody(request));
+            assertThat(body.size()).isEqualTo(11);
+            assertThat(body.path("operation").asText()).isEqualTo("CLOSURE");
+            assertThat(body.path("intentId").asText()).isEqualTo(closureIntent.toString());
+            assertThat(body.path("commandId").asText()).isEqualTo(closureCommand.toString());
+            assertThat(body.path("attemptId").asText()).isEqualTo(COMMAND.attemptId().toString());
+            assertThat(body.path("payloadHash").asText()).isEqualTo(COMMAND.payloadHash());
+            assertThat(request.headers().allValues("X-Command-Id")).containsExactly(closureCommand.toString());
+            assertThat(request.headers().allValues("X-Closure-Intent-Id")).containsExactly(closureIntent.toString());
+            assertThat(request.headers().allValues("X-Closure-Command-Id")).containsExactly(closureCommand.toString());
+            assertThat(request.headers().allValues("X-Closure-Request-Hash")).containsExactly(closureHash);
+            assertThat(request.headers().allValues("Idempotency-Key")).containsExactly(
+                    "gate:" + closureIntent + ":" + body.path("targetTransactionId").asText() + ":v1");
+            HttpResponse<byte[]> response = mock(HttpResponse.class);
+            when(response.statusCode()).thenReturn(200);
+            when(response.body()).thenReturn(ACCEPTED.replace(INVOCATION_ID.toString(),
+                    body.path("invocationId").asText()).getBytes(StandardCharsets.UTF_8));
+            return CompletableFuture.completedFuture(response);
+        });
+        var first = client.requireCaptureClosureAccepted(COMMAND.orderId(), closureIntent, closureCommand,
+                COMMAND.attemptId(), COMMAND.payloadHash(), closureHash, COMMAND.claimToken(), 7, COMMAND.correlationId());
+        var next = client.requireCaptureClosureAccepted(COMMAND.orderId(), closureIntent, closureCommand,
+                COMMAND.attemptId(), COMMAND.payloadHash(), closureHash, COMMAND.claimToken(), 7, COMMAND.correlationId());
+        assertThat(next.invocationId()).isNotEqualTo(first.invocationId());
+        assertThat(next.targetTransactionId()).isNotEqualTo(first.targetTransactionId());
+        assertThat(first.generation()).isEqualTo(7);
+        assertThat(first.decisionId().toString()).isEqualTo("00000001-0000-4000-8000-000000000002");
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"invocation", "generation", "denied", "extra", "duplicate", "trailing", "oversized", "http404"})
+    @SuppressWarnings("unchecked")
+    void closureRejectsInvalidOrDeniedAuthorityWithoutRetry(String variant) {
+        when(http.sendAsync(any(HttpRequest.class), any(HttpResponse.BodyHandler.class))).thenAnswer(call -> {
+            HttpRequest request = call.getArgument(0);
+            var body = new ObjectMapper().readTree(readBody(request));
+            String valid = ACCEPTED.replace(INVOCATION_ID.toString(), body.path("invocationId").asText());
+            String invalid = switch (variant) {
+                case "invocation" -> ACCEPTED;
+                case "generation" -> valid.replace("\"generation\":7", "\"generation\":8");
+                case "denied" -> valid.replace("ACCEPTED", "DENIED").replace("null", "\"STALE_GENERATION\"");
+                case "extra" -> valid.replace("\"generation\":7", "\"generation\":7,\"extra\":true");
+                case "duplicate" -> valid.replace("\"generation\":7", "\"generation\":7,\"generation\":7");
+                case "trailing" -> valid + "{}";
+                case "oversized" -> " ".repeat(16 * 1024 + 1);
+                default -> valid;
+            };
+            HttpResponse.BodyHandler<byte[]> handler = call.getArgument(1);
+            var subscriber = handler.apply(mock(HttpResponse.ResponseInfo.class));
+            subscriber.onSubscribe(mock(Flow.Subscription.class));
+            subscriber.onNext(java.util.List.of(ByteBuffer.wrap(invalid.getBytes(StandardCharsets.UTF_8))));
+            subscriber.onComplete();
+            return subscriber.getBody().toCompletableFuture().thenApply(bytes -> {
+                HttpResponse<byte[]> response = mock(HttpResponse.class);
+                when(response.statusCode()).thenReturn("http404".equals(variant) ? 404 : 200);
+                when(response.body()).thenReturn(bytes);
+                return response;
+            });
+        });
+        assertThatThrownBy(() -> invokeClosure(client))
+                .isInstanceOfSatisfying(PaymentException.class, error -> {
+                    assertThat(error.status()).isEqualTo("denied".equals(variant) ? 409 : 503);
+                    assertThat(error.code()).isEqualTo("denied".equals(variant) ? "GATE_DENIED" : "SERVICE_UNAVAILABLE");
+                });
+        verify(http).sendAsync(any(HttpRequest.class), any(HttpResponse.BodyHandler.class));
+    }
+
+    @Test
+    void closureLostResponseCancelsExchangeAndDoesNotRetry() {
+        var pending = new CompletableFuture<HttpResponse<byte[]>>();
+        when(http.sendAsync(any(HttpRequest.class), any(HttpResponse.BodyHandler.class))).thenReturn(pending);
+        assertThatThrownBy(() -> invokeClosure(client(Duration.ofMillis(20))))
+                .isInstanceOfSatisfying(PaymentException.class, error -> assertThat(error.status()).isEqualTo(503));
+        assertThat(pending.isCancelled()).isTrue();
+        verify(http).sendAsync(any(HttpRequest.class), any(HttpResponse.BodyHandler.class));
+    }
+
+    @Test
+    void closureWithoutConfiguredCredentialsDoesNotDispatch() {
+        assertThatThrownBy(() -> invokeClosure(new PaymentOrderGateClient(http, "", "", Duration.ofSeconds(1))))
+                .isInstanceOfSatisfying(PaymentException.class, error -> assertThat(error.status()).isEqualTo(503));
+        verifyNoInteractions(http);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"null-order", "order", "null-correlation", "correlation", "blank-correlation", "comma", "h", "k", "generation"})
+    void closureInvalidInputsFailBeforeNetwork(String variant) {
+        String order = "null-order".equals(variant) ? null : "order".equals(variant) ? "invalid order" : COMMAND.orderId();
+        String correlation = switch (variant) {
+            case "null-correlation" -> null;
+            case "blank-correlation" -> "   ";
+            case "correlation" -> "corr\r\nInjected: value";
+            case "comma" -> "one,two";
+            default -> COMMAND.correlationId();
+        };
+        assertThatThrownBy(() -> client.requireCaptureClosureAccepted(order, UUID.randomUUID(), UUID.randomUUID(),
+                COMMAND.attemptId(), "h".equals(variant) ? "bad" : COMMAND.payloadHash(),
+                "k".equals(variant) ? "bad" : "b".repeat(64), COMMAND.claimToken(),
+                "generation".equals(variant) ? 0 : 7, correlation))
+                .isInstanceOfSatisfying(PaymentException.class, error -> {
+                    assertThat(error.status()).isEqualTo(400);
+                    assertThat(error.code()).isEqualTo(java.util.Set.of("h", "k").contains(variant)
+                            ? "INVALID_PAYLOAD_HASH" : "VALIDATION_ERROR");
+                });
+        verifyNoInteractions(http);
+    }
+
+    private static PaymentOrderGateClient.AcceptedDecision invokeClosure(PaymentOrderGateClient gate) {
+        return gate.requireCaptureClosureAccepted(COMMAND.orderId(), UUID.randomUUID(), UUID.randomUUID(),
+                COMMAND.attemptId(), COMMAND.payloadHash(), "b".repeat(64), COMMAND.claimToken(), 7, COMMAND.correlationId());
+    }
+
     private PaymentOrderGateClient client(Duration timeout) {
         return new PaymentOrderGateClient(http, "https://order.example", TOKEN, timeout);
     }

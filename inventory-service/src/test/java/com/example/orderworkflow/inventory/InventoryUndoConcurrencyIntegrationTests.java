@@ -112,9 +112,11 @@ class InventoryUndoConcurrencyIntegrationTests {
         boolean hasClosure = Boolean.TRUE.equals(jdbc.queryForObject(
                 "SELECT to_regclass('inventory_closure_journal') IS NOT NULL", Boolean.class));
         String closureTables = hasClosure ? "inventory_closure_tombstones, inventory_closure_journal, " : "";
+        InventoryProofFixtureReset.clear(jdbc);
         jdbc.execute("TRUNCATE " + closureTables
                 + "inventory_evidence_delivery, inventory_journal_proof_history, inventory_operations,"
-                + " reservation_items, reservations, inventory_order_guards, inventory");
+                + " reservation_items, reservations, inventory");
+        jdbc.update("DELETE FROM inventory_order_guards");
     }
 
     private String snapshot() {

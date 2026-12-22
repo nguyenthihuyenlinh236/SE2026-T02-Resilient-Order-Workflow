@@ -8,6 +8,9 @@ import java.security.NoSuchAlgorithmException;
 import java.sql.Timestamp;
 import java.util.HexFormat;
 import java.util.Optional;
+import com.example.orderworkflow.inventory.InventoryClosureProjection;
+import com.example.orderworkflow.inventory.service.OrderGateClient.AcceptedDecision;
+import com.example.orderworkflow.inventory.repository.InventoryClosureBindings.Binding;
 import java.util.TreeMap;
 import java.util.UUID;
 import java.util.regex.Pattern;
@@ -65,19 +68,7 @@ public class InventoryJournalProofs {
                 identity.orderId(), identity.reservationId(), identity.hash(), identity.hashVersion());
 
         // The forward effect holds the Order guard through this insert and transaction commit.
-        var stream = jdbc.queryForList("""
-                SELECT intent_id, command_id, resource_version FROM inventory_journal_proof_history
-                WHERE operation = ? AND reservation_id = ?
-                ORDER BY resource_version DESC LIMIT 1
-                """, identity.operation(), identity.reservationId());
-        var version = BigDecimal.ONE;
-        if (!stream.isEmpty()) {
-            var previous = stream.get(0);
-            if (!intentId.equals(previous.get("intent_id")) || !commandId.equals(previous.get("command_id"))) {
-                throw new InventoryException(409, "IDEMPOTENCY_KEY_CONFLICT", "Proof stream belongs to another command");
-            }
-            version = ((BigDecimal) previous.get("resource_version")).add(BigDecimal.ONE);
-        }
+        var version = nextVersion(intentId, commandId, identity.operation(), identity.reservationId());
         var evidenceId = UUID.randomUUID().toString();
         var observedAt = (Timestamp) journal.get("completed_at");
         var evidence = evidenceFields(identity, (String) journal.get("status"), (String) journal.get("reason_code"),
@@ -95,6 +86,78 @@ public class InventoryJournalProofs {
                         (operation_id, correlation_id, state, next_action, next_attempt_at)
                     VALUES (?, ?, 'PENDING', 'POST', clock_timestamp())
                     """, journal.get("operation_id"), correlationId);
+        }
+    }
+
+    /** Both proof writers hold the original Order guard until commit. */
+    private BigDecimal nextVersion(UUID intentId, UUID commandId, String operation, String resourceId) {
+        var stream = jdbc.queryForList("""
+                SELECT intent_id, command_id, operation, resource_id, resource_version FROM inventory_proof_versions
+                WHERE (operation = ? AND resource_id = ?) OR intent_id = ?
+                ORDER BY resource_version DESC LIMIT 1
+                """, operation, resourceId, intentId);
+        var version = BigDecimal.ONE;
+        if (!stream.isEmpty()) {
+            var previous = stream.get(0);
+            if (!intentId.equals(previous.get("intent_id")) || !commandId.equals(previous.get("command_id"))
+                    || !operation.equals(previous.get("operation")) || !resourceId.equals(previous.get("resource_id"))) {
+                throw new InventoryException(409, "IDEMPOTENCY_KEY_CONFLICT", "Proof stream belongs to another command");
+            }
+            version = ((BigDecimal) previous.get("resource_version")).add(BigDecimal.ONE);
+        }
+        return version;
+    }
+
+    /** Append after the journal mutation under the same guard as the Gate call. */
+    @Transactional(propagation = Propagation.MANDATORY)
+    public JsonNode saveClosureProof(Binding binding, AcceptedDecision accepted) {
+        jdbc.queryForObject("SELECT order_id FROM inventory_order_guards WHERE order_id = ? FOR UPDATE",
+                String.class, binding.orderId());
+        if (!new InventoryClosureBindings(jdbc).matchesExisting(binding)) {
+            throw new IllegalStateException("Missing authenticated Closure binding");
+        }
+        var original = new CommandIdentity(binding.operation(), binding.orderId(), binding.resourceId(),
+                binding.originalCommandId().toString(), binding.originalIntentId().toString(), binding.originalKey(),
+                binding.originalHash(), binding.hashVersion());
+        var observed = new InventoryClosures(jdbc).find(binding.closureId(), original, binding.closureHash())
+                .orElseThrow(() -> new IllegalStateException("Missing Closure journal"));
+        if (observed.closure().generation() != accepted.generation()) {
+            throw new IllegalStateException("Closure decision generation mismatch");
+        }
+        var version = nextVersion(binding.originalIntentId(), binding.originalCommandId(), binding.operation(),
+                binding.resourceId());
+        var evidenceId = UUID.randomUUID().toString();
+        var observedAt = jdbc.queryForObject("SELECT clock_timestamp()", Timestamp.class).toInstant();
+        JsonNode proof;
+        try {
+            proof = new InventoryClosureProjection(original, evidenceId, version.toBigIntegerExact(), observedAt)
+                    .closure(observed);
+        } catch (Exception e) {
+            throw new IllegalStateException("Invalid Closure proof", e);
+        }
+        jdbc.update("""
+                INSERT INTO inventory_closure_proof_versions
+                    (closure_id, resource_version, evidence_id, invocation_id, target_transaction_id,
+                     decision_id, decided_at, generation, snapshot)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, CAST(? AS jsonb))
+                """, binding.closureId(), version, evidenceId, accepted.invocationId(), accepted.targetTransactionId(),
+                accepted.decisionId(), Timestamp.from(accepted.decidedAt()), accepted.generation(), proof.toString());
+        return proof;
+    }
+
+    @Transactional(readOnly = true, timeout = 2)
+    public Optional<JsonNode> findExact(UUID intentId, BigInteger version, String operation, UUID commandId) {
+        var closure = jdbc.queryForList("""
+                SELECT p.snapshot::text FROM inventory_closure_proof_versions p
+                JOIN inventory_closure_bindings b USING (closure_id)
+                WHERE b.original_intent_id = ? AND p.resource_version = ?
+                  AND b.operation = ? AND b.original_command_id = ?
+                """, String.class, intentId, new BigDecimal(version), operation, commandId);
+        if (closure.isEmpty()) return findNormal(intentId, version, operation, commandId);
+        try {
+            return Optional.of(CANONICAL_JSON.readTree(closure.get(0)));
+        } catch (JsonProcessingException e) {
+            throw new IllegalStateException("Invalid persisted Closure proof", e);
         }
     }
 
