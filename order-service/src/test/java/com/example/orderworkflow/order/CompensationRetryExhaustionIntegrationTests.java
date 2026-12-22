@@ -27,6 +27,7 @@ import com.example.orderworkflow.order.service.OrderStateMachine;
 import com.example.orderworkflow.order.service.InventoryCompensationProgress;
 import com.example.orderworkflow.order.service.RefundEvidenceProgress;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.example.orderworkflow.order.repository.ReconciliationReadModel;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
@@ -309,6 +310,14 @@ class CompensationRetryExhaustionIntegrationTests {
     void ambiguousRefundStaysInReconciliation(String value) {
         fifth("REFUND", false);
         assertThat(retry.complete(step, owner, send, Observation.valueOf(value), null, null)).isTrue();
+        var report = new ReconciliationReadModel(jdbc, json).find(fixture.order()).orElseThrow();
+        assertThat(report.required("unresolved").booleanValue()).isTrue();
+        assertThat(report.required("hasVerifiedRefundFailure").booleanValue()).isFalse();
+        var scheduled = java.util.stream.StreamSupport.stream(report.required("steps").spliterator(), false)
+                .filter(node -> step.toString().equals(node.path("stepId").asText())).findFirst().orElseThrow();
+        assertThat(scheduled.required("sendCount").intValue()).isEqualTo(5);
+        assertThat(scheduled.required("nextAttemptAt").isNull()).isTrue();
+        assertThat(scheduled.required("nextQueryAt").isTextual()).isTrue();
         assertThat(jdbc.queryForObject("""
                 SELECT s.status='COMPENSATING' AND st.failure_class<>'TRANSIENT' AND st.retry_phase<>'SEND'
                 FROM saga_steps st JOIN sagas s USING(saga_id) WHERE step_id=?
@@ -430,6 +439,11 @@ class CompensationRetryExhaustionIntegrationTests {
                     AND new_state->>'intentId'=?::text AND new_state->>'generation'=?::text
                 FROM saga_audit WHERE order_id=? AND action='COMPENSATION_RESTORED_AFTER_EXHAUSTION'
                 """, Boolean.class, exhaustedProof, send, command.id(), owner.generation(), fixture.order())).isTrue();
+        var report = new ReconciliationReadModel(jdbc, json).find(fixture.order()).orElseThrow();
+        assertThat(report.path("audit").findValuesAsText("action"))
+                .containsOnlyOnce("COMPENSATION_RESTORED_AFTER_EXHAUSTION");
+        assertThat(report.path("audit").findValues("evidenceIds").stream()
+                .anyMatch(ids -> exhaustedProof.toString().equals(ids.path(0).asText()))).isTrue();
         var replay = snapshot();
         assertThat(apply(command, exhaustedProof)).isTrue();
         assertThat(snapshot()).isEqualTo(replay);
@@ -831,6 +845,70 @@ class CompensationRetryExhaustionIntegrationTests {
                 UNION ALL SELECT to_jsonb(a)::text FROM saga_attempts a JOIN saga_steps USING(step_id) WHERE saga_id=?
                 UNION ALL SELECT to_jsonb(o)::text FROM outbox_events o WHERE order_id=? ORDER BY 1
                 """, String.class, fixture.saga(), fixture.saga(), fixture.order());
+    }
+
+    @Test
+    void reconciliationCapsHistoryBeforeAggregationAndDoesNotExposePrivateAuditState() {
+        var reader = new ReconciliationReadModel(jdbc, json);
+        var target = order();
+        var other = order();
+        String canary = "private-" + UUID.randomUUID();
+        jdbc.update("""
+                INSERT INTO saga_audit(audit_id,saga_id,order_id,actor_type,actor_id,action,correlation_id,
+                    old_state,new_state,happened_at,evidence_ids)
+                SELECT gen_random_uuid(),?,?,'WORKER',?,'RECOVERY','trace',
+                    jsonb_build_object('private',?::text),jsonb_build_object('private',?::text),
+                    transaction_timestamp(),array_fill(gen_random_uuid(),ARRAY[21])
+                FROM generate_series(1,21)
+                """, target.saga(), target.order(), canary, canary, canary);
+        assertThatThrownBy(() -> reader.find(target.order(), -1)).isInstanceOf(IllegalArgumentException.class);
+        var first = reader.find(target.order()).orElseThrow();
+        var second = reader.find(target.order(), 1).orElseThrow();
+        assertThat(first.required("audit").size()).isEqualTo(20);
+        assertThat(first.at("/hasMore/audit").booleanValue()).isTrue();
+        assertThat(first.at("/audit/0/evidenceIds").size()).isEqualTo(20);
+        assertThat(first.at("/audit/0/evidenceIdsTruncated").booleanValue()).isTrue();
+        assertThat(second.required("audit").size()).isOne();
+        assertThat(second.at("/hasMore/audit").booleanValue()).isFalse();
+        assertThat(first.toString().contains(canary) || second.toString().contains(canary)).isFalse();
+        assertThat(first.equals(reader.find(target.order(), 0).orElseThrow())).isTrue();
+        var ids = new java.util.ArrayList<>(first.findValuesAsText("auditId"));
+        ids.addAll(second.findValuesAsText("auditId"));
+        assertThat(ids).isEqualTo(jdbc.queryForList("""
+                SELECT audit_id::text FROM saga_audit WHERE order_id=? ORDER BY happened_at,saga_audit.audit_id
+                """, String.class, target.order()));
+        assertThat(reader.find(other.order()).orElseThrow().required("audit").size()).isZero();
+        assertThat(reader.find(target.order(), Integer.MAX_VALUE).orElseThrow().required("audit").size()).isZero();
+    }
+
+    @Test
+    void reconciliationIsOrderScopedAndReportsFinalRefundWithoutExposingAuthority() {
+        var reader = new ReconciliationReadModel(jdbc, json);
+        var other = order();
+        assertThat(reader.find("missing-" + other.order())).isEmpty();
+        fifth("REFUND", false);
+        UUID proof = refundEvidence("FAILED");
+        assertThat(retry.complete(step, owner, send, Observation.FAILED, proof, null)).isTrue();
+        var before = snapshot();
+        var business = businessState();
+        var view = reader.find(fixture.order()).orElseThrow();
+        assertThat(view.required("paymentAttempts").size()).isOne();
+        assertThat(view.at("/paymentObligation/successfulAttemptId").asText())
+                .isEqualTo(view.at("/paymentAttempts/0/attemptId").asText());
+        assertThat(view.path("hasVerifiedRefundFailure").asBoolean()).isTrue();
+        assertThat(view.path("unresolved").asBoolean()).isTrue();
+        assertThat(view.path("steps").findValuesAsText("reason")).contains("MANUAL_INTERVENTION");
+        assertThat(view.path("evidence").findValuesAsText("evidenceId")).containsOnlyOnce(proof.toString());
+        assertThat(view.path("obligations").findValuesAsText("type")).contains("PAYMENT_REFUND");
+        assertThat(view.toString().contains(owner.token().toString())).as("claim redaction").isFalse();
+        assertThat(reader.find(fixture.order()).orElseThrow().equals(view)).isTrue();
+        assertThat(before.equals(snapshot())).as("diagnostic read cannot mutate recovery").isTrue();
+        assertThat(business.equals(businessState())).as("obligations and evidence unchanged").isTrue();
+        var untouched = reader.find(other.order()).orElseThrow();
+        for (String field : java.util.List.of("steps", "obligations", "audit", "evidence")) {
+            assertThat(untouched.required(field).size()).isZero();
+        }
+        assertThat(untouched.required("hasVerifiedRefundFailure").booleanValue()).isFalse();
     }
 
     @Test
