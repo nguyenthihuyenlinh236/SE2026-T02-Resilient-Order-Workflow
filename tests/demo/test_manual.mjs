@@ -1,0 +1,181 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { EventEmitter } from 'node:events';
+import { PassThrough } from 'node:stream';
+import { connect, observer, picture } from './observer.mjs';
+
+const origin = 'https://127.0.0.1:8181';
+const orders = '/api/v1/orders';
+const orderId = 'ORD-12345678-abcd-abcd-abcd-123456789abc';
+const pending = { orderId, status: 'PENDING', correlationId: 'trace', createdAt: '2026-12-22T12:00:00Z' };
+const confirmed = { ...pending, status: 'CONFIRMED' };
+const customer = { principalId: 'forward-fixture-owner', roles: ['CUSTOMER'] };
+const payload = { storeId: 'STORE-001', items: [{ sku: 'SKU-001', quantity: 2 }],
+  paymentMethod: 'MOCK_BALANCE', paymentConsent: true };
+const headers = { 'Idempotency-Key': 'key', 'X-Correlation-Id': 'trace' };
+
+function fixture(capture = async () => true) {
+  const phases = [], ipc = [], bodies = new Map();
+  const outcome = Promise.withResolvers();
+  const result = outcome.promise.then(() => 'ok', () => 'failed');
+  const watcher = observer({ origin, outcome, capture, loggedIn() {},
+    record: (phase, data) => phases.push({ phase, data }), admit: line => ipc.push(line),
+    tab: async (method, { requestId }) => {
+      assert.equal(method, 'Network.getResponseBody');
+      return { body: JSON.stringify(await bodies.get(requestId)) };
+    } });
+  function send(id, name, data) {
+    return watcher.accept({ method: 'Network.' + name, params: { requestId: id, ...data } });
+  }
+  const finish = id => send(id, 'loadingFinished');
+  function exchange(id, method, path, status, body, options = {}) {
+    const url = (options.origin ?? origin) + path;
+    bodies.set(id, body);
+    send(id, 'requestWillBeSent', { request: { url, method, headers,
+      postData: JSON.stringify(payload), ...options.request } });
+    const response = send(id, 'responseReceived', { response: { url, status } });
+    return options.defer ? response : finish(id);
+  }
+  return { phases, ipc, result, finish, send, exchange, watcher,
+    login(user = customer) {
+      exchange('login', 'POST', '/api/v1/auth/login', 204);
+      return exchange('me', 'GET', '/api/v1/auth/me', 200, user);
+    },
+    post: (body = pending, options = {}) => exchange('post', 'POST', orders, 202, body, options),
+    get: (body = confirmed) => exchange('get', 'GET', orders + '/' + orderId, 200, body),
+  };
+}
+
+test('GET during POST body retrieval, duplicate CDP events and single IPC', async () => {
+  const f = fixture(), body = Promise.withResolvers();
+  await f.login();
+  f.post(body.promise);
+  f.get();
+  f.send('get', 'responseReceived', { response: { url: origin + orders + '/' + orderId, status: 200 } });
+  f.finish('get');
+  assert.equal(f.ipc.length, 0);
+  body.resolve(pending);
+  assert.equal(await f.result, 'ok');
+  assert.deepEqual(f.phases.map(p => p.phase), ['CUSTOMER', 'PENDING', 'GET/UI CONFIRMED']);
+  assert.deepEqual(f.ipc, [{ key: 'key', trace: 'trace', payload: JSON.stringify(payload),
+    status: 202, admission: pending }]);
+});
+
+test('GET finished before POST loadingFinished', async () => {
+  const f = fixture();
+  await f.login();
+  await f.post(pending, { defer: true });
+  await f.get();
+  assert.equal(f.ipc.length, 0);
+  await f.finish('post');
+  assert.equal(await f.result, 'ok');
+});
+
+test('pending capture cannot block GET validation or regress final phase', async () => {
+  const slow = Promise.withResolvers(), seen = Promise.withResolvers();
+  const f = fixture(async (_, status) => {
+    if (status === 'PENDING') return slow.promise;
+    seen.resolve();
+    return true;
+  });
+  await f.login();
+  await f.post();
+  f.get();
+  await seen.promise;
+  slow.reject(Error('missed'));
+  assert.equal(await f.result, 'ok');
+  assert.equal(f.phases.at(-1).data.pendingShot, false);
+  assert.equal(f.phases.at(-1).phase, 'GET/UI CONFIRMED');
+});
+
+test('UI changed during screenshot, discard stale PENDING', async () => {
+  let status = 'PENDING';
+  const tab = async method => {
+    if (method === 'Runtime.evaluate') return { result: { value: [orderId + ' ' + status, '', false] } };
+    status = 'CONFIRMED';
+    return { data: 'YQ==' };
+  };
+  const saved = [];
+  assert.equal(await picture(tab, name => saved.push(name), orderId, 'PENDING', () => true), false);
+  assert.deepEqual(saved, []);
+});
+
+test('POST then GET with both screenshots', async () => {
+  const f = fixture();
+  await f.login();
+  await f.post();
+  await f.get();
+  assert.equal(await f.result, 'ok');
+  assert.equal(f.phases.at(-1).data.confirmedShot, true);
+  assert.equal(f.phases.at(-1).data.pendingShot, true);
+});
+
+for (const [name, action] of Object.entries({
+  'foreign order': f => f.get({ ...confirmed, orderId: 'other' }),
+  'wrong trace': f => f.get({ ...confirmed, correlationId: 'other' }),
+  'wrong method': f => f.exchange('x', 'POST', orders + '/' + orderId, 200, confirmed),
+  'wrong URL': f => f.exchange('x', 'GET', orders + '/different', 200, confirmed),
+  'wrong status': f => f.exchange('x', 'GET', orders + '/' + orderId, 202, confirmed),
+  'duplicate POST': f => f.exchange('x', 'POST', orders, 202, pending),
+  'logout': f => f.exchange('x', 'POST', '/api/v1/auth/logout', 204),
+})) {
+  test(name, async () => {
+    const f = fixture();
+    await f.login();
+    await f.post();
+    await action(f);
+    assert.equal(await f.result, 'failed');
+    assert.equal(f.ipc.length, 1);
+  });
+}
+for (const [name, action] of Object.entries({
+  'premature GET': f => f.get(),
+  'wrong origin': f => f.post(pending, { origin: 'https://other' }),
+  'wrong POST status': f => f.exchange('x', 'POST', orders, 200, pending),
+  'terminal POST': f => f.post(confirmed),
+  'missing key': f => f.post(pending, { request: { headers: {} } }),
+  'invalid consent': f => f.post(pending, { request: { postData: '{}' } }),
+  'foreign session': f => f.exchange('other', 'GET', '/api/v1/auth/me', 200, { ...customer, roles: [] }),
+})) {
+  test(name, async () => {
+    const f = fixture();
+    await f.login();
+    await action(f);
+    assert.equal(await f.result, 'failed');
+    assert.equal(f.ipc.length, 0);
+  });
+}
+
+test('pipe replies bypass observer, deadline and browser exit settle commands', async () => {
+  const child = new EventEmitter();
+  child.stdio = { 3: new PassThrough(), 4: new PassThrough() };
+  let reading, exited = false;
+  const { command } = connect(child, () => { reading = command('Network.getResponseBody'); },
+    () => { exited = true; }, 50);
+  child.stdio[4].write('{"method":"Network.loadingFinished"}\0{"id":1,"result":{"body":"ok"}}\0');
+  assert.deepEqual(await reading, { body: 'ok' });
+  await assert.rejects(command('Page.captureScreenshot'));
+  const unsettled = command('Runtime.evaluate');
+  child.emit('exit');
+  await assert.rejects(unsettled);
+  assert.ok(exited);
+});
+
+test('logout during final capture invalidates session', async () => {
+  const slow = Promise.withResolvers();
+  const f = fixture(async (_, status) => status === 'PENDING' || slow.promise);
+  await f.login();
+  await f.post();
+  await f.get();
+  await f.exchange('logout', 'POST', '/api/v1/auth/logout', 204);
+  slow.resolve(true);
+  await f.watcher.stop();
+  assert.equal(await f.result, 'failed');
+  assert.equal(f.phases.at(-1).phase, 'PENDING');
+});
+
+test('private key visible on page prevents screenshot', async () => {
+  const tab = async () => ({ result: { value: [orderId + ' PENDING', 'secret-key', false] } });
+  await assert.rejects(picture(tab, assert.fail, orderId, 'PENDING', () => true, 'secret-key'),
+    /Unsafe capture/);
+});
