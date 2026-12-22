@@ -62,7 +62,7 @@ Trong mock loopback, thêm sản phẩm vào giỏ, sau đó chọn **Xem checko
 | API14 §4.2 / #59 / NFR-12 | `checkout-presentation.test.js`, `checkout-coordinator.test.js`: 202 tiếp nhận, Order/Attempt độc lập, UNKNOWN/IN_PROGRESS, COMPENSATING, terminal, polling và abort. |
 | API14 §§13.1–13.2 | Coordinator tests kiểm 401, principal khác, response đến muộn, 409/410 refresh GET, cùng principal/token mới, retry chỉ khi GET cho phép. |
 
-Build loại module checkout mẫu và fixture. Real server giữ nguyên Auth/Catalog #60, không phục vụ fixture hoặc Create/Get/Retry. #26/#45 và quyền tích hợp riêng là dependency cho real Order flow. Checkout này chưa có bằng chứng HP/E2E.
+Build loại checkout mẫu và fixture. Chế độ real chỉ mở thêm Create và GET của #61.
 
 ## #61 · Đặt hàng và tra cứu
 
@@ -72,10 +72,27 @@ Build loại module checkout mẫu và fixture. Real server giữ nguyên Auth/C
 - Khi mất phản hồi, dùng **Gửi lại cùng yêu cầu**. Giữ nguyên giỏ đã chốt, key và correlation ID. Không tự gửi lại POST. Khi hết phiên, đăng nhập lại cùng tài khoản trong tab để tiếp tục. Dữ liệu chỉ lưu trong bộ nhớ trang. Tải lại hoặc đóng tab làm mất khả năng khôi phục key, cần đối soát đơn chưa rõ kết quả trước khi đặt mới.
 - AC-01/02/03/08, API14 §4 và §13.1 được kiểm bằng test coordinator, session, proxy TLS và snapshot. Test Node không chứng minh hiệu ứng nghiệp vụ.
 
-### Kiểm thử trình duyệt cô lập
+### Demo HP1 tự động trên Linux, profile cô lập #247
 
-`e2e/checkout.mjs` cung cấp các bước Playwright cho harness HTTPS có dispatcher, Gate và sender thật như #247. Chỉ dùng với DB thử nghiệm riêng. Harness truyền Page và hàm chụp ảnh, không ghi cookie, mật khẩu hoặc CSRF vào log. Trình duyệt và transport của Playwright phải tin chứng chỉ frontend, proxy phải tin CA của Order.
+Chạy từ gốc repo bằng JDK 17, Maven 3.9+, Docker, Node 24.5+, OpenSSL, certutil (libnss3-tools) và Chromium ở `/usr/bin/chromium`. Chạy bằng tài khoản thường. Chuẩn bị trước khi trình diễn, giữ nguyên cache Maven, Docker và thư mục node_modules.
 
-1. Seed CUSTOMER có display name, STORE-001, SKU-001 tên Fixture, đơn giá 100 VND, tồn 10. Gọi `login(page, origin, username, password)`, rồi `checkout(page, capture)`. Hàm kiểm consent, nhấn hai lần, bỏ phản hồi 202 đầu tiên và so sánh replay qua mạng thật.
-2. Dùng đúng Order trả về để kiểm DB và khởi động Payment với cohort của Attempt đầu, seed 500 VND trong DB riêng sau readiness. Gọi `confirmed(page, orderId, capture)`. Đối chiếu các proof, ledger và Outbox cùng Order ở harness.
-3. Kiểm replay và 409 bằng session gốc, 403 bằng tài khoản khác, rồi đợi hết thời hạn phiên tuyệt đối của profile cô lập và gọi `expire(page, capture)` để kiểm 401 khi cookie còn trong trình duyệt. Dừng dịch vụ và xóa tài nguyên fixture. Không chạy các bước này trên production.
+```bash
+docker info
+docker pull postgres:16-alpine
+mvn -B -ntp -pl order-service,inventory-service,payment-service clean package -DskipTests
+(cd frontend && npm ci && npm run build && npm run lint && npm test &&
+  npm install --no-save --package-lock=false --ignore-scripts playwright@1.61.1)
+```
+
+Lệnh sau khởi động cả ba dịch vụ, frontend HTTPS và Chromium headless. Không cần Compose, tài khoản thật hay chỉnh .env. Chạy một lần có mạng để làm nóng cache Testcontainers và Surefire.
+
+```bash
+mvn -B -ntp -pl order-service -Dtest=RealForwardWorkflowIntegrationTests#autonomousThreeServices \
+  -Dtest.real.forward.workflow=true -Dtest.browser.checkout=true -Dcheckout.node="$(command -v node)" test
+```
+
+- Fixture kiểm tra danh tính ba DB PostgreSQL 16, Flyway, HTTPS và dispatcher. Inventory phải sẵn sàng trước Reserve. Payment khởi động sau khi có đúng Order và Attempt, rồi seed 500 VND trước Capture. Broker không thuộc luồng này. Điểm kiểm tra là Outbox, không phải giao thông báo.
+- Playwright đăng nhập CUSTOMER `forward-fixture-owner` bằng mật khẩu tạm truyền qua stdin. Xem cửa hàng STORE-001, thêm 2 Fixture (SKU-001, 100 VND/sp), vào giỏ, cập nhật số lượng và xác nhận lại consent MOCK_BALANCE. Nhấn Đặt hàng hai lần chỉ gửi một POST. Sau khi mất phản hồi 202 thật, chọn Gửi lại cùng yêu cầu. Kiểm tra PENDING, lỗi GET và Tải lại trạng thái. Chỉ GET cùng đơn trả CONFIRMED mới cho phép màn hình xác nhận.
+- Theo dõi ảnh trong thư mục mới của `order-service/target/checkout61/` theo thứ tự catalog, consent, lost-response, pending, unavailable, confirmed. Chỉ dùng ảnh của lần chạy hiện tại. Kiểm log `forward45` cùng order/trace, Gate và proof RESERVE → CAPTURE → COMMIT, đúng một debit 200 VND, còn 300, on_hand/reserved/sold từ 10/0/0 sang 10/0/2, đúng một OrderConfirmed cùng giao dịch trước TTL. Cần dòng `forward45 browser`, 1 test đạt, 0 skip và BUILD SUCCESS.
+- Fixture tự dừng tiến trình và container riêng. Chạy lại lệnh test để có DB mới. Không xóa volume dùng chung. Nếu lỗi, chỉ xem log cục bộ tại đường dẫn JUnit báo, không chia sẻ tệp chứa khóa hoặc log thô. Sau khi tiến trình dừng, dọn đúng thư mục tạm của lần chạy lỗi. Lần build clean kế tiếp xóa ảnh.
+- Trước buổi demo offline, kiểm tra trên máy trình chiếu khi ngắt mạng ngoài, giữ loopback và Docker, chạy lại lệnh test với `mvn -o` và đối chiếu đầy đủ các mốc trên. Không chạy lại npm ci khi offline. Đây là rehearsal tự động, chưa nghiệm thu #66 hoặc phiên thao tác thủ công.
