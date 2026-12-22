@@ -78,6 +78,45 @@ public class PaymentOrderGateClient {
 
     void requireAccepted(CanonicalCaptureCommand command, UUID invocationId, UUID targetTransactionId,
             Duration remaining) {
+        send(new GateCall(command.orderId(), command.intentId(), command.commandId(), command.attemptId(),
+                command.payloadHash(), command.claimToken(), command.generation(), command.correlationId(),
+                null), invocationId, targetTransactionId, remaining);
+    }
+
+    public record AcceptedDecision(UUID invocationId, UUID targetTransactionId, UUID decisionId,
+            Instant decidedAt, long generation) {}
+
+    private record GateCall(String orderId, UUID intentId, UUID commandId, UUID attemptId, String payloadHash,
+            UUID claimToken, long generation, String correlationId, String closureHash) {}
+
+    /** One call per new target transaction under the owner lock, after authentication and local binding checks. */
+    public AcceptedDecision requireCaptureClosureAccepted(String orderId, UUID closureIntentId, UUID closureCommandId,
+            UUID originalAttemptId, String originalHash, String closureHash, UUID claimToken, long generation,
+            String correlationId) {
+        if (generation < 1 || closureIntentId == null || closureCommandId == null
+                || originalAttemptId == null || claimToken == null || orderId == null
+                || !orderId.matches("[A-Za-z0-9][A-Za-z0-9_-]{0,127}") || correlationId == null
+                || correlationId.isBlank() || !correlationId.matches("[ -~]{1,128}") || correlationId.contains(",")) {
+            throw new PaymentException(400, "VALIDATION_ERROR", "Invalid Capture Closure Gate binding");
+        }
+        if (closureHash == null || !closureHash.matches("[0-9a-f]{64}")
+                || originalHash == null || !originalHash.matches("[0-9a-f]{64}")) {
+            throw new PaymentException(400, "INVALID_PAYLOAD_HASH", "Invalid Capture Closure hash");
+        }
+        Duration remaining = timeout;
+        for (Object resource : org.springframework.transaction.support.TransactionSynchronizationManager
+                .getResourceMap().values()) {
+            if (resource instanceof org.springframework.jdbc.datasource.ConnectionHolder holder && holder.hasTimeout()) {
+                Duration transactionRemaining = Duration.ofMillis(holder.getTimeToLiveInMillis());
+                if (transactionRemaining.compareTo(remaining) < 0) remaining = transactionRemaining;
+            }
+        }
+        return send(new GateCall(orderId, closureIntentId, closureCommandId, originalAttemptId,
+                originalHash, claimToken, generation, correlationId, closureHash),
+                UUID.randomUUID(), UUID.randomUUID(), remaining);
+    }
+
+    private AcceptedDecision send(GateCall command, UUID invocationId, UUID targetTransactionId, Duration remaining) {
         if (endpoint == null || token.isEmpty()) throw unavailable();
         Duration limit = remaining.compareTo(timeout) < 0 ? remaining : timeout;
         if (limit.isZero() || limit.isNegative()) throw unavailable();
@@ -86,7 +125,7 @@ public class PaymentOrderGateClient {
                 .put("invocationId", invocationId.toString())
                 .put("orderId", command.orderId())
                 .put("intentId", command.intentId().toString())
-                .put("operation", "CAPTURE")
+                .put("operation", command.closureHash() == null ? "CAPTURE" : "CLOSURE")
                 .put("commandId", command.commandId().toString())
                 .put("targetTransactionId", targetTransactionId.toString())
                 .put("attemptId", command.attemptId().toString())
@@ -94,21 +133,27 @@ public class PaymentOrderGateClient {
                 .put("claimToken", command.claimToken().toString())
                 .put("generation", command.generation())
                 .put("destinationService", "payment-service");
-        var request = HttpRequest.newBuilder(endpoint).timeout(limit)
+        var builder = HttpRequest.newBuilder(endpoint).timeout(limit)
                 .header("Authorization", "Bearer " + token)
                 .header("Content-Type", "application/json")
                 .header("Accept", "application/json")
                 .header("X-Correlation-Id", command.correlationId())
                 .header("X-Command-Id", command.commandId().toString())
                 .header("Idempotency-Key", "gate:" + command.intentId() + ":" + targetTransactionId + ":v1")
-                .POST(HttpRequest.BodyPublishers.ofString(body.toString())).build();
+                .POST(HttpRequest.BodyPublishers.ofString(body.toString()));
+        if (command.closureHash() != null) {
+            builder.header("X-Closure-Intent-Id", command.intentId().toString())
+                    .header("X-Closure-Command-Id", command.commandId().toString())
+                    .header("X-Closure-Request-Hash", command.closureHash());
+        }
+        var request = builder.build();
         var pending = http.sendAsync(request, response -> new BoundedBody());
         try {
             long waitNanos = limit.toNanos() - (System.nanoTime() - started);
             if (waitNanos <= 0) throw new TimeoutException();
             var response = pending.get(waitNanos, TimeUnit.NANOSECONDS);
             if (response.statusCode() != 200) throw unavailable();
-            verifyResponse(response.body(), invocationId, command.generation());
+            return verifyResponse(response.body(), invocationId, targetTransactionId, command.generation());
         } catch (InterruptedException e) {
             pending.cancel(true);
             Thread.currentThread().interrupt();
@@ -131,7 +176,7 @@ public class PaymentOrderGateClient {
         return uri.resolve(PATH);
     }
 
-    private static void verifyResponse(byte[] wire, UUID invocationId, long expectedGeneration) {
+    private static AcceptedDecision verifyResponse(byte[] wire, UUID invocationId, UUID targetTransactionId, long expectedGeneration) {
         try {
             var body = JSON.readTree(StandardCharsets.UTF_8.newDecoder().decode(ByteBuffer.wrap(wire)).toString());
             if (body == null || !body.isObject() || body.size() != RESPONSE_FIELDS.size()
@@ -146,10 +191,13 @@ public class PaymentOrderGateClient {
                     || generation.longValue() != expectedGeneration || decidedAt == null || !decidedAt.endsWith("Z")) {
                 throw unavailable();
             }
-            Instant.parse(decidedAt);
+            Instant decisionTime = Instant.parse(decidedAt);
             var reason = body.path("reasonCode");
             String decision = body.path("decision").textValue();
-            if ("ACCEPTED".equals(decision) && reason.isNull()) return;
+            if ("ACCEPTED".equals(decision) && reason.isNull()) {
+                return new AcceptedDecision(invocationId, targetTransactionId,
+                        UUID.fromString(body.get("decisionId").textValue()), decisionTime, expectedGeneration);
+            }
             if ("DENIED".equals(decision) && reason.isTextual() && REASON.matcher(reason.textValue()).matches()) {
                 throw new PaymentException(409, "GATE_DENIED", "Order Gate denied the Capture invocation");
             }

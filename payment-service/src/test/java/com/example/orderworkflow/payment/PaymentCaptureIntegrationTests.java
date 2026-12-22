@@ -1175,7 +1175,7 @@ class PaymentCaptureIntegrationTests {
     @ParameterizedTest
     @ValueSource(ints = {175, 50})
     void forwardCaptureRollsBackBeforeCommitAndRecoversAfterResponseLoss(int balance) throws Exception {
-        var db = migratedDatabase("capture_forward_transaction_" + balance, "8");
+        var db = migratedDatabase("capture_forward_transaction_" + balance, "10");
         var jdbc = new JdbcTemplate(db);
         var manager = new DataSourceTransactionManager(db);
         var mode = new PaymentWriteModeRepository(jdbc);
@@ -1332,7 +1332,7 @@ class PaymentCaptureIntegrationTests {
 
     @Test
     void concurrentForwardCapturePublishesOneProofOnlyAfterCommit() throws Exception {
-        var dataSource = migratedDatabase("capture_proof_concurrency", "8");
+        var dataSource = migratedDatabase("capture_proof_concurrency", "10");
         var db = new JdbcTemplate(dataSource);
         var tx = new TransactionTemplate(new DataSourceTransactionManager(dataSource));
         var mode = new PaymentWriteModeRepository(db);
@@ -1382,7 +1382,7 @@ class PaymentCaptureIntegrationTests {
 
     @Test
     void historicalProofHttpTimesOutOnDatabaseLockAndRecoversWithoutWrites() throws Exception {
-        var dataSource = migratedDatabase("capture_proof_http_timeout", "8");
+        var dataSource = migratedDatabase("capture_proof_http_timeout", "10");
         var db = new JdbcTemplate(dataSource);
         var tx = new TransactionTemplate(new DataSourceTransactionManager(dataSource));
         var mode = new PaymentWriteModeRepository(db);
