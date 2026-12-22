@@ -36,6 +36,7 @@ public final class ForwardInventoryEnvelope {
     public record Fence(String correlationId, UUID claimToken, long generation) {}
     public record Reserve(CommandIdentity identity, String legacyHash, ReserveRequest request, Fence fence) {}
     public record Commit(CommandIdentity identity, String commitId, Fence fence) {}
+    public record Release(CommandIdentity identity, Fence fence) {}
 
     public static Reserve validateReserve(byte[] body, String command, String correlation, String key) {
         var request = parse(body, Set.of("storeId", "items"));
@@ -80,6 +81,63 @@ public final class ForwardInventoryEnvelope {
         String commitId = identifier(request, "commitId");
         preimage.put("commitId", commitId);
         return new Commit(identity(request, preimage, key), commitId, fence(request, correlation));
+    }
+
+    public static Release validateRelease(byte[] body, String command,
+            String correlation, String key, String reservationId) {
+        Identifiers.require(reservationId, "reservationId");
+
+        // RELEASE takes reservationId exclusively from the path.
+        var request = parseRelease(body);
+        request.put("reservationId", reservationId);
+        var preimage = common(request, command, correlation, "RELEASE");
+
+        String orderId = (String) preimage.get("orderId");
+        String intentId = (String) preimage.get("intentId");
+
+        if (!("inventory:release:" + orderId + ":" + reservationId + ":v1").equals(key)) {
+            throw invalid("Idempotency-Key does not match Release identity");
+        }
+
+        String hash;
+        try {
+            String canonical = WIRE_JSON.writer()
+                    .without(JsonWriteFeature.WRITE_HEX_UPPER_CASE)
+                    .writeValueAsString(java.util.List.of(
+                            "RELEASE", orderId, reservationId, intentId, command));
+            hash = HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256")
+                    .digest(canonical.getBytes(StandardCharsets.UTF_8)));
+        } catch (IOException | NoSuchAlgorithmException e) {
+            throw new IllegalStateException("Cannot hash Release command", e);
+        }
+
+        if (!hash.equals(request.path("payloadHash").textValue())) {
+            throw new InventoryException(400, "INVALID_PAYLOAD_HASH",
+                    "Payload hash does not match the canonical Release command");
+        }
+
+        var identity = new CommandIdentity("RELEASE", orderId, reservationId,
+                command, intentId, key, hash, "canonical-v1");
+        return new Release(identity, fence(request, correlation));
+    }
+
+    private static com.fasterxml.jackson.databind.node.ObjectNode parseRelease(byte[] body) {
+        try {
+            var request = WIRE_JSON.readTree(StandardCharsets.UTF_8.newDecoder()
+                    .decode(ByteBuffer.wrap(body)).toString());
+            var expected = new HashSet<>(COMMON);
+            expected.remove("reservationId");
+
+            if (request == null || !request.isObject()
+                    || request.size() != expected.size()
+                    || expected.stream().anyMatch(field -> !request.hasNonNull(field))) {
+                throw invalid("Missing or unexpected Release command fields");
+            }
+
+            return (com.fasterxml.jackson.databind.node.ObjectNode) request;
+        } catch (IOException e) {
+            throw invalid("Invalid UTF-8 JSON command");
+        }
     }
 
     private static Fence fence(JsonNode request, String correlation) {

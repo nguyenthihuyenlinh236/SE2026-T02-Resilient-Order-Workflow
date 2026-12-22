@@ -201,11 +201,19 @@ public class InventoryJournalProofs {
             String storedHash = row.getString("evidence_hash");
             proof.put("evidenceHash", storedHash);
             if (delivery) {
-                String expectedKey = "RESERVE".equals(identity.operation()) ? "reserve:" + identity.orderId() + ":v1"
-                        : "inventory:commit:" + identity.orderId() + ":" + identity.reservationId() + ":v1";
+                String expectedKey = switch (identity.operation()) {
+                    case "RESERVE" -> "reserve:" + identity.orderId() + ":v1";
+                    case "COMMIT" -> "inventory:commit:" + identity.orderId() + ":" + identity.reservationId() + ":v1";
+                    case "RELEASE" -> "inventory:release:" + identity.orderId() + ":" + identity.reservationId() + ":v1";
+                    default -> "";
+                };
                 String status = row.getString("status");
-                boolean validStatus = "RESERVE".equals(identity.operation())
-                        ? "RESERVED".equals(status) || "REJECTED".equals(status) : "COMMITTED".equals(status);
+                boolean validStatus = switch (identity.operation()) {
+                    case "RESERVE" -> "RESERVED".equals(status) || "REJECTED".equals(status);
+                    case "COMMIT" -> "COMMITTED".equals(status);
+                    case "RELEASE" -> "RELEASED".equals(status);
+                    default -> false;
+                };
                 return validStatus && expectedKey.equals(identity.key()) && HASH.matcher(identity.hash()).matches()
                         && IDENTIFIER.matcher(row.getString("evidence_id")).matches()
                         && evidenceHash(fields).equals(storedHash) ? (JsonNode) proof : null;

@@ -149,6 +149,7 @@ class Fixture:
         class Handler(BaseHTTPRequestHandler):
             def do_POST(self):
                 body = self.rfile.read(int(self.headers["Content-Length"]))
+                fixture.gate_requests = getattr(fixture, "gate_requests", 0) + 1
                 mode = fixture.mode
                 if mode == "timeout":
                     time.sleep(5)
@@ -161,6 +162,9 @@ class Fixture:
                     response = connection.getresponse()
                     payload = response.read()
                     fixture.decisions.append((response.status, json.loads(payload)))
+                    hook = getattr(fixture, "gate_response_hook", None)
+                    if hook is not None:
+                        hook(json.loads(body), json.loads(payload))
                     if mode != "drop":
                         self.send_response(response.status)
                         self.send_header("Content-Type", "application/json")

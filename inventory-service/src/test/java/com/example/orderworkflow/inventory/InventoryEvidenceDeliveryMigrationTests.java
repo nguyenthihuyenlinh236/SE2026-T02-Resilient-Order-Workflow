@@ -150,6 +150,50 @@ class InventoryEvidenceDeliveryMigrationTests {
                 """, Integer.class, operation)).isOne();
     }
 
+    @Test
+    void upgradeFromV014PreservesProofIndexAndDelivery() {
+        migrations().target("014").load().migrate();
+
+        UUID operation = seedProof("ORD-1");
+        insertPending(operation, "release-upgrade");
+
+        String snapshot = """
+                SELECT jsonb_build_array(
+                    (SELECT jsonb_agg(to_jsonb(o) ORDER BY operation_id)
+                     FROM inventory_operations o),
+                    (SELECT jsonb_agg(to_jsonb(p) ORDER BY operation_id)
+                     FROM inventory_journal_proof_history p),
+                    (SELECT jsonb_agg(to_jsonb(v) ORDER BY to_jsonb(v)::text)
+                     FROM inventory_proof_versions v),
+                    (SELECT jsonb_agg(to_jsonb(d) ORDER BY operation_id)
+                     FROM inventory_evidence_delivery d)
+                )::text
+                """;
+
+        String before = jdbc.queryForObject(snapshot, String.class);
+
+        assertThat(migrations().target("015").load().migrate()
+                .migrationsExecuted).isOne();
+
+        assertThat(jdbc.queryForObject(snapshot, String.class))
+                .isEqualTo(before);
+
+        assertThat(jdbc.queryForObject("""
+                SELECT pg_get_constraintdef(oid)
+                FROM pg_constraint
+                WHERE conrelid = 'inventory_journal_proof_history'::regclass
+                  AND conname = 'inventory_journal_proof_history_operation_check'
+                """, String.class))
+                .contains("RESERVE", "COMMIT", "RELEASE");
+
+        assertThat(jdbc.queryForObject("""
+                SELECT count(*) FROM inventory_proof_versions
+                """, Integer.class)).isOne();
+
+        assertSqlState("55000", () ->
+                update(operation, "correlation_id = 'changed'"));
+    }
+
     private FluentConfiguration migrations() {
         return Flyway.configure().dataSource(database).defaultSchema(schema);
     }
