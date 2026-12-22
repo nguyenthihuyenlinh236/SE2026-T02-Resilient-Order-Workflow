@@ -37,8 +37,16 @@ def hp2(trace):
     canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()
     require(sha256(canonical).hexdigest() == event["payloadHash"], "hash")
     require(event["eventId"] and event == trace["published"] == trace["consumed"], "event")
+    # Queue-wide message_stats cannot establish which channel delivery was acknowledged.
+    delivery, ack = trace.get("delivery"), trace.get("ack")
+    require(isinstance(delivery, dict) and isinstance(ack, dict)
+            and delivery.get("event_id") == ack.get("event_id") == event["eventId"]
+            and isinstance(delivery.get("channel_session"), str) and delivery["channel_session"].strip()
+            and delivery["channel_session"] == ack.get("channel_session")
+            and type(delivery.get("tag")) is int and type(ack.get("tag")) is int
+            and delivery["tag"] == ack["tag"] > 0 and ack.get("multiple") is False, "delivery ACK")
     require(trace["timeline"] == ["terminal_commit", "publish", "consume", "inbox_task_commit", "broker_ack"]
-            and trace["broker_ack_delta"] == 1, "ACK")
+            and type(trace["broker_ack_delta"]) is int and trace["broker_ack_delta"] == 1, "ACK")
     identity = "notification:" + event["eventId"] + ":OrderConfirmed:internal"
     require(trace["task_id"] and trace["notification_id"] == identity and
             set(trace["provider_keys"]) == {identity}, "identity")
