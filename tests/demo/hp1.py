@@ -14,7 +14,7 @@ sys.path.insert(0, str(ROOT / "infra/cd/offline"))
 from verify_offline import tree_sha
 
 FRONT = ROOT / "frontend"
-STATE = Path.home() / ".local/state/row-hp1" / hashlib.sha256(os.fsencode(ROOT)).hexdigest()[:16]
+STATE = Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local/state")) / "row-hp1" / hashlib.sha256(os.fsencode(ROOT)).hexdigest()[:16]
 MANIFEST = STATE / "manifest.json"
 IMAGES = ("postgres:16-alpine", "testcontainers/ryuk:0.12.0")
 SERVICES = ("order-service", "inventory-service", "payment-service")
