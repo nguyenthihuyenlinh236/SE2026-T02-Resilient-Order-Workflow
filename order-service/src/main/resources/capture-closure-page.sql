@@ -5,6 +5,12 @@ WITH page AS MATERIALIZED (
 )
 SELECT p.step_id, s.order_id, s.generation, p.intent_id, p.retry_revision,
        p.retry_generation, p.retry_branch, p.retry_waiter, p.retry_in_flight,
+       p.saga_id, p.status, p.attempt_count, b.o_intent_id,
+       jsonb_build_array(p.retry_revision,p.retry_generation,p.retry_branch,p.retry_waiter,
+           p.retry_in_flight,p.retry_reason,p.retry_phase,p.next_attempt_at,p.next_query_at,
+           p.command_id,p.payload_hash,p.idempotency_key,p.hash_schema_version,
+           b.c_command_id,b.o_command_id,b.closure_request_hash,j.attempt_id,j.sequence_no,
+           j.started_at,i.dispatch_generation)::text AS snapshot,
        CASE WHEN b.original_operation='CAPTURE' AND p.operation='CLOSURE'
                  AND p.retry_branch='SUCCESS' AND p.retry_revision>=1
                  AND b.saga_id=p.saga_id AND i.operation=p.operation AND i.saga_id=p.saga_id
@@ -31,7 +37,7 @@ LEFT JOIN payment_obligations d ON d.order_id=s.order_id
 LEFT JOIN payment_attempts a ON a.obligation_id=d.obligation_id AND a.attempt_id=d.current_attempt_id
 LEFT JOIN closure_dispatch_bindings b ON b.c_intent_id=p.intent_id
 LEFT JOIN LATERAL (
-    SELECT sequence_no,started_at,slot_generation FROM saga_attempts
+    SELECT attempt_id,sequence_no,started_at,slot_generation FROM saga_attempts
     WHERE step_id=p.step_id AND kind='SEND' ORDER BY sequence_no DESC LIMIT 1
 ) j ON true
 ORDER BY p.step_id
