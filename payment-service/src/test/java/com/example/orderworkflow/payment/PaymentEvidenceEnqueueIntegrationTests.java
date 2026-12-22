@@ -373,6 +373,70 @@ class PaymentEvidenceEnqueueIntegrationTests {
         });
     }
 
+    @ParameterizedTest
+    @ValueSource(strings = {"NO_EFFECT", "FOUND", "NO_EFFECT_WITH_PRIOR", "FOUND_WITH_PRIOR"})
+    void currentClosureGetRejectsMissingOrMismatchedFinalHistory(String scenario) {
+        var command = scenario.startsWith("FOUND") ? enqueueCapture() : command();
+        var binding = closureBinding(command);
+        if (scenario.endsWith("WITH_PRIOR")) {
+            // Persist a prior unresolved observation with its own valid decision.
+            new TransactionTemplate(transactions).executeWithoutResult(tx -> {
+                new PaymentEffectRepository(jdbc, mode).lockClosureScope(command.orderId(), command.obligationId(),
+                        command.ownerPrincipalId(), command.attemptId());
+                var bindings = new com.example.orderworkflow.payment.repository.PaymentClosureBindings(jdbc);
+                bindings.bindNew(binding);
+                new com.example.orderworkflow.payment.repository.PaymentClosureStore(jdbc, bindings).append(binding,
+                        new PaymentOrderGateClient.AcceptedDecision(UUID.randomUUID(), UUID.randomUUID(),
+                                UUID.randomUUID(), Instant.now(), command.generation()), "EFFECT_UNRESOLVED", null);
+            });
+        }
+        acceptClosure(command);
+        var owner = closureOwner();
+        var finalProof = owner.close(binding, command.claimToken(), command.generation(), command.correlationId());
+        assertThat(owner.read(binding.closureId())).isEqualTo(finalProof);
+        var effects = transactional(new PaymentEffectRepository(jdbc, mode), PaymentEffectRepository.class);
+        var history = jdbc.queryForList("SELECT resource_version FROM payment_closure_proof_history ORDER BY resource_version", java.math.BigDecimal.class);
+        var oldest = history.get(0).toBigIntegerExact();
+        var historical = effects.findExactProof(command.intentId(), oldest, "CAPTURE", command.commandId()).orElseThrow();
+        for (String fault : List.of("proof", "decision", "snapshot", "decisionMismatch")) {
+            org.mockito.Mockito.clearInvocations(gate);
+            new TransactionTemplate(transactions).executeWithoutResult(tx -> {
+                jdbc.execute("ALTER TABLE payment_closure_decisions DISABLE TRIGGER payment_closure_decisions_append_only");
+                jdbc.execute("ALTER TABLE payment_closure_proof_history DISABLE TRIGGER payment_closure_proof_history_append_only");
+                var version = finalProof.path("resourceVersion").bigIntegerValue();
+                if (fault.equals("proof") || fault.equals("decision")) {
+                    jdbc.update("DELETE FROM payment_closure_decisions WHERE resource_version=?",new java.math.BigDecimal(version));
+                    if (fault.equals("proof")) jdbc.update("DELETE FROM payment_closure_proof_history WHERE resource_version=?",new java.math.BigDecimal(version));
+                } else if (fault.equals("snapshot")) {
+                    jdbc.update("UPDATE payment_closure_proof_history SET snapshot=jsonb_set(snapshot,'{closure,closureRequestHash}',to_jsonb(repeat('d',64))) WHERE resource_version=?",new java.math.BigDecimal(version));
+                } else {
+                    jdbc.update("UPDATE payment_closure_decisions SET generation=generation+1 WHERE resource_version=?",new java.math.BigDecimal(version));
+                }
+                var before = paymentClosureHistory();
+                assertThatThrownBy(() -> owner.read(binding.closureId()))
+                    .as(scenario + ":" + fault)
+                    .isInstanceOfSatisfying(PaymentException.class, e -> assertThat(e.status()).isEqualTo(503));
+                verifyNoInteractions(gate);
+                assertThat(paymentClosureHistory()).isEqualTo(before);
+                if (scenario.endsWith("WITH_PRIOR")) {
+                    assertThat(historical.path("status").asText()).isEqualTo("EFFECT_UNRESOLVED");
+                    assertThat(effects.findExactProof(command.intentId(),oldest,"CAPTURE",command.commandId())).contains(historical);
+                }
+                tx.setRollbackOnly();
+            });
+        }
+        assertThat(owner.read(binding.closureId())).isEqualTo(finalProof);
+    }
+
+    private java.util.Map<String,Object> paymentClosureHistory() {
+        var snapshot = new java.util.LinkedHashMap<String,Object>();
+        for (String table : List.of("payment_closure_bindings","closure_journal","closure_tombstones",
+                "payment_closure_proof_history","payment_closure_decisions","payment_proof_versions")) {
+            snapshot.put(table,jdbc.queryForList("SELECT to_jsonb(x)::text FROM " + table + " x ORDER BY 1"));
+        }
+        return snapshot;
+    }
+
     @Test
     void ownerClosureCommitsProofAndTombstoneThenReplaysWithoutAnotherGate() {
         var command = command();
