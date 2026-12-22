@@ -1,5 +1,7 @@
 # H09 · Chuẩn bị demo offline
 
+> **HP1 Linux #66** — [Chuẩn bị, thao tác tay và xử lý sự cố](hp1-linux.md). Bảng bên dưới là mốc lịch sử của #128.
+
 Bộ bàn giao cho [Issue #66](https://github.com/nguyenthihuyenlinh236/SE2026-T02-Resilient-Order-Workflow/issues/66), milestone Verification & Delivery, theo [quyết định của Linh](https://github.com/nguyenthihuyenlinh236/SE2026-T02-Resilient-Order-Workflow/issues/66#issuecomment-7701541642). Baseline chuẩn bị là `c7a9baaa811d099e9940dd9bb511434b5f0e44fd` (15/12/2026 ICT). Release candidate sẽ ghi riêng sau khi nhóm freeze. Full E2E, HP1/HP2 và live deployment chưa được nghiệm thu. Fixture, mock, CI và health smoke chỉ có giá trị trong phạm vi kiểm chứng của chúng.
 
 1. Dùng [checklist preflight và seed](preflight-checklist.md) để rà môi trường, quyền chạy và điều kiện dừng.
