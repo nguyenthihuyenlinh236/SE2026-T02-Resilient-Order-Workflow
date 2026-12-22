@@ -32,6 +32,30 @@ class InventoryServiceApplicationTests {
     }
 
     @Test
+    void closureOwnerAndHttpAreDisabledByDefault() {
+        assertThat(context.getBeansOfType(
+                com.example.orderworkflow.inventory.service.InventoryClosureService.class))
+                .isEmpty();
+
+        assertThat(context.getBeansOfType(
+                com.example.orderworkflow.inventory.api.InventoryClosureController.class))
+                .isEmpty();
+
+        var response = restTemplate.getForEntity(
+                "/internal/v1/operation-closures/nonexistent", String.class);
+
+        assertThat(response.getStatusCode()).isEqualTo(HttpStatus.UNAUTHORIZED);
+
+        var mappings = context.getBean("requestMappingHandlerMapping",
+                org.springframework.web.servlet.mvc.method.annotation.RequestMappingHandlerMapping.class);
+
+        assertThat(mappings.getHandlerMethods().keySet())
+                .noneMatch(mapping -> mapping.getPatternValues().stream()
+                        .anyMatch(pattern -> pattern.startsWith(
+                                "/internal/v1/operation-closures")));
+    }
+
+    @Test
     void healthEndpointReportsUp() {
         var response = restTemplate.getForEntity("/actuator/health", Map.class);
 
