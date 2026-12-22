@@ -49,3 +49,10 @@ button:disabled { opacity: .62; cursor: default; }
 .price { font-weight: 750; }
 .summary { margin-top: 1rem; }
 @media (max-width: 40rem) { main { margin-top: 1.5rem; } }
+.consent { display: flex; align-items: center; gap: .7rem; margin: 1rem 0; cursor: pointer; }
+.consent input { min-height: 0; width: 1.3rem; height: 1.3rem; flex: none; accent-color: var(--accent); }
+.checkout { max-width: 44rem; margin: 0 auto; overflow-wrap: anywhere; }
+.checkout h1 { font-size: clamp(1.6rem, 4vw, 2.3rem); }
+.checkout button { margin: .4rem .5rem 0 0; }
+section > button + .grid { margin-top: 1rem; }
+.card > .controls + button { margin-top: .6rem; }

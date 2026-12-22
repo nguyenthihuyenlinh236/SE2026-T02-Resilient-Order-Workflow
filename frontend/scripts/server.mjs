@@ -12,14 +12,12 @@ const fixtures = mode === 'mock' ? JSON.parse(await readFile(new URL('../mock/ca
 const files = new Map([
   ['/', ['index.html', 'text/html; charset=utf-8']],
   ['/styles.css', ['styles.css', 'text/css; charset=utf-8']],
-  ...['app', 'auth', 'cart', 'catalog', 'shop', 'views'].map(name => ['/src/' + name + '.js',
+  ...['app', 'auth', 'cart', 'catalog', 'shop', 'views', 'checkout/coordinator', 'checkout/presentation', 'checkout/real'].map(name => ['/src/' + name + '.js',
     ['src/' + name + '.js', 'text/javascript; charset=utf-8']]),
 ]);
 
 if (mode === 'mock') {
-  for (const path of ['src/checkout/mock-view.js', 'src/checkout/presentation.js', 'src/checkout/coordinator.js']) {
-    files.set('/' + path, [path, 'text/javascript; charset=utf-8']);
-  }
+  files.set('/src/checkout/mock-view.js', ['src/checkout/mock-view.js', 'text/javascript; charset=utf-8']);
   files.set('/__fixture/checkout.js', ['mock/checkout.js', 'text/javascript; charset=utf-8']);
 }
 
