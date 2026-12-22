@@ -610,6 +610,7 @@ public class DurableRetryRepository {
     }
 
     // Called only inside the caller's fenced TX. Never relax lock() for ordinary recovery.
+    @Transactional(propagation=org.springframework.transaction.annotation.Propagation.MANDATORY)
     boolean drainCapture(CaptureClosureCaller.Row row, SagaPersistenceRepository.LockedSaga saga,
             Owner owner, UUID receipt) {
         if (!saga.claimable() || !saga.owns(owner.token(), owner.generation())) return false;
@@ -651,7 +652,9 @@ public class DurableRetryRepository {
                 && step.slot()!=null && recoverLocked(step,owner);
     }
 
-    Optional<Started> startCapture(UUID stepId, Owner owner) {
+    @Transactional(propagation=org.springframework.transaction.annotation.Propagation.MANDATORY)
+    Optional<Started> startCapture(UUID stepId, Owner owner,
+            java.util.function.Predicate<SagaPersistenceRepository.LockedSaga> eligible) {
         return lock(stepId,owner).filter(step -> step.operation()==Operation.CLOSURE
                 && currentSlot(step,owner) && step.waiter()==null && !step.now().isBefore(step.slot().dueAt())
                 && !finalEvidence(step) && executable(step)).flatMap(step -> {
@@ -659,7 +662,7 @@ public class DurableRetryRepository {
             var ready = lock(stepId,owner).filter(next -> currentSlot(next,owner)
                     && next.revision()==waiter.revision() && waiter.nonce().equals(next.waiter())
                     && next.slot().equals(step.slot()) && !next.now().isBefore(waiter.dueAt())
-                    && executable(next)).orElseThrow();
+                    && eligible.test(next.saga()) && executable(next)).orElseThrow();
             return Optional.of(start(ready,owner));
         });
     }

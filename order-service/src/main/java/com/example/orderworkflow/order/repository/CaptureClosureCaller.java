@@ -51,7 +51,7 @@ class CaptureClosureCaller {
         tx=new TransactionTemplate(manager);
         tx.setTimeout(5);
         page=new ClassPathResource("capture-closure-page.sql").getContentAsString(StandardCharsets.UTF_8);
-        exact="WITH page AS (SELECT * FROM saga_steps WHERE step_id=?)\n"+page.substring(page.indexOf("SELECT p.step_id"));
+        exact="WITH page AS (SELECT * FROM saga_steps WHERE step_id=?)\n"+page.substring(page.indexOf("-- Shared discovery"));
     }
 
     UUID fence() {
@@ -100,6 +100,8 @@ class CaptureClosureCaller {
                 """,Boolean.class,original,saga.id(),saga.now());
     }
 
+    // Equality is the nullable compare part of the CAS. The canonical step lock stays held
+    // across the comparison, claim and writes. A discovery row alone grants no rights.
     private LockedSaga validate(Row expected) {
         var saga=persistence.lock(expected.order(),expected.id()).orElse(null);
         if (saga==null || !saga.claimable() || !expected.equals(read(expected.id()))
@@ -137,13 +139,15 @@ class CaptureClosureCaller {
             }
             if (retries.drainCapture(current,saga,owner,null)) return new Work(current,owner,null);
             if (!eligible(saga,current.original())) return new Work(current,owner,null);
-            var started=retries.startCapture(current.id(),owner).orElse(null);
+            UUID original=current.original();
+            var started=retries.startCapture(current.id(),owner,locked -> eligible(locked,original)).orElse(null);
             return new Work(read(current.id()),owner,started);
         });
     }
 
     boolean complete(Work work) {
         return tx.execute(status -> {
+            jdbc.execute("SET LOCAL lock_timeout='1000ms'");
             var saga=validate(work.row());
             return saga!=null && retries.drainCapture(work.row(),saga,work.owner(),work.started().attemptId());
         });
@@ -153,6 +157,9 @@ class CaptureClosureCaller {
         if (work.started()==null) return;
         var receipt=runtime.transmit(work.row().intent(),work.owner(),work.started());
         if (!work.started().attemptId().equals(receipt.attemptId())) throw ClosureHistory.invalid();
-        complete(work);
+        if (!complete(work)) {
+            org.slf4j.LoggerFactory.getLogger(CaptureClosureCaller.class)
+                    .warn("Closure completion fenced step={}",work.row().id());
+        }
     }
 }

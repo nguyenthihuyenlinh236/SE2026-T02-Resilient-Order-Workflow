@@ -3,6 +3,7 @@ WITH page AS MATERIALIZED (
     WHERE (?::uuid IS NULL OR step_id > ?::uuid) AND step_id <= ?::uuid
     ORDER BY step_id LIMIT 20
 )
+-- Shared discovery and locked snapshot
 SELECT p.step_id, s.order_id, s.generation, p.intent_id, p.retry_revision,
        p.retry_generation, p.retry_branch, p.retry_waiter, p.retry_in_flight,
        p.saga_id, p.status, p.attempt_count, b.o_intent_id,
@@ -14,6 +15,10 @@ SELECT p.step_id, s.order_id, s.generation, p.intent_id, p.retry_revision,
        CASE WHEN b.original_operation='CAPTURE' AND p.operation='CLOSURE'
                  AND p.retry_branch='SUCCESS' AND p.retry_revision>=1
                  AND b.saga_id=p.saga_id AND i.operation=p.operation AND i.saga_id=p.saga_id
+                 AND p.command_id=i.command_id AND p.payload_hash=i.payload_hash
+                 AND p.idempotency_key=i.idempotency_key AND p.request_payload=i.request_payload
+                 AND i.hash_schema_version='canonical-v1' AND p.hash_schema_version=i.hash_schema_version
+                 AND p.retry_generation<=s.generation
                  AND (p.retry_phase IS NOT NULL OR p.retry_in_flight IS NOT NULL
                       OR p.retry_waiter IS NOT NULL OR p.retry_reason='AWAIT_VERIFIED_EVIDENCE')
             THEN 'DRAIN'

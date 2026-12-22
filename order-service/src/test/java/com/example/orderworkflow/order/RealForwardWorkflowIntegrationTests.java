@@ -77,14 +77,21 @@ class RealForwardWorkflowIntegrationTests {
     @Test
     @EnabledIfSystemProperty(named="test.capture.closure", matches="true")
     void autonomousCaptureClosure(@TempDir(cleanup = CleanupMode.ON_SUCCESS) Path temp) throws Exception {
-        workflow(temp, false, true, false, true);
+        workflow(temp, false, true, false, "NO_EFFECT");
+    }
+
+    @Test
+    @EnabledIfSystemProperty(named="test.capture.closure", matches="true")
+    void autonomousCaptureFound(@TempDir(cleanup = CleanupMode.ON_SUCCESS) Path temp) throws Exception {
+        workflow(temp, false, true, false, "EFFECT_FOUND");
     }
 
     private void workflow(Path temp, boolean restart, boolean autonomous, boolean fault) throws Exception {
-        workflow(temp, restart, autonomous, fault, false);
+        workflow(temp, restart, autonomous, fault, null);
     }
 
-    private void workflow(Path temp, boolean restart, boolean autonomous, boolean fault, boolean closure) throws Exception {
+    private void workflow(Path temp, boolean restart, boolean autonomous, boolean fault, String outcome) throws Exception {
+        boolean closure = outcome != null;
         Path root = Path.of("..").toAbsolutePath().normalize();
         var env = new java.util.HashMap<String, String>();
         for (String service : List.of("order", "inventory", "payment")) {
@@ -100,7 +107,7 @@ class RealForwardWorkflowIntegrationTests {
         // Use the existing fixture certificate for all three loopback servers, and a certificate-only truststore.
         String password = env.get("SERVER_SSL_KEYSTOREPASSWORD");
         if (closure) {
-            env.put("CAPTURE_CLOSURE_FIXTURE", "true");
+            env.put("CAPTURE_CLOSURE_FIXTURE", outcome);
             env.put("ORDER_CLOSURE_ENABLED", "true");
             env.put("ORDER_CAPTURE_CLOSURE_ENABLED", "true");
         }
@@ -319,7 +326,9 @@ class RealForwardWorkflowIntegrationTests {
         private Process server;
         private Process checkout;
         private String trace = "real-forward-45";
-        private final boolean closure = "true".equals(env.get("CAPTURE_CLOSURE_FIXTURE"));
+        private final boolean closure = env.containsKey("CAPTURE_CLOSURE_FIXTURE");
+        private final boolean found = "EFFECT_FOUND".equals(env.get("CAPTURE_CLOSURE_FIXTURE"));
+        private ServerSocket unavailableSender;
         private final boolean fault = "true".equals(env.get("FAULT_FIXTURE"));
         private final boolean autonomous = "true".equals(env.get("AUTONOMOUS_FIXTURE"));
         private final HttpClient http = HttpClient.newBuilder().connectTimeout(HTTP).build();
@@ -368,11 +377,15 @@ class RealForwardWorkflowIntegrationTests {
             }
             // The isolated owner boot needs an exact cohort. Leave one polling interval for each
             // owner to start, and independently assert readiness before its first effect.
-            try (AutoCloseable cleanup = this::stopOwners;
+            // Keep the sender running against an isolated unavailable TLS endpoint.
+            // No traffic is accepted or decrypted. Gate and journal proof HTTPS stay connected.
+            try (var outage = found ? new ServerSocket(0, 1, java.net.InetAddress.getByName("127.0.0.1")) : null;
+                    AutoCloseable cleanup = this::stopOwners;
                     AutoCloseable browserCleanup = () -> { if (checkout != null) stop(checkout); };
                     AutoCloseable serverCleanup = () -> { if (server != null) stop(server); };
                     var context = fault ? SpringApplication.run(OrderServiceApplication.class)
                             : startDispatcher(inventoryOrigin, paymentOrigin, 0)) {
+                unavailableSender = outage;
                 var orderOrigin = fault ? startServer(inventoryOrigin, paymentOrigin, 0)
                         : origin(((ServletWebServerApplicationContext) context).getWebServer().getPort());
                 var db = context.getBean(JdbcTemplate.class);
@@ -448,7 +461,7 @@ class RealForwardWorkflowIntegrationTests {
                 assertThat(binding.path("amount").asText()).isEqualTo("200.00");
                 assertThat(binding.path("currency").asText()).isEqualTo("VND");
                 String cohort = orderId + ":" + attempt.attemptId();
-                if (closure) {
+                if (closure && !found) {
                     // Payment starts only after the real dispatcher lost the original HTTP call.
                     await("committed original SEND", () -> !sagas.findAttempts(capture.stepId()).isEmpty());
                     assertThat(gateCount(db,capture)).isZero();
@@ -468,6 +481,12 @@ class RealForwardWorkflowIntegrationTests {
                         VALUES ('ACCT-1', ?, 'VND', 500)
                         """, OWNER);
                 if (closure) {
+                    if (found) {
+                        observed(db,capture,dispatchGeneration);
+                        assertThat(debits(payment)).isOne();
+                        assertThat(count(payment,"payment_evidence_delivery")).isOne();
+                        db.update("UPDATE orders SET expire_at=clock_timestamp() WHERE order_id=?",orderId);
+                    }
                     verifyCaptureClosure(db, payment, orderId, capture);
                     return;
                 }
@@ -648,29 +667,53 @@ class RealForwardWorkflowIntegrationTests {
                 throws Exception {
             // Respect the real fixture lease. No manual takeover, proof submission or dispatch.
             long deadline = System.nanoTime() + Duration.ofSeconds(150).toNanos();
-            while (count(payment,"closure_tombstones")==0 && System.nanoTime()<deadline) Thread.sleep(250);
-            System.out.printf("forward45 closure51 O sends=%d C sends=%d decisions=%d tombstones=%d delivery=%d%n",
-                    count(db,"saga_attempts"), count(db,"closure_dispatch_sends"),
+            while (count(payment,"payment_closure_decisions")==0 && System.nanoTime()<deadline) Thread.sleep(250);
+            System.out.printf("forward45 closure51 capture sends=%d C sends=%d decisions=%d tombstones=%d delivery=%d%n",
+                    db.queryForObject("SELECT count(*) FROM saga_attempts WHERE step_id=? AND kind='SEND'",
+                            Integer.class,capture.stepId()), count(db,"closure_dispatch_sends"),
                     count(payment,"payment_closure_decisions"), count(payment,"closure_tombstones"),
                     count(payment,"payment_evidence_delivery"));
-            assertThat(count(payment,"closure_tombstones")).isOne();
+            assertThat(count(payment,"closure_tombstones")).isEqualTo(found ? 0 : 1);
+            assertThat(payment.queryForObject("SELECT snapshot->>'status' FROM payment_closure_proof_history",
+                    String.class)).isEqualTo(env.get("CAPTURE_CLOSURE_FIXTURE"));
+            if (found) {
+                assertThat(payment.queryForObject("""
+                        SELECT c.snapshot->'closure'->>'effectId'=o.result->>'paymentId'
+                        FROM payment_closure_proof_history c JOIN payment_journal_proof_history o USING(intent_id)
+                        JOIN operation_journal j ON j.journal_id=o.journal_id WHERE j.final_status='SUCCEEDED' AND c.resource_version=2 AND o.resource_version=1
+                        """,Boolean.class)).isTrue();
+            }
             assertThat(count(payment,"payment_closure_decisions")).isOne();
             assertThat(count(payment,"payment_closure_proof_history")).isOne();
             assertThat(count(db,"closure_dispatch_sends")).isOne();
             assertThat(count(db,"payment_attempts")).isOne();
-            assertThat(debits(payment)).isZero();
+            assertThat(debits(payment)).isEqualTo(found ? 1 : 0);
             assertThat(payment.queryForObject("SELECT balance FROM mock_accounts",BigDecimal.class))
-                    .isEqualByComparingTo("500");
+                    .isEqualByComparingTo(found ? "300" : "500");
             assertThat(db.queryForObject("SELECT count(*) FROM saga_attempts WHERE step_id=? AND kind='SEND'",
                     Integer.class,capture.stepId())).isOne();
             assertPending(db,order);
             await("Closure transport drained", () -> db.queryForObject("""
                     SELECT count(*) FROM saga_steps WHERE operation='CLOSURE' AND retry_branch='SUCCESS'
                     AND retry_in_flight IS NULL AND retry_waiter IS NULL AND attempt_count=1
-                    AND retry_reason IN ('EFFECT_UNRESOLVED','FINAL_OUTCOME')
+                    AND ((retry_reason='EFFECT_UNRESOLVED' AND retry_phase='BACKGROUND_QUERY'
+                          AND query_count=1 AND background_query_count=0
+                          AND next_query_at IS NOT NULL AND next_attempt_at IS NULL
+                          AND next_query_at = (SELECT slot_due_at + interval '60 seconds' FROM saga_attempts
+                              WHERE step_id=saga_steps.step_id AND kind='QUERY' AND sequence_no=1
+                              AND finished_at IS NOT NULL AND outcome='UNKNOWN'))
+                         OR (retry_reason='FINAL_OUTCOME' AND EXISTS(
+                              SELECT FROM covered_order_evidence WHERE status='NO_EFFECT')))
                     """,Integer.class)==1);
-            System.out.printf("forward45 closure51 verified=%d delivery=%d attempts=1 debit=0 outbox=0%n",
-                    count(db,"closure_evidence_bindings"), count(payment,"payment_evidence_delivery"));
+            assertThat(count(db,"closure_dispatch_sends")).isOne();
+            assertThat(debits(payment)).isEqualTo(found ? 1 : 0);
+            assertThat(db.queryForObject("""
+                    SELECT count(*) FROM closure_gate_bindings b JOIN gate_invocations g USING(invocation_id)
+                      WHERE g.decision='ACCEPTED' AND g.generation=2
+                    """, Integer.class)).isOne();
+            assertPending(db,order);
+            System.out.printf("forward45 closure51 verified=%d delivery=%d attempts=1 debit=%d outbox=0%n",
+                    count(db,"closure_evidence_bindings"), count(payment,"payment_evidence_delivery"),debits(payment));
         }
 
         private static List<String> snapshot(JdbcTemplate db, String... tables) {
@@ -850,6 +893,10 @@ class RealForwardWorkflowIntegrationTests {
                 ownerEnv.put("SPRING_SSL_BUNDLE_JKS_EVIDENCE_TRUSTSTORE_TYPE", "PKCS12");
                 ownerEnv.put(inventory ? "INVENTORY_EVIDENCE_DELIVERY_AUTONOMOUS_ENABLED"
                         : "PAYMENT_EVIDENCE_DELIVERY_SCHEDULER_ENABLED", "true");
+            }
+            if (found && service.equals("payment")) {
+                ownerEnv.put("PAYMENT_EVIDENCE_DELIVERY_ORDER_ORIGIN",
+                        "https://127.0.0.1:" + unavailableSender.getLocalPort());
             }
             var directory = Files.createDirectory(artifacts.resolve(service));
             isolate(builder, directory, ownerEnv);

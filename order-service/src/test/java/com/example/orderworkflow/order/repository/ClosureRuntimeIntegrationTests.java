@@ -254,7 +254,7 @@ class ClosureRuntimeIntegrationTests {
 
     @ParameterizedTest
     @CsvSource({"COMMIT,complete","COMMIT,restart","COMMIT,queued","COMMIT,scan","COMMIT,late",
-            "COMMIT,mismatch","RESERVE,complete","CANCEL,complete","CAPTURE,complete","CAPTURE,queued","CAPTURE,crash","CAPTURE,mismatch"})
+            "COMMIT,mismatch","RESERVE,complete","CANCEL,complete","CAPTURE,complete","CAPTURE,queued","CAPTURE,crash","CAPTURE,mismatch","CAPTURE,originalFirst"})
     void effectFoundRequiresVerifiedOriginal(String operation,String mode) throws Exception {
         exercise(operation,mode);
     }
@@ -274,14 +274,21 @@ class ClosureRuntimeIntegrationTests {
         env.put("evidenceHash",CanonicalJson.sha256(env));
         var found=env.deepCopy().putNull("result").putNull("tombstone").put("commandKey",journal.get("commandKey").asText());
         found.set("closure",((ObjectNode)journal.get("closure")).put("effectId","mismatch".equals(mode)?"different":effect));
-        proof=json.writeValueAsBytes(found);
-        assertEquals(202,post(env,receipt,caller).statusCode());
-        var cId=jdbc.queryForObject("SELECT evidence_id FROM closure_evidence_bindings WHERE c_intent_id=?",
-                UUID.class,b.closureIntentId());
-        assertFalse(retry.complete(step,owner,attempt,Observation.SUCCEEDED,cId,null));
-        assertFalse(new ClosureHistory(jdbc,json).canSend(b.closureIntentId(),7));
-        assertEquals(1,jdbc.queryForObject("SELECT count(*) FROM verified_evidence WHERE intent_id=?",
-                Integer.class,t.intentId()));
+        UUID cId;
+        boolean originalFirst = "originalFirst".equals(mode);
+        if (originalFirst) {
+            cId = null;
+            assertTrue(retry.complete(step,owner,attempt,Observation.UNKNOWN,null,null));
+        } else {
+            proof=json.writeValueAsBytes(found);
+            assertEquals(202,post(env,receipt,caller).statusCode());
+            cId=jdbc.queryForObject("SELECT evidence_id FROM closure_evidence_bindings WHERE c_intent_id=?",
+                    UUID.class,b.closureIntentId());
+            assertFalse(retry.complete(step,owner,attempt,Observation.SUCCEEDED,cId,null));
+            assertFalse(new ClosureHistory(jdbc,json).canSend(b.closureIntentId(),7));
+            assertEquals(1,jdbc.queryForObject("SELECT count(*) FROM verified_evidence WHERE intent_id=?",
+                    Integer.class,t.intentId()));
+        }
         String oid="E-"+randomUUID();
         var o=env.deepCopy().put("status","COMMITTED").put("resourceVersion",2).put("evidenceId",oid);
         switch (operation) {
@@ -305,12 +312,19 @@ class ClosureRuntimeIntegrationTests {
         var originalId=jdbc.queryForObject("SELECT evidence_id FROM verified_evidence WHERE intent_id=? AND status=?",
                 UUID.class,t.intentId(),o.get("status").asText());
         assertFalse(retry.complete(step,owner,attempt,Observation.SUCCEEDED,originalId,null));
-        if (!"queued".equals(mode)) assertFalse(retry.recover(step,owner));
+        if (originalFirst) {
+            var single = this.caller.admit(this.caller.read(step), owner);
+            assertNull(single.started());
+            assertEquals("DRAIN", this.caller.read(step).lane());
+            assertEquals(0,jdbc.queryForObject("SELECT query_count FROM saga_steps WHERE step_id=?",Integer.class,step));
+            proof=json.writeValueAsBytes(found);
+            assertEquals(202,post(env,receipt,caller).statusCode());
+        } else if (!"queued".equals(mode)) assertFalse(retry.recover(step,owner));
         if ("mismatch".equals(mode)) {
             assertFalse(retry.complete(step,owner,attempt,Observation.SUCCEEDED,cId,null));
             return;
         }
-        if ("CAPTURE".equals(operation) && ("queued".equals(mode) || "crash".equals(mode))) {
+        if ("CAPTURE".equals(operation) && (originalFirst || "queued".equals(mode) || "crash".equals(mode))) {
             var row = this.caller.read(step);
             boolean crash = "crash".equals(mode);
             if (crash) {
@@ -350,7 +364,7 @@ class ClosureRuntimeIntegrationTests {
                    AND retry_waiter IS NULL AND next_attempt_at IS NULL AND next_query_at IS NULL AND attempt_count=1
                 FROM saga_steps WHERE step_id=?
                 """,Boolean.class,step));
-        if (!"queued".equals(mode) && !"late".equals(mode)) assertEquals(cId,jdbc.queryForObject(
+        if (!originalFirst && !"queued".equals(mode) && !"late".equals(mode)) assertEquals(cId,jdbc.queryForObject(
                 "SELECT retry_evidence_id FROM saga_attempts WHERE attempt_id=? AND outcome='SUCCEEDED'",
                 UUID.class,attempt));
         assertEquals(1,jdbc.queryForObject("SELECT count(*) FROM closure_dispatch_sends WHERE c_intent_id=?",
