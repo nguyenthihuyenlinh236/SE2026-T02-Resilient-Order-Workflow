@@ -172,6 +172,35 @@ class ReleaseFixture(Fixture):
                 "Missing real stale-generation denial")
 
         print("PASS RELEASE stale generation", flush=True)
+        before = self.snapshot()
+        requests = self.gate_requests
+
+        for order, reservation, expected in (
+            ("ORD-WRONG", self.reservation, 409),
+            (self.order, "RES-MISSING", 404)
+        ):
+            candidate = dict(body, orderId=order)
+            candidate["payloadHash"] = hashlib.sha256(canonical([
+                "RELEASE", order, reservation,
+                candidate["intentId"], candidate["commandId"]
+            ]).encode()).hexdigest()
+
+            candidate_key = f"inventory:release:{order}:{reservation}:v1"
+            candidate_path = f"/internal/v1/reservations/{reservation}/release"
+
+            code, response = self.post(
+                candidate_path, candidate_key, candidate
+            )
+
+            require(code == expected,
+                    f"Invalid RELEASE target: {code} {response}")
+            require(self.gate_requests == requests,
+                    "Invalid target reached Gate")
+            require(self.snapshot() == before,
+                    "Invalid target mutated Inventory")
+
+        print("PASS RELEASE wrong Order and missing reservation",
+              flush=True)
         import subprocess
 
         before = self.snapshot()
@@ -373,6 +402,41 @@ class ReleaseFixture(Fixture):
                 "Flag OFF replay mutated Inventory or reached Gate")
 
         print("PASS RELEASE flag-OFF immutable replay", flush=True)
+        from urllib.error import HTTPError
+
+        requests = self.gate_requests
+
+        for token in (None, "invalid-fixture-token"):
+            headers = {
+                "Content-Type": "application/json",
+                "X-Command-Id": body["commandId"],
+                "X-Correlation-Id": "trace",
+                "Idempotency-Key": key
+            }
+
+            if token is not None:
+                headers["Authorization"] = f"Bearer {token}"
+
+            request = Request(
+                f"https://localhost:{self.inventory_port}{path}",
+                canonical(body).encode(),
+                headers
+            )
+
+            try:
+                with urlopen(request, context=self.tls, timeout=10):
+                    raise AssertionError("Unauthenticated replay succeeded")
+            except HTTPError as error:
+                require(error.code in (401, 403),
+                        f"Unexpected auth response: {error.code}")
+
+            require(self.snapshot() == after,
+                    "Unauthenticated replay mutated Inventory")
+            require(self.gate_requests == requests,
+                    "Unauthenticated replay reached Gate")
+
+        print("PASS RELEASE authentication before immutable replay",
+              flush=True)
 
         proof = self.read_proof(body, "RELEASE")
         require(len(proof) == 20 and proof["result"] == result
