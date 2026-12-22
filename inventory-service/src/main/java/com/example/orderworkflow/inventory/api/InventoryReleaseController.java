@@ -47,7 +47,9 @@ public class InventoryReleaseController {
 
         JsonNode request;
         try {
-            request = WIRE.readTree(body);
+            request = WIRE.readTree(
+                    java.nio.charset.StandardCharsets.UTF_8.newDecoder()
+                            .decode(java.nio.ByteBuffer.wrap(body)).toString());
         } catch (IOException e) {
             throw invalid();
         }
@@ -65,6 +67,12 @@ public class InventoryReleaseController {
                 legacy = WIRE.treeToValue(request, InternalReleaseRequest.class);
             } catch (IOException e) {
                 throw invalid();
+            }
+
+            if ((command != null && !command.equals(legacy.commandId()))
+                    || !legacy.correlationId().equals(correlation)) {
+                throw new InventoryException(400, "HEADER_BODY_MISMATCH",
+                        "Command and correlation headers must match the body");
             }
 
             var result = lifecycle.replayInternalRelease(reservationId, legacy, key);
