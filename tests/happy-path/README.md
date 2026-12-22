@@ -144,10 +144,67 @@ trace thật đã chuẩn hóa. Adapter không tự điền proof, timeline hay 
 Các snapshot DB không đồng thời. HP2 còn cần snapshot Order/Outbox sau publish,
 khi lỗi và sau recovery, cùng bằng chứng ACK theo delivery và effect mock.
 
-[“Autonomous” #238](https://github.com/nguyenthihuyenlinh236/SE2026-T02-Resilient-Order-Workflow/pull/238)
-dùng cohort và credential riêng. Cần Linh #45 xác nhận cách gắn fixture H08 với
-các Gate, dispatcher, Attempt và luồng proof thực, gồm readiness của baseline
-Capture kết hợp. Không dùng seed demo làm bằng chứng đủ điều kiện.
-[#237](https://github.com/nguyenthihuyenlinh236/SE2026-T02-Resilient-Order-Workflow/pull/237)
-chỉ xác minh installer cô lập. Chưa có quyền nối Publisher, consumer và worker
-vào terminal H08. Quan sát độc lập dừng ở PENDING và queue rỗng.
+### HP2 cô lập · Refs #32
+
+Theo [GO 7947044691](https://github.com/nguyenthihuyenlinh236/SE2026-T02-Resilient-Order-Workflow/issues/32#issuecomment-7947044691),
+[#247](https://github.com/nguyenthihuyenlinh236/SE2026-T02-Resilient-Order-Workflow/pull/247)
+đã kiểm HP1 cùng phiên, ba proof v1. Dùng lại thiết kế fixture và oracle.
+Không phát lại event lịch sử hoặc ghép log cũ vào một cohort mới.
+CLI H08 vẫn dừng trước I/O ở chế độ HP2. T03, T17 và external ACK còn
+[HOLD](../../notification-service/admission/README.md). Chưa có nguồn trace
+được phép gắn lần commit với ACK quan sát từ bên ngoài.
+
+Khi có admission, cấu hình và nguồn trace phù hợp, giữ các quan sát sau
+trong bộ nhớ cùng một lượt. Chỉ ghi định danh và kết quả đã lọc vào báo cáo.
+
+1. Dùng phiên Create thật và kết quả Confirm của chính Order đó làm đầu vào
+   `hp1`. Đối chiếu command Commit, eventId và thời điểm Confirm với Outbox.
+   Lấy `published`, `publish_metadata`, `consumed` và `delivery` độc lập.
+   Tuyến là `row.events.v1` → `order.confirmed.v1` → `row.notification.order-events.v1`.
+2. Trong cùng thứ tự quan sát (`seq`) phải có delivery, xác nhận sau commit
+   (`intake_commit`) và ACK riêng lẻ của cùng event, phiên channel và tag.
+   Không ghép timestamp của nhiều máy, suy ACK từ lệnh gọi basicAck hay lấy
+   counter làm bằng chứng. Thiếu nguồn độc lập thì dừng.
+3. Lấy `database(env, "notification")["rows"]` ở pha `intake` trước khi
+   worker đổi Task và ở pha `sent`. Chỉ so xmin Inbox/Task lúc insert bên
+   trong DB Notification. Kiểm snapshot đúng payload, Task SENT, lần thử,
+   provider_reference và fingerprint của chuỗi jsonb::text mà mock đã nhận.
+4. `hp2_delivery` đối chiếu đường dương tính một channel internal.
+   `before` là rows Order sau khi Publisher đã ghi PUBLISHED.
+   `hp2` còn yêu cầu bằng chứng lần thử lỗi hoặc UNKNOWN, sau đó SENT
+   và rows Order/Outbox không đổi ở `failed`, `recovered`. Không kích hoạt
+   fault hoặc recovery từ harness này. Test Python chỉ dùng dữ liệu tổng hợp
+   để kiểm điều kiện từ chối, không xác nhận AC-08.1–08.4.
+
+#### Quan sát lỗi và thử lại tuần tự (AC-08.3/08.4)
+
+`hp2_delivery` kiểm cả trường hợp SENT ngay lần đầu. Lịch sử được sắp theo
+`sequence_no` liên tục từ 1, cùng Task và khớp `attempt_count`. Mỗi lần thử
+phải kết thúc trước hoặc đúng lúc lần sau bắt đầu. Chỉ lần cuối được SENT.
+Oracle này không xác minh takeover, lease hết hạn hoặc provider chạy chồng lấn.
+
+`hp2` yêu cầu thêm `failed_notification` là phần `rows` của lần đọc Notification
+sau khi ghi lỗi cuối và trước lần thử thành công. Inbox và các trường bất biến
+của Task phải khớp với pha SENT. Lịch sử phải khớp toàn bộ các lần thử trước SENT.
+RETRYABLE_FAILURE đưa Task về PENDING, UNKNOWN giữ trạng thái UNKNOWN.
+Task chưa có provider_reference. Nếu mock đã ghi receipt trước khi mất phản hồi,
+receipt đó phải khớp với receipt cuối.
+
+Giữ metadata riêng trong `acquisition`, theo thứ tự sau. Mỗi khóa mang `seq`
+nguyên tăng nghiêm ngặt từ cùng bộ ghi với ACK. Đọc tuần tự, hoàn tất một lần
+đọc trước mốc kế tiếp. Mỗi lần đọc DB giữ `at` gốc của transaction có timezone.
+
+| Khóa | Nguồn |
+|---|---|
+| before | Order sau PUBLISHED và ACK, trước thử gửi |
+| failed_notification | Notification sau khi ghi lỗi, trước khi thử lại |
+| failed | Order/Outbox trong khoảng lỗi này |
+| retry_start | Mốc độc lập trước claim thành công, kèm task_id và sequence_no của lần thử cuối |
+| sent | Notification sau khi ghi SENT |
+| recovered | Order/Outbox sau phục hồi |
+
+Ba mốc `at` của Order phải tăng, các hàng nghiệp vụ phải giống nhau.
+Chỉ so giờ Notification với started_at/finished_at của chính DB đó.
+Không dùng đồng hồ giữa hai DB hoặc suy thứ tự từ tên pha. Thiếu mốc thực
+thì không đủ bằng chứng. Dữ liệu trong unittest là tổng hợp, chưa có collector
+runtime được kích hoạt.
