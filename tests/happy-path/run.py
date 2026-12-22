@@ -21,6 +21,7 @@ from zipfile import ZipFile
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "resilience"))
 import harness as infra
+import h08_observations
 
 BLOCKERS = {
     "hp1": "#45 runtime + real forward Gates, Attempt/proof delivery and activation",
@@ -170,18 +171,23 @@ def order_service(env, jar, stack, report):
     return process, ports[-1], context, password
 
 
+def seed_spec(seed):
+    return dict(product=infra.fixture_id(seed, "stock", 0),
+                account=infra.fixture_id(seed, "account", 0),
+                units=10 + seed % 20, balance=1000000)
+
+
 def seed_stack(env, seed):
-    product = infra.fixture_id(seed, "stock", 0)
-    account = infra.fixture_id(seed, "account", 0)
-    units = 10 + seed % 20
+    spec = seed_spec(seed)
+    product, account, units = spec["product"], spec["account"], spec["units"]
     env.sql("inventory_db", f"""INSERT INTO inventory(product_id, sku, store_id, product_name, on_hand_quantity)
         VALUES ('{product}', 'SKU-001', 'STORE-001', 'H08 fixture', {units});""")
     env.sql("payment_db", f"""INSERT INTO mock_accounts(account_id, principal_id, currency, balance)
-        VALUES ('{account}', 'H08-owner', 'VND', 1000000);""")
+        VALUES ('{account}', 'H08-owner', 'VND', {spec['balance']});""")
     checks = []
     for db, expected, sql in (
         ("inventory_db", f"{units}|0", f"SELECT on_hand_quantity,reserved_quantity FROM inventory WHERE product_id='{product}'"),
-        ("payment_db", "1000000.00", f"SELECT balance FROM mock_accounts WHERE account_id='{account}'"),
+        ("payment_db", f"{spec['balance']}.00", f"SELECT balance FROM mock_accounts WHERE account_id='{account}'"),
         ("notification_db", "0", "SELECT count(*) FROM notification.inbox_messages"),
     ):
         result = env.sql(db, "BEGIN READ ONLY; " + sql + "; COMMIT;").splitlines()[1]
@@ -441,6 +447,7 @@ def execute(report):
         report.update(status="BLOCKED", blocker=BLOCKERS[mode])
         return 2
     if mode == "plan":
+        report["observation_plan"] = h08_observations.plan(seed_spec(cfg["seed"]), cfg["quantity"])
         return 0
     timeout = report["config"]["timeout"]
     report["stage"] = "artifacts"
