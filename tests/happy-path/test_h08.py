@@ -262,11 +262,19 @@ class HarnessTests(unittest.TestCase):
         trace = dict(source="cross-service-runtime", order_id="o", correlation_id="c",
                      outbox=event, published=event, consumed=event, outbox_count=1,
                      timeline=["terminal_commit", "publish", "consume", "inbox_task_commit", "broker_ack"],
+                     delivery=dict(event_id="e", channel_session="channel-1", tag=1),
+                     ack=dict(event_id="e", channel_session="channel-1", tag=1, multiple=False),
                      broker_ack_delta=1, notification_id=key, task_id="t", provider_keys=[key, key],
                      inbox_count=1, task_count=1, receipts=1, effects=1,
                      before="snapshot", failed="snapshot", recovered="snapshot")
         evidence.hp2(trace)
-        for bad in [dict(receipts=2), dict(provider_keys=["other"]), dict(broker_ack_delta=0),
+        for delta in ({"tag": 2}, {"tag": True}, {"event_id": "foreign"},
+                      {"channel_session": "reconnected"}, {"multiple": True}):
+            with self.subTest(delta=delta), self.assertRaisesRegex(ValueError, "^delivery ACK$"):
+                evidence.hp2(dict(trace, ack={**trace["ack"], **delta}))
+        with self.assertRaisesRegex(ValueError, "^delivery ACK$"):
+            evidence.hp2({k: v for k, v in trace.items() if k not in ("delivery", "ack")})
+        for bad in [dict(broker_ack_delta=True), dict(receipts=2), dict(provider_keys=["other"]), dict(broker_ack_delta=0),
                     dict(timeline=trace["timeline"][::-1]), dict(failed="changed")]:
             with self.assertRaises(ValueError):
                 evidence.hp2({**trace, **bad})
