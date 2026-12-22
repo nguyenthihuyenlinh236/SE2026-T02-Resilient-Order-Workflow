@@ -110,6 +110,10 @@ public class PaymentCaptureClosureService {
         }
         var accepted = gate.requireCaptureClosureAccepted(b.orderId(), b.closureIntent(), b.closureCommand(),
                 b.attemptId(), b.originalHash(), b.closureHash(), claimToken, generation, correlationId);
-        return store.append(b, accepted, disposition, effectId);
+        var proof = store.append(b, accepted, disposition, effectId);
+        if ("NO_EFFECT".equals(disposition) || "EFFECT_FOUND".equals(disposition)) {
+            effects.enqueueClosureEvidence(b, proof.get("resourceVersion").bigIntegerValue(), correlationId);
+        }
+        return proof;
     }
 }

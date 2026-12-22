@@ -72,7 +72,7 @@ class PaymentEvidenceSchedulerIntegrationTests {
         for (var wrong : java.util.List.of(pinned(port, "0", oid, role),
                 pinned(port, systemId, oid + 1, role), pinned(port, systemId, oid, role + 1))) {
             var invoked = new AtomicBoolean();
-            var worker = new PaymentEvidenceScheduler(sender(() -> invoked.set(true)), wrong::verifyQueue);
+            var worker = new PaymentEvidenceScheduler(sender(() -> invoked.set(true)), () -> wrong.verifyQueue(org.mockito.Mockito.mock(PaymentEffectRepository.class)));
             assertThatThrownBy(worker::start).isInstanceOf(IllegalStateException.class);
             assertThat(worker.isRunning() || invoked.get()).isFalse();
         }
