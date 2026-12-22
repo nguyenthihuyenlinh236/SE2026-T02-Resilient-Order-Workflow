@@ -257,7 +257,7 @@ class HarnessTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 evidence.hp1({**trace, **bad})
 
-    def hp2_trace(self):
+    def hp2_trace(self, failures=("UNKNOWN",)):
         # Synthetic normalized observations only, no broker, DB writes or runtime report.
         origin = self.hp1_trace()
         eid = "00000000-0000-4000-8000-000000000032"
@@ -282,11 +282,25 @@ class HarnessTests(unittest.TestCase):
         task = dict(inbox_id="i", task_id="t", write_xid="52", notification_id=key, snapshot=snapshot,
                     status="PENDING", attempt_count=0, notification_type="OrderConfirmed", channel="internal")
         intake = dict(inbox=[inbox], tasks=[task], attempts=[], receipts=[])
+        def stamp(second):
+            return f"2026-12-01T00:00:{second:02d}Z"
+
+        attempts = [dict(task_id="t", sequence_no=i, outcome=outcome,
+                         started_at=stamp(4*i), finished_at=stamp(4*i+1))
+                    for i, outcome in enumerate((*failures, "SENT"), 1)]
         sent = dict(inbox=[deepcopy(inbox)], tasks=[dict(task, status="SENT", write_xid="61",
-                    attempt_count=2, provider_reference="r")], receipts=[dict(notification_id=key,
+                    attempt_count=len(attempts), provider_reference="r")], receipts=[dict(notification_id=key,
                     receipt_id="r", snapshot_fingerprint=evidence.sha256(snapshot.encode()).hexdigest())],
-                    attempts=[dict(task_id="t", sequence_no=i, outcome=outcome, started_at=at, finished_at=at)
-                              for i, outcome in enumerate(("UNKNOWN", "SENT"), 1)])
+                    attempts=attempts)
+        failed = dict(inbox=[deepcopy(inbox)], tasks=[dict(task, write_xid="58", provider_reference=None,
+                      status="UNKNOWN" if failures[-1] == "UNKNOWN" else "PENDING", attempt_count=len(failures))],
+                      attempts=deepcopy(attempts[:-1]), receipts=[])
+        last = 4 * len(failures)
+        acquisition = dict(before=dict(seq=7, at=stamp(1)),
+                           failed_notification=dict(seq=8, at=stamp(last+2)),
+                           failed=dict(seq=9, at=stamp(last+3)),
+                           retry_start=dict(seq=10, task_id="t", sequence_no=len(attempts)),
+                           sent=dict(seq=11, at=stamp(last+6)), recovered=dict(seq=12, at=stamp(last+7)))
         before = dict(orders=[dict(order_id="o", status="CONFIRMED", confirmed_at=at,
                                   correlation_id="c", version=2)],
                       outbox=[dict(order_id="o", correlation_id="c", aggregate_version=2, event_id=eid,
@@ -300,6 +314,7 @@ class HarnessTests(unittest.TestCase):
                     intake_commit=dict(routing, seq=5, write_xid="52"), ack=dict(routing, seq=6, multiple=False),
                     broker_ack_delta=1, notification_id=key, task_id="t", provider_keys=[key, key],
                     inbox_count=1, task_count=1, receipts=1, effects=1, intake=intake, sent=sent,
+                    failed_notification=failed, acquisition=acquisition,
                     before=before, failed=deepcopy(before), recovered=deepcopy(before))
 
     def test_hp2_requires_ack_after_commit_and_matching_receipt(self):
@@ -355,6 +370,102 @@ class HarnessTests(unittest.TestCase):
         sent["attempts"] = [dict(sent["attempts"][-1], sequence_no=1)]
         sent["tasks"][0]["attempt_count"] = 1
         trace["provider_keys"] = [trace["notification_id"]]
+        for key in ("acquisition", "failed_notification", "failed", "recovered"):
+            del trace[key]
         evidence.hp2_delivery(trace)
         with self.assertRaisesRegex(ValueError, "missing failed attempt"):
             evidence.hp2(trace)
+
+    def test_recovery_prefix_and_uncertain_receipt(self):
+        for failures in (("RETRYABLE_FAILURE",), ("UNKNOWN",), ("RETRYABLE_FAILURE", "UNKNOWN")):
+            trace = self.hp2_trace(failures)
+            if failures[-1] == "UNKNOWN":
+                trace["failed_notification"]["receipts"] = deepcopy(trace["sent"]["receipts"])
+            trace["sent"]["attempts"].reverse()  # unordered DB result
+            evidence.hp2(trace)
+
+    def test_failed_phase_requires_independent_acquisitions(self):
+        for missing in ("failed_notification", "acquisition", "failed", "recovered"):
+            trace = self.hp2_trace()
+            del trace[missing]
+            evidence.hp2_delivery(trace)
+            label = {"failed_notification": "missing failed observation", "acquisition": "missing acquisition"}
+            with self.subTest(missing=missing), self.assertRaisesRegex(ValueError, "^" + label.get(missing, "Order/Outbox") + "$"):
+                evidence.hp2(trace)
+        for phase, field, value, invariant in [
+                ("failed_notification", "at", "2026-12-01T00:00:04Z", "failure window"),
+                ("failed_notification", "at", "2026-12-01T00:00:08Z", "failure window"),
+                ("failed_notification", "at", "2026-12-01T00:00:11Z", "failure window"),
+                ("sent", "at", "2026-12-01T00:00:08Z", "failure window"),
+                ("failed", "seq", 10, "acquisition order"),
+                ("retry_start", "seq", None, "acquisition order"),
+                ("retry_start", "task_id", "other", "retry binding"),
+                ("retry_start", "sequence_no", 1, "retry binding"),
+                ("recovered", "seq", 9, "acquisition order"),
+                ("recovered", "at", "2026-12-01T00:00:07Z", "Order acquisition"),
+                ("before", "at", "2026-12-01T00:00:07Z", "Order acquisition")]:
+            trace = self.hp2_trace()
+            trace["acquisition"][phase][field] = value
+            with self.subTest(phase=phase, field=field, value=value), self.assertRaisesRegex(ValueError, "^" + invariant + "$"):
+                evidence.hp2(trace)
+
+    def test_failed_phase_must_match_durable_prefix(self):
+        for table, field, value, invariant in [
+                ("inbox", "event_id", "other", "failed identity"),
+                ("tasks", "inbox_id", "other", "failed identity"),
+                ("tasks", "task_id", "other", "failed identity"),
+                ("tasks", "notification_id", "other", "failed identity"),
+                ("tasks", "channel", "mock", "failed identity"),
+                ("tasks", "notification_type", "Other", "failed identity"),
+                ("tasks", "snapshot", "{}", "failed identity"),
+                ("tasks", "status", "SENT", "failed state"),
+                ("tasks", "status", "PENDING", "failed state"),
+                ("tasks", "attempt_count", True, "attempt count"),
+                ("tasks", "attempt_count", 2, "attempt count"),
+                ("attempts", "outcome", "FAILED", "failed history"),
+                ("attempts", "sequence_no", 2, "attempt sequence"),
+                ("attempts", "started_at", "2026-12-01T00:00:03Z", "failed history")]:
+            trace = self.hp2_trace()
+            trace["failed_notification"][table][0][field] = value
+            with self.subTest(field=field, value=value), self.assertRaisesRegex(ValueError, "^" + invariant + "$"):
+                evidence.hp2(trace)
+        trace = self.hp2_trace()
+        trace["failed_notification"]["receipts"] = [dict(receipt_id="foreign")]
+        with self.assertRaisesRegex(ValueError, "^failed receipt$"):
+            evidence.hp2(trace)
+        for phase in ("failed", "recovered"):
+            for table in ("orders", "outbox"):
+                trace = self.hp2_trace()
+                trace[phase][table].clear()
+                with self.subTest(phase=phase, table=table), self.assertRaisesRegex(ValueError, "^Order/Outbox$"):
+                    evidence.hp2(trace)
+
+    def test_sequential_retry_chronology(self):
+        trace = self.hp2_trace()
+        second = trace["sent"]["attempts"][1]
+        second["started_at"] = "2026-12-01T01:00:05+01:00"  # same instant as first finish
+        evidence.hp2_delivery(trace)
+        for index, field, value, invariant in [
+                (1, "started_at", "2026-12-01T00:00:04Z", "attempt chronology"),
+                (0, "finished_at", "2026-12-01T00:00:03Z", "attempt chronology"),
+                (0, "started_at", "2026-12-01T00:00:04", "timestamp"),
+                (1, "finished_at", "invalid", "timestamp"),
+                (1, "sequence_no", 1, "attempt sequence"),
+                (1, "sequence_no", 3, "attempt sequence"),
+                (0, "sequence_no", True, "attempt binding"),
+                (0, "task_id", "other", "attempt binding"),
+                (0, "outcome", "SENT", "attempt outcome"),
+                (0, "outcome", "FAILED", "attempt outcome"),
+                (1, "outcome", "UNKNOWN", "attempt outcome")]:
+            trace = self.hp2_trace()
+            trace["sent"]["attempts"][index][field] = value
+            with self.subTest(field=field, value=value), self.assertRaisesRegex(ValueError, "^" + invariant + "$"):
+                evidence.hp2_delivery(trace)
+        trace = self.hp2_trace()
+        first, second = trace["sent"]["attempts"]
+        first.update(started_at="2026-12-01T00:00:10Z", finished_at="2026-12-01T00:00:11Z")
+        with self.assertRaisesRegex(ValueError, "^attempt chronology$"):
+            evidence.hp2_delivery(trace)
+        del second["started_at"]
+        with self.assertRaisesRegex(ValueError, "^timestamp$"):
+            evidence.hp2_delivery(trace)

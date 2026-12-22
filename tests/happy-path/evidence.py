@@ -38,6 +38,37 @@ def _canonical(value):
     return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
 
 
+def _same_task(left, right):
+    fields = ("task_id", "inbox_id", "notification_id", "notification_type", "channel", "snapshot")
+    return all(left.get(k) == right.get(k) and right.get(k) for k in fields)
+
+
+def _instant(value):
+    try:
+        point = datetime.fromisoformat(value)
+    except (TypeError, ValueError):
+        raise ValueError("timestamp") from None
+    require(point.utcoffset() is not None, "timestamp")
+    return point
+
+
+def _history(rows, task):
+    # SQL projection order is not attempt order. Only sequential retries are supported.
+    history = rows.get("attempts")
+    require(isinstance(history, list) and history and type(task.get("attempt_count")) is int
+            and len(history) == task["attempt_count"], "attempt count")
+    require(all(isinstance(a, dict) and type(a.get("sequence_no")) is int
+                and a.get("task_id") == task["task_id"] for a in history), "attempt binding")
+    attempts = sorted(history, key=lambda a: a["sequence_no"])
+    previous = None
+    for n, attempt in enumerate(attempts, 1):
+        require(attempt["sequence_no"] == n, "attempt sequence")
+        start, end = _instant(attempt.get("started_at")), _instant(attempt.get("finished_at"))
+        require(start <= end and (previous is None or previous <= start), "attempt chronology")
+        previous = end
+    return attempts
+
+
 def _notification(trace, event):
     # Capture the committed insert before the worker updates Task xmin.
     intake, final = trace["intake"], trace["sent"]
@@ -53,8 +84,7 @@ def _notification(trace, event):
             and intake["attempts"] == [] and intake["receipts"] == [], "durable intake")
     identity = "notification:" + event["eventId"] + ":OrderConfirmed:internal"
     task, receipt = _one(final, "tasks"), _one(final, "receipts")
-    immutable = ("task_id", "inbox_id", "notification_id", "notification_type", "channel", "snapshot")
-    require(_one(final, "inbox") == inbox and all(task[k] == pending[k] for k in immutable)
+    require(_one(final, "inbox") == inbox and _same_task(pending, task)
             and task["task_id"] == trace["task_id"] and task["task_id"]
             and task["notification_type"] == event["eventType"] and task["channel"] == "internal"
             and task["notification_id"] == trace["notification_id"] == receipt["notification_id"] == identity
@@ -63,14 +93,9 @@ def _notification(trace, event):
     require(json.loads(task["snapshot"]) == event["payload"] and task["status"] == "SENT"
             and task["provider_reference"] == receipt["receipt_id"] and receipt["receipt_id"]
             and receipt["snapshot_fingerprint"] == sha256(task["snapshot"].encode()).hexdigest(), "receipt")
-    attempts = sorted(final["attempts"], key=lambda a: a["sequence_no"])
-    require(attempts and type(task["attempt_count"]) is int and len(attempts) == task["attempt_count"]
-            and all(a["task_id"] == task["task_id"] and type(a["sequence_no"]) is int and a["sequence_no"] == n
-                    and a["started_at"] and a["finished_at"]
-                    and datetime.fromisoformat(a["started_at"]) <= datetime.fromisoformat(a["finished_at"])
-                    for n, a in enumerate(attempts, 1))
-            and all(a["outcome"] in ("UNKNOWN", "RETRYABLE_FAILURE") for a in attempts[:-1])
-            and attempts[-1]["outcome"] == "SENT", "attempts")
+    attempts = _history(final, task)
+    require(all(a.get("outcome") in ("UNKNOWN", "RETRYABLE_FAILURE") for a in attempts[:-1])
+            and attempts[-1].get("outcome") == "SENT", "attempt outcome")
 
 
 def hp2_delivery(trace):
@@ -127,10 +152,47 @@ def hp2_delivery(trace):
 
 
 def hp2(trace):
-    """Full failure/recovery oracle. Compare business rows, excluding acquisition timestamps."""
+    """Check a persisted failure immediately preceding the successful sequential retry."""
     hp2_delivery(trace)
-    require(len(trace["sent"]["attempts"]) > 1, "missing failed attempt")
-    require(trace["before"] == trace["failed"] == trace["recovered"], "Order/Outbox")
+    history = sorted(trace["sent"]["attempts"], key=lambda a: a["sequence_no"])
+    require(len(history) > 1, "missing failed attempt")
+    failed = trace.get("failed_notification")
+    require(isinstance(failed, dict), "missing failed observation")
+    sent = trace["sent"]
+    task = _one(failed, "tasks")
+    require(_one(failed, "inbox") == _one(sent, "inbox")
+            and _same_task(task, _one(sent, "tasks")), "failed identity")
+    prefix = _history(failed, task)
+    require(_canonical(prefix) == _canonical(history[:-1]), "failed history")
+    expected = {"UNKNOWN": "UNKNOWN", "RETRYABLE_FAILURE": "PENDING"}
+    require(task.get("status") == expected[prefix[-1]["outcome"]]
+            and task.get("provider_reference") is None, "failed state")
+    # An uncertain result may already have produced the durable mock receipt.
+    require(failed.get("receipts") == [] or failed.get("receipts") == sent["receipts"], "failed receipt")
+
+    # One recorder, serial acquisitions. retry_start precedes the successful claim.
+    acquisition = trace.get("acquisition")
+    phases = ("before", "failed_notification", "failed", "retry_start", "sent", "recovered")
+    require(isinstance(acquisition, dict) and all(isinstance(acquisition.get(k), dict)
+            for k in phases), "missing acquisition")
+    previous = trace["ack"]["seq"]
+    for phase in phases:
+        seq = acquisition[phase].get("seq")
+        require(type(seq) is int and seq > previous, "acquisition order")
+        previous = seq
+    retry = acquisition["retry_start"]
+    require(retry.get("task_id") == task["task_id"] and type(retry.get("sequence_no")) is int
+            and retry["sequence_no"] == history[-1]["sequence_no"], "retry binding")
+    # Compare transaction timestamps only within each database's clock domain.
+    observed = _instant(acquisition["failed_notification"].get("at"))
+    require(_instant(prefix[-1]["finished_at"]) <= observed < _instant(history[-1]["started_at"])
+            and _instant(history[-1]["finished_at"]) <= _instant(acquisition["sent"].get("at")),
+            "failure window")
+    before, failure, recovered = (_instant(acquisition[k].get("at"))
+                                  for k in ("before", "failed", "recovered"))
+    require(before < failure < recovered, "Order acquisition")
+    require(_canonical(trace["before"]) == _canonical(trace.get("failed"))
+            == _canonical(trace.get("recovered")), "Order/Outbox")
 
 
 def capture_commit_assertions(order, capture, commit, terminal):

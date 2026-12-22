@@ -175,3 +175,36 @@ trong bộ nhớ cùng một lượt. Chỉ ghi định danh và kết quả đ�
    và rows Order/Outbox không đổi ở `failed`, `recovered`. Không kích hoạt
    fault hoặc recovery từ harness này. Test Python chỉ dùng dữ liệu tổng hợp
    để kiểm điều kiện từ chối, không xác nhận AC-08.1–08.4.
+
+#### Quan sát lỗi và thử lại tuần tự (AC-08.3/08.4)
+
+`hp2_delivery` kiểm cả trường hợp SENT ngay lần đầu. Lịch sử được sắp theo
+`sequence_no` liên tục từ 1, cùng Task và khớp `attempt_count`. Mỗi lần thử
+phải kết thúc trước hoặc đúng lúc lần sau bắt đầu. Chỉ lần cuối được SENT.
+Oracle này không xác minh takeover, lease hết hạn hoặc provider chạy chồng lấn.
+
+`hp2` yêu cầu thêm `failed_notification` là phần `rows` của lần đọc Notification
+sau khi ghi lỗi cuối và trước lần thử thành công. Inbox và các trường bất biến
+của Task phải khớp với pha SENT. Lịch sử phải khớp toàn bộ các lần thử trước SENT.
+RETRYABLE_FAILURE đưa Task về PENDING, UNKNOWN giữ trạng thái UNKNOWN.
+Task chưa có provider_reference. Nếu mock đã ghi receipt trước khi mất phản hồi,
+receipt đó phải khớp với receipt cuối.
+
+Giữ metadata riêng trong `acquisition`, theo thứ tự sau. Mỗi khóa mang `seq`
+nguyên tăng nghiêm ngặt từ cùng bộ ghi với ACK. Đọc tuần tự, hoàn tất một lần
+đọc trước mốc kế tiếp. Mỗi lần đọc DB giữ `at` gốc của transaction có timezone.
+
+| Khóa | Nguồn |
+|---|---|
+| before | Order sau PUBLISHED và ACK, trước thử gửi |
+| failed_notification | Notification sau khi ghi lỗi, trước khi thử lại |
+| failed | Order/Outbox trong khoảng lỗi này |
+| retry_start | Mốc độc lập trước claim thành công, kèm task_id và sequence_no của lần thử cuối |
+| sent | Notification sau khi ghi SENT |
+| recovered | Order/Outbox sau phục hồi |
+
+Ba mốc `at` của Order phải tăng, các hàng nghiệp vụ phải giống nhau.
+Chỉ so giờ Notification với started_at/finished_at của chính DB đó.
+Không dùng đồng hồ giữa hai DB hoặc suy thứ tự từ tên pha. Thiếu mốc thực
+thì không đủ bằng chứng. Dữ liệu trong unittest là tổng hợp, chưa có collector
+runtime được kích hoạt.
