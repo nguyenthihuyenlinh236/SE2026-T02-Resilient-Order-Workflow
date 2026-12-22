@@ -28,6 +28,7 @@ MANIFEST = STATE / "manifest.json"
 IMAGES = ("postgres:16-alpine", "testcontainers/ryuk:0.12.0")
 SERVICES = ("order-service", "inventory-service", "payment-service")
 TEST = "RealForwardWorkflowIntegrationTests#autonomousThreeServices"
+REAPER_WAIT = 30
 
 
 def run(*cmd, cwd=ROOT, timeout=30, show=False):
@@ -233,7 +234,8 @@ def execute(folder, argv, engine, **limits):
                 output = (folder / "maven.log").read_text(errors="replace")
                 require(binding and set(life.RYUK.findall(output)) == {binding["ryuk"]},
                         "Thiếu binding Ryuk duy nhất")
-                life.empty(binding, wait=8)
+                # Ryuk may still be waiting for reconnection after the JVM exits.
+                life.empty(binding, wait=REAPER_WAIT)
                 require(not life.has_children(), "Còn tiến trình")
                 if "error" not in facts:
                     facts["cleanup"] = "PASS"
@@ -289,7 +291,7 @@ def start():
     work = tempfile.mkdtemp(dir=folder, prefix="private-")
     facts = execute(folder, ["mvn", "-o", "-B", "-ntp", "-pl", "order-service",
         "-Dtest=" + TEST, "-Dtest.real.forward.workflow=true", "-Dtest.browser.checkout=true",
-        "-Dcheckout.node=" + str(launcher), "-Djava.io.tmpdir=" + work, "test"], engine)
+        "-Dcheckout.node=" + str(launcher), f'-DargLine="-Djava.io.tmpdir={work}"', "test"], engine)
     if facts["cleanup"] == "PASS":
         shutil.rmtree(work)
     finish(folder, facts)
@@ -302,7 +304,8 @@ def stop():
         return
     if not (folder / "result.txt").exists():
         life.atomic(folder / "stop", "")
-        for _ in range(90):
+        # Cover process drain, Ryuk cleanup and the bounded Docker inspections.
+        for _ in range(120):
             if " " in (STATE / "current").read_text():
                 break
             time.sleep(.5)

@@ -177,6 +177,23 @@ class Cleanup(unittest.TestCase):
     def test_launcher_error(self):
         self.assertEqual(hp1.execute(self.folder, ["/missing/h09"], "engine")["cleanup"], "UNKNOWN")
 
+    def test_delayed_reaper_requires_both_session_and_ryuk_to_disappear(self):
+        elapsed = 0
+        def advance(seconds):
+            nonlocal elapsed
+            elapsed += seconds
+            if elapsed >= 10:
+                self.inventory.pop("label=" + life.SESSION + "=" + SESSION, None)
+            if elapsed >= 12:
+                self.inventory.pop("id=" + RID, None)
+
+        self.inventory["label=" + life.SESSION + "=" + SESSION] = "postgres"
+        self.inventory["id=" + RID] = RID
+        with patch.object(life.time, "monotonic", lambda: elapsed), patch.object(life.time, "sleep", advance):
+            life.empty(self.binding, wait=hp1.REAPER_WAIT)
+        self.assertEqual(elapsed, 12)
+        self.assertEqual(list(self.inventory.values()), ["foreign"])
+
     def test_process_tree(self):
         # Run the subreaper in its own interpreter. Every fixture also has a hard self-expiry.
         subprocess.run([sys.executable, "-B", "-c",
