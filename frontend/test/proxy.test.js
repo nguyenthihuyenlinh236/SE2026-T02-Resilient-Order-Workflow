@@ -38,7 +38,7 @@ test('proxy verifies TLS, limits routes and bodies, preserves cookies, and rejec
     gateway.on('request', createProxy(env));
 
     const request = (path, method, headers = {}, body) => new Promise((resolve, reject) => {
-      const req = https.request(frontend + path, { method, headers, ca: cert }, response => {
+      const req = https.request(frontend, { path, method, headers, ca: cert }, response => {
         response.resume();
         response.on('end', () => resolve(response));
       });
@@ -65,6 +65,35 @@ test('proxy verifies TLS, limits routes and bodies, preserves cookies, and rejec
     assert.equal(redirect.statusCode, 502);
     assert.equal(redirect.headers.location, undefined);
     assert.equal(redirect.headers['set-cookie'], undefined);
+    const orders = '/api/v1/orders';
+    const headers = { Origin: frontend, 'Content-Type': 'application/json', 'Idempotency-Key': 'create-1',
+      'X-CSRF-TOKEN': 'csrf', 'X-Correlation-Id': 'trace', 'X-Client-Id': 'ignored', Authorization: 'ignored' };
+    assert.equal((await request(orders, 'POST', headers, '{}')).statusCode, 200);
+    assert.equal(seen['idempotency-key'], 'create-1');
+    assert.equal(seen['x-csrf-token'], 'csrf');
+    assert.equal(seen['x-correlation-id'], 'trace');
+    assert.equal(seen.origin, upstream);
+    assert.equal(seen['x-client-id'], undefined);
+    assert.equal(seen.authorization, undefined);
+    assert.equal((await request(orders + '/ORD-1_A', 'GET', headers)).statusCode, 200);
+    assert.equal(seen['idempotency-key'], undefined);
+    for (const suffix of ['', '/', '/-bad', '/A.B', '/a%2Fb', '/a/b', '/a?query=1', '/a?',
+      '/a/payment-attempts', '/' + 'x'.repeat(129)]) {
+      assert.equal((await request(orders + suffix, 'GET')).statusCode, 404, suffix);
+    }
+    for (const suffix of ['/ORD-1', '/ORD-1/payment-attempts', '?q=1']) {
+      assert.equal((await request(orders + suffix, 'POST', headers)).statusCode, 404);
+    }
+    for (const header of ['Origin', 'X-CSRF-TOKEN', 'Idempotency-Key']) {
+      const partial = { ...headers };
+      delete partial[header];
+      assert.equal((await request(orders, 'POST', partial)).statusCode, header === 'Idempotency-Key' ? 400 : 403);
+    }
+    for (const value of ['two keys', 'x'.repeat(513), ['a', 'b']]) {
+      assert.equal((await request(orders, 'POST', { ...headers, 'Idempotency-Key': value })).statusCode, 400);
+    }
+    assert.equal((await request(orders, 'POST', { ...headers, Origin: 'https://outside.invalid' })).statusCode, 403);
+    assert.equal((await request(orders, 'POST', { ...headers, Connection: 'x-csrf-token' })).statusCode, 403);
     gateway.removeAllListeners('request');
     gateway.on('request', createProxy({ ...env, ORDER_CA_FILE: undefined }));
     assert.equal((await request('/api/v1/auth/me', 'GET')).statusCode, 502);
