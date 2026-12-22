@@ -194,7 +194,7 @@ public class InventoryOperations {
                 SELECT operation_id, operation, command_id, intent_id, order_id, reservation_id, status,
                        reason_code, response_payload::text, completed_at
                 FROM inventory_operations
-                WHERE operation IN ('RESERVE', 'COMMIT') AND hash_schema_version = 'canonical-v1'
+                WHERE operation IN ('RESERVE', 'COMMIT', 'RELEASE') AND hash_schema_version = 'canonical-v1'
                   AND command_id IS NOT NULL AND intent_id IS NOT NULL
                   AND reservation_id IS NOT NULL AND status IS NOT NULL AND
                 """ + column + " = ?", (rs, row) -> {

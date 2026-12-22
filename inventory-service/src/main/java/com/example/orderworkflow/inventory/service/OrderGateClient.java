@@ -36,7 +36,7 @@ public class OrderGateClient {
             .enable(JsonParser.Feature.STRICT_DUPLICATE_DETECTION)
             .enable(DeserializationFeature.FAIL_ON_TRAILING_TOKENS);
 
-    public enum Operation { RESERVE, COMMIT, CLOSURE }
+    public enum Operation { RESERVE, COMMIT, RELEASE, CLOSURE }
 
     public record Invocation(UUID invocationId, String orderId, UUID intentId, Operation operation,
             UUID commandId, String targetTransactionId, String payloadHash, UUID claimToken, long generation) {}
