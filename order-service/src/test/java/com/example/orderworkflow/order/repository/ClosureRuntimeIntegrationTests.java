@@ -186,14 +186,17 @@ class ClosureRuntimeIntegrationTests {
 
     private HttpResponse<String> postCommand(ObjectNode body,String key,String token,String command,
             String... headers) throws Exception {
+        return HTTP.send(commandRequest(body,key,token,command,headers), HttpResponse.BodyHandlers.ofString());
+    }
+
+    private HttpRequest commandRequest(ObjectNode body,String key,String token,String command,String... headers) {
         String path=body.has("invocationId")?"gate-invocations":"evidence";
         var req=HttpRequest.newBuilder(URI.create("https://localhost:"+port+"/internal/v1/saga/"+path))
                 .timeout(java.time.Duration.ofSeconds(6)).header("Content-Type","application/json")
                 .header("Authorization","Bearer "+token).header("X-Correlation-Id","trace")
                 .header("X-Command-Id",command).header("Idempotency-Key",key);
         if (headers.length>0) req.headers(headers);
-        return HTTP.send(req.POST(HttpRequest.BodyPublishers.ofString(body.toString())).build(),
-                HttpResponse.BodyHandlers.ofString());
+        return req.POST(HttpRequest.BodyPublishers.ofString(body.toString())).build();
     }
 
     @ParameterizedTest
@@ -373,6 +376,47 @@ class ClosureRuntimeIntegrationTests {
         assertEquals(before,gateCounts());
     }
 
+    @ParameterizedTest
+    @ValueSource(strings={"RESERVE","COMMIT","CANCEL","CAPTURE"})
+    void lostClosureDecisionBodyCanBeRecoveredWhileExactAndConflictingRequestsRace(String operation)
+            throws Exception {
+        exercise(operation, "lost-decision");
+    }
+
+    private void recoverLostDecision(ObjectNode gate, String key, String caller, String[] headers) throws Exception {
+        // Model a caller without the first decision body. No target transaction is committed here.
+        var request = commandRequest(gate, key, caller, gate.required("commandId").asText(), headers);
+        assertEquals(200, HTTP.send(request, HttpResponse.BodyHandlers.discarding()).statusCode());
+        var invocation = UUID.fromString(gate.required("invocationId").asText());
+        var persisted = jdbc.queryForObject("""
+                SELECT g.decision_id FROM gate_invocations g JOIN closure_gate_bindings b USING(invocation_id)
+                WHERE g.invocation_id=? AND g.decision='ACCEPTED' AND b.c_intent_id=?
+                """, UUID.class, invocation, UUID.fromString(headers[1]));
+        org.junit.jupiter.api.Assertions.assertNotNull(persisted);
+        var before = gateCounts();
+        var lookup = HttpRequest.newBuilder(URI.create("https://localhost:" + port
+                + "/internal/v1/saga/gate-invocations/" + invocation))
+                .timeout(java.time.Duration.ofSeconds(6)).header("Authorization","Bearer " + caller)
+                .header("X-Correlation-Id","trace").GET().build();
+        var conflict = commandRequest(gate.deepCopy().put("invocationId", randomUUID().toString()),
+                key, caller, gate.required("commandId").asText(), headers);
+        var handler = HttpResponse.BodyHandlers.ofString();
+        var recovered = HTTP.sendAsync(lookup, handler);
+        var replay = HTTP.sendAsync(request, handler);
+        var rejected = HTTP.sendAsync(conflict, handler);
+        java.util.concurrent.CompletableFuture.allOf(recovered, replay, rejected)
+                .get(10, java.util.concurrent.TimeUnit.SECONDS);
+        assertEquals(409, rejected.join().statusCode());
+        for (var response : List.of(recovered.join(), replay.join())) {
+            assertEquals(200, response.statusCode());
+            var decision = json.readTree(response.body());
+            assertEquals(invocation.toString(), decision.required("invocationId").asText());
+            assertEquals(persisted.toString(), decision.required("decisionId").asText());
+            assertEquals("ACCEPTED", decision.required("decision").asText());
+        }
+        assertEquals(before, gateCounts());
+    }
+
     private void exercise(String operation,String mode) throws Exception {
         db=jdbc;
         proof=null;
@@ -402,6 +446,10 @@ class ClosureRuntimeIntegrationTests {
                 owner.token(),7,b.destination()));
         String[] h={"X-Closure-Intent-Id",b.closureIntentId().toString(),"X-Closure-Command-Id",
                 b.closureCommandId().toString(),"X-Closure-Request-Hash",b.closureRequestHash()};
+        if ("lost-decision".equals(mode)) {
+            recoverLostDecision(gate, key, caller, h);
+            return;
+        }
         if (mode!=null && mode.startsWith("validation-")) {
             verifyPrecedence(mode,gate,key,caller,h);
             return;
