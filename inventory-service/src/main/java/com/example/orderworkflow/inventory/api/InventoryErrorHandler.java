@@ -36,11 +36,22 @@ public class InventoryErrorHandler {
                 || exception instanceof RecoverableDataAccessException
                 || exception instanceof CannotCreateTransactionException
                 || exception instanceof CannotGetJdbcConnectionException
-                || exception instanceof TransactionTimedOutException;
+                || exception instanceof TransactionTimedOutException
+                || isLockUnavailable(exception);
         return error(request, retryable ? 503 : 500,
                 retryable ? "SERVICE_UNAVAILABLE" : "INTERNAL_SERVER_ERROR",
                 "Inventory could not complete the request; query the operation before retrying with the same key",
                 List.of(), retryable);
+    }
+
+    private static boolean isLockUnavailable(Throwable exception) {
+        for (Throwable cause = exception; cause != null; cause = cause.getCause()) {
+            if (cause instanceof java.sql.SQLException sql
+                    && "55P03".equals(sql.getSQLState())) {
+                return true;
+            }
+        }
+        return false;
     }
 
     @ExceptionHandler(DuplicateKeyException.class)

@@ -95,6 +95,94 @@ public class InventoryForwardService {
                         json.createObjectNode().put("commitId", result.commitId()), fence.correlationId()));
     }
 
+    @Transactional(propagation = Propagation.REQUIRES_NEW)
+    public JsonNode release(ForwardInventoryEnvelope.Release command,
+            boolean releaseEnabled) {
+        var identity = command.identity();
+        var fence = command.fence();
+
+        var replay = operations.replay(identity, JsonNode.class);
+        if (replay.isPresent()) return replay.get();
+
+        if (!releaseEnabled) {
+            throw new InventoryException(409, "GATE_DENIED",
+                    "Canonical Release is disabled");
+        }
+
+        repository.setLocalLockTimeout(lockTimeoutMs);
+        repository.lockOrder(identity.orderId());
+
+        // Serialize against Reserve, Commit and other Release transactions.
+        replay = operations.replay(identity, JsonNode.class);
+        if (replay.isPresent()) return replay.get();
+
+        var reservation = repository.byId(identity.reservationId())
+                .orElseThrow(() -> new InventoryException(
+                        404, "RESERVATION_NOT_FOUND", "Reservation is not yet known"));
+
+        if (!identity.orderId().equals(reservation.orderId())) {
+            throw new InventoryException(409, "RESERVATION_ORDER_MISMATCH",
+                    "Reservation belongs to another Order");
+        }
+
+        var locked = repository.lockReservation(
+                identity.orderId(), identity.reservationId())
+                .orElseThrow(() -> new InventoryException(
+                        404, "RESERVATION_NOT_FOUND", "Reservation is not yet known"));
+
+        if (!reservation.status().equals(locked.status())
+                || !reservation.storeId().equals(locked.storeId())) {
+            throw new InventoryException(409, "RESERVATION_STATE_CHANGED",
+                    "Reservation changed before lock admission");
+        }
+
+        if ("RESERVED".equals(locked.status())) {
+            repository.lockReservationStock(
+                    identity.reservationId(), locked.storeId());
+        }
+
+        if ("COMMITTED".equals(reservation.status())) {
+            throw new InventoryException(409, "RESERVATION_COMMITTED",
+                    "Committed stock requires Undo Commit");
+        }
+
+        if (!"RESERVED".equals(reservation.status())
+                && !"RELEASED".equals(reservation.status())) {
+            throw new InventoryException(409, "RESERVATION_NOT_RESERVED",
+                    "Reservation cannot be released");
+        }
+
+        java.time.Instant releasedAt = null;
+        if ("RELEASED".equals(reservation.status())) {
+            releasedAt = repository.releasedAt(identity.reservationId());
+            if (releasedAt == null) {
+                throw new InventoryException(409, "RELEASE_HISTORY_UNAVAILABLE",
+                        "Original release timestamp cannot be verified");
+            }
+        }
+
+        // A new journal/effect requires fresh compensation authority.
+        authorize(identity, fence, OrderGateClient.Operation.RELEASE);
+
+        if ("RESERVED".equals(reservation.status())) {
+            releasedAt = repository.release(reservation);
+        }
+
+        repository.cancelOrder(identity.orderId());
+
+        var response = new InventoryContractResponses.ReleaseResponse(
+                identity.reservationId(), identity.orderId(), "RELEASED", releasedAt);
+
+        JsonNode snapshot = json.valueToTree(response);
+
+        operations.save(identity, fence.generation(),
+                null, null, "RELEASED", snapshot);
+
+        proofs.saveNormal(identity, snapshot, fence.correlationId());
+
+        return snapshot;
+    }
+
     private void authorize(CommandIdentity identity, Fence fence, OrderGateClient.Operation operation) {
         proofs.requireDeliveryCorrelation(fence.correlationId());
         gate.requireAccepted(new OrderGateClient.Invocation(UUID.randomUUID(), identity.orderId(),
