@@ -5,6 +5,10 @@ import static org.junit.jupiter.api.Assertions.*;
 import java.io.IOException;
 import java.util.Optional;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import com.example.orderworkflow.order.repository.DurableRetryRepository.Owner;
@@ -94,6 +98,56 @@ class ReleaseCompensationCallerIntegrationTests {
         assertEquals(Outcome.TERMINAL_APPLIED, f.tick().outcome());
         assertEquals(Outcome.WAITING, f.tick().outcome());
         assertEquals(1, f.outbox().size());
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans={false,true})
+    void verifiedCompletionWinsDuringBlockedTransportAndDuplicateWaiterCannotSend(boolean failure)
+            throws Exception {
+        var scope = seed(failure);
+        var entered = new CompletableFuture<CommittedReleaseSend>();
+        var respond = new CountDownLatch(1);
+        var calls = new AtomicInteger();
+        var caller = new ReleaseCompensationCaller(f.retry, send -> {
+            assertFalse(TransactionSynchronizationManager.isActualTransactionActive());
+            assertEquals(1, calls.incrementAndGet());
+            entered.complete(send);
+            try {
+                assertTrue(respond.await(12, TimeUnit.SECONDS));
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+                throw new IOException(interrupted);
+            }
+            return 404;
+        });
+        var waiter = caller.prepare(scope).orElseThrow();
+        var pool = Executors.newFixedThreadPool(2);
+        try {
+            var original = pool.submit(() -> caller.execute(waiter));
+            var committed = entered.get(6, TimeUnit.SECONDS);
+            assertEquals(Result.REFUSED, pool.submit(() -> caller.execute(waiter)).get(4, TimeUnit.SECONDS));
+            assertEquals(1, f.jdbc.queryForObject("""
+                    SELECT count(*) FROM saga_attempts WHERE step_id=? AND kind='SEND'
+                    """, Integer.class, step));
+            // Fixture proof, not a live Inventory effect. Complete on another connection before HTTP returns.
+            var proof = f.releaseProof(release);
+            assertTrue(f.retry.completeRelease(committed, Optional.of(proof)));
+            var durable = snapshot();
+            respond.countDown();
+            assertEquals(Result.RECONCILE, original.get(5, TimeUnit.SECONDS));
+            assertTrue(durable.equals(snapshot()), "late response must not overwrite verified completion");
+            assertEquals(1, calls.get());
+            assertTrue(f.outbox().isEmpty());
+            assertEquals(Outcome.EVIDENCE_APPLIED_OR_REPLAYED, f.tick(new InventoryEvidence(proof)).outcome());
+            assertTrue(f.outbox().isEmpty());
+            assertEquals(Outcome.TERMINAL_APPLIED, f.tick().outcome());
+            assertEquals(Outcome.WAITING, f.tick().outcome());
+            assertEquals(1, f.outbox().size());
+        } finally {
+            respond.countDown();
+            pool.shutdownNow();
+            assertTrue(pool.awaitTermination(5, TimeUnit.SECONDS));
+        }
     }
 
     // Full rows with deterministic ordering; never print snapshots, claims, or payloads on failure.
