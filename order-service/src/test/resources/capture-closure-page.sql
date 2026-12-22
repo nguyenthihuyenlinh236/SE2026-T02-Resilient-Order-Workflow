@@ -4,9 +4,10 @@ WITH page AS MATERIALIZED (
     ORDER BY step_id LIMIT 20
 )
 SELECT p.step_id, s.order_id, s.generation, p.intent_id, p.retry_revision,
-       p.retry_generation, p.retry_waiter, p.retry_in_flight,
+       p.retry_generation, p.retry_branch, p.retry_waiter, p.retry_in_flight,
        CASE WHEN b.original_operation='CAPTURE' AND p.operation='CLOSURE'
-                 AND p.retry_revision IS NOT NULL
+                 AND p.retry_branch='SUCCESS' AND p.retry_revision>=1
+                 AND b.saga_id=p.saga_id AND i.operation=p.operation AND i.saga_id=p.saga_id
                  AND (p.retry_phase IS NOT NULL OR p.retry_in_flight IS NOT NULL
                       OR p.retry_waiter IS NOT NULL OR p.retry_reason='AWAIT_VERIFIED_EVIDENCE')
             THEN 'DRAIN'

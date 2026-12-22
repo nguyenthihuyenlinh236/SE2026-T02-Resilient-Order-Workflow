@@ -132,8 +132,9 @@ class ClosureRuntimeIntegrationTests {
     }
     static volatile JdbcTemplate db;
     static volatile byte[] proof;
-    @Test
-    void existingClosureDiscovery() throws Exception {
+    @ParameterizedTest
+    @CsvSource({"SUCCESS,PENDING,DRAIN", "EXPIRY,EXPIRING,", "FAILURE,COMPENSATING,"})
+    void existingClosureDiscovery(String branch, String status, String expectedLane) throws Exception {
         db = jdbc;
         proof = null;
         var fixture = new ClosureBindingLookupIntegrationTests();
@@ -141,25 +142,45 @@ class ClosureRuntimeIntegrationTests {
         fixture.json = json;
         fixture.originalOnly = true;
         var original = fixture.seed("CAPTURE", null, null).original();
+        if (!branch.equals("SUCCESS")) {
+            jdbc.update("UPDATE orders SET status=? WHERE order_id=?", status, original.orderId());
+            jdbc.update("UPDATE sagas SET branch=?,forward_dispatch_open=false WHERE order_id=?",
+                    branch, original.orderId());
+        }
         var owner = new Owner(fixture.token, 7);
         var step = runtime.prepare(original.orderId(), original.intentId(), owner);
-        assertEquals("DRAIN", ClosureDiscoveryProbe.lane(jdbc, step));
+        assertDiscovery(step, expectedLane);
+        assertEquals(branch, jdbc.queryForObject("SELECT retry_branch FROM saga_steps WHERE step_id=?",
+                String.class, step));
         var slot = retry.await(step, owner).orElseThrow();
-        assertEquals("DRAIN", ClosureDiscoveryProbe.lane(jdbc, step));
+        assertDiscovery(step, expectedLane);
         var sent = runtime.execute(slot, owner).orElseThrow();
         assertEquals(200, sent.httpStatus());
+        assertDiscovery(step, expectedLane);
         // Simulate a branch change before recording the receipt. Discovery must remain read-only.
-        jdbc.update("UPDATE sagas SET branch='FAILURE',forward_dispatch_open=false WHERE order_id=?",
-                original.orderId());
+        String changed = branch.equals("SUCCESS") ? "FAILURE" : "SUCCESS";
+        jdbc.update("UPDATE sagas SET branch=?,forward_dispatch_open=false WHERE order_id=?",
+                changed, original.orderId());
         var before = jdbc.queryForMap("SELECT * FROM saga_steps WHERE step_id=?", step);
         assertEquals(sent.attemptId(), before.get("retry_in_flight"));
-        assertEquals("DRAIN", ClosureDiscoveryProbe.lane(jdbc, step));
-        assertEquals("DRAIN", ClosureDiscoveryProbe.lane(jdbc, step));
+        assertDiscovery(step, expectedLane);
+        assertDiscovery(step, expectedLane);
         assertEquals(before, jdbc.queryForMap("SELECT * FROM saga_steps WHERE step_id=?", step));
         assertEquals(1, jdbc.queryForObject("""
                 SELECT count(*) FROM closure_dispatch_sends d JOIN closure_dispatch_bindings b USING(c_intent_id)
                 WHERE b.o_intent_id=?
                 """, Integer.class, original.intentId()));
+    }
+
+    private void assertDiscovery(UUID step, String expectedLane) throws Exception {
+        String snapshot = """
+                SELECT to_jsonb(st)::text AS step_state, to_jsonb(s)::text AS saga_state,
+                       (SELECT count(*) FROM saga_attempts a WHERE a.step_id=st.step_id)
+                FROM saga_steps st JOIN sagas s USING(saga_id) WHERE st.step_id=?
+                """;
+        var before = jdbc.queryForList(snapshot, step);
+        assertEquals(expectedLane, ClosureDiscoveryProbe.lane(jdbc, step));
+        assertEquals(before, jdbc.queryForList(snapshot, step));
     }
 
     @Autowired JdbcTemplate jdbc;
