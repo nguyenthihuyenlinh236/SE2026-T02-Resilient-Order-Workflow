@@ -185,11 +185,11 @@ class PaymentEvidenceSenderTests {
         when(client.exchange(claim, envelope)).thenReturn(new Reply(202, bytes(receipt())));
         when(claims.completePost(claim, PostDisposition.DUPLICATE, Instant.parse(RECEIVED)))
                 .thenThrow(new TransactionSystemException("fixture uncertain commit"));
-        when(claims.findState(claim.journalId())).thenReturn(Optional.of("DELIVERED"));
+        when(claims.findState(claim.deliveryId())).thenReturn(Optional.of("DELIVERED"));
 
         assertThat(sender.runOnce()).isTrue();
 
-        verify(claims).findState(claim.journalId());
+        verify(claims).findState(claim.deliveryId());
         verify(client).exchange(claim, envelope);
         verifyNoMoreInteractions(client);
     }

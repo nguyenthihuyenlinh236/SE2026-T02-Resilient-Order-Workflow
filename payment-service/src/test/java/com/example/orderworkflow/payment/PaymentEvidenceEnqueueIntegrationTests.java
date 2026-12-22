@@ -513,9 +513,53 @@ class PaymentEvidenceEnqueueIntegrationTests {
                 c.payloadHash(), "c".repeat(64));
     }
 
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void finalClosureQueuesExactOriginalWireIdentityOnce(boolean captured) {
+        var command = captured ? enqueueCapture() : command();
+        acceptClosure(command);
+        var owner = closureOwner(cohort(command));
+        var binding = closureBinding(command);
+        var proof = owner.close(binding, command.claimToken(), command.generation(), command.correlationId());
+        assertThat(owner.close(binding, UUID.randomUUID(), command.generation()+1, command.correlationId())).isEqualTo(proof);
+        var claims = deliveryClaims();
+        if (captured) assertThat(claims.claimNext(Queue.DUE)).isPresent();
+        var claim = claims.claimNext(Queue.DUE).orElseThrow();
+        var effects = transactional(new PaymentEffectRepository(jdbc, mode, true, cohort(command)), PaymentEffectRepository.class);
+        var envelope = effects.findDeliveryEnvelope(claim).orElseThrow();
+        assertThat(envelope.size()).isEqualTo(16);
+        envelope.fields().forEachRemaining(field -> assertThat(field.getValue()).isEqualTo(proof.get(field.getKey())));
+        assertThat(envelope.path("status").asText()).isEqualTo(captured ? "EFFECT_FOUND" : "NO_EFFECT");
+        assertThat(envelope.path("intentId").asText()).isEqualTo(command.intentId().toString());
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM payment_ledger", Integer.class)).isEqualTo(captured ? 1 : 0);
+        assertThat(claims.claimNext(Queue.DUE)).isEmpty();
+    }
+    @Test
+    void closureDeliveryFailureRollsBackDecisionVersionAndGuard() {
+        var command = command();
+        acceptClosure(command);
+        jdbc.execute("""
+                CREATE FUNCTION reject_closure_delivery() RETURNS trigger LANGUAGE plpgsql AS $$
+                BEGIN RAISE EXCEPTION 'fixture rollback'; END $$;
+                CREATE TRIGGER reject_delivery BEFORE INSERT ON payment_evidence_delivery
+                FOR EACH ROW EXECUTE FUNCTION reject_closure_delivery()
+                """);
+        var owner = closureOwner(cohort(command));
+        assertThatThrownBy(() -> owner.close(closureBinding(command), command.claimToken(), command.generation(),
+                command.correlationId())).isInstanceOf(org.springframework.dao.DataAccessException.class);
+        for (String table : List.of("closure_journal", "closure_tombstones", "payment_closure_decisions",
+                "payment_closure_bindings", "payment_closure_proof_history", "payment_proof_versions",
+                "payment_evidence_delivery", "payment_ledger")) {
+            assertThat(jdbc.queryForObject("SELECT count(*) FROM " + table, Integer.class)).as(table).isZero();
+        }
+    }
     private com.example.orderworkflow.payment.service.PaymentCaptureClosureService closureOwner() {
+        return closureOwner("");
+    }
+
+    private com.example.orderworkflow.payment.service.PaymentCaptureClosureService closureOwner(String cohort) {
         var bindings = new com.example.orderworkflow.payment.repository.PaymentClosureBindings(jdbc);
-        var effects = new PaymentEffectRepository(jdbc, mode);
+        var effects = new PaymentEffectRepository(jdbc, mode, true, cohort);
         var store = new com.example.orderworkflow.payment.repository.PaymentClosureStore(jdbc, bindings);
         return transactional(new com.example.orderworkflow.payment.service.PaymentCaptureClosureService(
                 jdbc, effects, bindings, store, gate),
@@ -763,7 +807,7 @@ class PaymentEvidenceEnqueueIntegrationTests {
         assertThat(snapshot()).isEqualTo(expired);
 
         var reclaimed = claims.claimNext(Queue.EXPIRED).orElseThrow();
-        assertThat(reclaimed.journalId()).isEqualTo(first.journalId());
+        assertThat(reclaimed.deliveryId()).isEqualTo(first.deliveryId());
         assertThat(reclaimed.correlationId()).isEqualTo(command.correlationId());
         assertThat(reclaimed.token()).isNotEqualTo(first.token());
         assertThat(reclaimed.action()).isEqualTo(Action.valueOf(savedAction));

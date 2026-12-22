@@ -364,10 +364,21 @@ public class PaymentEffectRepository {
                 && ("SUCCEEDED".equals(journal.get("final_status")) || "NO_DEBIT".equals(journal.get("debit_evidence")))) {
             requireOne(captureJdbc().update("""
                     INSERT INTO payment_evidence_delivery
-                        (journal_id, correlation_id, state, next_action, next_attempt_at)
-                    VALUES (?, ?, 'PENDING', 'POST', clock_timestamp())
-                    """, journalId, command.correlationId()));
+                        (delivery_id, journal_id, correlation_id, state, next_action, next_attempt_at)
+                    VALUES (?, ?, ?, 'PENDING', 'POST', clock_timestamp())
+                    """, journalId, journalId, command.correlationId()));
         }
+    }
+
+    @Transactional(propagation = Propagation.MANDATORY)
+    public void enqueueClosureEvidence(PaymentClosureBindings.Binding binding, BigInteger version, String correlationId) {
+        if (!captureDeliveryCohort.contains(binding.orderId() + ":" + binding.attemptId())) return;
+        requireOne(captureJdbc().update("""
+                INSERT INTO payment_evidence_delivery
+                    (delivery_id, closure_original_intent_id, closure_resource_version, correlation_id,
+                     state, next_action, next_attempt_at)
+                VALUES (?, ?, ?, ?, 'PENDING', 'POST', clock_timestamp())
+                """, UUID.randomUUID(), binding.originalIntent(), new BigDecimal(version), correlationId));
     }
 
     @Transactional(propagation = Propagation.REQUIRES_NEW, readOnly = true, timeout = 1)
@@ -384,7 +395,7 @@ public class PaymentEffectRepository {
                 JOIN payment_attempts a ON a.attempt_id = p.attempt_id AND a.command_id = p.command_id
                     AND a.intent_id = p.intent_id
                 JOIN payment_obligations o ON o.obligation_id = a.obligation_id
-                WHERE d.journal_id = ? AND d.state = 'IN_FLIGHT' AND d.claim_token = ?
+                WHERE d.delivery_id = ? AND d.state = 'IN_FLIGHT' AND d.claim_token = ?
                   AND d.next_action = ? AND d.lease_until > clock_timestamp()
                   AND p.operation = 'CAPTURE' AND p.observed_at = j.completed_at
                   AND j.hash_schema_version = 'canonical-v1' AND j.request_hash = a.payload_hash
@@ -420,9 +431,40 @@ public class PaymentEffectRepository {
             var envelope = PROOF_JSON.createObjectNode();
             fields.forEach((name, value) -> envelope.set(name, PROOF_JSON.valueToTree(value)));
             return (JsonNode) envelope.put("evidenceHash", hash);
-        }, claim.journalId(), claim.token(), claim.action().name());
+        }, claim.deliveryId(), claim.token(), claim.action().name());
         CaptureSqlDeadline.apply(jdbc);
-        return envelopes.stream().filter(Objects::nonNull).findFirst();
+        if (!envelopes.isEmpty()) return envelopes.stream().filter(Objects::nonNull).findFirst();
+        var refs = captureJdbc().queryForList("""
+                SELECT p.intent_id, p.resource_version, p.command_id
+                FROM payment_evidence_delivery d JOIN payment_closure_proof_history p
+                  ON p.intent_id=d.closure_original_intent_id AND p.resource_version=d.closure_resource_version
+                WHERE d.delivery_id=? AND d.state='IN_FLIGHT' AND d.claim_token=?
+                  AND d.next_action=? AND d.lease_until>clock_timestamp()
+                """, claim.deliveryId(), claim.token(), claim.action().name());
+        if (refs.isEmpty()) return Optional.empty();
+        var ref = refs.get(0);
+        return findClosureDeliveryEnvelope((UUID) ref.get("intent_id"),
+                ((BigDecimal) ref.get("resource_version")).toBigIntegerExact(), (UUID) ref.get("command_id"));
+    }
+
+    @Transactional(readOnly = true, timeout = 2)
+    public Optional<JsonNode> findClosureDeliveryEnvelope(UUID intentId, BigInteger version, UUID commandId) {
+        try {
+            var exact = findExactProof(intentId, version, "CAPTURE", commandId);
+            if (exact.isEmpty()) return Optional.empty();
+            var proof = exact.get();
+            if (!Set.of("NO_EFFECT", "EFFECT_FOUND").contains(proof.path("status").asText())
+                    || !proof.path("reasonCode").isNull() || !proof.path("resourceVersion").isIntegralNumber()
+                    || !proof.path("evidenceId").asText().matches("[A-Za-z0-9][A-Za-z0-9_-]{0,127}")
+                    || !captureDeliveryCohort.contains(proof.path("orderId").asText() + ":" + proof.path("attemptId").asText()))
+                return Optional.empty();
+            java.time.Instant.parse(proof.path("observedAt").asText());
+            var envelope = ((com.fasterxml.jackson.databind.node.ObjectNode) proof).deepCopy();
+            envelope.remove(java.util.List.of("commandKey", "result", "closure", "tombstone"));
+            return envelope.size() == 16 ? Optional.of(envelope) : Optional.empty();
+        } catch (IllegalStateException | java.time.DateTimeException invalidProof) {
+            return Optional.empty();
+        }
     }
 
     private static String captureEvidenceHash(TreeMap<String, Object> fields) {
