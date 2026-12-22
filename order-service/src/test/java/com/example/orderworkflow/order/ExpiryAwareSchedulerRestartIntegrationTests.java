@@ -7,6 +7,8 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.HashMap;
+import java.util.Map;
 import java.util.concurrent.TimeUnit;
 
 import org.junit.jupiter.api.Timeout;
@@ -52,7 +54,7 @@ class ExpiryAwareSchedulerRestartIntegrationTests {
                 Path competitor = Files.createDirectory(directory.resolve("competitor"));
                 Process second = leaseAge == 15 ? launch(database, competitor, "replacement", processes) : null;
                 await(first, successor, "replacement-ready", 30);
-                await(first, successor, "recovered", 45);
+                var visible = observeRecovery(first, successor, jdbc);
                 assertThat(first.waitFor(10, TimeUnit.SECONDS)).isTrue();
                 assertThat(first.exitValue()).as("%s", Files.readString(successor.resolve("child.log"))).isZero();
                 if (second != null) {
@@ -86,20 +88,28 @@ class ExpiryAwareSchedulerRestartIntegrationTests {
                     Instant expires = ((Timestamp) old.get("lease_until")).toInstant();
                     assertThat(claim).isAfterOrEqualTo(expires);
                     String order = (String) current.get("order_id");
-                    Instant action = jdbc.queryForObject("""
+                    // A takeover alone is not durable continuation. Require a successor write.
+                    Timestamp written = jdbc.queryForObject("""
                             SELECT COALESCE(
                               (SELECT max(happened_at) FROM saga_audit WHERE order_id=s.order_id
                                AND action='COMPENSATION_RESTORED_AFTER_EXHAUSTION'),
                               (SELECT max(updated_at) FROM saga_steps
-                               WHERE saga_id=s.saga_id AND retry_generation=s.generation),
-                              s.claimed_at)
+                               WHERE saga_id=s.saga_id AND retry_generation=s.generation))
                             FROM sagas s WHERE s.order_id=?
-                            """, Timestamp.class, order).toInstant();
+                            """, Timestamp.class, order);
+                    assertThat(written).as("durable recovery write for %s", order).isNotNull();
+                    Instant action = written.toInstant();
                     assertThat(action).isAfterOrEqualTo(claim);
+                    assertThat(visible.get(order)).isAfterOrEqualTo(action);
                     System.out.printf("scheduler-restart age=%d order=%s expiry=%s claim=%s action=%s "
-                                    + "expiryToClaimMs=%d launchToActionMs=%d over30=%b%n",
-                            leaseAge, order, expires, claim, action, millis(expires, claim),
-                            millis(launchDb, action), action.isAfter(launchDb.plusSeconds(30)));
+                                    + "stopToClaimMs=%d launchToClaimMs=%d expiryToClaimMs=%d " +
+                                    "launchToActionMs=%d over30=%b takeoverOver45=%b " +
+                                    "launchToVisibleMs=%d visibleOver30=%b%n",
+                            leaseAge, order, expires, claim, action, millis(stopDb, claim),
+                            millis(launchDb, claim), millis(expires, claim),
+                            millis(launchDb, action), action.isAfter(launchDb.plusSeconds(30)),
+                            claim.isAfter(stopDb.plusSeconds(45)), millis(launchDb, visible.get(order)),
+                            visible.get(order).isAfter(launchDb.plusSeconds(30)));
                 }
                 assertThat(jdbc.queryForObject("""
                         SELECT count(*) FROM saga_audit WHERE action='COMPENSATION_RESTORED_AFTER_EXHAUSTION'
@@ -165,6 +175,36 @@ class ExpiryAwareSchedulerRestartIntegrationTests {
         var process = builder.redirectErrorStream(true).redirectOutput(dir.resolve("child.log").toFile()).start();
         processes.add(process);
         return process;
+    }
+
+    // The worker stamps rows before commit. Sample visibility independently of the ORD-5 probe.
+    // Each read has a new snapshot. This gives an upper observation time, not a commit timestamp.
+    private static Map<String, Instant> observeRecovery(Process process, Path dir, JdbcTemplate jdbc)
+            throws Exception {
+        long end = System.nanoTime() + TimeUnit.SECONDS.toNanos(45);
+        var firstSeen = new HashMap<String, Instant>();
+        var marker = dir.resolve("recovered");
+        try (var connection = jdbc.getDataSource().getConnection();
+                var query = connection.prepareStatement("""
+                        SELECT s.order_id, clock_timestamp() FROM sagas s
+                        WHERE s.generation=2 AND s.order_id <> 'ORD-5' AND (
+                            EXISTS (SELECT FROM saga_steps st WHERE st.saga_id=s.saga_id
+                                      AND st.retry_generation=s.generation)
+                            OR EXISTS (SELECT FROM saga_audit a WHERE a.order_id=s.order_id
+                                      AND a.action='COMPENSATION_RESTORED_AFTER_EXHAUSTION'))
+                        """)) {
+            assertThat(connection.getAutoCommit()).isTrue();
+            query.setQueryTimeout(2);
+            while (System.nanoTime() - end < 0) {
+                try (var rows = query.executeQuery()) {
+                    while (rows.next()) firstSeen.putIfAbsent(rows.getString(1), rows.getTimestamp(2).toInstant());
+                }
+                if (Files.exists(marker) && firstSeen.size() == 3) return firstSeen;
+                if (!process.isAlive() && !Files.exists(marker)) break;
+                Thread.sleep(100);
+            }
+        }
+        throw new AssertionError("Missing recovery marker or durable writes, visible count=" + firstSeen.size());
     }
 
     private static void await(Process process, Path dir, String marker, int seconds) throws Exception {
