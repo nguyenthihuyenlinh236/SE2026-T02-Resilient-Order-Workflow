@@ -73,6 +73,24 @@ record InventoryClosureRequest(String closureId, String orderId, String operatio
         }
     }
 
+    com.example.orderworkflow.inventory.repository.InventoryClosureBindings.Binding binding() {
+        String originalKey = switch (operation) {
+            case "RESERVE" -> "reserve:" + orderId + ":v1";
+            case "COMMIT" -> "inventory:commit:" + orderId + ":" + resourceId + ":v1";
+            case "CANCEL" -> "inventory:cancel:" + orderId + ":v1";
+            default -> throw invalid();
+        };
+
+        String closureKey = "closure:inventory-service:" + operation
+                + ":" + originalCommand + ":" + resourceId + ":v1";
+
+        return new com.example.orderworkflow.inventory.repository.InventoryClosureBindings.Binding(
+                closureId, closureIntent, closureCommand,
+                originalIntent, originalCommand, orderId, operation,
+                resourceId, originalKey, closureKey, originalHash,
+                requestHash, "canonical-v1");
+    }
+
     private static String header(HttpServletRequest request, String name) {
         var values = request.getHeaders(name);
         if (!values.hasMoreElements()) throw invalid();

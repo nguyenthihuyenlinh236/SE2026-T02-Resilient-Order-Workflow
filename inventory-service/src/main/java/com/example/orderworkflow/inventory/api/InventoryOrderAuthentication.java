@@ -31,7 +31,7 @@ class InventoryOrderAuthentication implements WebMvcConfigurer {
     public void addInterceptors(InterceptorRegistry registry) {
         registry.addInterceptor(authenticate(Set.of("POST")))
                 .addPathPatterns("/api/v1/inventory/reservations", "/internal/v1/reservations",
-                        "/internal/v1/reservations/{reservationId}/commit",
+                        "/internal/v1/operation-closures", "/internal/v1/reservations/{reservationId}/commit",
                         "/internal/v1/reservations/{reservationId}/release",
                         "/api/v1/inventory/reservations/{reservationId}/release",
                         "/internal/v1/orders/{orderId}/cancel", "/api/v1/inventory/orders/{orderId}/cancel").order(-1);
@@ -39,7 +39,7 @@ class InventoryOrderAuthentication implements WebMvcConfigurer {
                 .addPathPatterns("/internal/v1/reservations/by-order/{orderId}", "/internal/v1/operations",
                         "/internal/v1/inventory/operations/{operationId}",
                         "/internal/v1/inventory/operations/by-idempotency-key/{key}",
-                        InventoryJournalProofController.PATH).order(-1);
+                        "/internal/v1/operation-closures/{closureId}", InventoryJournalProofController.PATH).order(-1);
     }
 
     private HandlerInterceptor authenticate(Set<String> methods) {

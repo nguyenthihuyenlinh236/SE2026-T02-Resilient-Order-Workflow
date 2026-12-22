@@ -91,6 +91,52 @@ public class InventoryClosureService {
         return latestProof(b);
     }
 
+    @Transactional(readOnly = true, propagation = Propagation.REQUIRES_NEW,
+            isolation = org.springframework.transaction.annotation.Isolation.REPEATABLE_READ,
+            timeout = 5)
+    public JsonNode read(String closureId) {
+        var rows = jdbc.query("""
+                SELECT closure_id, closure_intent_id, closure_command_id,
+                       original_intent_id, original_command_id, order_id,
+                       operation, resource_id, original_key, closure_key,
+                       original_payload_hash, closure_request_hash,
+                       hash_schema_version
+                FROM inventory_closure_bindings
+                WHERE closure_id = ?
+                """, (rs, n) -> new Binding(
+                        rs.getString("closure_id"),
+                        rs.getObject("closure_intent_id", UUID.class),
+                        rs.getObject("closure_command_id", UUID.class),
+                        rs.getObject("original_intent_id", UUID.class),
+                        rs.getObject("original_command_id", UUID.class),
+                        rs.getString("order_id"),
+                        rs.getString("operation"),
+                        rs.getString("resource_id"),
+                        rs.getString("original_key"),
+                        rs.getString("closure_key"),
+                        rs.getString("original_payload_hash"),
+                        rs.getString("closure_request_hash"),
+                        rs.getString("hash_schema_version")), closureId);
+
+        if (rows.isEmpty()) {
+            boolean historical = Boolean.TRUE.equals(jdbc.queryForObject("""
+                    SELECT EXISTS (
+                        SELECT 1 FROM inventory_closure_journal
+                        WHERE closure_id = ?
+                    )
+                    """, Boolean.class, closureId));
+
+            if (historical) throw unavailable();
+
+            throw new InventoryException(404, "INTENT_OR_RESOURCE_NOT_FOUND",
+                    "Closure not found");
+        }
+
+        if (rows.size() != 1) throw unavailable();
+
+        return latestProof(rows.get(0));
+    }
+
     private JsonNode latestProof(Binding b) {
         // Current replay must agree with current journal state; historical GET is separate.
         var rows=jdbc.queryForList("""

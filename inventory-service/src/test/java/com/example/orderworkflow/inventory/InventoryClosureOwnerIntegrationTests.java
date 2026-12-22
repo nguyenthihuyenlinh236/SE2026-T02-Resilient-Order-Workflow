@@ -32,6 +32,9 @@ import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
 
 /** Real PostgreSQL owner transaction, simulated Gate; not Order HTTPS acceptance. */
+@org.springframework.boot.test.autoconfigure.web.servlet.AutoConfigureMockMvc
+@org.springframework.test.context.TestPropertySource(properties =
+        "INVENTORY_INTERNAL_ORDER_TOKEN=abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789")
 @Testcontainers
 @SpringBootTest(properties={"spring.flyway.enabled=true","spring.sql.init.mode=never",
     "management.health.rabbit.enabled=false","inventory.closure.owner-enabled=true"})
@@ -53,6 +56,164 @@ class InventoryClosureOwnerIntegrationTests {
     @MockitoBean OrderGateClient gate;
     final String order=UUID.randomUUID().toString(), resource=UUID.randomUUID().toString();
     JdbcTemplate observer;
+
+    @Autowired org.springframework.test.web.servlet.MockMvc mvc;
+
+    private static final String HTTP_TOKEN =
+            "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+    private static final String CLOSURE_PATH =
+            "/internal/v1/operation-closures";
+
+    @Test
+    void closureHttpAuthenticatesAndReturnsImmutableSnapshot() throws Exception {
+        var b = binding("RESERVE");
+        var json = new com.fasterxml.jackson.databind.ObjectMapper();
+        var stable = new java.util.TreeMap<String, Object>();
+        stable.put("closureId", b.closureId());
+        stable.put("orderId", b.orderId());
+        stable.put("operation", b.operation());
+        stable.put("resourceId", b.resourceId());
+        stable.put("intentId", b.originalIntentId().toString());
+        stable.put("commandId", b.originalCommandId().toString());
+        stable.put("attemptId", null);
+        stable.put("obligationId", null);
+        stable.put("ownerPrincipalId", null);
+        stable.put("payloadHash", b.originalHash());
+
+        String hash = java.util.HexFormat.of().formatHex(
+                java.security.MessageDigest.getInstance("SHA-256")
+                        .digest(json.writeValueAsBytes(stable)));
+
+        var body = new java.util.TreeMap<>(stable);
+        body.put("generation", 7);
+        body.put("claimToken", UUID.randomUUID().toString());
+
+        String beforeStock = stock();
+
+        mvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders
+                .post(CLOSURE_PATH)
+                .contentType("application/json")
+                .content(json.writeValueAsBytes(body)))
+                .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.status().isUnauthorized());
+
+        verifyNoInteractions(gate);
+        absent(b);
+
+        var request = org.springframework.test.web.servlet.request.MockMvcRequestBuilders
+                .post(CLOSURE_PATH)
+                .header("Authorization", "Bearer " + HTTP_TOKEN)
+                .header("X-Correlation-Id", "trace")
+                .header("X-Command-Id", b.originalCommandId())
+                .header("X-Closure-Intent-Id", b.closureIntentId())
+                .header("X-Closure-Command-Id", b.closureCommandId())
+                .header("X-Closure-Request-Hash", hash)
+                .header("Idempotency-Key", b.closureKey())
+                .contentType("application/json")
+                .content(json.writeValueAsBytes(body));
+
+        // Invalid stable hash must fail before Gate or owner writes.
+        mvc.perform(request.with(req -> {
+                    req.removeHeader("X-Closure-Request-Hash");
+                    req.addHeader("X-Closure-Request-Hash", "0".repeat(64));
+                    return req;
+                }))
+                .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.status().isBadRequest());
+
+        request.with(req -> {
+            req.removeHeader("X-Closure-Request-Hash");
+            req.addHeader("X-Closure-Request-Hash", hash);
+            return req;
+        });
+
+        verifyNoInteractions(gate);
+        absent(b);
+        assertThat(stock()).isEqualTo(beforeStock);
+
+        // Simulate lost ACCEPTED at the owner boundary.
+        doThrow(new InventoryException(503, "SERVICE_UNAVAILABLE",
+                "simulated lost ACCEPTED"))
+                .when(gate).requireClosureAccepted(
+                        anyString(), any(), any(), anyString(),
+                        anyString(), any(), anyLong(), anyString());
+
+        mvc.perform(request)
+                .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.status().isServiceUnavailable());
+
+        verify(gate, times(1)).requireClosureAccepted(
+                anyString(), any(), any(), anyString(),
+                anyString(), any(), anyLong(), anyString());
+
+        absent(b);
+        assertThat(stock()).isEqualTo(beforeStock);
+
+        mvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders
+                .get(CLOSURE_PATH + "/" + b.closureId())
+                .header("Authorization", "Bearer " + HTTP_TOKEN)
+                .header("X-Correlation-Id", "trace"))
+                .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.status().isNotFound());
+
+        verify(gate, times(1)).requireClosureAccepted(
+                anyString(), any(), any(), anyString(),
+                anyString(), any(), anyLong(), anyString());
+
+        reset(gate);
+        when(gate.requireClosureAccepted(
+                anyString(), any(), any(), anyString(),
+                anyString(), any(), anyLong(), anyString()))
+                .thenAnswer(call -> new OrderGateClient.AcceptedDecision(
+                        UUID.randomUUID(), UUID.randomUUID().toString(),
+                        UUID.randomUUID(), Instant.now(),
+                        call.getArgument(6, Long.class)));
+
+        var result = mvc.perform(request)
+                .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.status().isOk())
+                .andReturn();
+
+        var snapshot = json.readTree(result.getResponse().getContentAsString());
+
+        assertThat(snapshot.size()).isEqualTo(5);
+        assertThat(snapshot.path("closureId").asText()).isEqualTo(b.closureId());
+        assertThat(snapshot.path("status").asText()).isEqualTo("NO_EFFECT");
+        assertThat(snapshot.path("effectId").isNull()).isTrue();
+        assertThat(snapshot.path("closedAt").isTextual()).isTrue();
+        assertThat(snapshot.has("reasonCode")).isTrue();
+
+        verify(gate).requireClosureAccepted(
+                eq(b.orderId()), eq(b.closureIntentId()),
+                eq(b.closureCommandId()), eq(b.originalHash()),
+                eq(hash), any(), eq(7L), eq("trace"));
+
+        var history = closureHistory(b);
+        clearInvocations(gate);
+
+        mvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders
+                .get(CLOSURE_PATH + "/" + b.closureId()))
+                .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.status().isUnauthorized());
+
+        var read = mvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders
+                .get(CLOSURE_PATH + "/" + b.closureId())
+                .header("Authorization", "Bearer " + HTTP_TOKEN)
+                .header("X-Correlation-Id", "trace"))
+                .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.status().isOk())
+                .andReturn();
+
+        assertThat(json.readTree(read.getResponse().getContentAsString()))
+                .isEqualTo(snapshot);
+
+        body.put("generation", 8);
+        body.put("claimToken", UUID.randomUUID().toString());
+
+        var replay = mvc.perform(request.content(json.writeValueAsBytes(body)))
+                .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.status().isOk())
+                .andReturn();
+
+        assertThat(json.readTree(replay.getResponse().getContentAsString()))
+                .isEqualTo(snapshot);
+
+        verifyNoInteractions(gate);
+        assertThat(closureHistory(b)).isEqualTo(history);
+        assertThat(stock()).isEqualTo(beforeStock);
+    }
 
     @BeforeEach void seed() {
         observer=new JdbcTemplate(new DriverManagerDataSource(PG.getJdbcUrl(),PG.getUsername(),PG.getPassword()));
