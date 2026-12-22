@@ -29,20 +29,22 @@ class InventoryOrderAuthentication implements WebMvcConfigurer {
 
     @Override
     public void addInterceptors(InterceptorRegistry registry) {
-        registry.addInterceptor(authenticate(Set.of("POST")))
+        registry.addInterceptor(authenticate(Set.of("POST"), false))
                 .addPathPatterns("/api/v1/inventory/reservations", "/internal/v1/reservations",
-                        "/internal/v1/operation-closures", "/internal/v1/reservations/{reservationId}/commit",
+                        "/internal/v1/reservations/{reservationId}/commit",
                         "/internal/v1/reservations/{reservationId}/release",
                         "/api/v1/inventory/reservations/{reservationId}/release",
                         "/internal/v1/orders/{orderId}/cancel", "/api/v1/inventory/orders/{orderId}/cancel").order(-1);
-        registry.addInterceptor(authenticate(Set.of("GET", "HEAD")))
+        registry.addInterceptor(authenticate(Set.of("POST"), true))
+                .addPathPatterns("/internal/v1/operation-closures").order(-1);
+        registry.addInterceptor(authenticate(Set.of("GET", "HEAD"), false))
                 .addPathPatterns("/internal/v1/reservations/by-order/{orderId}", "/internal/v1/operations",
                         "/internal/v1/inventory/operations/{operationId}",
                         "/internal/v1/inventory/operations/by-idempotency-key/{key}",
                         "/internal/v1/operation-closures/{closureId}", InventoryJournalProofController.PATH).order(-1);
     }
 
-    private HandlerInterceptor authenticate(Set<String> methods) {
+    private HandlerInterceptor authenticate(Set<String> methods, boolean closurePost) {
         return new HandlerInterceptor() {
             @Override
             public boolean preHandle(HttpServletRequest request, HttpServletResponse response, Object handler) {
@@ -56,6 +58,13 @@ class InventoryOrderAuthentication implements WebMvcConfigurer {
                         || !MessageDigest.isEqual(orderToken, bearer.group(1).getBytes(StandardCharsets.US_ASCII))) {
                     response.setHeader(HttpHeaders.WWW_AUTHENTICATE, "Bearer");
                     throw new InventoryException(401, "UNAUTHENTICATED", "Order service authentication is required");
+                }
+                if (!closurePost && (
+                        request.getHeader("X-Closure-Intent-Id") != null
+                        || request.getHeader("X-Closure-Command-Id") != null
+                        || request.getHeader("X-Closure-Request-Hash") != null)) {
+                    throw new InventoryException(400, "VALIDATION_ERROR",
+                            "Closure headers are only permitted on Closure POST");
                 }
                 return true;
             }
