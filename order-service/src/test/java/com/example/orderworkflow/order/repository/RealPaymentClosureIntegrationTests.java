@@ -53,7 +53,13 @@ class RealPaymentClosureIntegrationTests {
     private static final String TO_PAYMENT = randomBearer();
     private static final String TO_ORDER = randomBearer();
     private static final int PORT = freePort();
-    private static final int INVENTORY_PORT = freePort();
+    private static final int INVENTORY_PORT = inventoryPort();
+
+    private static int inventoryPort() {
+        int port = freePort();
+        if (port == PORT) throw new IllegalStateException("Fixture ports must be distinct");
+        return port;
+    }
     private static final String TO_INVENTORY = randomBearer();
     private static final String FROM_INVENTORY = randomBearer();
 
@@ -216,30 +222,9 @@ class RealPaymentClosureIntegrationTests {
         assertEquals(1,proof.required("resourceVersion").asInt());
         assertTrue(b.closureRequestHash().equals(proof.at("/closure/closureRequestHash").asText()));
         assertEquals(7,proof.at("/tombstone/closedGeneration").asInt());
-        var current = request(PORT,"/internal/v1/operation-closures/" + c.closureId(),TO_PAYMENT).GET().build();
-        var response = call(current,200);
-        ObjectNode wire = json.valueToTree(c);
-        wire.put("claimToken",fixture.token.toString()).put("generation",7);
-        var replay = request(PORT,"/internal/v1/operation-closures",TO_PAYMENT)
-                .header("Content-Type","application/json").header("Idempotency-Key",b.closureKey())
-                .header("X-Command-Id",c.commandId().toString())
-                .header("X-Closure-Intent-Id",b.closureIntentId().toString())
-                .header("X-Closure-Command-Id",b.closureCommandId().toString())
-                .header("X-Closure-Request-Hash",b.closureRequestHash())
-                .POST(HttpRequest.BodyPublishers.ofString(wire.toString())).build();
-        assertTrue(response.equals(call(replay,200)));
+        verifyReplay(b,owner);
         assertTrue(proof.equals(call(read,200)));
-        var envelope = (ObjectNode) proof.deepCopy();
-        envelope.remove(List.of("result","commandKey","closure","tombstone"));
-        var submit = request(port,"/internal/v1/saga/evidence",TO_ORDER)
-                .header("Content-Type","application/json").header("X-Command-Id",c.commandId().toString())
-                .header("Idempotency-Key","evidence:payment-service:CAPTURE:" + proof.required("evidenceId").asText()+":v1")
-                .POST(HttpRequest.BodyPublishers.ofString(envelope.toString())).build();
-        var first = call(submit,202);
-        assertEquals("ACCEPTED", first.required("disposition").asText());
-        var duplicate = call(submit,202);
-        assertEquals("DUPLICATE",duplicate.required("disposition").asText());
-        assertEquals(first.required("receivedAt"),duplicate.required("receivedAt"));
+        accept(proof,TO_ORDER);
         assertEquals(1,jdbc.queryForObject("SELECT count(*) FROM covered_order_evidence WHERE intent_id=?",
                 Integer.class,c.intentId()));
         assertEquals(1,jdbc.queryForObject("SELECT count(*) FROM saga_attempts WHERE kind='SEND'",Integer.class));
@@ -250,6 +235,22 @@ class RealPaymentClosureIntegrationTests {
         assertEquals(1,payment.queryForObject("SELECT count(*) FROM closure_tombstones",Integer.class));
         assertEquals(0,payment.queryForObject("SELECT count(*) FROM payment_ledger",Integer.class));
         assertEquals(0,jdbc.queryForObject("SELECT count(*) FROM outbox_events",Integer.class));
+    }
+
+    private void verifyReplay(ClosureBindingLookup.Binding b, Owner owner) throws Exception {
+        var c = b.original();
+        var current = request(PORT,"/internal/v1/operation-closures/" + c.closureId(),TO_PAYMENT).GET().build();
+        var response = call(current,200);
+        ObjectNode wire = json.valueToTree(c);
+        wire.put("claimToken",owner.token().toString()).put("generation",owner.generation());
+        var replay = request(PORT,"/internal/v1/operation-closures",TO_PAYMENT)
+                .header("Content-Type","application/json").header("Idempotency-Key",b.closureKey())
+                .header("X-Command-Id",c.commandId().toString())
+                .header("X-Closure-Intent-Id",b.closureIntentId().toString())
+                .header("X-Closure-Command-Id",b.closureCommandId().toString())
+                .header("X-Closure-Request-Hash",b.closureRequestHash())
+                .POST(HttpRequest.BodyPublishers.ofString(wire.toString())).build();
+        assertTrue(response.equals(call(replay,200)));
     }
 
     private void accept(JsonNode proof, String token) throws Exception {
@@ -359,18 +360,7 @@ class RealPaymentClosureIntegrationTests {
         assertEquals(attempt.toString(),o.required("attemptId").asText());
         assertTrue(o.required("result").required("paymentId").equals(closure.required("closure").required("effectId")));
         call(request(PORT,base + "1?operation=CAPTURE&commandId=" + UUID.randomUUID(),TO_PAYMENT).GET().build(),404);
-        var current = request(PORT,"/internal/v1/operation-closures/" + c.closureId(),TO_PAYMENT).GET().build();
-        var response = call(current,200);
-        ObjectNode wire = json.valueToTree(c);
-        wire.put("claimToken",owner.token().toString()).put("generation",owner.generation());
-        var replay = request(PORT,"/internal/v1/operation-closures",TO_PAYMENT)
-                .header("Content-Type","application/json").header("Idempotency-Key",b.closureKey())
-                .header("X-Command-Id",c.commandId().toString())
-                .header("X-Closure-Intent-Id",b.closureIntentId().toString())
-                .header("X-Closure-Command-Id",b.closureCommandId().toString())
-                .header("X-Closure-Request-Hash",b.closureRequestHash())
-                .POST(HttpRequest.BodyPublishers.ofString(wire.toString())).build();
-        assertTrue(response.equals(call(replay,200)));
+        verifyReplay(b,owner);
         assertTrue(o.equals(call(readO,200)));
         assertTrue(closure.equals(call(readC,200)));
         accept(originalFirst ? o : closure,TO_ORDER);
@@ -379,7 +369,23 @@ class RealPaymentClosureIntegrationTests {
         assertFalse(retry.complete(step,owner,sent.attemptId(),Observation.SUCCEEDED,first,null));
         accept(originalFirst ? closure : o,TO_ORDER);
         UUID decision = jdbc.queryForObject(evidence,UUID.class,original,"EFFECT_FOUND");
+        var stale = new Owner(owner.token(),owner.generation()-1);
+        assertFalse(retry.complete(step,stale,sent.attemptId(),Observation.SUCCEEDED,decision,null));
+        assertFalse(retry.complete(step,owner,UUID.randomUUID(),Observation.SUCCEEDED,decision,null));
         assertTrue(retry.complete(step,owner,sent.attemptId(),Observation.SUCCEEDED,decision,null));
+        assertEquals(1,jdbc.queryForObject("SELECT count(*) FROM saga_attempts WHERE step_id=? AND kind='SEND'",
+                Integer.class,step));
+        var accepted = jdbc.queryForMap("""
+                SELECT invocation_id,target_transaction_id,decision_id,generation FROM gate_invocations
+                WHERE intent_id=? AND decision='ACCEPTED'
+                """,b.closureIntentId());
+        assertTrue(accepted.equals(payment.queryForMap("""
+                SELECT invocation_id,target_transaction_id,decision_id,generation FROM payment_closure_decisions
+                WHERE original_intent_id=? AND resource_version=2
+                """,original)), "Closure must reference the winning Gate transaction");
+        assertEquals(0,payment.queryForObject("SELECT count(*) FROM closure_tombstones WHERE attempt_id=?",
+                Integer.class,attempt));
+        assertEquals(attempt,persistence.findCurrentAttempt(order).orElseThrow().attemptId());
         assertEquals(1,payment.queryForObject("SELECT count(*) FROM payment_ledger WHERE attempt_id=? AND direction='DEBIT'",Integer.class,attempt));
         assertEquals(1,jdbc.queryForObject("SELECT count(*) FROM payment_attempts WHERE obligation_id=?",Integer.class,c.obligationId()));
         assertEquals(1,jdbc.queryForObject("SELECT count(*) FROM gate_invocations WHERE intent_id=?",Integer.class,b.closureIntentId()));
