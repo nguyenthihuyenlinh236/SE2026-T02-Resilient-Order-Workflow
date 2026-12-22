@@ -1,3 +1,4 @@
+from copy import deepcopy
 import json
 import unittest
 from unittest.mock import Mock, patch
@@ -227,7 +228,7 @@ class HarnessTests(unittest.TestCase):
         self.assertEqual(report["snapshots"]["owner GET"], actual)
         self.assertFalse(report["assertions"][0]["passed"])
 
-    def test_order_invariants(self):
+    def hp1_trace(self):
         trace = dict(source="cross-service-runtime", accepted=202, initial="PENDING",
                      owner_poll=True, order_id="o", correlation_id="c", attempt_id="a",
                      debits=1, commits=1, outbox_count=1, status="CONFIRMED", event_id="e",
@@ -236,6 +237,10 @@ class HarnessTests(unittest.TestCase):
         trace["effects"] = [dict(order_id="o", correlation_id="c", kind=k, gate="ACCEPTED",
                                  command_id=k, verified=True, attempt_id="a")
                             for k in ("RESERVE", "CAPTURE", "COMMIT", "CONFIRM")]
+        return trace
+
+    def test_order_invariants(self):
+        trace = self.hp1_trace()
         evidence.hp1(trace)
         for value in (False, None, 0, 1, "false", "FAIL", "BLOCKED", "NOT_RUN"):
             for index, effect in enumerate(trace["effects"][:3]):
@@ -252,21 +257,53 @@ class HarnessTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 evidence.hp1({**trace, **bad})
 
+    def hp2_trace(self):
+        # Synthetic normalized observations only, no broker, DB writes or runtime report.
+        origin = self.hp1_trace()
+        eid = "00000000-0000-4000-8000-000000000032"
+        origin["event_id"] = eid
+        at = origin["confirmed_at"]
+        payload = dict(orderId="o", status="CONFIRMED", confirmedAt=at)
+
+        def digest(obj):
+            return evidence.sha256(json.dumps(obj, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+        event = dict(eventId=eid, aggregateId="o", correlationId="c", eventType="OrderConfirmed",
+                     aggregateVersion=2, producer="order-service", commandId="COMMIT",
+                     schemaVersion=1, payload=payload, occurredAt=at, payloadHash=digest(payload))
+        wire = dict(exchange="row.events.v1", routing_key="order.confirmed.v1", message_id=eid,
+                    correlation_id="c", type="OrderConfirmed", delivery_mode=2)
+        routing = dict(event_id=eid, channel_session="channel-1", tag=1)
+        key = f"notification:{eid}:OrderConfirmed:internal"
+        inbox = dict(inbox_id="i", write_xid="52", event_id=eid, consumer_name="notification.order-events.v1",
+                     disposition="ACCEPTED", event_type="OrderConfirmed", schema_version=1,
+                     payload_hash=digest(payload), envelope_dedupe_hash=digest(event))
+        snapshot = json.dumps(payload)
+        task = dict(inbox_id="i", task_id="t", write_xid="52", notification_id=key, snapshot=snapshot,
+                    status="PENDING", attempt_count=0, notification_type="OrderConfirmed", channel="internal")
+        intake = dict(inbox=[inbox], tasks=[task], attempts=[], receipts=[])
+        sent = dict(inbox=[deepcopy(inbox)], tasks=[dict(task, status="SENT", write_xid="61",
+                    attempt_count=2, provider_reference="r")], receipts=[dict(notification_id=key,
+                    receipt_id="r", snapshot_fingerprint=evidence.sha256(snapshot.encode()).hexdigest())],
+                    attempts=[dict(task_id="t", sequence_no=i, outcome=outcome, started_at=at, finished_at=at)
+                              for i, outcome in enumerate(("UNKNOWN", "SENT"), 1)])
+        before = dict(orders=[dict(order_id="o", status="CONFIRMED", confirmed_at=at,
+                                  correlation_id="c", version=2)],
+                      outbox=[dict(order_id="o", correlation_id="c", aggregate_version=2, event_id=eid,
+                                   event_type="OrderConfirmed", payload_hash=digest(payload),
+                                   envelope=deepcopy(event), publish_status="PUBLISHED", published_at=at,
+                                   exchange_name=wire["exchange"], routing_key=wire["routing_key"])])
+        return dict(source="cross-service-runtime", order_id="o", correlation_id="c", hp1=origin,
+                    outbox=event, published=deepcopy(event), consumed=deepcopy(event), outbox_count=1,
+                    timeline=["terminal_commit", "publish", "consume", "inbox_task_commit", "broker_ack"],
+                    publish_metadata=wire, delivery=dict(wire, **routing, seq=4, queue="row.notification.order-events.v1"),
+                    intake_commit=dict(routing, seq=5, write_xid="52"), ack=dict(routing, seq=6, multiple=False),
+                    broker_ack_delta=1, notification_id=key, task_id="t", provider_keys=[key, key],
+                    inbox_count=1, task_count=1, receipts=1, effects=1, intake=intake, sent=sent,
+                    before=before, failed=deepcopy(before), recovered=deepcopy(before))
+
     def test_hp2_requires_ack_after_commit_and_matching_receipt(self):
-        payload = {"orderId": "o", "status": "CONFIRMED", "confirmedAt": "2026-12-01T00:01:00Z"}
-        raw = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()
-        event = dict(eventId="e", aggregateId="o", correlationId="c", eventType="OrderConfirmed",
-                     schemaVersion=1, payload=payload, occurredAt=payload["confirmedAt"],
-                     payloadHash=evidence.sha256(raw).hexdigest())
-        key = "notification:e:OrderConfirmed:internal"
-        trace = dict(source="cross-service-runtime", order_id="o", correlation_id="c",
-                     outbox=event, published=event, consumed=event, outbox_count=1,
-                     timeline=["terminal_commit", "publish", "consume", "inbox_task_commit", "broker_ack"],
-                     delivery=dict(event_id="e", channel_session="channel-1", tag=1),
-                     ack=dict(event_id="e", channel_session="channel-1", tag=1, multiple=False),
-                     broker_ack_delta=1, notification_id=key, task_id="t", provider_keys=[key, key],
-                     inbox_count=1, task_count=1, receipts=1, effects=1,
-                     before="snapshot", failed="snapshot", recovered="snapshot")
+        trace = self.hp2_trace()
         evidence.hp2(trace)
         for delta in ({"tag": 2}, {"tag": True}, {"event_id": "foreign"},
                       {"channel_session": "reconnected"}, {"multiple": True}):
@@ -278,3 +315,46 @@ class HarnessTests(unittest.TestCase):
                     dict(timeline=trace["timeline"][::-1]), dict(failed="changed")]:
             with self.assertRaises(ValueError):
                 evidence.hp2({**trace, **bad})
+
+    def test_hp2_delivery_rejects_cross_cohort_or_unlinked_observations(self):
+        for path, value in [
+                (("hp1", "event_id"), "other"), (("published", "payloadHash"), "bad"),
+                (("consumed", "schemaVersion"), True), (("publish_metadata", "exchange"), "wrong"),
+                (("delivery", "message_id"), "wrong"), (("delivery", "queue"), "wrong"),
+                (("delivery", "routing_key"), "order.failed.v1"), (("intake_commit", "seq"), 6),
+                (("intake_commit", "tag"), 2), (("intake_commit", "write_xid"), "other"),
+                (("intake", "inbox", 0, "envelope_dedupe_hash"), "bad"),
+                (("intake", "tasks", 0, "write_xid"), "late"),
+                (("sent", "tasks", 0, "inbox_id"), "other"), (("sent", "tasks", 0, "status"), "UNKNOWN"),
+                (("sent", "receipts", 0, "receipt_id"), "other"),
+                (("sent", "receipts", 0, "snapshot_fingerprint"), "bad"),
+                (("sent", "attempts", 1, "task_id"), "other"),
+                (("sent", "attempts", 1, "finished_at"), None), (("effects",), True),
+                (("before", "outbox", 0, "publish_status"), "NEW")]:
+            trace = self.hp2_trace()
+            target = trace
+            for key in path[:-1]:
+                target = target[key]
+            target[path[-1]] = value
+            with self.subTest(path=path), self.assertRaises(ValueError):
+                evidence.hp2_delivery(trace)
+
+    def test_hp2_positive_does_not_establish_failure_recovery(self):
+        trace = self.hp2_trace()
+        trace["failed"]["orders"][0]["version"] += 1
+        evidence.hp2_delivery(trace)
+        with self.assertRaisesRegex(ValueError, "Order/Outbox"):
+            evidence.hp2(trace)
+        del trace["intake_commit"]
+        with self.assertRaisesRegex(ValueError, "commit before ACK"):
+            evidence.hp2_delivery(trace)
+
+    def test_single_send_is_not_recovery(self):
+        trace = self.hp2_trace()
+        sent = trace["sent"]
+        sent["attempts"] = [dict(sent["attempts"][-1], sequence_no=1)]
+        sent["tasks"][0]["attempt_count"] = 1
+        trace["provider_keys"] = [trace["notification_id"]]
+        evidence.hp2_delivery(trace)
+        with self.assertRaisesRegex(ValueError, "missing failed attempt"):
+            evidence.hp2(trace)
