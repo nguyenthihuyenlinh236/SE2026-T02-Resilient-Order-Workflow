@@ -150,8 +150,13 @@ export function observer({ origin, tab, record, admit, capture, loggedIn, outcom
       }
     }
     if (!req) return;
-    if (method === 'Network.loadingFailed') throw Error('Network failure');
-    if (method !== 'Network.loadingFinished') return;
+    // Chromium may abort the empty login body after delivering HTTP 204.
+    // The subsequent authenticated /me must still establish CUSTOMER before Create.
+    if (method === 'Network.loadingFailed') {
+      if (req.path !== login || req.status !== 204 || p.errorText !== 'net::ERR_ABORTED') {
+        throw Error('Network failure');
+      }
+    } else if (method !== 'Network.loadingFinished') return;
     assert.ok(req.status);
     requests.delete(id);
     finished.add(id);

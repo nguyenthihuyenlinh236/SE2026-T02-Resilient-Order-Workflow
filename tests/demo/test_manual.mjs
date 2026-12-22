@@ -179,3 +179,34 @@ test('private key visible on page prevents screenshot', async () => {
   await assert.rejects(picture(tab, assert.fail, orderId, 'PENDING', () => true, 'secret-key'),
     /Unsafe capture/);
 });
+
+test('Chromium aborts the empty login body after 204, /me still gates Create', async () => {
+  for (const verified of [true, false]) {
+    const f = fixture();
+    await f.exchange('login', 'POST', '/api/v1/auth/login', 204, null, { defer: true });
+    await f.send('login', 'loadingFailed', { errorText: 'net::ERR_ABORTED' });
+    if (verified) await f.exchange('me', 'GET', '/api/v1/auth/me', 200, customer);
+    await f.post();
+    await f.get();
+    assert.equal(await f.result, verified ? 'ok' : 'failed');
+    assert.equal(f.ipc.length, verified ? 1 : 0);
+  }
+});
+
+test('abort before login receipt, other network failures and aborted Create remain fatal', async () => {
+  for (const phase of ['before', 'other', 'create']) {
+    const f = fixture();
+    if (phase === 'before') {
+      await f.send('login', 'requestWillBeSent', { request: { url: origin + '/api/v1/auth/login', method: 'POST' } });
+    } else if (phase === 'other') {
+      await f.exchange('login', 'POST', '/api/v1/auth/login', 204, null, { defer: true });
+    } else {
+      await f.login();
+      await f.post(pending, { defer: true });
+    }
+    await f.send(phase === 'create' ? 'post' : 'login', 'loadingFailed',
+      { errorText: phase === 'other' ? 'net::ERR_FAILED' : 'net::ERR_ABORTED' });
+    assert.equal(await f.result, 'failed');
+    assert.equal(f.ipc.length, 0);
+  }
+});
