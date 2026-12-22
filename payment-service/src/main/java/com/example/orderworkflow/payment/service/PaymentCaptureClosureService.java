@@ -32,10 +32,10 @@ public class PaymentCaptureClosureService {
     @Transactional(readOnly = true, timeout = 2)
     public JsonNode read(String closureId) {
         var rows = jdbc.queryForList("""
-                SELECT b.original_intent_id,b.original_command_id,p.resource_version
+                SELECT b.original_intent_id,b.original_command_id,p.resource_version,j.status
                 FROM payment_closure_bindings b
+                JOIN closure_journal j ON j.closure_id=b.closure_id
                 JOIN payment_closure_proof_history p ON p.intent_id=b.original_intent_id
-                    AND p.command_id=b.original_command_id
                 WHERE b.closure_id=? ORDER BY p.resource_version DESC LIMIT 1
                 """, closureId);
         if (rows.isEmpty()) {
@@ -45,10 +45,16 @@ public class PaymentCaptureClosureService {
             throw new PaymentException(404, "INTENT_OR_RESOURCE_NOT_FOUND", "Closure journal not found");
         }
         var row = rows.get(0);
-        return effects.findExactProof((UUID) row.get("original_intent_id"),
-                ((BigDecimal) row.get("resource_version")).toBigIntegerExact(), "CAPTURE",
-                (UUID) row.get("original_command_id")).orElseThrow(() ->
-                        new PaymentException(503, "SERVICE_UNAVAILABLE", "Closure proof unavailable"));
+        try {
+            var proof = effects.findExactProof((UUID) row.get("original_intent_id"),
+                    ((BigDecimal) row.get("resource_version")).toBigIntegerExact(), "CAPTURE",
+                    (UUID) row.get("original_command_id")).orElseThrow(PaymentCaptureClosureService::unavailable);
+            // Historical unresolved snapshots remain readable, but cannot represent a final journal.
+            if (!row.get("status").equals(proof.path("status").asText())) throw unavailable();
+            return proof;
+        } catch (IllegalStateException invalidProof) {
+            throw unavailable();
+        }
     }
 
     private static PaymentException unavailable() {
