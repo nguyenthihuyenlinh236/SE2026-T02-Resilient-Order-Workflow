@@ -1,5 +1,6 @@
 """Local Linux rehearsal for #66. No production credentials or shared volumes."""
 import argparse
+import tempfile
 from datetime import datetime
 import fcntl
 import http.client
@@ -77,6 +78,7 @@ def inventory():
 def prepare():
     revision()
     tools()
+    MANIFEST.unlink(missing_ok=True)
     for name in IMAGES:
         run("docker", "pull", name, show=True, timeout=300)
     for args in (("ci",), ("run", "build"), ("run", "lint"), ("test",)):
@@ -85,6 +87,8 @@ def prepare():
         "-DskipTests", timeout=900, show=True)
     # Warm Surefire/JUnit without launching the opt-in business flow.
     run("mvn", "-B", "-ntp", "-pl", "order-service", "-Dtest=OrderServiceTests", "test",
+        timeout=180, show=True)
+    run("mvn", "-o", "-B", "-ntp", "-pl", "order-service", "-Dtest=OrderServiceTests", "test",
         timeout=180, show=True)
     data = inventory()
     tmp = MANIFEST.with_suffix(".tmp")
@@ -102,6 +106,10 @@ def verify():
     print("Đã kiểm lại SHA, JAR, dist, lock, images và toolchain", actual["commit"])
     require((FRONT / "e2e/hp1.mjs").is_file() and (FRONT / "dist/src/checkout/real.js").is_file(),
             "BLOCKED: thiếu checkout thật #249. Không chạy mock.")
+    driver = "order-service/src/test/java/com/example/orderworkflow/order/RealForwardWorkflowIntegrationTests.java"
+    require(not run("git", "diff", "--name-only", "origin/dev", "HEAD", "--", "frontend", driver),
+            "BLOCKED: checkout hoặc driver chưa khớp origin/dev")
+    require("test.browser.checkout" in (ROOT / driver).read_text(), "Thiếu adapter H08/#249")
 
 
 def active():
@@ -109,7 +117,9 @@ def active():
     if pointer.is_file():
         name = pointer.read_text().strip()
         require(re.fullmatch("run-[0-9a-f]{32}", name), "Run ID không hợp lệ")
-        return STATE / name
+        folder = STATE / name
+        require(folder.is_dir() and not folder.is_symlink(), "Thư mục run không hợp lệ")
+        return folder
 
 
 def screen(folder):
@@ -143,12 +153,12 @@ def status():
             require(connection.getresponse().status == 200, "Order/CSRF không sẵn sàng")
         finally:
             connection.close()
-        print("Frontend → Order HTTPS 200. Payment đợi cohort sau Reserve.")
+        print("Frontend → Order HTTPS 200. Xem readiness Payment bên dưới sau Reserve.")
     progress(folder)
 
 
 def progress(folder):
-    logs = list(folder.glob("junit-*/workflow.log"))
+    logs = list(folder.glob("private-*/junit-*/workflow.log"))
     if logs:
         for line in logs[0].read_text(errors="replace").splitlines():
             if line.startswith("forward45 ") and ("readiness=200" in line or "Gate=ACCEPTED" in line):
@@ -166,7 +176,11 @@ def finish(folder, code, elapsed):
               and any("CONFIRMED trace=" in s and f"order={order} " in s for s in lines)
               and any("autonomous Order restart unchanged" in s for s in lines))
     if passed:
-        lines.append(f"Create → UI CONFIRMED: {info['time']/1000 - datetime.fromisoformat(info['createdAt']).timestamp():.2f}s")
+        created = datetime.fromisoformat(info["createdAt"])
+        event = next(line for line in lines if line.startswith("forward45 event="))
+        confirmed = datetime.fromisoformat(event.split(" confirmed=")[1].split()[0])
+        lines.append(f"Create → DB CONFIRMED: {(confirmed - created).total_seconds():.2f}s")
+        lines.append(f"Create → UI CONFIRMED: {info['time']/1000 - created.timestamp():.2f}s")
         (folder / "evidence.txt").write_text("\n".join(lines) + "\n")
     label = "PASS" if passed else ("STOPPED" if (folder / "stop").exists() else "FAIL")
     (folder / "result.txt").write_text(f"{label} tổng {elapsed:.1f}s. Pha cuối: {info.get('phase', 'bootstrap')}")
@@ -192,10 +206,11 @@ def start():
     tmp.replace(STATE / "current")
     print(f"Run {folder}. Đợi LOGIN rồi mở login.json riêng tư. Không chiếu mật khẩu.", flush=True)
     before = time.monotonic()
-    with (folder / "maven.log").open("w") as log:
+    # JVM temp data (including TLS keys) belongs to just this run.
+    with tempfile.TemporaryDirectory(dir=folder, prefix="private-") as work, (folder / "maven.log").open("w") as log:
         proc = subprocess.Popen(["mvn", "-o", "-B", "-ntp", "-pl", "order-service",
             "-Dtest=" + TEST, "-Dtest.real.forward.workflow=true", "-Dtest.browser.checkout=true",
-            "-Dcheckout.node=" + str(launcher), "-Djava.io.tmpdir=" + str(folder), "test"],
+            "-Dcheckout.node=" + str(launcher), "-Djava.io.tmpdir=" + work, "test"],
             cwd=ROOT, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
         phase = None
         try:
@@ -251,6 +266,8 @@ def main():
     args = parser.parse_args()
     os.umask(0o077)
     STATE.mkdir(parents=True, exist_ok=True)
+    require(STATE.is_absolute() and not STATE.is_symlink() and STATE.stat().st_uid == os.getuid()
+            and STATE.stat().st_mode & 0o077 == 0, "Cần thư mục state riêng mode 700")
     started = time.monotonic()
     try:
         require(args.action != "reset" or args.confirm, "Dùng reset --confirm sau stop")

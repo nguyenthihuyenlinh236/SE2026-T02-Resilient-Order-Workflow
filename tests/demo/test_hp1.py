@@ -18,7 +18,7 @@ class Lifecycle(unittest.TestCase):
         self.home = Path(tmp.name)
         self.env = dict(os.environ, XDG_STATE_HOME=tmp.name)
         self.state = self.home / "row-hp1" / hp1.STATE.name
-        self.state.mkdir(parents=True)
+        self.state.mkdir(parents=True, mode=0o700)
 
     def cli(self, *args, ok=True):
         result = subprocess.run([sys.executable, "-B", hp1.__file__, *args], env=self.env,
@@ -60,10 +60,15 @@ class Lifecycle(unittest.TestCase):
                        capture_output=True, timeout=10)
         env = dict(HOME=str(self.home), ROW_RUN=str(self.home), PATH=os.environ["PATH"],
                    ORDER_UPSTREAM="https://127.0.0.1:1")
-        result = subprocess.run(["node", Path(__file__).with_name("manual.mjs").resolve(), "--probe"],
+        browser = os.getenv("ROW_BROWSER_PROBE") == "1"
+        args = ["node", Path(__file__).with_name("manual.mjs").resolve(), "--probe"]
+        if browser:
+            args.append("--browser")
+        result = subprocess.run(args,
                                 cwd=self.home, env=env, timeout=20, capture_output=True)
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(json.loads((self.home / "screen.json").read_text())["phase"], "HTTPS 200 / ORDER 502")
+        phase = json.loads((self.home / "screen.json").read_text())["phase"]
+        self.assertEqual(result.returncode, 0, phase)
+        self.assertEqual(phase, "HTTPS 200 / ORDER 502" + (" / CHROMIUM" if browser else ""))
         self.assertFalse((self.home / "login.json").exists())
 
 

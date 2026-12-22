@@ -86,9 +86,9 @@ function connect(child, observe) {
 }
 let sequence = 0;
 
-async function present(credentials) {
+async function present(credentials, probe = false) {
   record('CHROMIUM');
-  browser = spawn('/usr/bin/chromium', ['--remote-debugging-pipe', '--no-first-run',
+  browser = spawn('/usr/bin/chromium', [...(probe ? ['--headless'] : []), '--remote-debugging-pipe', '--no-first-run',
     '--disable-background-networking', '--disable-sync', '--disable-default-apps',
     '--user-data-dir=' + resolve('profile'), 'about:blank'],
   { stdio: ['ignore', 'ignore', 'ignore', 'pipe', 'pipe'] });
@@ -166,14 +166,29 @@ async function present(credentials) {
     const { targetId } = await command('Target.createTarget', { url: 'about:blank' });
     session = (await command('Target.attachToTarget', { targetId, flatten: true })).sessionId;
     await tab('Network.enable', { maxPostDataSize: 65536 });
-    save('login.json', JSON.stringify(credentials));
-    await tab('Page.navigate', { url: origin });
+    if (!probe) save('login.json', JSON.stringify(credentials));
+    const navigation = await tab('Page.navigate', { url: origin });
+    assert.ok(!navigation.errorText);
+    if (probe) {
+      for (let i = 0; i < 40; i++) {
+        const { result } = await tab('Runtime.evaluate', {
+          expression: 'document.title === "Resilient Order Workflow" && !!document.querySelector("#notice")',
+        });
+        if (result.value) {
+          record('HTTPS 200 / ORDER 502 / CHROMIUM');
+          outcome.resolve();
+          return;
+        }
+        await delay(100);
+      }
+      throw Error('Page not loaded');
+    }
     record('LOGIN');
   }
   open().catch(outcome.reject);
   await outcome.promise;
   browser.off('exit', exit);
-  await delay(5000);
+  if (!probe) await delay(5000);
 }
 
 try {
@@ -188,6 +203,7 @@ try {
     });
     assert.equal(status, 502);
     record('HTTPS 200 / ORDER 502');
+    if (process.argv[3] === '--browser') await present(null, true);
   } else {
     await present(JSON.parse(readFileSync(0, 'utf8')));
   }
