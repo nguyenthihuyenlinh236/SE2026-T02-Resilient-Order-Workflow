@@ -25,6 +25,15 @@ class ClosureFixture(Fixture):
         options = dict(options)
         if service == "order-service":
             options["ORDER_CLOSURE_ENABLED"] = "true"
+            options.update({
+                "ORDER_EVIDENCE_PROOF_SSL_BUNDLE": "inventory",
+                "SPRING_SSL_BUNDLE_JKS_INVENTORY_TRUSTSTORE_LOCATION":
+                    (self.folder / "trust.p12").as_uri(),
+                "SPRING_SSL_BUNDLE_JKS_INVENTORY_TRUSTSTORE_PASSWORD":
+                    "fixture-pass",
+                "SPRING_SSL_BUNDLE_JKS_INVENTORY_TRUSTSTORE_TYPE":
+                    "PKCS12"
+            })
         else:
             options["INVENTORY_CLOSURE_OWNER_ENABLED"] = "true"
             options.pop("INVENTORY_ORDER_GATE_CONNECT_TIMEOUT_MS", None)
@@ -363,9 +372,79 @@ class ClosureFixture(Fixture):
                 and len(self.calls) == calls,
                 "Replay or GET mutated owner or called Gate")
         require(not self.relay_errors, str(self.relay_errors))
+        self.verify_b0(case, proof)
 
         print("PASS: fresh retry, durable Gate identity, tombstone, "
               "B0 exact GET, immutable replay", flush=True)
+
+    def verify_b0(self, case, proof):
+        s = case["stable"]
+
+        envelope = {
+            name: value for name, value in proof.items()
+            if name not in ("result", "commandKey", "closure", "tombstone")
+        }
+
+        preimage = {
+            name: value for name, value in envelope.items()
+            if name != "evidenceHash"
+        }
+
+        require(len(proof) == 20 and len(envelope) == 16,
+                "Unexpected B0 proof schema")
+        require(digest(preimage) == envelope["evidenceHash"],
+                "B0 evidence hash mismatch")
+        require(proof["status"] == "NO_EFFECT"
+                and proof["resourceVersion"] == 1
+                and proof["tombstone"]["closedGeneration"] == 7,
+                "Unexpected B0 closure proof")
+
+        def submit():
+            request = Request(
+                f"https://localhost:{self.order_port}/internal/v1/saga/evidence",
+                canonical(envelope).encode(),
+                {
+                    "Content-Type": "application/json",
+                    "Authorization": f"Bearer {self.outbound}",
+                    "X-Correlation-Id": "trace",
+                    "X-Command-Id": s["commandId"],
+                    "Idempotency-Key":
+                        f"evidence:inventory-service:RESERVE:{proof['evidenceId']}:v1"
+                }
+            )
+            try:
+                with urlopen(request, context=self.tls, timeout=15) as response:
+                    return response.status, json.load(response)
+            except HTTPError as error:
+                return error.code, json.load(error)
+
+        before = self.owner_snapshot()
+        calls = len(self.calls)
+
+        code, first = submit()
+        require(code == 202 and first["disposition"] == "ACCEPTED",
+                f"B0 intake failed: {code} {first}")
+        require(first["evidenceId"] == proof["evidenceId"],
+                "B0 receipt identity mismatch")
+
+        code, duplicate = submit()
+        require(code == 202 and duplicate["disposition"] == "DUPLICATE",
+                f"B0 replay failed: {code} {duplicate}")
+        require(first["receivedAt"] == duplicate["receivedAt"],
+                "Duplicate changed receipt timestamp")
+
+        covered = self.sql(self.order_db, f"""
+            SELECT count(*) FROM covered_order_evidence
+            WHERE intent_id='{s["intentId"]}'
+        """)
+        require(covered == "1", "Expected exactly one covered evidence")
+
+        require(self.owner_snapshot() == before
+                and len(self.calls) == calls,
+                "B0 intake mutated owner or called Gate")
+
+        print("PASS: real Order B0 ACCEPTED, DUPLICATE, "
+              "immutable receipt, one covered evidence", flush=True)
 
     def close(self):
         super().close()
