@@ -259,14 +259,65 @@ sequenceDiagram
     O->>Q: Retry cùng eventId khi phục hồi
     Q-->>O: Confirm, không return
     Q->>N: Deliver hoặc redeliver
-    N->>N: TX Inbox và Task hoặc quarantine
-    N-->>Q: ACK sau commit
-    N->>N: Worker gửi Task sau ACK
-    N--xN: Task send lỗi/crash
-    N->>N: Recovery scan Task bền vững, retry cùng identity
-    N->>N: Đánh dấu SENT khi kênh xác nhận
-    Note over N: cùng event/hash không thêm Task; payload khác quarantine
+    alt Event hợp lệ trong giới hạn inline
+        N->>N: TX Inbox và 0..N Task, replay cùng hai hash không thêm Task
+        N-->>Q: ACK sau commit
+        opt Có Task cần gửi
+            N->>N: Worker gửi Task sau ACK
+            N--xN: Task send lỗi/crash
+            N->>N: Recovery scan Task bền vững, retry cùng identity
+            N->>N: Đánh dấu SENT khi kênh xác nhận
+        end
+    else Lỗi inline hoặc conflict hash
+        N->>N: Guard invoker khóa UUID, helper definer chỉ đọc có fence hay không bằng statement VOLATILE mới
+        alt Không có fence và inline XOR commit thành công
+            N-->>Q: ACK sau commit quarantine
+        else Có fence, timeout hoặc lỗi
+            N->>N: Pause, không ACK
+        end
+    else Raw vượt L
+        N->>N: Không tạo Inbox/Task, theo nhánh admission SD-12 bên dưới
+    end
     Note over O,N: Lỗi gửi thông báo không đổi Order
+```
+
+**SD-12 · Nhánh vượt L theo [CR-H06-64-01](../quality/issue-64/admission-change-request.md).**
+Đây là thiết kế đích theo [DB15 §7.3 và §14.4](15-database-design.md), mặc định tắt.
+Khi chưa có admission tin cậy, dừng trước cả bước tạo file tạm. External ACK vẫn HOLD.
+
+```mermaid
+sequenceDiagram
+    participant Q as RabbitMQ
+    participant N as Notification
+    participant D as Notification DB
+    participant S as Kho object
+    Note over N,D: READ COMMITTED, khóa UUID cấp transaction dùng chung với inline
+    N->>D: R lấy khóa, statement VOLATILE mới kiểm fence và ref legacy theo UUID, W, locator
+    Note over D: Guard invoker chặn mọi external INSERT ngoài finalize kể cả khác UUID cùng locator
+    alt Conflict, timeout hoặc R UNKNOWN
+        N->>N: HOLD, không I/O, không cấp lại, không ACK
+    else Owner nhận xác nhận commit RESERVED mới
+        Note over N,S: Ngoài transaction, dừng nếu locator đã tồn tại bất ngờ
+        N->>S: Force và close temp mã hóa, publish create-only một lần
+        N->>S: Sync, đọc lại và kiểm binding, version, bytes, hash và size
+        alt Không chứng minh được độ bền hoặc mất quyền sở hữu
+            N->>N: HOLD, giữ fence và object, không publish lại
+        else Object đã xác minh
+            N->>D: F khóa lại, kiểm RESERVED, token và binding, finalize bằng role riêng
+            D->>D: INSERT ref và chuyển COMMITTED nguyên tử, lỗi rollback cả hai
+            opt F UNKNOWN
+                N->>D: Probe trong transaction đọc mới, 0 không chứng minh rollback
+                Note over N,D: 1 chỉ xác nhận tuple và token, phải chứng minh finalize và fence COMMITTED
+                N->>S: Kiểm lại object ngoài transaction, không recreate
+            end
+            alt Chứng minh finalize đã commit, object verified, đủ F02 và đúng delivery/channel
+                Note over N,Q: Chỉ xét ACK cho delivery hiện tại khi được cấp quyền, ACK UNKNOWN không dùng lại tag
+            else Không đủ bằng chứng hoặc mất channel
+                N->>N: HOLD, không ACK tag cũ, không takeover
+            end
+        end
+    end
+    Note over N,D: Giữ terminal fence, không TTL, release, reuse hay xóa
 ```
 
 ## SD-13 · Gate timeout và mất response
@@ -442,10 +493,10 @@ sequenceDiagram
 
 - **Mục đích:** chứng minh delivery độc lập với terminal transaction.
 - **Tiền điều kiện:** terminal Order + Outbox đã commit.
-- **Thành phần:** Outbox Publisher, RabbitMQ, Notification Inbox/Task.
+- **Thành phần:** Outbox Publisher, RabbitMQ, Notification Inbox/Task, quarantine, fence và kho object.
 - **Các bước cần quan sát:** mất confirm, mandatory return, redelivery, crash trước/sau Inbox commit và duplicate khác hash.
-- **Kết quả:** cùng eventId được publish lại; một Task logic; conflict quarantine; Order không đổi.
-- **Invariant:** ACK sau Inbox/Task commit; notification failure không rollback terminal.
+- **Kết quả:** cùng eventId được publish lại; không nhân đôi Task logic; conflict quarantine; raw vượt L không tạo Inbox/Task; Order không đổi.
+- **Invariant:** ACK theo đúng nhánh sau commit; với raw vượt L còn phải xác minh object và delivery/channel theo §14.4. Lỗi Notification không rollback terminal.
 - **AC:** AC-08.1–08.3, AC-11.2.
 
 ## 15. Quy tắc chung và điều kiện hoàn thành

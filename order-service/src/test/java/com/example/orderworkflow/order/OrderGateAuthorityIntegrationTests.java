@@ -1809,7 +1809,8 @@ class OrderGateAuthorityIntegrationTests {
                 .put("commandPayloadHash", intent.hash());
         body.put("attemptId", attempt == null ? null : attempt.toString()).put("resourceId", resource);
         boolean financial = PAYMENT.equals(source) && !java.util.Set.of("NO_EFFECT", "EFFECT_UNRESOLVED", "EFFECT_FOUND").contains(status);
-        body.put("reasonCode", "FAILED".equals(status) ? "DECLINED" : null)
+        body.put("reasonCode", "FAILED".equals(status) ? "DECLINED"
+                : "REJECTED".equals(status) ? "INSUFFICIENT_STOCK" : null)
                 .put("amount", financial ? "100.00" : null).put("currency", financial ? "VND" : null);
         return body;
     }
@@ -2160,9 +2161,32 @@ class OrderGateAuthorityIntegrationTests {
         if (timeout) assertThat(restarted.claimNext(lease)).isPresent();
     }
 
+    @Test
+    void verifiedReserveRejectionClaimsFailureWithoutCaptureOrTerminalEvent() throws Exception {
+        var f = createForwardOrder();
+        var reserve = forwardIntent(f, "RESERVE");
+        var runner = runnerAt(OWNER);
+        var handle = runner.claimNext(Duration.ofSeconds(30)).orElseThrow();
+        assertThat(handle.orderId()).isEqualTo(f.orderId());
+        assertThat(runner.runOnce(handle)).isEqualTo(Outcome.UNRESOLVED);
+        assertThat(persistence.findCurrentAttempt(f.orderId()).orElseThrow().attemptId()).isNull();
+        acceptForwardEvidence(f, reserve, INVENTORY, null, f.reservation(), "REJECTED",
+                json.createObjectNode().putNull("reservationId").put("orderId", f.orderId())
+                        .put("status", "REJECTED").putNull("reservedAt").put("reasonCode", "INSUFFICIENT_STOCK"));
+        assertThat(runner.runOnce(handle)).isEqualTo(Outcome.ADVANCED);
+        assertThat(jdbc.queryForObject("""
+                SELECT count(*) FROM orders o WHERE o.order_id=? AND o.status='COMPENSATING'
+                  AND NOT EXISTS (SELECT 1 FROM payment_attempts a JOIN payment_obligations p USING(obligation_id) WHERE p.order_id=o.order_id)
+                  AND NOT EXISTS (SELECT 1 FROM saga_intents i JOIN sagas s USING(saga_id) WHERE s.order_id=o.order_id AND i.operation='CAPTURE')
+                  AND NOT EXISTS (SELECT 1 FROM outbox_events WHERE aggregate_id=o.order_id)
+                """, Integer.class, f.orderId())).isOne();
+        assertThat(sagas.findAttempts(step(reserve))).hasSize(1);
+    }
+
     @ParameterizedTest
-    @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
-    void sendsOnlyAfterDurableAuthorizationAndWaitsForVerifiedEvidence(boolean expireBeforeConfirm) throws Exception {
+    @CsvSource({"false,false", "true,false", "false,true"})
+    void sendsOnlyAfterDurableAuthorizationAndWaitsForVerifiedEvidence(
+            boolean expireBeforeConfirm, boolean lostResponses) throws Exception {
         var f = createForwardOrder();
         var reserve = forwardIntent(f, "RESERVE");
         var stepId = step(reserve);
@@ -2206,6 +2230,14 @@ class OrderGateAuthorityIntegrationTests {
         server.createContext("/internal/v1/payments/captures", exchange -> {
             try (exchange) {
                 var request = json.readTree(exchange.getRequestBody());
+                if (lostResponses) {
+                    try {
+                        Thread.sleep(6000); // Exceed the real client's five-second deadline.
+                    } catch (InterruptedException interrupted) {
+                        Thread.currentThread().interrupt();
+                    }
+                    return;
+                }
                 var response = json.createObjectNode();
                 for (String field : java.util.List.of("orderId", "obligationId", "attemptId", "commandId", "amount", "currency")) {
                     response.set(field, request.get(field));
@@ -2221,6 +2253,7 @@ class OrderGateAuthorityIntegrationTests {
         server.createContext("/internal/v1/reservations/" + f.reservation() + "/commit", exchange -> {
             try (exchange) {
                 var request = json.readTree(exchange.getRequestBody());
+                if (lostResponses) return; // Close without a response after receiving COMMIT.
                 var body = json.writeValueAsBytes(json.createObjectNode().put("operation", "COMMIT")
                         .put("status", "COMMITTED").put("orderId", request.path("orderId").asText())
                         .put("reservationId", request.path("reservationId").asText())
@@ -2286,8 +2319,8 @@ class OrderGateAuthorityIntegrationTests {
             var stale = new Claim(UUID.randomUUID(), claim.generation(), claim.leaseUntil());
             assertThatThrownBy(() -> orchestrator.dispatch(captureStep, stale)).isInstanceOf(IllegalStateException.class);
             assertThat(sagas.findAttempts(captureStep)).isEmpty();
-            assertThat(driver.tick().action()).isEqualTo(Outcome.OBSERVED);
-            assertThat(driver.tick().slot()).isEqualTo(Slot.WAITING_EVIDENCE);
+            assertThat(driver.tick().action()).isEqualTo(lostResponses ? Outcome.UNRESOLVED : Outcome.OBSERVED);
+            assertThat(driver.tick().slot()).isEqualTo(lostResponses ? Slot.UNRESOLVED : Slot.WAITING_EVIDENCE);
             assertThat(persistence.findCurrentAttempt(f.orderId()).orElseThrow().attemptId()).isEqualTo(current.attemptId());
             assertThat(sagas.findAttempts(captureStep)).hasSize(1);
             acceptForwardEvidence(f, capture, PAYMENT, current.attemptId(), null, "IN_PROGRESS",
@@ -2301,9 +2334,23 @@ class OrderGateAuthorityIntegrationTests {
             assertThat(machine.confirm(f.orderId(), claim.token(), claim.generation()))
                     .isEqualTo(OrderStateMachine.Transition.REJECTED);
             var commit = forwardIntent(f, "COMMIT");
-            assertThat(driver.tick().action()).isEqualTo(Outcome.OBSERVED);
-            assertThat(driver.tick().slot()).isEqualTo(Slot.WAITING_EVIDENCE);
+            assertThat(driver.tick().action()).isEqualTo(lostResponses ? Outcome.UNRESOLVED : Outcome.OBSERVED);
+            assertThat(driver.tick().slot()).isEqualTo(lostResponses ? Slot.UNRESOLVED : Slot.WAITING_EVIDENCE);
             assertThat(sagas.findAttempts(step(commit))).hasSize(1);
+            if (lostResponses) {
+                assertThat(machine.confirm(f.orderId(), claim.token(), claim.generation()))
+                        .isEqualTo(OrderStateMachine.Transition.REJECTED);
+                assertThat(jdbc.queryForObject("""
+                        SELECT count(*) FROM orders o JOIN payment_obligations p USING(order_id)
+                        JOIN sagas s USING(order_id)
+                        WHERE o.order_id=? AND o.status='PENDING' AND s.status='RUNNING'
+                          AND p.successful_attempt_id=? AND p.status='SATISFIED' AND p.closed_at IS NULL
+                          AND NOT EXISTS (SELECT 1 FROM outbox_events WHERE aggregate_id=o.order_id)
+                          AND NOT EXISTS (SELECT 1 FROM saga_obligations b WHERE b.order_id=o.order_id
+                                          AND b.status='CLOSED')
+                        """, Integer.class, f.orderId(), current.attemptId())).isOne();
+                assertThat(sagas.findAttempts(captureStep)).hasSize(1);
+            }
             var commitResult = json.createObjectNode().put("commitId", json.readTree(commit.payload()).get("commitId").asText());
             acceptForwardEvidence(f, commit, INVENTORY, null, f.reservation(), "COMMITTED",
                     commitResult);

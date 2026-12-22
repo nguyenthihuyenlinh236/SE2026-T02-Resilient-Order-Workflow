@@ -502,6 +502,15 @@ Tạo Order luôn lưu phản hồi `202` ban đầu để replay; client lấy 
 
 Insert Inbox và tạo 0..N Notification Task trong cùng local transaction; rollback cả hai nếu xử lý lỗi. processed_at đánh dấu xử lý event vào storage, không phải gửi Task thành công. Hash payload không chứa chính payloadHash; envelope hash bao gồm payloadHash đã xác minh và không chứa chính envelope_dedupe_hash. Chỉ ACK sau commit. Event trùng cùng hash được bỏ qua; khác hash bị cách ly và cảnh báo. Không đánh dấu processed trước khi tác dụng nội bộ commit. Tác dụng bên ngoài như gửi thông báo cần idempotency phía nhận; không cam kết exactly-once xuyên hệ thống.
 
+**Quarantine ngoài DB.** L là giới hạn inline theo cấu hình. Xem §14.4 và
+[SD-12](11-sequence-diagrams.md#sd-12--rabbitmq-hoặc-notification-gián-đoạn) cho nhánh vượt L.
+
+Đối với raw vượt L, không dispatch nghiệp vụ, không tạo Inbox/Task. Giữ nguyên bytes
+và tách eventId trong body khỏi messageId của broker theo API14 §8.2 và F02.
+Chỉ xét ACK sau khi xác nhận finalize đã commit đúng lần ghi, kiểm chứng object bền vững
+và delivery vẫn thuộc đúng channel đang sống. Khi không đủ bằng chứng, pause và giữ
+unacked. Không dùng W để gộp delivery. Không thay quy tắc hai hash và giao dịch Inbox/Task.
+
 ## 8. Transaction, cạnh tranh và Idempotency
 
 ### 8.1. Tạo Order
@@ -873,6 +882,88 @@ Notification module sở hữu `notification_db` (hoặc schema riêng chỉ Not
 Inbox + Task commit cùng transaction trước ACK. Task worker claim/lease/retry độc lập broker redelivery; crash sau ACK vẫn phục hồi Task. Cùng consumer/eventId và cả hai hash replay không thêm Task; khác hash vào quarantine. Retention chỉ xóa khi dedupe window hết, Task final và không điều tra.
 
 Quarantine inline raw bytes chỉ đến giới hạn cấu hình; lớn hơn phải ghi nguyên vẹn vào blob/object storage bền vững, mã hóa và lưu `raw_body_ref+checksum+size` trong cùng durability boundary trước ACK. Metadata AMQP cần thiết được redaction, quyền đọc theo least privilege và audit; không cắt body rồi coi là đã lưu. Nếu storage/quarantine transaction lỗi, consumer pause và không ACK.
+
+#### Admission cho quarantine ngoài DB
+
+[CR-H06-64-01](../quality/issue-64/admission-change-request.md) xác định mô hình đích.
+Chỉ áp dụng trong môi trường cô lập, mặc định tắt. Chưa cấp quyền bật external ACK.
+Các đường ghi liên quan chỉ chấp nhận READ COMMITTED và từ chối mức cô lập khác.
+
+**Mô hình.** Thêm bảng private `notification.quarantine_admission` do migrator sở hữu.
+Các trường bắt buộc trừ event_id. Không cấp quyền bảng cho app.
+
+| Trường | Bất biến |
+|---|---|
+| write_identity | text PK, W đầy đủ 64 hex thường theo F02, bất biến |
+| quarantine_id | uuid UNIQUE, derive 16 byte đầu W, version 8 và variant 10xx |
+| locator | text UNIQUE, derive chính xác qobj/v1/{W}.bin, namespace độc quyền |
+| write_attempt_id | uuid UNIQUE ngẫu nhiên mới của delivery, tách khỏi W và AAD, không cho lấy lại |
+| binding bất biến | fingerprint SHA-256, byte_size bigint dương, event_id nullable đúng status, stable JSONB F02 gồm consumer, tuple có kiểu, digest và quan hệ broker, key_id, format_version 2. Giữ wire case, không fallback broker. |
+| state và audit | RESERVED với reserved_at, committed_at NULL. Chỉ chuyển một lần sang COMMITTED và điền committed_at. Lưu terminal fence, không TTL, release, reuse, chuyển chủ hay xóa. |
+
+**Thẩm quyền.** Chỉ cấp EXECUTE đúng chữ ký admit, finalize và helper kiểm fence cho từng role được duyệt, revoke PUBLIC
+cùng transaction, SQL tĩnh, định danh schema đầy đủ, search_path cố định pg_catalog, pg_temp.
+Role finalize riêng NOLOGIN chỉ có quyền tối thiểu để khóa/đọc binding, INSERT ref và
+chuyển trạng thái. App không là thành viên, không SET ROLE, không tự thay guard.
+Guard của mọi INSERT vào quarantine chạy `SECURITY INVOKER`. Guard kiểm tra effective
+role (`current_user`) trước khi gọi helper. Nếu `raw_body_ref` khác NULL, chỉ đường
+finalize của role riêng với reservation chính xác được ghi. Từ chối direct INSERT cả
+khi đổi UUID, reason, namespace, metadata hoặc đặt session flag. Không chuyển quyết định
+này vào helper đặc quyền. Chặn UPDATE/DELETE và writer ngoài quy trình, kể cả import/restore
+khi đang phục vụ.
+
+**Inline và quyền đọc fence.** Giữ XOR cũ. Guard không đọc trực tiếp bảng admission.
+Helper `SECURITY DEFINER` chỉ nhận UUID của row và trả boolean cho biết có fence
+RESERVED hoặc COMMITTED hay không. Không trả trạng thái cụ thể, row, binding hay token.
+Owner riêng NOLOGIN chỉ cần USAGE schema và SELECT cột `quarantine_id` trên bảng private
+vì mọi fence đều được giữ. Dùng SQL tĩnh, tên bảng đầy đủ schema và
+`search_path = pg_catalog, pg_temp`. Revoke PUBLIC và cấp `notification_app` chỉ EXECUTE
+đúng chữ ký helper trong cùng transaction. App không được SELECT bảng hoặc SET ROLE
+sang owner. Kết quả helper gọi riêng không cấp quyền ghi và không thay thế guard.
+
+**Snapshot sau khóa.** Với READ COMMITTED, guard inline và R đều lấy cùng advisory
+lock cấp transaction theo UUID, giữ tới commit/rollback. Sau khi lấy được khóa, guard
+gọi helper bằng statement riêng. Guard và helper dùng VOLATILE để truy vấn fence thấy
+snapshot mới sau khi chờ, không dùng snapshot của INSERT bên ngoài, kết quả trước khóa
+hoặc gộp lấy khóa và đọc trong một statement. Chỉ cho inline đi tiếp khi helper trả
+false. Có fence, NULL, lỗi, timeout hoặc không bảo đảm snapshot mới thì từ chối.
+
+**R — nhận quyền.** READ COMMITTED, lock_timeout và statement_timeout hữu hạn.
+Dùng chung transaction advisory lock theo UUID dẫn xuất (inline dùng UUID row), kể cả khi
+chưa có row. Va chạm khóa chỉ làm tăng chờ. Sau khóa, R dùng statement mới trong
+hàm VOLATILE để kiểm tra fence, ref lịch sử theo UUID **hoặc** full W **hoặc**
+locator kể cả khác PK, token đã dùng và tính hợp lệ namespace. Không chứng minh sạch,
+timeout hoặc conflict thì HOLD chung. Nếu sạch, INSERT RESERVED. Chỉ owner sống nhận
+xác nhận commit của lần cấp mới mới được I/O. Rollback chắc chắn trước cấp quyền cho
+phép tranh lại bằng attempt mới. R UNKNOWN không publish, không cấp lại, không dùng probe
+ref làm bằng chứng reservation.
+
+**Ngoài transaction.** Chỉ owner trên bắt đầu một lần. Locator có sẵn bất ngờ thì HOLD.
+Ghi ciphertext v2 vào temp độc quyền, force, close, publish create-only không overwrite,
+sync thư mục, mở lại đúng phiên bản cuối. Kiểm tag/AAD, W, key, format, plaintext nguyên
+bytes, fingerprint và size. Không giữ khóa DB qua I/O. Nếu publish chưa rõ, chỉ đối soát
+read-only và xác nhận sync cho cùng attempt còn bằng chứng. Không publish lần hai.
+Giữ temp/object khi crash. Thiếu key, sai binding, mất object hoặc stale writer thì HOLD.
+
+**F — chốt.** READ COMMITTED, cùng khóa và timeout như R. Khóa row RESERVED, kiểm lại
+owner, token, toàn bộ binding và bằng chứng read-back. INSERT đúng một ref bất biến
+(OVERSIZED, ciphertext NULL, hai business hash NULL, metadata oversized_fixture_v1)
+và chuyển đúng một fence COMMITTED trong cùng transaction. Sai số row hoặc lỗi rollback
+toàn bộ, object vẫn được bảo vệ. F UNKNOWN kết thúc transaction cũ, probe bằng transaction
+mới. 0 chỉ NOT_CONFIRMED, không tạo lại object. 1 chỉ xác nhận tuple/token khớp tại
+snapshot. Phải có bằng chứng đường finalize độc quyền và fence COMMITTED tương ứng,
+kiểm lại object ngoài transaction và đủ F02 trước khi xét ACK đúng channel/delivery.
+Chỉ thử lại F cùng token nếu owner còn sống, xác nhận RESERVED và object còn verified,
+tối đa hai lượt F tổng cộng. Chưa rõ thì HOLD. LIMIT_UNVERIFIED luôn HOLD.
+ACK UNKNOWN, mất token/channel, crash sau commit hoặc redelivery không ACK tag cũ,
+không takeover, không ACK chỉ vì W trùng. DB không thể vô hiệu hóa writer filesystem cũ.
+
+**Chuyển đổi và phục hồi.** Trước khi mở đường ghi, cô lập mọi writer cũ ở DB và
+storage. Đối soát cùng mốc namespace, ref legacy kể cả khác UUID, toàn bộ lịch sử
+fence, object/version, key và quyền. Không suy COMMITTED từ ref cũ. Khi restore lệch
+hoặc chưa loại trừ writer cũ, giữ OFF, pause và bảo vệ dữ liệu. Rollback ứng dụng
+không được gỡ guard, xóa fence, ref, object hay audit. Mọi giới hạn policy còn TBD
+giữ nguyên. Xem [điều kiện chuyển đổi và rollback](../quality/issue-64/admission-change-request.md#impact-chuyển-đổi-và-rollback).
 
 ### 14.5. Transaction SQL chuẩn
 

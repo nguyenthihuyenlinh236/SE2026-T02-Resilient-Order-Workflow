@@ -175,6 +175,7 @@ class OrdinaryRecoveryWorkerIntegrationTests {
         var entered = new CountDownLatch(1);
         var release = new CountDownLatch(1);
         var thread = new AtomicReference<Thread>();
+        var lane = new AtomicReference<java.util.concurrent.ScheduledExecutorService>();
         var calls = new AtomicInteger();
         when(delegate.runPage(null, 20, 1, LEASE, Map.of(), Map.of())).thenAnswer(call -> {
             calls.incrementAndGet();
@@ -186,12 +187,17 @@ class OrdinaryRecoveryWorkerIntegrationTests {
         context(delegate).run(context -> {
             var worker = context.getBean(OrdinaryRecoveryWorker.class);
             assertThat(entered.await(10, TimeUnit.SECONDS)).isTrue();
+            lane.set((java.util.concurrent.ScheduledExecutorService)
+                    org.springframework.test.util.ReflectionTestUtils.getField(worker, "scheduler"));
             assertThat(thread.get().getName()).startsWith("order-ordinary-recovery-");
             assertThat(context).doesNotHaveBean(org.springframework.scheduling.TaskScheduler.class);
             worker.tick();
             assertThat(calls).hasValue(1);
             release.countDown();
         });
+        // Executor termination is published before the last platform thread returns from run().
+        assertThat(lane.get().isTerminated()).isTrue();
+        thread.get().join(1_000);
         assertThat(thread.get().isAlive()).isFalse();
         assertThat(calls).hasValue(1);
     }
