@@ -33,8 +33,7 @@ final class EvidenceProofVerifier {
             var proof = CanonicalJson.object(json, wire);
             var projection = proof.deepCopy();
             projection.remove(List.of("commandKey", "result", "closure", "tombstone"));
-            if (proof.size() != 20 || proof.get("result") == null || !(proof.get("result") instanceof ObjectNode result)
-                    || !proof.path("closure").isNull() || !proof.path("tombstone").isNull()
+            if (proof.size() != 20 || !proof.has("result") || !proof.has("closure") || !proof.has("tombstone")
                     || !proof.path("commandKey").isTextual()
                     || !KEY.matcher(proof.path("commandKey").textValue()).matches()
                     || projection.size() != 16 || !projection.path("evidenceHash").isTextual()) throw invalid();
@@ -45,11 +44,51 @@ final class EvidenceProofVerifier {
                 throw new OrderException(400, "INVALID_PAYLOAD_HASH", "Owner proof Evidence hash does not match");
             }
             if (!CanonicalJson.encode(expected).equals(CanonicalJson.encode(projection))) throw invalid();
+            if (Set.of("EFFECT_FOUND","EFFECT_UNRESOLVED","NO_EFFECT").contains(facts.status()))
+                return closure(json, facts, proof);
+            if (!(proof.get("result") instanceof ObjectNode result)
+                    || !proof.path("closure").isNull() || !proof.path("tombstone").isNull()) throw invalid();
             validateResult(facts, result);
             return new JournalSnapshot(facts, proof.path("commandKey").textValue(), result, null, null);
         } catch (IOException | IllegalArgumentException | DateTimeParseException malformed) {
             throw invalid();
         }
+    }
+
+    private static JournalSnapshot closure(ObjectMapper json, Facts f, ObjectNode proof) {
+        var c = proof.path("closure");
+        if (!proof.path("result").isNull() || !c.isObject() || c.size()!=6
+                || !c.has("closedAt") || !c.has("effectId") || !c.path("closureKey").isTextual()
+                || !KEY.matcher(c.path("closureKey").asText()).matches()
+                || !c.path("closureRequestHash").isTextual()
+                || !c.path("closureRequestHash").asText().matches("[0-9a-f]{64}")
+                || !c.path("generation").isIntegralNumber() || !c.path("generation").canConvertToLong()
+                || c.path("generation").longValue()<1) throw invalid();
+        requireIdentifier(c.path("closureId"));
+        long generation=c.path("generation").longValue();
+        boolean unresolved="EFFECT_UNRESOLVED".equals(f.status());
+        boolean found="EFFECT_FOUND".equals(f.status());
+        if (unresolved != c.path("closedAt").isNull() || found == c.path("effectId").isNull()) throw invalid();
+        if (found) requireIdentifier(c.path("effectId"));
+        String closed=c.path("closedAt").asText(null);
+        if (!unresolved && !closed.endsWith("Z")) throw invalid();
+        var journal=new SagaPersistenceRepository.ClosureJournal(c.path("closureId").asText(),
+                c.path("closureKey").asText(), generation, unresolved ? null : Instant.parse(closed),
+                c.path("effectId").asText(null));
+        var tombstone=proof.path("tombstone");
+        OrderEvidenceIntake.Tombstone verified=null;
+        if ("NO_EFFECT".equals(f.status())) {
+            var expected=json.createObjectNode();
+            for (String field : List.of("intentId","commandId","attemptId","resourceId","commandPayloadHash"))
+                expected.set(field,proof.get(field));
+            expected.put("closedGeneration",generation);
+            if (!tombstone.path("closedGeneration").isIntegralNumber()
+                    || !CanonicalJson.encode(expected).equals(CanonicalJson.encode(tombstone))) throw invalid();
+            verified=new OrderEvidenceIntake.Tombstone(f.intentId(),f.commandId(),f.attemptId(),
+                    f.resourceId(),f.commandPayloadHash(),generation);
+        } else if (!tombstone.isNull()) throw invalid();
+        return new JournalSnapshot(f,proof.get("commandKey").asText(),null,journal,verified,
+                c.path("closureRequestHash").asText());
     }
 
     private static void validateResult(Facts facts, ObjectNode result) {
