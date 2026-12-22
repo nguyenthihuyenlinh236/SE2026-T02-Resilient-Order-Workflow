@@ -48,9 +48,14 @@ PROJECTIONS = {
     },
     "notification": {
         "inbox": """SELECT inbox_id, consumer_name, event_id, event_type, payload_hash,
-                    disposition FROM notification.inbox_messages""",
-        "tasks": """SELECT inbox_id, task_id, notification_id, status, attempt_count
+                    schema_version, envelope_dedupe_hash, disposition, xmin::text AS write_xid
+                    FROM notification.inbox_messages""",
+        "tasks": """SELECT inbox_id, task_id, notification_id, notification_type, channel,
+                    payload_snapshot::text AS snapshot, status, attempt_count, provider_reference,
+                    xmin::text AS write_xid
                     FROM notification.notification_tasks""",
+        "attempts": """SELECT task_id, sequence_no, outcome, started_at, finished_at
+                       FROM notification.notification_attempts""",
         "receipts": """SELECT notification_id, receipt_id, snapshot_fingerprint
                        FROM notification.notification_provider_receipts""",
     },
@@ -65,7 +70,7 @@ def plan(seed, quantity):
     return dict(seed=seed, quantity=quantity, queue=QUEUE, status="NOT_RUN",
                 projections={db: list(queries) for db, queries in PROJECTIONS.items()},
                 hp1=[evidence.capture_commit_assertions.__name__, evidence.hp1.__name__],
-                hp2=[evidence.hp2.__name__])
+                hp2=[evidence.hp2_delivery.__name__, evidence.hp2.__name__])
 
 
 def database(env, service):
