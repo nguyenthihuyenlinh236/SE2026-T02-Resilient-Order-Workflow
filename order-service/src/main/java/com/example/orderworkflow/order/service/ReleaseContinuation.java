@@ -48,6 +48,9 @@ public final class ReleaseContinuation {
                   AND s.lease_until>clock_timestamp() AND s.status='COMPENSATING'
                   AND st.step_id=? AND i.intent_id=? AND i.operation='RELEASE' AND i.command_id=?
                   AND i.idempotency_key=? AND i.payload_hash=?
+                  AND st.retry_in_flight IS NULL AND st.retry_waiter IS NULL
+                  AND (b.status='OPEN' OR (b.status='CLOSED' AND NOT EXISTS (
+                      SELECT FROM saga_obligations pending WHERE pending.saga_id=s.saga_id AND pending.status='OPEN')))
                 LIMIT 2
                 """, (rs, n) -> new Hint(rs.getObject(1, UUID.class), rs.getBoolean(2), rs.getBoolean(3)),
                 scope.orderId(), scope.sagaId(), scope.branch().name(), claim.token(), claim.generation(),
