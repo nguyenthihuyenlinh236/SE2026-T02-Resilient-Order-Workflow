@@ -55,17 +55,17 @@ try {
   const cookie = await session();
   assert.ok(cookie?.secure && cookie.httpOnly);
   stage = 'checkout';
-  // Hold the first status request until the PENDING screen is recorded.
-  const pending = Promise.withResolvers();
-  await page.route(origin + '/api/v1/orders/*', async route => {
-    await pending.promise;
-    await route.abort('failed');
-  }, { times: 1 });
+  // Observe one real owner read before interrupting exactly one subsequent poll.
+  const initialRead = page.waitForResponse(r => r.url().startsWith(origin + '/api/v1/orders/'));
   const submission = await checkout(page, capture);
   const { orderId } = submission.admission;
   const url = origin + '/api/v1/orders/' + orderId;
   process.stdout.write(JSON.stringify(submission) + '\n');
-  pending.resolve();
+  const initial = await initialRead;
+  assert.equal(initial.url(), url);
+  assert.equal(initial.status(), 200);
+  assert.equal((await initial.json()).status, 'PENDING');
+  await page.route(url, route => route.abort('failed'), { times: 1 });
   const resume = page.getByRole('button', { name: 'Tải lại trạng thái' });
   await resume.waitFor();
   assert.ok(!(await page.locator('#screen').innerText()).includes('CONFIRMED'));
