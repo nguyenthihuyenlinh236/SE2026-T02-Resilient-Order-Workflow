@@ -14,9 +14,8 @@ export function validSnapshot(order, id) {
         && attempt.status === 'FAILED' && attempt.retryable === true)));
 }
 
-export function createCoordinator({ request, key = () => crypto.randomUUID(), onExpired = () => {},
+export function createCoordinator({ request, pendingByPrincipal = new Map(), key = () => crypto.randomUUID(), onExpired = () => {},
   onOrder = () => {}, onReadError = () => {}, interval = 2000 }) {
-  const pendingByPrincipal = new Map();
   let session;
   let scope = new AbortController();
   let read;
