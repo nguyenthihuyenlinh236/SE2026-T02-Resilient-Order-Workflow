@@ -19,6 +19,7 @@ import org.springframework.transaction.annotation.Transactional;
 @Service
 @ConditionalOnProperty(name="inventory.closure.owner-enabled", havingValue="true")
 public class InventoryClosureService {
+    private static final com.fasterxml.jackson.databind.ObjectMapper JSON = new com.fasterxml.jackson.databind.ObjectMapper();
     private final JdbcTemplate jdbc;
     private final InventoryRepository repository;
     private final InventoryClosureBindings bindings;
@@ -91,13 +92,38 @@ public class InventoryClosureService {
     }
 
     private JsonNode latestProof(Binding b) {
-        var versions=jdbc.queryForList("""
-            SELECT resource_version FROM inventory_closure_proof_versions
-            WHERE closure_id=? ORDER BY resource_version DESC LIMIT 1
-            """,BigDecimal.class,b.closureId());
-        if (versions.size()!=1) throw unavailable();
-        return proofs.findExact(b.originalIntentId(),versions.get(0).toBigIntegerExact(),b.operation(),
-                b.originalCommandId()).orElseThrow(InventoryClosureService::unavailable);
+        // Current replay must agree with current journal state; historical GET is separate.
+        var rows=jdbc.queryForList("""
+            SELECT p.resource_version, p.evidence_id, p.generation,
+                   v.evidence_id AS indexed_evidence
+            FROM inventory_closure_proof_versions p
+            LEFT JOIN inventory_proof_versions v
+              ON v.intent_id=? AND v.resource_version=p.resource_version
+             AND v.command_id=? AND v.operation=? AND v.resource_id=?
+            WHERE p.closure_id=? ORDER BY p.resource_version DESC LIMIT 1
+            """,b.originalIntentId(),b.originalCommandId(),b.operation(),b.resourceId(),b.closureId());
+        if (rows.size()!=1) throw unavailable();
+        var row=rows.get(0);
+        if (!Objects.equals(row.get("evidence_id"),row.get("indexed_evidence"))) throw unavailable();
+        try {
+            var version=((BigDecimal)row.get("resource_version")).toBigIntegerExact();
+            var proof=proofs.findExact(b.originalIntentId(),version,b.operation(),b.originalCommandId())
+                    .orElseThrow(InventoryClosureService::unavailable);
+            var original=new CommandIdentity(b.operation(),b.orderId(),b.resourceId(),
+                    b.originalCommandId().toString(),b.originalIntentId().toString(),b.originalKey(),
+                    b.originalHash(),b.hashVersion());
+            var current=closures.find(b.closureId(),original,b.closureHash())
+                    .orElseThrow(InventoryClosureService::unavailable);
+            if (((Number)row.get("generation")).longValue()!=current.closure().generation()) throw unavailable();
+            var expected=new com.example.orderworkflow.inventory.InventoryClosureProjection(original,
+                    (String)row.get("evidence_id"),version,java.time.Instant.parse(proof.required("observedAt").asText()))
+                    .closure(current);
+            // Normalize Jackson integer node types through the same JSON read path as persisted proof.
+            if (!JSON.readTree(expected.toString()).equals(proof)) throw unavailable();
+            return proof;
+        } catch (Exception invalidHistory) {
+            throw unavailable();
+        }
     }
 
     private Outcome observe(Binding b) {
