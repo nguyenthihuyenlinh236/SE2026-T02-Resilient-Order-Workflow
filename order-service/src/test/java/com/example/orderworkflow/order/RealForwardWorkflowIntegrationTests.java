@@ -56,21 +56,26 @@ class RealForwardWorkflowIntegrationTests {
 
     @Test
     void realCreateReserveCaptureCommitConfirm(@TempDir(cleanup = CleanupMode.ON_SUCCESS) Path temp) throws Exception {
-        workflow(temp, true, false);
+        workflow(temp, true, false, false);
     }
 
     @Test
     void runningDispatcherDiscoversFreshCreateAndConfirmsWithoutTakeover(
             @TempDir(cleanup = CleanupMode.ON_SUCCESS) Path temp) throws Exception {
-        workflow(temp, false, false);
+        workflow(temp, false, false, false);
     }
 
     @Test
     void autonomousThreeServices(@TempDir(cleanup = CleanupMode.ON_SUCCESS) Path temp) throws Exception {
-        workflow(temp, false, true);
+        workflow(temp, false, true, false);
     }
 
-    private void workflow(Path temp, boolean restart, boolean autonomous) throws Exception {
+    @Test
+    void autonomousLostReceiptAndCrash(@TempDir(cleanup = CleanupMode.ON_SUCCESS) Path temp) throws Exception {
+        workflow(temp, false, true, true);
+    }
+
+    private void workflow(Path temp, boolean restart, boolean autonomous, boolean fault) throws Exception {
         Path root = Path.of("..").toAbsolutePath().normalize();
         var env = new java.util.HashMap<String, String>();
         for (String service : List.of("order", "inventory", "payment")) {
@@ -97,6 +102,7 @@ class RealForwardWorkflowIntegrationTests {
             }
             env.put("SERVER_SSL_KEYSTORE", store.toUri().toString());
             env.put("AUTONOMOUS_FIXTURE", "true");
+            if (fault) env.put("FAULT_FIXTURE", "true");
         }
         var keyStore = KeyStore.getInstance("PKCS12");
         try (var in = Files.newInputStream(Path.of(URI.create(env.get("SERVER_SSL_KEYSTORE"))))) {
@@ -140,7 +146,7 @@ class RealForwardWorkflowIntegrationTests {
             // Never expose unrelated @Configuration classes to the Boot application scan.
             Path loader = temp.resolve("loader");
             for (Class<?> type : List.of(RealForwardWorkflowIntegrationTests.class, Driver.class,
-                    OwnerDriver.class, AutonomousForwardFixture.class)) {
+                    OwnerDriver.class, AutonomousForwardFixture.class, ForwardFaultServer.class)) {
                 String resource = type.getName().replace('.', '/') + ".class";
                 Path target = loader.resolve(resource);
                 Files.createDirectories(target.getParent());
@@ -161,8 +167,8 @@ class RealForwardWorkflowIntegrationTests {
             var log = temp.resolve("workflow.log");
             var process = launcher.redirectErrorStream(true).redirectOutput(log.toFile()).start();
             try (AutoCloseable cleanup = () -> stop(process)) {
-                if (!process.waitFor(240, TimeUnit.SECONDS)) {
-                    throw new AssertionError("Forward fixture exceeded 240 seconds, logs at " + temp);
+                if (!process.waitFor(fault ? 360 : 240, TimeUnit.SECONDS)) {
+                    throw new AssertionError("Forward fixture exceeded deadline, logs at " + temp);
                 }
                 // Emit only our allowlisted observations; service logs stay in the fixture directory.
                 try (var lines = Files.lines(log)) {
@@ -289,6 +295,8 @@ class RealForwardWorkflowIntegrationTests {
 
     public static final class Driver {
         private final Map<String, String> env = System.getenv();
+        private Process server;
+        private final boolean fault = "true".equals(env.get("FAULT_FIXTURE"));
         private final boolean autonomous = "true".equals(env.get("AUTONOMOUS_FIXTURE"));
         private final HttpClient http = HttpClient.newBuilder().connectTimeout(HTTP).build();
         private final List<Process> owners = new ArrayList<>();
@@ -337,8 +345,11 @@ class RealForwardWorkflowIntegrationTests {
             // The isolated owner boot needs an exact cohort. Leave one polling interval for each
             // owner to start, and independently assert readiness before its first effect.
             try (AutoCloseable cleanup = this::stopOwners;
-                    var context = startDispatcher(inventoryOrigin, paymentOrigin, 0)) {
-                var orderOrigin = origin(((ServletWebServerApplicationContext) context).getWebServer().getPort());
+                    AutoCloseable serverCleanup = () -> { if (server != null) stop(server); };
+                    var context = fault ? SpringApplication.run(OrderServiceApplication.class)
+                            : startDispatcher(inventoryOrigin, paymentOrigin, 0)) {
+                var orderOrigin = fault ? startServer(inventoryOrigin, paymentOrigin, 0)
+                        : origin(((ServletWebServerApplicationContext) context).getWebServer().getPort());
                 var db = context.getBean(JdbcTemplate.class);
                 verifyDatabase(db, env.get("SPRING_DATASOURCE_URL"), "test");
                 final String orderId;
@@ -371,7 +382,7 @@ class RealForwardWorkflowIntegrationTests {
                 if (restart) {
                     orderId = abandoned.orderId();
                 } else {
-                    assertThat(context.getBean("forwardDispatcher", org.springframework.context.SmartLifecycle.class).isRunning()).isTrue();
+                    if (!fault) assertThat(context.getBean("forwardDispatcher", org.springframework.context.SmartLifecycle.class).isRunning()).isTrue();
                     orderId = create(orderOrigin, db, json, context.getBean(PasswordEncoder.class));
                 }
                 var inventoryClient = new ForwardHttpClient(inventoryOrigin, env.get("INVENTORY_INTERNAL_ORDER_TOKEN"),
@@ -504,14 +515,16 @@ class RealForwardWorkflowIntegrationTests {
                                 Long.class, orderId)).isEqualTo(dispatchGeneration);
                         System.out.println("forward45 waiting for original COMMIT Evidence; no resend");
                     }
+                    if (fault) crashAndRecover(db, inventory, inventoryOrigin, paymentOrigin, orderOrigin, orderId, claim);
                     var envelope = evidence(json, resumedDb, inventory, orderOrigin, inventoryOrigin,
                             commit, "inventory", "COMMITTED");
+                    JsonNode terminal = autonomous && !fault ? poll(orderOrigin, json, orderId) : null;
                     await("autonomous Confirm", () -> "CONFIRMED".equals(resumedDb.queryForObject(
                             "SELECT status FROM orders WHERE order_id=?", String.class, orderId)));
                     assertThat(resumedDb.queryForObject("""
                             SELECT count(*) FROM orders o JOIN sagas s USING(order_id)
                             JOIN outbox_events e ON e.aggregate_id=o.order_id
-                            WHERE o.order_id=? AND o.status='CONFIRMED' AND o.updated_at<o.expire_at
+                            WHERE o.order_id=? AND o.status='CONFIRMED' AND o.confirmed_at<o.expire_at
                               AND s.status='COMPLETED' AND e.event_type='OrderConfirmed'
                               AND o.xmin=s.xmin AND s.xmin=e.xmin
                             """, Integer.class, orderId)).isOne();
@@ -530,17 +543,49 @@ class RealForwardWorkflowIntegrationTests {
                     System.out.printf("forward45 CONFIRMED trace=%s order=%s debit=1 stock=%s outbox=1%n",
                             TRACE, orderId, stock);
                     assertThat(resumedDb.queryForObject("SELECT generation FROM sagas WHERE order_id=?",
-                            Long.class, orderId)).isEqualTo(restart ? dispatchGeneration + 1 : dispatchGeneration);
-                    if (autonomous) {
-                        String[] orderTables = {"orders", "sagas", "saga_steps", "saga_attempts", "saga_intents",
+                            Long.class, orderId)).isEqualTo(restart || fault ? dispatchGeneration + 1 : dispatchGeneration);
+                    if (fault) {
+                        assertThat(resumedDb.queryForObject("SELECT updated_at>=? FROM orders WHERE order_id=?",
+                                Boolean.class, java.sql.Timestamp.from(claim.leaseUntil()), orderId)).isTrue();
+                        System.out.println("forward45 generation=2 Confirm after original lease expiry");
+                    }
+                    if (autonomous && !fault) {
+                        verifyEvent(db, json, orderId);
+                        assertThat(terminal.path("currentAttemptId").asText()).isEqualTo(attempt.attemptId().toString());
+                        assertThat(terminal.path("obligationId").asText()).isEqualTo(attempt.obligationId().toString());
+                        assertThat(terminal.path("attempts").size()).isOne();
+                        assertThat(terminal.at("/attempts/0/status").asText()).isEqualTo("SUCCEEDED");
+                        assertThat(terminal.at("/attempts/0/attemptId").asText()).isEqualTo(attempt.attemptId().toString());
+                        assertThat(count(db, "orders")).isOne();
+                        assertThat(count(db, "sagas")).isOne();
+                        assertThat(count(db, "payment_attempts")).isOne();
+                        assertThat(count(payment, "payment_attempts")).isOne();
+                        assertThat(count(db, "saga_intents")).isEqualTo(3);
+                        assertThat(count(db, "gate_invocations")).isEqualTo(3);
+                        String[] orderTables = {"order_idempotency", "order_items", "payment_obligations", "orders", "sagas", "saga_steps", "saga_attempts", "saga_intents",
                                 "gate_invocations", "payment_attempts", "verified_evidence", "outbox_events"};
-                        String[] inventoryTables = {"inventory", "reservations", "inventory_operations",
+                        String[] inventoryTables = {"inventory_proof_versions", "reservation_items", "inventory", "reservations", "inventory_operations",
                                 "inventory_journal_proof_history", "inventory_evidence_delivery"};
-                        String[] paymentTables = {"mock_accounts", "payment_ledger", "operation_journal",
+                        String[] paymentTables = {"payment_attempts", "payment_obligations", "payment_proof_versions",
+                                "mock_accounts", "payment_ledger", "operation_journal",
                                 "payment_journal_proof_history", "payment_evidence_delivery"};
                         var ordersBefore = snapshot(db, orderTables);
                         var inventoryBefore = snapshot(inventory, inventoryTables);
                         var paymentBefore = snapshot(payment, paymentTables);
+                        var replay = request(ownerBrowser, orderOrigin, json, "", createPayload, ownerCsrf, 202, null);
+                        assertThat(replay).isEqualTo(accepted);
+                        assertThat(ordersBefore.equals(snapshot(db, orderTables))).as("Order replay").isTrue();
+                        assertThat(inventoryBefore.equals(snapshot(inventory, inventoryTables))).as("Stock replay").isTrue();
+                        assertThat(paymentBefore.equals(snapshot(payment, paymentTables))).as("Debit replay").isTrue();
+                        request(ownerBrowser, orderOrigin, json, "", createPayload.replace("quantity\":2", "quantity\":3"),
+                                ownerCsrf, 409, "IDEMPOTENCY_KEY_CONFLICT");
+                        request(foreignBrowser, orderOrigin, json, "/" + orderId, null, null, 403, "ORDER_ACCESS_DENIED");
+                        request(http, orderOrigin, json, "/" + orderId, null, null, 401, "UNAUTHENTICATED");
+                        request(ownerBrowser, orderOrigin, json, "/H08-MISSING", null, null, 404, "ORDER_NOT_FOUND");
+                        assertThat(readOrder(orderOrigin, json, orderId)).isEqualTo(terminal);
+                        System.out.printf("forward45 GET=CONFIRMED replay=202 conflict=409 foreign=403 anonymous=401 "
+                                + "absent=404 attempt=%s obligation=%s balance=300.00 VND%n",
+                                attempt.attemptId(), attempt.obligationId());
                         context.close();
                         try (var fresh = startDispatcher(inventoryOrigin, paymentOrigin, orderOrigin.getPort())) {
                             var reopened = fresh.getBean(JdbcTemplate.class);
@@ -552,7 +597,7 @@ class RealForwardWorkflowIntegrationTests {
                             assertThat(ordersBefore.equals(snapshot(reopened, orderTables))).as("Order stable").isTrue();
                             assertThat(inventoryBefore.equals(snapshot(inventory, inventoryTables))).as("Stock stable").isTrue();
                             assertThat(paymentBefore.equals(snapshot(payment, paymentTables))).as("Debit stable").isTrue();
-                            System.out.println("forward45 autonomous Order restart unchanged across 19 tables");
+                            System.out.println("forward45 autonomous Order restart unchanged across business tables");
                         }
                     }
                 }
@@ -560,17 +605,28 @@ class RealForwardWorkflowIntegrationTests {
         }
 
         private static List<String> snapshot(JdbcTemplate db, String... tables) {
-            var rows = new ArrayList<String>();
-            for (String table : tables) {
-                rows.add(table);
-                rows.addAll(db.queryForList("SELECT to_jsonb(t)::text FROM " + table + " t ORDER BY 1", String.class));
-            }
-            return rows;
+            // One read-only transaction per pinned database. No cross-database atomicity implied.
+            var tx = new org.springframework.transaction.support.TransactionTemplate(
+                    new org.springframework.jdbc.datasource.DataSourceTransactionManager(db.getDataSource()));
+            tx.setReadOnly(true);
+            tx.setIsolationLevel(java.sql.Connection.TRANSACTION_REPEATABLE_READ);
+            return tx.execute(status -> {
+                var rows = new ArrayList<String>();
+                for (String table : tables) {
+                    rows.add(table);
+                    rows.addAll(db.queryForList("SELECT to_jsonb(t)::text FROM " + table + " t ORDER BY 1", String.class));
+                }
+                return rows;
+            });
         }
 
         private ConfigurableApplicationContext startDispatcher(
                 URI inventoryOrigin, URI paymentOrigin, int port) {
-            return SpringApplication.run(OrderServiceApplication.class,
+            return SpringApplication.run(OrderServiceApplication.class, dispatcherArgs(inventoryOrigin, paymentOrigin, port));
+        }
+
+        private String[] dispatcherArgs(URI inventoryOrigin, URI paymentOrigin, int port) {
+            return new String[]{
                     "--server.port=" + port,
                     "--order.forward-runner.enabled=true",
                     "--order.forward-runner.inventory-origin=" + inventoryOrigin,
@@ -582,7 +638,81 @@ class RealForwardWorkflowIntegrationTests {
                     "--order.forward-dispatcher.drain=15s",
                     "--order.forward-dispatcher.capacity=2",
                     "--order.evidence.proof.inventory.base-url=" + inventoryOrigin,
-                    "--order.evidence.proof.payment.base-url=" + paymentOrigin);
+                    "--order.evidence.proof.payment.base-url=" + paymentOrigin};
+        }
+
+        private URI startServer(URI inventory, URI payment, int port) throws Exception {
+            String epoch = port == 0 ? "first" : "replacement";
+            if (port == 0) {
+                try (var socket = new ServerSocket(0)) {
+                    port = socket.getLocalPort();
+                }
+            }
+            var dir = Files.createDirectory(artifacts.resolve(epoch));
+            var builder = new ProcessBuilder(java(), "-XX:TieredStopAtLevel=1",
+                    "-Djavax.net.ssl.trustStore=" + env.get("FIXTURE_TRUSTSTORE"),
+                    "-Djavax.net.ssl.trustStorePassword=" + env.get("SERVER_SSL_KEYSTOREPASSWORD"),
+                    "-Dloader.path=" + env.get("FIXTURE_LOADER_PATH"),
+                    "-Dloader.main=" + ForwardFaultServer.class.getName(), "-cp", env.get("ORDER_FIXTURE_JAR"),
+                    "org.springframework.boot.loader.launch.PropertiesLauncher");
+            builder.command().addAll(List.of(dispatcherArgs(inventory, payment, port)));
+            var allowed = new java.util.HashMap<String, String>();
+            COMMON_ENV.forEach(k -> allowed.put(k, env.get(k)));
+            for (String key : List.of("ORDER_PIN", "SPRING_DATASOURCE_URL", "ORDER_INTERNAL_INVENTORY_TOKEN",
+                    "ORDER_INTERNAL_PAYMENT_TOKEN", "ORDER_FORWARD_RUNNER_INVENTORY_TOKEN",
+                    "ORDER_FORWARD_RUNNER_PAYMENT_TOKEN", "ORDER_EVIDENCE_PROOF_INVENTORY_BEARER_TOKEN",
+                    "ORDER_EVIDENCE_PROOF_PAYMENT_BEARER_TOKEN")) allowed.put(key, env.get(key));
+            if (epoch.equals("replacement")) allowed.put("REPLAY_ID", Files.readString(artifacts.resolve("first/id")));
+            isolate(builder, dir, allowed);
+            server = builder.redirectErrorStream(true).redirectOutput(dir.resolve("server.log").toFile()).start();
+            await("Order dispatcher ready", () -> !server.isAlive() || Files.exists(dir.resolve("ready")));
+            assertThat(server.isAlive()).isTrue();
+            System.out.printf("forward45 Order %s pid=%d%n", epoch, server.pid());
+            return origin(port);
+        }
+
+        private void crashAndRecover(JdbcTemplate db, JdbcTemplate inventory, URI inv, URI pay,
+                URI order, String id, SagaPersistenceRepository.Claim claim) throws Exception {
+            var first = artifacts.resolve("first");
+            await("unflushed COMMIT receipt", () -> Files.exists(first.resolve("held")));
+            assertPending(db, id);
+            assertThat(count(db, "verified_evidence")).isEqualTo(3);
+            String[] immutable = {"saga_attempts", "verified_evidence", "gate_invocations", "saga_intents"};
+            var before = snapshot(db, immutable);
+            var lease = java.sql.Timestamp.from(claim.leaseUntil());
+            long pid = server.pid();
+            server.destroyForcibly();
+            assertThat(server.waitFor(10, TimeUnit.SECONDS)).isTrue();
+            await("uncertain POST", () -> inventory.queryForObject("""
+                    SELECT count(*) FROM inventory_evidence_delivery
+                    WHERE next_action='GET' AND last_failure_code='POST_UNCERTAIN'
+                    """, Integer.class) == 1);
+            startServer(inv, pay, order.getPort());
+            assertThat(server.pid()).isNotEqualTo(pid);
+            var received = java.sql.Timestamp.from(java.time.Instant.parse(Files.readString(first.resolve("receipt"))));
+            await("original receipt recovered", () -> inventory.queryForObject("""
+                    SELECT count(*) FROM inventory_evidence_delivery
+                    WHERE state='DELIVERED' AND receipt_received_at=?
+                      AND confirmation_source='POST' AND receipt_disposition='DUPLICATE' AND attempt_count>=3
+                    """, Integer.class, received) == 1);
+            var replacement = artifacts.resolve("replacement");
+            for (String file : List.of("receipt", "fingerprint")) {
+                assertThat(Files.mismatch(first.resolve(file), replacement.resolve(file)))
+                        .as("exact COMMIT Evidence replay").isEqualTo(-1);
+            }
+            System.out.println("forward45 POST DUPLICATE same receivedAt and wire fingerprint="
+                    + Files.readString(first.resolve("fingerprint")));
+            Thread.sleep(DISPATCH_INTERVAL.plusSeconds(1).toMillis());
+            assertPending(db, id);
+            assertThat(db.queryForObject("""
+                    SELECT generation=1 AND claim_token=? AND lease_until=? AND lease_until>clock_timestamp() FROM sagas
+                    """, Boolean.class, claim.token(), lease)).isTrue();
+            long deadline = System.nanoTime() + Duration.ofSeconds(180).toNanos();
+            while (System.nanoTime() < deadline && db.queryForObject(
+                    "SELECT clock_timestamp() < ?", Boolean.class, lease)) Thread.sleep(200);
+            assertThat(before.equals(snapshot(db, immutable))).as("SEND, Evidence and Gate unchanged").isTrue();
+            assertThat(owners.stream().allMatch(Process::isAlive)).isTrue();
+            System.out.println("forward45 lost COMMIT receipt recovered, live generation fenced, original SEND preserved");
         }
 
         private void replayCommitEvidence(ObjectMapper json, URI orderOrigin, JsonNode envelope) throws Exception {
@@ -680,6 +810,40 @@ class RealForwardWorkflowIntegrationTests {
             throw new AssertionError(service + " failed readiness");
         }
 
+        // H08 stays inside the driver. Never export a session, CSRF token or database credentials.
+        private HttpClient ownerBrowser;
+        private HttpClient foreignBrowser;
+        private String createKey;
+        private String createPayload;
+        private String ownerCsrf;
+        private JsonNode accepted;
+
+        private HttpClient login(URI origin, ObjectMapper json, String user, String password) throws Exception {
+            var browser = HttpClient.newBuilder().sslContext(http.sslContext()).connectTimeout(HTTP)
+                    .cookieHandler(new CookieManager()).build();
+            var login = browser.send(publicPost(origin, "/api/v1/auth/login", csrf(browser, origin, json))
+                    .POST(HttpRequest.BodyPublishers.ofString(json.writeValueAsString(
+                            Map.of("username", user, "password", password)))).build(), HttpResponse.BodyHandlers.discarding());
+            assertThat(login.statusCode()).isEqualTo(204);
+            return browser;
+        }
+
+        private JsonNode request(HttpClient client, URI origin, ObjectMapper json, String path, String payload,
+                String csrf, int status, String error) throws Exception {
+            var builder = HttpRequest.newBuilder(origin.resolve("/api/v1/orders" + path)).timeout(HTTP)
+                    .header("X-Correlation-Id", TRACE).header("Accept", "application/json");
+            if (payload != null) {
+                builder.header("Origin", origin.toString()).header("Content-Type", "application/json")
+                        .header("Idempotency-Key", createKey).POST(HttpRequest.BodyPublishers.ofString(payload));
+                if (csrf != null) builder.header("X-CSRF-TOKEN", csrf);
+            }
+            var response = client.send(builder.build(), HttpResponse.BodyHandlers.ofString());
+            assertThat(response.statusCode()).as("orders %s %s", path, error).isEqualTo(status);
+            var result = json.readTree(response.body());
+            if (error != null) assertThat(result.path("error").path("code").asText()).isEqualTo(error);
+            return result;
+        }
+
         private String create(URI origin, JdbcTemplate db, ObjectMapper json, PasswordEncoder encoder) throws Exception {
             String password = token();
             db.update("""
@@ -690,25 +854,106 @@ class RealForwardWorkflowIntegrationTests {
                     INSERT INTO product_catalog(store_id,sku,product_name,unit_price,currency,active)
                     VALUES ('STORE-001','SKU-001','Fixture',100,'VND',true)
                     """);
-            var browser = HttpClient.newBuilder().sslContext(http.sslContext()).connectTimeout(HTTP)
-                    .cookieHandler(new CookieManager()).build();
-            String csrf = csrf(browser, origin, json);
-            var login = browser.send(publicPost(origin, "/api/v1/auth/login", csrf)
-                    .POST(HttpRequest.BodyPublishers.ofString(json.writeValueAsString(
-                            Map.of("username", OWNER, "password", password)))).build(), HttpResponse.BodyHandlers.discarding());
-            assertThat(login.statusCode()).isEqualTo(204);
-            var created = browser.send(publicPost(origin, "/api/v1/orders", csrf(browser, origin, json))
-                    .header("Idempotency-Key", "create-" + UUID.randomUUID()).header("X-Correlation-Id", TRACE)
-                    .POST(HttpRequest.BodyPublishers.ofString("""
-                            {"storeId":"STORE-001","items":[{"sku":"SKU-001","quantity":2}],
-                             "paymentMethod":"MOCK_BALANCE","paymentConsent":true}
-                            """)).build(), HttpResponse.BodyHandlers.ofString());
-            assertThat(created.statusCode()).isEqualTo(202);
-            String id = json.readTree(created.body()).path("orderId").asText();
-            assertThat(db.queryForMap("SELECT owner_principal_id,consent_status FROM orders WHERE order_id=?", id))
-                    .containsEntry("owner_principal_id", OWNER).containsEntry("consent_status", "VERIFIED");
+            ownerBrowser = login(origin, json, OWNER, password);
+            ownerCsrf = csrf(ownerBrowser, origin, json);
+            createKey = "create-" + UUID.randomUUID();
+            createPayload = """
+                    {"storeId":"STORE-001","items":[{"sku":"SKU-001","quantity":2}],
+                     "paymentMethod":"MOCK_BALANCE","paymentConsent":true}
+                    """;
+            if (autonomous && !fault) {
+                String other = token();
+                db.update("""
+                        INSERT INTO users(principal_id,username,password_hash,status,roles)
+                        VALUES ('hp1-other','hp1-other',?,'ACTIVE',ARRAY['CUSTOMER'])
+                        """, encoder.encode(other));
+                foreignBrowser = login(origin, json, "hp1-other", other);
+                request(http, origin, json, "", createPayload, null, 401, "UNAUTHENTICATED");
+                request(ownerBrowser, origin, json, "", createPayload, null, 403, "FORBIDDEN");
+                var missing = (com.fasterxml.jackson.databind.node.ObjectNode) json.readTree(createPayload);
+                missing.remove("paymentConsent");
+                for (var invalid : List.of(missing.toString(), createPayload.replace("true", "false"),
+                        createPayload.replace("quantity\":2", "quantity\":0"))) {
+                    request(ownerBrowser, origin, json, "", invalid, ownerCsrf, 400, "VALIDATION_ERROR");
+                }
+                for (String table : List.of("orders", "sagas", "order_idempotency", "saga_intents", "outbox_events")) {
+                    assertThat(count(db, table)).isZero();
+                }
+                System.out.println("forward45 anonymous=401 csrf-missing=403 consent-missing/false/invalid=400");
+            }
+            accepted = request(ownerBrowser, origin, json, "", createPayload, ownerCsrf, 202, null);
+            String id = accepted.path("orderId").asText();
+            assertThat(accepted.path("status").asText()).isEqualTo("PENDING");
+            assertThat(accepted.path("correlationId").asText()).isEqualTo(TRACE);
+            assertThat(db.queryForObject("""
+                    SELECT count(*) FROM orders o JOIN order_idempotency i USING(order_id,owner_principal_id)
+                    JOIN sagas s USING(order_id)
+                    WHERE o.order_id=? AND o.owner_principal_id=? AND o.consent_status='VERIFIED'
+                      AND o.correlation_id=? AND o.status='PENDING' AND i.idempotency_key=?
+                      AND i.response_code=202 AND i.response_payload=?::jsonb AND i.completed_at IS NOT NULL
+                    """, Integer.class, id, OWNER, TRACE, createKey, accepted.toString())).isOne();
+            if (autonomous && !fault) {
+                assertThat(readOrder(origin, json, id).path("status").asText()).isEqualTo("PENDING");
+                System.out.printf("forward45 admission order=%s trace=%s GET=PENDING%n", id, TRACE);
+            }
             System.out.println("forward45 Order HTTPS CSRF=200 login=204 Create=202");
             return id;
+        }
+
+        private JsonNode readOrder(URI origin, ObjectMapper json, String id) throws Exception {
+            var view = request(ownerBrowser, origin, json, "/" + id, null, null, 200, null);
+            for (String field : List.of("orderId", "correlationId", "createdAt", "expireAt")) {
+                assertThat(view.path(field)).isEqualTo(accepted.path(field));
+            }
+            assertThat(view.path("storeId").asText()).isEqualTo("STORE-001");
+            assertThat(view.path("items").size()).isOne();
+            assertThat(view.at("/items/0/sku").asText()).isEqualTo("SKU-001");
+            assertThat(view.at("/items/0/quantity").asInt()).isEqualTo(2);
+            assertThat(view.path("totalAmount").asText()).isEqualTo("200.00");
+            assertThat(view.path("currency").asText()).isEqualTo("VND");
+            return view;
+        }
+
+        private JsonNode poll(URI origin, ObjectMapper json, String id) throws Exception {
+            long deadline = System.nanoTime() + Duration.ofSeconds(35).toNanos();
+            do {
+                var view = readOrder(origin, json, id);
+                if ("CONFIRMED".equals(view.path("status").asText())) return view;
+                assertThat(view.path("status").asText()).isEqualTo("PENDING");
+                Thread.sleep(100);
+            } while (System.nanoTime() < deadline);
+            throw new AssertionError("Public Order GET did not confirm");
+        }
+
+        private void verifyEvent(JdbcTemplate db, ObjectMapper json, String id) throws Exception {
+            var row = db.queryForMap("""
+                    SELECT e.event_id,e.aggregate_version,e.envelope::text,e.payload::text,e.payload_hash,
+                           o.confirmed_at,o.expire_at,o.xmin::text AS tx
+                    FROM orders o JOIN sagas s USING(order_id) JOIN outbox_events e USING(order_id)
+                    WHERE o.order_id=? AND o.confirmed_at<o.expire_at AND o.confirmed_at=e.occurred_at
+                      AND e.aggregate_id=o.order_id AND e.event_type='OrderConfirmed'
+                      AND e.correlation_id=o.correlation_id AND o.correlation_id=?
+                      AND e.exchange_name='row.events.v1' AND e.routing_key='order.confirmed.v1'
+                      AND o.xmin=s.xmin AND s.xmin=e.xmin
+                    """, id, TRACE);
+            var event = json.readTree((String) row.get("envelope"));
+            var payload = json.readTree((String) row.get("payload"));
+            String time = ((java.sql.Timestamp) row.get("confirmed_at")).toInstant().toString();
+            assertThat(payload).isEqualTo(json.valueToTree(Map.of("orderId", id, "status", "CONFIRMED",
+                    "confirmedAt", time)));
+            assertThat(event.path("payload")).isEqualTo(payload);
+            assertThat(event.path("eventId").asText()).isEqualTo(row.get("event_id").toString());
+            assertThat(event.path("schemaVersion").asInt()).isOne();
+            assertThat(event.path("producer").asText()).isEqualTo("order-service");
+            assertThat(event.path("eventType").asText()).isEqualTo("OrderConfirmed");
+            assertThat(event.path("aggregateId").asText()).isEqualTo(id);
+            assertThat(event.path("aggregateVersion").asText()).isEqualTo(row.get("aggregate_version").toString());
+            assertThat(event.path("occurredAt").asText()).isEqualTo(time);
+            assertThat(event.path("correlationId").asText()).isEqualTo(TRACE);
+            assertThat(event.path("payloadHash").asText()).isEqualTo(CanonicalJson.sha256(payload))
+                    .isEqualTo(row.get("payload_hash"));
+            System.out.printf("forward45 event=%s hash=%s xmin=%s confirmed=%s expiry=%s%n",
+                    row.get("event_id"), row.get("payload_hash"), row.get("tx"), time, row.get("expire_at"));
         }
 
         private String csrf(HttpClient browser, URI origin, ObjectMapper json) throws Exception {
@@ -728,13 +973,30 @@ class RealForwardWorkflowIntegrationTests {
             var business = json.readTree(step.requestPayload());
             String intent = business.path("intentId").asText();
             String upperOwner = owner.toUpperCase(java.util.Locale.ROOT);
+            assertThat(owner).isIn("inventory", "payment");
+            var history = ownerDb.queryForMap("""
+                    SELECT p.resource_version,p.evidence_id,p.evidence_hash
+                    FROM %1$s_journal_proof_history p JOIN %1$s_proof_versions v
+                    USING(intent_id,command_id,resource_version,evidence_id)
+                    WHERE p.intent_id=? AND p.command_id=? AND p.operation=?
+                    """.formatted(owner), UUID.fromString(intent), step.commandId(), step.operation());
+            var version = ((BigDecimal) history.get("resource_version")).toBigIntegerExact();
+            // Fresh HP1 intent has no preceding Closure. Never manufacture a v2 cohort.
+            assertThat(ownerDb.queryForObject("SELECT count(*) FROM " + owner
+                    + "_proof_versions WHERE intent_id=?", Integer.class, UUID.fromString(intent))).isOne();
+            assertThat(version).isEqualTo(java.math.BigInteger.ONE);
             var lookup = HttpRequest.newBuilder(ownerOrigin.resolve("/internal/v1/journal-proofs/" + intent
-                    + "/versions/1?operation=" + step.operation() + "&commandId=" + step.commandId()))
+                    + "/versions/" + version + "?operation=" + step.operation() + "&commandId=" + step.commandId()))
                     .timeout(HTTP).header("X-Correlation-Id", TRACE)
                     .header("Authorization", "Bearer " + env.get(upperOwner + "_INTERNAL_ORDER_TOKEN")).GET().build();
             var proof = send(lookup);
             assertThat(proof.statusCode()).isEqualTo(200);
             var body = json.readTree(proof.body());
+            assertThat(body.path("resourceVersion").bigIntegerValue()).isEqualTo(version);
+            assertThat(body.path("evidenceId").asText()).isEqualTo(history.get("evidence_id"));
+            assertThat(body.path("evidenceHash").asText()).isEqualTo(history.get("evidence_hash"));
+            assertThat(body.path("orderId").asText()).isEqualTo(business.path("orderId").asText());
+            assertThat(body.path("operation").asText()).isEqualTo(step.operation());
             assertThat(body.path("status").asText()).isEqualTo(status);
             assertThat(body.path("sourceService").asText()).isEqualTo(owner + "-service");
             assertThat(body.path("intentId").asText()).isEqualTo(intent);
@@ -774,6 +1036,10 @@ class RealForwardWorkflowIntegrationTests {
             var envelope = ((com.fasterxml.jackson.databind.node.ObjectNode) body).deepCopy();
             envelope.remove(List.of("commandKey", "result", "closure", "tombstone"));
             assertThat(json.readTree(stored.body()).path("evidence")).isEqualTo(envelope);
+            var canonical = envelope.deepCopy();
+            canonical.remove("evidenceHash");
+            assertThat(CanonicalJson.sha256(canonical)).isEqualTo(history.get("evidence_hash"));
+            System.out.printf("forward45 %s version=%s hash=%s%n", step.operation(), version, history.get("evidence_hash"));
             assertThat(db.queryForObject("""
                     SELECT count(*) FROM verified_evidence WHERE intent_id=? AND status=?
                     """, Integer.class, UUID.fromString(intent), status)).isOne();

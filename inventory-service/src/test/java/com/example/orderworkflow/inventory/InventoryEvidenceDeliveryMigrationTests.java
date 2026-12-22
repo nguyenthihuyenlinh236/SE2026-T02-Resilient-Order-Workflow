@@ -141,6 +141,13 @@ class InventoryEvidenceDeliveryMigrationTests {
         assertThat(jdbc.queryForMap(snapshot)).isEqualTo(before);
         assertThat(jdbc.queryForList("SELECT * FROM inventory_closure_journal")).isEmpty();
         assertThat(jdbc.queryForList("SELECT * FROM inventory_closure_tombstones")).isEmpty();
+        migrations().target("014").load().migrate();
+        assertThat(jdbc.queryForMap(snapshot)).isEqualTo(before);
+        assertThat(jdbc.queryForObject("""
+                SELECT count(*) FROM inventory_proof_versions v
+                JOIN inventory_journal_proof_history p USING (intent_id, command_id, operation, resource_version, evidence_id)
+                WHERE p.reservation_id = v.resource_id AND p.operation_id = ?
+                """, Integer.class, operation)).isOne();
     }
 
     private FluentConfiguration migrations() {
