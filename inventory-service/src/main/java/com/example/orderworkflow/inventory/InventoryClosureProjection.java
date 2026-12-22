@@ -11,8 +11,8 @@ import java.util.HexFormat;
 import java.util.Set;
 import java.util.TreeMap;
 
-/** API14 §13.4 fixture projection only. No allocation, persistence, HTTP or delivery. */
-record InventoryClosureProjection(CommandIdentity original, String evidenceId, BigInteger version, Instant observedAt) {
+/** API14 §13.4 projection of owner evidence. */
+public record InventoryClosureProjection(CommandIdentity original, String evidenceId, BigInteger version, Instant observedAt) {
     private static final ObjectMapper JSON = new ObjectMapper().findAndRegisterModules()
             .disable(com.fasterxml.jackson.databind.SerializationFeature.WRITE_DATES_AS_TIMESTAMPS);
 
@@ -43,7 +43,7 @@ record InventoryClosureProjection(CommandIdentity original, String evidenceId, B
         return proof.put("commandKey", original.key());
     }
 
-    ObjectNode closure(Observation saved) throws Exception {
+    public ObjectNode closure(Observation saved) throws Exception {
         var snapshot = saved.snapshot();
         var closure = saved.closure();
         var fence = saved.tombstone();
