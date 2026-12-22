@@ -16,15 +16,21 @@ export function createSession(fetcher = fetch) {
     csrf = undefined;
   }
 
-  async function request(path, options = {}) {
+  async function send(path, options = {}) {
     const active = context.signal;
     const signal = options.signal ? AbortSignal.any([active, options.signal]) : active;
     const response = await fetcher(path, { ...options, credentials: 'same-origin', cache: 'no-store',
       redirect: 'error', signal });
     signal.throwIfAborted();
+    return response;
+  }
+
+  async function request(path, options) {
+    const active = context.signal;
+    const response = await send(path, options);
     if (!response.ok && response.status !== 304) {
       const error = await response.json().catch(() => null);
-      signal.throwIfAborted();
+      active.throwIfAborted();
       throw new ApiError(response.status, error?.error?.code);
     }
     return response;
@@ -41,9 +47,9 @@ export function createSession(fetcher = fetch) {
     csrf = body.token;
   }
 
-  async function me() {
+  async function me(signal) {
     const active = context.signal;
-    const response = await request('/api/v1/auth/me');
+    const response = await request('/api/v1/auth/me', { signal });
     const principal = await response.json();
     active.throwIfAborted();
     if (typeof principal?.principalId !== 'string' || !principal.principalId.trim()
@@ -63,6 +69,33 @@ export function createSession(fetcher = fetch) {
 
   return {
     clear, request, bootstrap, me,
+    checkout(principal) {
+      const active = context.signal;
+      const verify = async signal => {
+        active.throwIfAborted();
+        const current = await me(signal);
+        active.throwIfAborted();
+        return current.principalId === principal.principalId && current.roles.includes('CUSTOMER');
+      };
+      return {
+        principalId: principal.principalId, csrf,
+        async request(path, options) {
+          try {
+            if (!await verify(options.signal)) return new Response(null, { status: 401 });
+            const response = await send(path, options);
+            if (response.status === 401) return response;
+            const body = await response.text();
+            if (!await verify(options.signal)) return new Response(null, { status: 401 });
+            return new Response(body, { status: response.status });
+          } catch (error) {
+            if (error instanceof ApiError && [401, 403].includes(error.status)) {
+              return new Response(null, { status: 401 });
+            }
+            throw error;
+          }
+        },
+      };
+    },
     async login(username, password) {
       await mutate('login', JSON.stringify({ username, password }));
       clear();

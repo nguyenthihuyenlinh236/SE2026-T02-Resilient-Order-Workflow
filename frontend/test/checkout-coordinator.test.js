@@ -431,3 +431,36 @@ test('confirmed mock order has a committed reservation', async () => {
   assert.equal(order.status, 'CONFIRMED');
   assert.equal(order.reservationStatus, 'COMMITTED');
 });
+
+test('only a first validation rejection releases Create, never a rejected replay', async () => {
+  const fixture = createCheckoutMock();
+  const calls = [];
+  let keys = 0;
+  let status = 400;
+  const checkout = createCoordinator({ key: () => 'key-' + ++keys, request(route, options) {
+    calls.push(options);
+    if (status === 202) return fixture.request(route, options);
+    if (!status) throw new Error('offline');
+    const code = status === 409 ? 'IDEMPOTENCY_KEY_CONFLICT' : 'VALIDATION_ERROR';
+    return Response.json({ error: { code } }, { status });
+  } });
+  checkout.setSession(a);
+  assert.equal((await checkout.create(draft())).kind, 'rejected');
+  assert.equal(checkout.pending(), false);
+  status = 202;
+  fixture.loseNextResponse();
+  assert.equal((await checkout.create(draft())).kind, 'uncertain');
+  for (status of [409, 400, 500, 0]) {
+    assert.equal((await checkout.retryPending()).kind, 'uncertain');
+    assert.equal(checkout.pending(), true);
+    assert.equal(checkout.create(draft()), undefined);
+  }
+  status = 202;
+  assert.equal((await checkout.retryPending()).kind, 'accepted');
+  assert.equal(keys, 2);
+  assert.equal(calls.length, 7);
+  for (const call of calls.slice(1)) {
+    assert.equal(call.headers['Idempotency-Key'], 'key-2');
+    assert.equal(call.body, calls[1].body);
+  }
+});

@@ -4,7 +4,7 @@ import { readFileSync } from 'node:fs';
 const routes = new Map([
   ['/api/v1/auth/csrf', 'GET'], ['/api/v1/auth/me', 'GET'],
   ['/api/v1/auth/login', 'POST'], ['/api/v1/auth/logout', 'POST'],
-  ['/api/v1/catalog/items', 'GET'],
+  ['/api/v1/catalog/items', 'GET'], ['/api/v1/orders', 'POST'],
 ]);
 const requestHeaders = ['accept', 'content-type', 'cookie', 'if-none-match', 'x-csrf-token',
   'x-correlation-id', 'sec-fetch-site'];
@@ -46,9 +46,25 @@ export function createProxy(env) {
     } catch {
       return failure(response, 400, 'INVALID_REQUEST');
     }
-    if (url.origin !== frontend.origin || routes.get(url.pathname) !== request.method
+    const create = url.pathname === '/api/v1/orders';
+    const detail = /^\/api\/v1\/orders\/[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/.test(url.pathname);
+    const method = detail ? 'GET' : routes.get(url.pathname);
+    if (url.origin !== frontend.origin || method !== request.method
+        || ((create || detail) && request.url !== url.pathname)
         || request.url.split('?')[0] !== url.pathname || (url.search && url.pathname !== '/api/v1/catalog/items')) {
       return failure(response, 404, 'NOT_FOUND');
+    }
+    const headers = selectHeaders(request.headers, create ? [...requestHeaders, 'idempotency-key'] : requestHeaders);
+    if (create) {
+      if (request.headers.origin !== frontend.origin || !headers['x-csrf-token']) {
+        return failure(response, 403, 'FORBIDDEN');
+      }
+      if (!/^[!-~]{1,512}$/.test(headers['idempotency-key'] ?? '')
+          || request.headersDistinct['idempotency-key']?.length !== 1
+          || request.headersDistinct['x-csrf-token']?.length !== 1
+          || !/^application\/json(?:;\s*charset=utf-8)?$/i.test(headers['content-type'] ?? '')) {
+        return failure(response, 400, 'INVALID_REQUEST');
+      }
     }
     const chunks = [];
     let size = 0;
@@ -56,7 +72,7 @@ export function createProxy(env) {
     try {
       for await (const chunk of request) {
         size += chunk.length;
-        if (size > LIMIT) {
+        if (size > (create ? 64 * 1024 : LIMIT)) {
           failure(response, 413, 'BODY_TOO_LARGE');
           return;
         }
@@ -69,7 +85,7 @@ export function createProxy(env) {
       clearTimeout(bodyTimer);
     }
 
-    const headers = selectHeaders(request.headers, requestHeaders);
+    if (detail && size) return failure(response, 400, 'INVALID_REQUEST');
     if (request.headers.origin) headers.origin = upstream.origin;
     if (size || request.method === 'POST') headers['content-length'] = size;
     const target = new URL(url.pathname + url.search, upstream);
