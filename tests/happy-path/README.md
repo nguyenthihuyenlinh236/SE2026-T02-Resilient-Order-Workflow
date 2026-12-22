@@ -8,7 +8,7 @@ Không dùng bản build từ branch khác. Sau khi đổi revision, build sạc
 ```sh
 python3 -B tests/happy-path/run.py plan --seed 32
 python3 -B -m unittest discover -s tests/happy-path -v
-docker pull postgres:16
+docker pull postgres:16-alpine
 docker pull rabbitmq:4.4.1-management@sha256:096d7dbf919aa460f19c26ae553e2fd970cc3f468710402a4a980a8944de6173
 mvn -B clean verify
 python3 -B tests/happy-path/run.py smoke --timeout 90 > /tmp/h08-smoke.json
@@ -106,7 +106,30 @@ Baseline chuẩn bị `fe6e032954d9deb7aa6c5d5bf91781e3f6896626`. Payment vẫn 
 
 Theo [điều phối của Linh](https://github.com/nguyenthihuyenlinh236/SE2026-T02-Resilient-Order-Workflow/issues/32#issuecomment-7938927151),
 `plan` mô tả seed dùng chung với `seed_stack`, các nhóm dữ liệu và oracle dự kiến.
-`h08_observations.py` chỉ chuẩn bị adapter đọc. Không có lệnh kích hoạt adapter.
+Theo [GO cho phần độc lập](https://github.com/nguyenthihuyenlinh236/SE2026-T02-Resilient-Order-Workflow/issues/32#issuecomment-7939980059),
+thêm `--queue-capacity BYTES` để provision/check topology trên broker mới của lượt
+chạy và thu quan sát trong `smoke` hoặc `contract`. Ví dụ dưới dùng 1 MiB riêng
+cho fixture. Không đặt giới hạn production.
+
+```sh
+python3 -B tests/happy-path/run.py smoke --seed 32 --queue-capacity 1048576
+python3 -B tests/happy-path/run.py contract --seed 32 --queue-capacity 1048576
+```
+
+Đọc `observations.seed` và (với contract) `observations.pending`. Mỗi mốc
+ghi thời gian và số dòng theo DB, queue và counter quan sát được. Seed phải
+khớp tồn kho, số dư và không có giao dịch. Sau replay/conflict, dùng lại phiên
+owner đọc PENDING một lần thành công trong deadline. Đối chiếu `owner_reads`
+với Create và GET đã kiểm, xác nhận đúng một Order và một intent Reserve
+chưa dispatch cùng correlation, không Gate/effect/Outbox. Hai lượt đều yêu cầu
+queue rỗng và không consumer. `delivery_ack` và `oracles` giữ NOT_RUN.
+`observation_plan` mô tả kế hoạch, không phải bằng chứng thực thi.
+
+Với HP2, oracle cần hai quan sát `delivery` và `ack` có cùng `event_id`,
+`channel_session` (riêng cho từng lần mở channel) và `tag` nguyên dương.
+ACK riêng lẻ phải có `multiple=false`. `broker_ack_delta` đếm ACK gắn với
+delivery, không lấy từ `message_stats.ack`. Chưa nối nguồn trace này.
+
 `hp1` và `hp2` vẫn trả BLOCKED trước khi tạo tài nguyên. Không đưa envelope,
 session, header xác thực hoặc dữ liệu thô vào report.
 
@@ -127,4 +150,4 @@ các Gate, dispatcher, Attempt và luồng proof thực, gồm readiness của b
 Capture kết hợp. Không dùng seed demo làm bằng chứng đủ điều kiện.
 [#237](https://github.com/nguyenthihuyenlinh236/SE2026-T02-Resilient-Order-Workflow/pull/237)
 chỉ xác minh installer cô lập. Chưa có quyền nối Publisher, consumer và worker
-vào terminal H08. Chưa chạy HTTP, DB hay MQ cho checkpoint này.
+vào terminal H08. Quan sát độc lập dừng ở PENDING và queue rỗng.

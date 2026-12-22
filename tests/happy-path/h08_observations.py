@@ -1,4 +1,4 @@
-"""Read-side adapters for the future owned H08 fixture. No runner or verdict."""
+"""Read-side adapters for the owned H08 fixture. No HP verdict."""
 from base64 import b64encode
 from datetime import datetime, timezone
 import json
@@ -57,7 +57,7 @@ PROJECTIONS = {
 }
 
 
-QUEUE = "notification.order-events.v1"
+QUEUE = "row.notification.order-events.v1"
 
 
 def plan(seed, quantity):
@@ -84,7 +84,7 @@ def database(env, service):
     return dict(database=db, at=at, rows=dict(zip(queries, tables, strict=True)))
 
 
-def poll_owner(http, port, created, timeout):
+def poll_owner(http, port, created, timeout, *, expected_pending=None):
     """Use the authenticated no-redirect HTTPS opener from H08 login."""
     oid, trace = created["orderId"], created["correlationId"]
     evidence.require(created["status"] == "PENDING" and trace, "create before poll")
@@ -110,12 +110,14 @@ def poll_owner(http, port, created, timeout):
         status = view["status"]
         evidence.require(status in ("PENDING", "COMPENSATING", "EXPIRING", "COMPENSATION_FAILED",
                                     "CONFIRMED", "FAILED", "EXPIRED"), "owner state")
+        if expected_pending is not None:
+            evidence.require(status == "PENDING" and view == expected_pending, "pending poll")
         history.append(dict(at=datetime.now(timezone.utc).isoformat(), status=status,
                             order_id=oid, correlation_id=trace, attempt_id=view["currentAttemptId"],
                             obligation_id=view["obligationId"]))
-        return status in ("CONFIRMED", "FAILED", "EXPIRED", "COMPENSATION_FAILED")
+        return expected_pending is not None or status in ("CONFIRMED", "FAILED", "EXPIRED", "COMPENSATION_FAILED")
 
-    infra.wait_for("H08 owner terminal", observe, timeout)
+    infra.wait_for("H08 owner observation", observe, timeout)
     return history
 
 
@@ -133,5 +135,44 @@ def queue_sample(env):
     stats = data.get("message_stats", {})
     counts = {key: data[key] for key in ("messages_ready", "messages_unacknowledged", "consumers")}
     counts.update({key: stats.get(key) for key in ("ack", "deliver_get", "redeliver")})
-    evidence.require(all(v is None or type(v) is int and v >= 0 for v in counts.values()), "queue stats")
+    evidence.require(all(type(v) is int and v >= 0 or
+                         (k in ("ack", "deliver_get", "redeliver") and v is None)
+                         for k, v in counts.items()), "queue stats")
     return dict(at=datetime.now(timezone.utc).isoformat(), queue=QUEUE, **counts)
+
+
+def checkpoint(env, report, phase):
+    """Check only the isolated, inactive cohort. No cross-service HP verdict."""
+    spec = report["observation_plan"]["seed"]
+    samples = {name: database(env, name) for name in PROJECTIONS}
+    rows = {name: sample["rows"] for name, sample in samples.items()}
+    stock = rows["inventory"]["stock"]
+    accounts = rows["payment"]["accounts"]
+    evidence.require(stock == [dict(product_id=spec["product"], on_hand_quantity=spec["units"],
+                                    reserved_quantity=0, sold_quantity=0)], "stock baseline")
+    evidence.require(accounts == [dict(account_id=spec["account"], balance=f"{spec['balance']}.00",
+                                       currency="VND")], "account baseline")
+    counts = {db: {name: len(values) for name, values in tables.items()} for db, tables in rows.items()}
+    expected = {db: dict.fromkeys(tables, 0) for db, tables in rows.items()}
+    expected["inventory"]["stock"] = expected["payment"]["accounts"] = 1
+    if phase == "pending":
+        expected["order"].update(orders=1, forward=1)
+    else:
+        evidence.require(phase == "seed", "phase")
+    evidence.require(counts == expected, "unexpected activity")
+    if phase == "pending":
+        order, = rows["order"]["orders"]
+        intent, = rows["order"]["forward"]
+        for row in (order, intent):
+            evidence.require(row["order_id"] == report["order_id"]
+                             and row["correlation_id"] == report["correlation_id"], "cohort identity")
+        evidence.require(order["status"] == "PENDING" and order["consent_status"] == "VERIFIED"
+                         and intent["operation"] == "RESERVE" and intent["dispatch_authorized_at"] is None
+                         and intent["invocation_id"] is None and intent["outcome"] is None, "inactive cohort")
+    queue = queue_sample(env)
+    evidence.require(all(queue[key] == 0 for key in ("messages_ready", "messages_unacknowledged", "consumers")),
+                     "queue not idle")
+    report["observations"][phase] = {
+        "databases": {db: dict(at=sample["at"], counts=counts[db]) for db, sample in samples.items()},
+        "queue": queue,
+    }

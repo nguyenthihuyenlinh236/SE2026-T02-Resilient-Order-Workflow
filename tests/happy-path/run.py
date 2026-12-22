@@ -77,10 +77,15 @@ def assert_create_cardinality(order_snapshot):
               f"create.cardinality.{table}")
 
 
-def config(seed, timeout, target):
+def config(seed, timeout, target, queue_capacity=None):
     if target != "owned-local" or not 0 <= seed < 2**31 or not 1 <= timeout <= 300:
         raise ValueError("invalid run configuration")
-    return {"seed": seed, "timeout": timeout, "target": target, "quantity": 1 + seed % 3}
+    cfg = {"seed": seed, "timeout": timeout, "target": target, "quantity": 1 + seed % 3}
+    if queue_capacity is not None:
+        if type(queue_capacity) is not int or not 0 < queue_capacity <= 2**63 - 1:
+            raise ValueError("invalid test queue capacity")
+        cfg["queue_capacity"] = queue_capacity
+    return cfg
 
 
 def inspect_db(env, service):
@@ -392,6 +397,12 @@ def contract(env, order, report):
     check(request(http, "owner GET after conflict", path, 200) == owner_view, "owner.final.identity")
     unchanged_snapshot(env, report, "conflict and final owner GET", committed)
     report["after"] = report["snapshots"]["conflict and final owner GET"]
+    if "observations" in report:
+        report["stage"] = "pending observation"
+        report["observations"]["owner_reads"] = h08_observations.poll_owner(
+            http, port, created, report["config"]["timeout"], expected_pending=owner_view)
+        unchanged_snapshot(env, report, "pending poll", committed)
+        h08_observations.checkpoint(env, report, "pending")
 
 
 class LocalStack(infra.LocalRun):
@@ -442,12 +453,12 @@ def execute(report):
     mode = report["scenario"]
     check(mode in {"plan", "smoke", "contract", "hp1", "hp2"}, "invalid mode")
     cfg = report["config"]
-    check(config(cfg["seed"], cfg["timeout"], cfg["target"]) == cfg, "configuration")
+    check(config(cfg["seed"], cfg["timeout"], cfg["target"], cfg.get("queue_capacity")) == cfg, "configuration")
     if mode in BLOCKERS:
         report.update(status="BLOCKED", blocker=BLOCKERS[mode])
         return 2
+    report["observation_plan"] = h08_observations.plan(seed_spec(cfg["seed"]), cfg["quantity"])
     if mode == "plan":
-        report["observation_plan"] = h08_observations.plan(seed_spec(cfg["seed"]), cfg["quantity"])
         return 0
     timeout = report["config"]["timeout"]
     report["stage"] = "artifacts"
@@ -462,6 +473,10 @@ def execute(report):
     with resources(report) as stack:
         env = LocalStack(report["run_id"], stack)
         report["environment"] = env.start(timeout)
+        if "queue_capacity" in cfg:
+            report["stage"] = "topology"
+            env.topology(cfg["queue_capacity"])
+            report["observations"] = {"delivery_ack": "NOT_RUN", "oracles": "NOT_RUN"}
         env.notification_bootstrap()
         # Non-web context exits normally without a listener. Keep only its JVM alive.
         env.notification_credentials = {**env.notification_credentials, "SPRING_MAIN_KEEPALIVE": "true"}
@@ -478,6 +493,9 @@ def execute(report):
         checks = seed_stack(env, report["config"]["seed"])
         report["assertions"].extend(checks)
         check(checks and all(a["passed"] for a in checks), "seed")
+        if "observations" in report:
+            report["stage"] = "seed observation"
+            h08_observations.checkpoint(env, report, "seed")
         if mode == "contract":
             report["stage"] = "https"
             contract(env, order, report)
@@ -522,11 +540,12 @@ if __name__ == "__main__":
     parser.add_argument("--seed", type=int, default=32)
     parser.add_argument("--timeout", type=int, default=90)
     parser.add_argument("--target", choices=["owned-local"], default="owned-local")
+    parser.add_argument("--queue-capacity", type=int, help="enable isolated observation with test queue limit in bytes")
     args = parser.parse_args()
     try:
-        cfg = config(args.seed, args.timeout, args.target)
+        cfg = config(args.seed, args.timeout, args.target, args.queue_capacity)
     except ValueError:
-        parser.error("check seed or timeout")
+        parser.error("check seed, timeout or queue capacity")
     signal.signal(signal.SIGTERM, infra.cancel)
     # Standalone CLI only. Use the PG16 variant exercised by Order Testcontainers.
     infra.POSTGRES = "postgres:16-alpine"
