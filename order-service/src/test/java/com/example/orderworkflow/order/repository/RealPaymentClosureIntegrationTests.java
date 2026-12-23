@@ -126,6 +126,7 @@ class RealPaymentClosureIntegrationTests {
         env.put("SERVER_SSL_KEY_STORE_TYPE","PKCS12");
         env.put("MANAGEMENT_HEALTH_RABBIT_ENABLED","false");
         if (inventory) {
+            if ("reserve-closure".equals(cohort)) env.put("INVENTORY_CLOSURE_OWNER_ENABLED","true");
             env.put("INVENTORY_INTERNAL_ORDER_TOKEN", TO_INVENTORY);
             env.put("ORDER_INTERNAL_INVENTORY_TOKEN", FROM_INVENTORY);
             env.put("INVENTORY_ORDER_GATE_ORIGIN", "https://localhost:" + port);
@@ -239,11 +240,14 @@ class RealPaymentClosureIntegrationTests {
 
     private void verifyReplay(ClosureBindingLookup.Binding b, Owner owner) throws Exception {
         var c = b.original();
-        var current = request(PORT,"/internal/v1/operation-closures/" + c.closureId(),TO_PAYMENT).GET().build();
+        boolean inventory = "inventory-service".equals(b.destination());
+        int target = inventory ? INVENTORY_PORT : PORT;
+        String token = inventory ? TO_INVENTORY : TO_PAYMENT;
+        var current = request(target,"/internal/v1/operation-closures/" + c.closureId(),token).GET().build();
         var response = call(current,200);
         ObjectNode wire = json.valueToTree(c);
         wire.put("claimToken",owner.token().toString()).put("generation",owner.generation());
-        var replay = request(PORT,"/internal/v1/operation-closures",TO_PAYMENT)
+        var replay = request(target,"/internal/v1/operation-closures",token)
                 .header("Content-Type","application/json").header("Idempotency-Key",b.closureKey())
                 .header("X-Command-Id",c.commandId().toString())
                 .header("X-Closure-Intent-Id",b.closureIntentId().toString())
@@ -288,21 +292,7 @@ class RealPaymentClosureIntegrationTests {
                         INSERT INTO inventory(product_id,sku,store_id,product_name,on_hand_quantity)
                         VALUES (?, 'SKU-1', ?, 'Fixture', 10)
                         """,UUID.randomUUID(),id);
-                jdbc.update("""
-                        INSERT INTO users(principal_id,username,password_hash,roles,status)
-                        VALUES (?,?,?,ARRAY['CUSTOMER'],'ACTIVE')
-                        """,id,id,"fixture-only");
-                jdbc.update("""
-                        INSERT INTO product_catalog(store_id,sku,product_name,unit_price,currency,active)
-                        VALUES (?,'SKU-1','Fixture',100,'VND',true)
-                        """,id);
-                var principal = org.mockito.Mockito.mock(OrderPrincipal.class);
-                org.mockito.Mockito.when(principal.principalId()).thenReturn(id);
-                org.mockito.Mockito.when(principal.roles()).thenReturn(List.of("CUSTOMER"));
-                var result = orders.create(new CreateOrderRequest(id,List.of(new ItemRequest("SKU-1",1)),
-                        "MOCK_BALANCE",true),principal,id,"trace");
-                assertEquals(202,result.status());
-                String order = result.body().required("orderId").asText();
+                String order = createOrder(id);
                 var runner = new ForwardRunner(sagas,new ForwardSagaOrchestrator(sagas,persistence,
                         client(INVENTORY_PORT,TO_INVENTORY),client(PORT,TO_PAYMENT)),progress);
                 var handle = runner.claimNext(Duration.ofMinutes(2)).orElseThrow();
@@ -392,4 +382,77 @@ class RealPaymentClosureIntegrationTests {
         assertEquals("PENDING",jdbc.queryForObject("SELECT status FROM orders WHERE order_id=?",String.class,order));
         assertEquals(0,jdbc.queryForObject("SELECT count(*) FROM outbox_events",Integer.class));
     }
+
+    private String createOrder(String id) {
+        jdbc.update("""
+                INSERT INTO users(principal_id,username,password_hash,roles,status)
+                VALUES (?,?,?,ARRAY['CUSTOMER'],'ACTIVE')
+                """,id,id,"fixture-only");
+        jdbc.update("""
+                INSERT INTO product_catalog(store_id,sku,product_name,unit_price,currency,active)
+                VALUES (?,'SKU-1','Fixture',100,'VND',true)
+                """,id);
+        var principal = org.mockito.Mockito.mock(OrderPrincipal.class);
+        org.mockito.Mockito.when(principal.principalId()).thenReturn(id);
+        org.mockito.Mockito.when(principal.roles()).thenReturn(List.of("CUSTOMER"));
+        var result = orders.create(new CreateOrderRequest(id,List.of(new ItemRequest("SKU-1",1)),
+                "MOCK_BALANCE",true),principal,id,"trace");
+        assertEquals(202,result.status());
+        return result.body().required("orderId").asText();
+    }
+
+    @Test
+    @EnabledIfSystemProperty(named="test.closure.inventory.jar", matches=".+")
+    void reserveSendWithoutOwnerReceiptNeedsActualTombstone(@TempDir Path temp) throws Exception {
+        try (var stock = new PostgreSQLContainer<>("postgres:16-alpine").withPassword(randomBearer())) {
+            stock.start();
+            withOwner(temp,stock,INVENTORY_PORT,"reserve-closure",() -> {
+                String order = createOrder(UUID.randomUUID().toString());
+                // Drop O before owner intake. Its durable SEND alone does not prove absence of an effect.
+                var runner = new ForwardRunner(sagas,new ForwardSagaOrchestrator(sagas,persistence,
+                        client(freePort(),TO_INVENTORY),null),progress);
+                var handle = runner.claimNext(Duration.ofSeconds(30)).orElseThrow();
+                assertEquals(order,handle.orderId());
+                assertEquals(ForwardRunner.Outcome.UNRESOLVED,runner.runOnce(handle));
+                var saga = sagas.findByOrderId(order).orElseThrow().sagaId();
+                var reserve = sagas.findSteps(saga).get(0);
+                UUID original = UUID.fromString(json.readTree(reserve.requestPayload()).required("intentId").asText());
+                var read = request(INVENTORY_PORT,"/internal/v1/journal-proofs/" + original
+                        + "/versions/1?operation=RESERVE&commandId=" + reserve.commandId(),TO_INVENTORY).GET().build();
+                call(read,404);
+                assertEquals(0,jdbc.queryForObject("SELECT count(*) FROM verified_evidence WHERE order_id=?",Integer.class,order));
+                jdbc.update("UPDATE orders SET expire_at=clock_timestamp() WHERE order_id=?",order);
+                var claim = machine.claimExpired(order,handle.claim().token(),handle.claim().generation());
+                assertNotNull(claim);
+                var owner = new Owner(claim.token(),claim.generation());
+                var step = runtime.prepare(order,original,owner);
+                var waiter = retry.await(step,owner).orElseThrow();
+                var send = runtime.execute(waiter,owner).orElseThrow();
+                assertEquals(200,send.httpStatus());
+                assertTrue(runtime.execute(waiter,owner).isEmpty());
+                var binding = new ClosureHistory(jdbc,json).load(original,true,false);
+                verifyReplay(binding,owner);
+                var proof = call(read,200);
+                assertEquals("NO_EFFECT",proof.required("status").asText());
+                assertEquals(1,proof.required("resourceVersion").asInt());
+                assertTrue(binding.closureRequestHash().equals(proof.at("/closure/closureRequestHash").asText()));
+                assertTrue(reserve.payloadHash().equals(proof.required("commandPayloadHash").asText()));
+                assertEquals(claim.generation(),proof.at("/tombstone/closedGeneration").asLong());
+                assertEquals(0,jdbc.queryForObject("SELECT count(*) FROM verified_evidence WHERE order_id=?",Integer.class,order));
+                accept(proof,FROM_INVENTORY);
+                UUID verified = jdbc.queryForObject("SELECT evidence_id FROM covered_order_evidence WHERE intent_id=? AND status='NO_EFFECT'",
+                        UUID.class,original);
+                assertTrue(retry.complete(step,owner,send.attemptId(),Observation.SUCCEEDED,verified,null));
+                var inventory = new JdbcTemplate(new DriverManagerDataSource(stock.getJdbcUrl(),stock.getUsername(),stock.getPassword()));
+                assertEquals(1,inventory.queryForObject("SELECT count(*) FROM inventory_closure_tombstones",Integer.class));
+                assertEquals(0,inventory.queryForObject("SELECT count(*) FROM reservations",Integer.class));
+                assertEquals(1,jdbc.queryForObject("SELECT count(*) FROM gate_invocations WHERE intent_id=? AND decision='ACCEPTED'",
+                        Integer.class,binding.closureIntentId()));
+                assertEquals("EXPIRING",jdbc.queryForObject("SELECT status FROM orders WHERE order_id=?",String.class,order));
+                assertEquals(0,jdbc.queryForObject("SELECT count(*) FROM outbox_events WHERE order_id=?",Integer.class,order));
+            });
+        }
+    }
+
+    @Autowired com.example.orderworkflow.order.service.OrderStateMachine machine;
 }
