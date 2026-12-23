@@ -163,10 +163,16 @@ class RealForwardWorkflowIntegrationTests {
         env.put("MANAGEMENT_HEALTH_RABBIT_ENABLED", "false");
         env.put("SERVER_ADDRESS", "127.0.0.1");
         env.put("SERVER_PORT", "0");
-        try (var pg = new PostgreSQLContainer<>("postgres:16-alpine").withPassword(token());
-                var inventory = new PostgreSQLContainer<>("postgres:16-alpine").withPassword(token());
-                var payment = new PostgreSQLContainer<>("postgres:16-alpine").withPassword(token())) {
-            if (autonomous) {
+        boolean hp2 = autonomous && !fault && Boolean.getBoolean("test.h08.internal");
+        if (hp2) env.put("H08_INTERNAL", "true");
+        var image = hp2 ? Hp2Runtime.image() : org.testcontainers.utility.DockerImageName.parse("postgres:16-alpine");
+        try (var pg = new PostgreSQLContainer<>(image).withPassword(token());
+                var inventory = new PostgreSQLContainer<>(image).withPassword(token());
+                var payment = new PostgreSQLContainer<>(image).withPassword(token())) {
+            boolean compact = hp2 && Boolean.getBoolean("test.h08.localPg");
+            if (compact) {
+                Hp2Runtime.clusters(pg, env);
+            } else if (autonomous) {
                 provision(pg, "order", env);
                 provision(inventory, "inventory", env);
                 provision(payment, "payment", env);
@@ -211,6 +217,10 @@ class RealForwardWorkflowIntegrationTests {
                     lines.filter(line -> line.startsWith("forward45 ")).forEach(System.out::println);
                 }
                 assertThat(process.exitValue()).as("forward fixture exit, logs at %s", temp).isZero();
+            }
+            // Only after the original xmin, replay and restart proofs. All three DBs are still live.
+            if (hp2) {
+                Hp2Runtime.run(root, temp, env, image, compact ? pg : null);
             }
         }
     }
@@ -673,6 +683,21 @@ class RealForwardWorkflowIntegrationTests {
                             assertThat(ordersBefore.equals(snapshot(reopened, orderTables))).as("Order stable").isTrue();
                             assertThat(inventoryBefore.equals(snapshot(inventory, inventoryTables))).as("Stock stable").isTrue();
                             assertThat(paymentBefore.equals(snapshot(payment, paymentTables))).as("Debit stable").isTrue();
+                            if (env.containsKey("H08_INTERNAL")) {
+                                json.writeValue(artifacts.resolve("admission.json").toFile(), Map.ofEntries(
+                                        Map.entry("source", "cross-service-runtime"),
+                                        Map.entry("accepted", reopened.queryForObject("SELECT response_code FROM order_idempotency", Integer.class)),
+                                        Map.entry("initial", accepted.path("status")),
+                                        Map.entry("order_id", accepted.path("orderId")),
+                                        Map.entry("correlation_id", accepted.path("correlationId")),
+                                        Map.entry("attempt_id", attempt.attemptId()),
+                                        Map.entry("owner_poll", terminal.path("orderId").asText().equals(orderId)),
+                                        Map.entry("replay_unchanged", replay.equals(accepted)),
+                                        Map.entry("status", terminal.path("status")),
+                                        Map.entry("debits", debits(payment)),
+                                        Map.entry("commits", inventory.queryForObject(
+                                                "SELECT count(*) FROM inventory_operations WHERE operation='COMMIT'", Integer.class))));
+                            }
                             System.out.println("forward45 autonomous Order restart unchanged across business tables");
                         }
                     }
@@ -988,6 +1013,9 @@ class RealForwardWorkflowIntegrationTests {
                     "-Djavax.net.ssl.trustStorePassword=" + env.get("SERVER_SSL_KEYSTOREPASSWORD"),
                     "-Dloader.path=" + env.get("FIXTURE_LOADER_PATH"), "-Dloader.main=" + (autonomous ? AutonomousForwardFixture.class : OwnerDriver.class).getName(),
                     "-cp", env.get(upper + "_FIXTURE_JAR"), "org.springframework.boot.loader.launch.PropertiesLauncher");
+            if (env.containsKey("H08_INTERNAL")) {
+                builder.command().addAll(1, List.of("-XX:+UseSerialGC", "-XX:ActiveProcessorCount=2"));
+            }
             var ownerEnv = new java.util.HashMap<String, String>();
             COMMON_ENV.forEach(key -> ownerEnv.put(key, env.get(key)));
             ownerEnv.putAll(options);
@@ -1342,9 +1370,15 @@ class RealForwardWorkflowIntegrationTests {
 
         private void observed(JdbcTemplate db, SagaStep step, long generation) throws Exception {
             assertThat(step.correlationId()).isEqualTo(trace);
-            await(step.operation() + " successful SEND", () -> db.queryForObject("""
-                    SELECT count(*) FROM saga_attempts WHERE step_id=? AND kind='SEND' AND outcome='OBSERVED'
-                    """, Integer.class, step.stepId()) == 1);
+            try {
+                await(step.operation() + " successful SEND", () -> db.queryForObject("""
+                        SELECT count(*) FROM saga_attempts WHERE step_id=? AND kind='SEND' AND outcome='OBSERVED'
+                        """, Integer.class, step.stepId()) == 1);
+            } catch (AssertionError failure) {
+                System.out.printf("forward45 %s attempts=%s%n", step.operation(), db.queryForList(
+                        "SELECT kind,outcome FROM saga_attempts WHERE step_id=?", step.stepId()));
+                throw failure;
+            }
             assertThat(db.queryForMap("""
                     SELECT g.decision,g.generation,i.dispatch_authorized_at<=g.decided_at AS send_before_gate,
                            a.outcome
