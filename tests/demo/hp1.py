@@ -228,6 +228,7 @@ def hp2_evidence(output, lines, order):
         and data["receipt"]
         and data["receipt"]["notification_id"]
             == data["notification_id"]
+            == f"notification:{event}:OrderConfirmed:internal"
     ):
         raise ValueError("HP2 recovery mismatch")
 
