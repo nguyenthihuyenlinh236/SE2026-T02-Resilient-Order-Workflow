@@ -125,6 +125,7 @@ class PaymentDemoAdmissionIntegrationTests {
 
             var committed = tx.execute(s ->
                     service.captureWithGate(first, grant(first), null, demo));
+            assertDurableAdmission(effects, jdbc, demo);
 
             assertThat(committed).isNotNull();
 
@@ -421,6 +422,7 @@ class PaymentDemoAdmissionIntegrationTests {
             // Positive control: identical command succeeds without corruption.
             var committed = tx.execute(s ->
                     service.captureWithGate(first, grant(first), null, demo));
+            assertDurableAdmission(effects, jdbc, demo);
 
             assertThat(committed).isNotNull();
             assertThat(count(jdbc, "payment_demo_capture_admissions")).isOne();
@@ -435,6 +437,194 @@ class PaymentDemoAdmissionIntegrationTests {
                     eq(first), any(UUID.class), any(UUID.class));
             verifyNoMoreInteractions(gate);
         }
+    }
+
+    @Test
+    void durableReaderRejectsHistoricalAndCorruptedProof() {
+        try (var database = new PostgreSQLContainer<>("postgres:16-alpine")) {
+            database.start();
+
+            var ds = new DriverManagerDataSource(
+                    database.getJdbcUrl(),
+                    database.getUsername(),
+                    database.getPassword());
+
+            Flyway.configure().dataSource(ds).load().migrate();
+
+            var jdbc = new JdbcTemplate(ds);
+            var tx = new TransactionTemplate(new JdbcTransactionManager(ds));
+            var mode = new PaymentWriteModeRepository(jdbc);
+            var effects = new PaymentEffectRepository(jdbc, mode);
+            var replay = new CanonicalCaptureReplayRepository(
+                    jdbc, new ObjectMapper());
+            var gate = mock(PaymentOrderGateClient.class);
+            var service = new CanonicalCaptureService(effects, replay, gate);
+
+            tx.executeWithoutResult(s -> mode.cutOverToCanonical());
+
+            jdbc.update("""
+                    INSERT INTO mock_accounts
+                    VALUES ('ACCT-1', 'OWNER-1', 'VND', 500, 0)
+                    """);
+
+            var historical = command("ORD-HISTORICAL");
+
+            var historicalResult = tx.execute(s ->
+                    service.captureWithGate(
+                            historical, grant(historical), null));
+
+            assertThat(historicalResult).isNotNull();
+
+            UUID historicalJournal = jdbc.queryForObject("""
+                    SELECT journal_id
+                    FROM payment_journal_proof_history
+                    WHERE command_id = ?
+                    """, UUID.class, historical.commandId());
+
+            assertThat(count(jdbc, "payment_demo_capture_admissions"))
+                    .isZero();
+
+            var demo = new PaymentDemoAdmissionCapability(
+                    UUID.randomUUID(), "OWNER-1", 2);
+
+            jdbc.update("""
+                    INSERT INTO payment_demo_sessions
+                        (session_id, principal_id, max_attempts)
+                    VALUES (?, ?, ?)
+                    """, demo.sessionId(), demo.principalId(),
+                    demo.maxAttempts());
+
+            assertThat(effects.hasValidatedDemoCaptureAdmission(
+                    historicalJournal, demo.sessionId(),
+                    demo.principalId(), demo.maxAttempts()))
+                    .isFalse();
+
+            var admitted = command("ORD-ADMITTED");
+
+            var admittedResult = tx.execute(s ->
+                    service.captureWithGate(
+                            admitted, grant(admitted), null, demo));
+
+            assertThat(admittedResult).isNotNull();
+
+            assertDurableAdmission(effects, jdbc, demo);
+
+            UUID journal = jdbc.queryForObject("""
+                    SELECT journal_id
+                    FROM payment_demo_capture_admissions
+                    """, UUID.class);
+
+            org.mockito.Mockito.clearInvocations(gate);
+
+            for (String mutation : java.util.List.of(
+                    "evidence_hash = repeat('0', 64)",
+                    "result = jsonb_set(result, '{paymentId}', to_jsonb('WRONG-PAYMENT'::text))")) {
+
+                tx.executeWithoutResult(status -> {
+                    // Disposable database only; all changes roll back.
+                    status.setRollbackOnly();
+
+                    jdbc.execute("""
+                            ALTER TABLE payment_journal_proof_history
+                            DISABLE TRIGGER USER
+                            """);
+
+                    assertThat(jdbc.update("""
+                            UPDATE payment_journal_proof_history
+                            SET
+                            """ + mutation + " WHERE journal_id = ?",
+                            journal)).isOne();
+
+                    assertThat(effects.hasValidatedDemoCaptureAdmission(
+                            journal, demo.sessionId(),
+                            demo.principalId(), demo.maxAttempts()))
+                            .isFalse();
+                });
+
+                // The original proof and triggers must be restored.
+                assertDurableAdmission(effects, jdbc, demo);
+            }
+
+            assertThatThrownBy(() -> tx.executeWithoutResult(status ->
+                    jdbc.update("""
+                            UPDATE payment_journal_proof_history
+                            SET evidence_hash = evidence_hash
+                            WHERE journal_id = ?
+                            """, journal)))
+                    .isInstanceOf(org.springframework.dao.DataAccessException.class);
+
+            assertDurableAdmission(effects, jdbc, demo);
+
+            assertThat(count(jdbc, "payment_demo_capture_admissions"))
+                    .isOne();
+
+            assertThat(count(jdbc, "payment_attempts")).isEqualTo(2);
+            assertThat(count(jdbc, "payment_obligations")).isEqualTo(2);
+            assertThat(count(jdbc, "operation_journal")).isEqualTo(2);
+            assertThat(count(jdbc, "payment_journal_proof_history"))
+                    .isEqualTo(2);
+            assertThat(count(jdbc, "payment_evidence_delivery")).isOne();
+
+            assertThat(balance(jdbc)).isEqualByComparingTo("300.00");
+
+            verifyNoMoreInteractions(gate);
+        }
+    }
+
+    private static void assertDurableAdmission(
+            PaymentEffectRepository effects,
+            JdbcTemplate jdbc,
+            PaymentDemoAdmissionCapability demo) {
+
+        UUID journalId = jdbc.queryForObject("""
+                SELECT journal_id
+                FROM payment_demo_capture_admissions
+                """, UUID.class);
+
+        assertThat(journalId).isNotNull();
+
+        assertThat(effects.hasValidatedDemoCaptureAdmission(
+                journalId, demo.sessionId(),
+                demo.principalId(), demo.maxAttempts()))
+                .isTrue();
+
+        assertThat(effects.hasValidatedDemoCaptureAdmission(
+                UUID.randomUUID(), demo.sessionId(),
+                demo.principalId(), demo.maxAttempts()))
+                .isFalse();
+
+        assertThat(effects.hasValidatedDemoCaptureAdmission(
+                journalId, UUID.randomUUID(),
+                demo.principalId(), demo.maxAttempts()))
+                .isFalse();
+
+        assertThat(effects.hasValidatedDemoCaptureAdmission(
+                journalId, demo.sessionId(),
+                "WRONG-OWNER", demo.maxAttempts()))
+                .isFalse();
+
+        int wrongCap = demo.maxAttempts() == 100
+                ? 99 : demo.maxAttempts() + 1;
+
+        assertThat(effects.hasValidatedDemoCaptureAdmission(
+                journalId, demo.sessionId(),
+                demo.principalId(), wrongCap))
+                .isFalse();
+
+        assertThat(effects.hasValidatedDemoCaptureAdmission(
+                journalId, demo.sessionId(),
+                demo.principalId(), 0))
+                .isFalse();
+
+        assertThat(effects.hasValidatedDemoCaptureAdmission(
+                journalId, demo.sessionId(),
+                demo.principalId(), 101))
+                .isFalse();
+
+        assertThat(effects.hasValidatedDemoCaptureAdmission(
+                null, demo.sessionId(),
+                demo.principalId(), demo.maxAttempts()))
+                .isFalse();
     }
 
     private static void assertEmptyCaptureState(JdbcTemplate jdbc) {

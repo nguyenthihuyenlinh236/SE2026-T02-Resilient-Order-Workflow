@@ -34,6 +34,39 @@ import org.springframework.util.StringUtils;
 @Repository
 public class PaymentEffectRepository {
     private static final ObjectMapper PROOF_JSON = new ObjectMapper();
+    /**
+     * Shared durable admission rule for terminal demo Capture.
+     * Only fixed internal SQL predicates may extend this query.
+     */
+    private static final String DEMO_ADMISSION_PREDICATE = """
+              AND j.owner_service = 'payment-service'
+              AND a.hash_schema_version = 'canonical-v1'
+              AND EXISTS (
+                  SELECT 1
+                  FROM payment_demo_capture_admissions admission
+                  JOIN payment_demo_sessions session
+                    ON session.session_id = admission.session_id
+                   AND session.principal_id = admission.principal_id
+                   AND session.max_attempts = admission.max_attempts
+                  WHERE admission.journal_id = p.journal_id
+                    AND admission.operation = p.operation
+                    AND admission.intent_id = p.intent_id
+                    AND admission.command_id = p.command_id
+                    AND admission.attempt_id = p.attempt_id
+                    AND admission.obligation_id = a.obligation_id
+                    AND admission.ordinal = a.ordinal
+                    AND admission.payload_hash = j.request_hash
+                    AND admission.order_id = o.order_id
+                    AND admission.principal_id = o.owner_principal_id
+                    AND admission.session_id = ?
+                    AND admission.principal_id = ?
+                    AND admission.max_attempts = ?
+                    AND session.singleton = TRUE
+                    AND admission.admission_slot BETWEEN 1
+                        AND session.max_attempts
+              )
+            """;
+
     private final JdbcTemplate jdbc;
     private final PaymentWriteModeRepository mode;
     private final Set<String> captureDeliveryCohort;
@@ -201,37 +234,25 @@ public class PaymentEffectRepository {
             UUID sessionId, String principalId, int maxAttempts,
             int slot, CanonicalCaptureCommand command, Invocation invocation) {
 
-        var validated = findValidatedCaptureEnvelope("""
-                  AND j.owner_service = 'payment-service'
+        var validated = findValidatedCaptureEnvelope(
+                DEMO_ADMISSION_PREDICATE + """
                   AND j.target_transaction_id = ?
                   AND j.idempotency_key = ?
                   AND EXISTS (
                       SELECT 1
                       FROM payment_demo_capture_admissions admission
                       WHERE admission.journal_id = p.journal_id
-                        AND admission.operation = p.operation
-                        AND admission.intent_id = p.intent_id
-                        AND admission.command_id = p.command_id
-                        AND admission.attempt_id = p.attempt_id
-                        AND admission.obligation_id = a.obligation_id
-                        AND admission.ordinal = a.ordinal
-                        AND admission.payload_hash = j.request_hash
-                        AND admission.order_id = o.order_id
-                        AND admission.principal_id = o.owner_principal_id
-                        AND admission.session_id = ?
-                        AND admission.principal_id = ?
-                        AND admission.max_attempts = ?
                         AND admission.admission_slot = ?
-                        AND admission.order_id = ?
-                        AND admission.obligation_id = ?
-                        AND admission.attempt_id = ?
-                        AND admission.intent_id = ?
-                        AND admission.command_id = ?
-                        AND admission.payload_hash = ?
                   )
-                """, invocation.targetTransactionId(),
-                command.idempotencyKey(),
-                sessionId, principalId, maxAttempts, slot,
+                  AND o.order_id = ?
+                  AND a.obligation_id = ?
+                  AND a.attempt_id = ?
+                  AND p.intent_id = ?
+                  AND p.command_id = ?
+                  AND j.request_hash = ?
+                """, sessionId, principalId, maxAttempts,
+                invocation.targetTransactionId(),
+                command.idempotencyKey(), slot,
                 command.orderId(), command.obligationId(),
                 command.attemptId(), command.intentId(),
                 command.commandId(), command.payloadHash());
@@ -734,6 +755,30 @@ public class PaymentEffectRepository {
         return envelopes.size() == 1
                 ? Optional.ofNullable(envelopes.get(0))
                 : Optional.empty();
+    }
+
+    /**
+     * Validate a terminal Capture against the exact durable demo session,
+     * admission and persisted proof. Does not authorize a delivery claim.
+     */
+    @Transactional(readOnly = true, timeout = 2)
+    public boolean hasValidatedDemoCaptureAdmission(
+            UUID journalId, UUID sessionId,
+            String principalId, int maxAttempts) {
+
+        if (journalId == null || sessionId == null
+                || principalId == null
+                || !principalId.matches("[A-Za-z0-9][A-Za-z0-9_-]{0,127}")
+                || maxAttempts < 1 || maxAttempts > 100
+                || !captureDeliveryCohort.isEmpty()) {
+            return false;
+        }
+
+        return findValidatedCaptureEnvelope(
+                DEMO_ADMISSION_PREDICATE + """
+                  AND p.journal_id = ?
+                """, sessionId, principalId,
+                maxAttempts, journalId).isPresent();
     }
 
     static String captureEvidenceHash(TreeMap<String, Object> fields) {
