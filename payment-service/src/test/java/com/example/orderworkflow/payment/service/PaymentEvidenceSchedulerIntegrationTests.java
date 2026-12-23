@@ -159,6 +159,187 @@ class PaymentEvidenceSchedulerIntegrationTests {
         assertThat(jdbc.queryForObject("SELECT count(*) FROM payment_evidence_delivery", Integer.class)).isZero();
     }
 
+    @Test
+    void dynamicDatabaseRequiresExactPersistedSession() {
+        try (var isolated = new PostgreSQLContainer<>("postgres:16-alpine")
+                .withDatabaseName(DB)
+                .withUsername(LOGIN)
+                .withPassword(PG.getPassword())) {
+
+            isolated.start();
+
+            var probe = new JdbcTemplate(new DriverManagerDataSource(
+                    isolated.getJdbcUrl(), LOGIN, PG.getPassword()));
+
+            probe.execute("REVOKE CONNECT ON DATABASE " + DB + " FROM PUBLIC");
+
+            String cluster = probe.queryForObject(
+                    "SELECT system_identifier::text FROM pg_control_system()",
+                    String.class);
+
+            long databaseId = probe.queryForObject(
+                    "SELECT oid FROM pg_database WHERE datname=current_database()",
+                    Long.class);
+
+            long owner = probe.queryForObject(
+                    "SELECT oid FROM pg_roles WHERE rolname=current_user",
+                    Long.class);
+
+            int port = isolated.getFirstMappedPort();
+            UUID session = UUID.randomUUID();
+            String principal = "OWNER-1";
+            int cap = 10;
+
+            var valid = new PaymentEvidenceSchedulerConfiguration.DynamicFixtureDatabase(
+                    port, DB, LOGIN, PG.getPassword(),
+                    cluster, databaseId, owner,
+                    session, principal, cap);
+
+            Flyway.configure().dataSource(valid).load().migrate();
+
+            var jdbc = new JdbcTemplate(valid);
+
+            // Database identity alone must not authorize a demo session.
+            assertThatThrownBy(valid::verifySession)
+                    .isInstanceOf(IllegalStateException.class);
+
+            assertThat(jdbc.queryForObject(
+                    "SELECT count(*) FROM payment_demo_sessions",
+                    Integer.class)).isZero();
+
+            jdbc.update("""
+                    INSERT INTO payment_demo_sessions
+                        (session_id, principal_id, max_attempts)
+                    VALUES (?, ?, ?)
+                    """, session, principal, cap);
+
+            valid.verifySession();
+
+            assertThat(valid.capability().sessionId()).isEqualTo(session);
+            assertThat(valid.capability().principalId()).isEqualTo(principal);
+            assertThat(valid.capability().maxAttempts()).isEqualTo(cap);
+
+            // Independently reject each mismatched session attribute.
+            for (var wrong : java.util.List.of(
+                    new PaymentEvidenceSchedulerConfiguration.DynamicFixtureDatabase(
+                            port, DB, LOGIN, PG.getPassword(),
+                            cluster, databaseId, owner,
+                            UUID.randomUUID(), principal, cap),
+                    new PaymentEvidenceSchedulerConfiguration.DynamicFixtureDatabase(
+                            port, DB, LOGIN, PG.getPassword(),
+                            cluster, databaseId, owner,
+                            session, "OTHER-OWNER", cap),
+                    new PaymentEvidenceSchedulerConfiguration.DynamicFixtureDatabase(
+                            port, DB, LOGIN, PG.getPassword(),
+                            cluster, databaseId, owner,
+                            session, principal, cap - 1))) {
+
+                assertThatThrownBy(wrong::verifySession)
+                        .isInstanceOf(IllegalStateException.class);
+            }
+
+            // Correct session attributes cannot bypass database identity.
+            for (var wrong : java.util.List.of(
+                    new PaymentEvidenceSchedulerConfiguration.DynamicFixtureDatabase(
+                            port, DB, LOGIN, PG.getPassword(),
+                            "0", databaseId, owner,
+                            session, principal, cap),
+                    new PaymentEvidenceSchedulerConfiguration.DynamicFixtureDatabase(
+                            port, DB, LOGIN, PG.getPassword(),
+                            cluster, databaseId + 1, owner,
+                            session, principal, cap),
+                    new PaymentEvidenceSchedulerConfiguration.DynamicFixtureDatabase(
+                            port, DB, LOGIN, PG.getPassword(),
+                            cluster, databaseId, owner + 1,
+                            session, principal, cap))) {
+
+                assertThatThrownBy(wrong::verifySession)
+                        .isInstanceOf(IllegalStateException.class);
+            }
+
+            var binding =
+                    new PaymentEvidenceSchedulerConfiguration.DemoDatabase(
+                            valid, valid.capability());
+
+            binding.verifyIdentity(valid);
+
+            assertThatThrownBy(() -> binding.verifyIdentity(
+                    new DriverManagerDataSource(
+                            isolated.getJdbcUrl(), LOGIN, PG.getPassword())))
+                    .isInstanceOf(IllegalStateException.class);
+
+            assertThatThrownBy(() -> binding.verifyIdentity(
+                    new org.springframework.jdbc.datasource.DelegatingDataSource(valid)))
+                    .isInstanceOf(IllegalStateException.class);
+
+            var env = new org.springframework.mock.env.MockEnvironment();
+            env.setActiveProfiles("payment-evidence-it");
+
+            env.withProperty("payment.capture.http.demo-admission-enabled", "true")
+                    .withProperty("payment.capture.http.authority-origin", "https://127.0.0.1:8443")
+                    .withProperty("payment.evidence-delivery.scheduler.enabled", "true")
+                    .withProperty("payment.evidence-delivery.fixture-sender-enabled", "true")
+                    .withProperty("payment.evidence-delivery.fixture-enqueue-enabled", "true")
+                    .withProperty("payment.evidence-delivery.order-origin", "https://127.0.0.1:8443")
+                    .withProperty("payment.evidence-delivery.ssl-bundle", "fixture")
+                    .withProperty("ORDER_INTERNAL_PAYMENT_TOKEN", "a".repeat(43))
+                    .withProperty("spring.flyway.enabled", "false")
+                    .withProperty("spring.sql.init.mode", "never")
+                    .withProperty("spring.datasource.url",
+                            "jdbc:postgresql://127.0.0.1:" + port + "/" + DB)
+                    .withProperty("spring.datasource.username", LOGIN);
+
+            valid.verifyTarget(env);
+
+            env.setProperty("payment.capture.http.demo-admission-enabled", "false");
+
+            assertThatThrownBy(() -> valid.verifyTarget(env))
+                    .isInstanceOf(IllegalStateException.class);
+
+            env.setProperty("payment.capture.http.demo-admission-enabled", "true");
+            env.setProperty("payment.capture.http.fixture-cohort", PAIR);
+
+            assertThatThrownBy(() -> valid.verifyTarget(env))
+                    .isInstanceOf(IllegalStateException.class);
+
+            env.setProperty("payment.capture.http.fixture-cohort", "");
+            env.setProperty("spring.datasource.username", "other");
+
+            assertThatThrownBy(() -> valid.verifyTarget(env))
+                    .isInstanceOf(IllegalStateException.class);
+
+            env.setProperty("spring.datasource.username", LOGIN);
+            env.setProperty("spring.datasource.url",
+                    "jdbc:postgresql://127.0.0.1:1/" + DB);
+
+            assertThatThrownBy(() -> valid.verifyTarget(env))
+                    .isInstanceOf(IllegalStateException.class);
+
+            // Restore exact configuration and verify again.
+            env.setProperty("spring.datasource.url",
+                    "jdbc:postgresql://127.0.0.1:" + port + "/" + DB);
+
+            valid.verifyTarget(env);
+
+            assertThat(jdbc.queryForObject(
+                    "SELECT count(*) FROM payment_demo_sessions",
+                    Integer.class)).isOne();
+
+            for (String table : java.util.List.of(
+                    "payment_demo_capture_admissions",
+                    "payment_attempts",
+                    "payment_obligations",
+                    "operation_journal",
+                    "payment_journal_proof_history",
+                    "payment_evidence_delivery")) {
+
+                assertThat(jdbc.queryForObject(
+                        "SELECT count(*) FROM " + table,
+                        Integer.class)).isZero();
+            }
+        }
+    }
+
     private PaymentEvidenceSender wired(JdbcTemplate claimDb, JdbcTemplate proofDb, String pair) {
         var claims = new PaymentEvidenceDeliveryClaims(claimDb);
         var proofs = new PaymentEffectRepository(proofDb, new PaymentWriteModeRepository(proofDb), true, pair);

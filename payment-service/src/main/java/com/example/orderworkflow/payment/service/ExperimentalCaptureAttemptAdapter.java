@@ -23,6 +23,7 @@ final class ExperimentalCaptureAttemptAdapter {
     private final PaymentAttemptAuthorityClient authority;
     private final CanonicalCaptureService capture;
     private final LongSupplier clock;
+    private final PaymentDemoAdmissionCapability demo;
 
     ExperimentalCaptureAttemptAdapter(PlatformTransactionManager transactions,
             CanonicalCaptureReplayRepository journal, PaymentAttemptAuthorityClient authority,
@@ -33,10 +34,18 @@ final class ExperimentalCaptureAttemptAdapter {
     ExperimentalCaptureAttemptAdapter(PlatformTransactionManager transactions,
             CanonicalCaptureReplayRepository journal, PaymentAttemptAuthorityClient authority,
             CanonicalCaptureService capture, LongSupplier clock) {
+        this(transactions, journal, authority, capture, clock, null);
+    }
+
+    ExperimentalCaptureAttemptAdapter(PlatformTransactionManager transactions,
+            CanonicalCaptureReplayRepository journal, PaymentAttemptAuthorityClient authority,
+            CanonicalCaptureService capture, LongSupplier clock,
+            PaymentDemoAdmissionCapability demo) {
         this.journal = journal;
         this.authority = authority;
         this.capture = capture;
         this.clock = clock;
+        this.demo = demo;
         read = new TransactionTemplate(transactions);
         read.setReadOnly(true);
         read.setIsolationLevel(TransactionDefinition.ISOLATION_REPEATABLE_READ);
@@ -67,7 +76,19 @@ final class ExperimentalCaptureAttemptAdapter {
             }
             budget.finishPhase();
             budget.beginLocks();
-            return inTransaction(effect, budget, () -> capture.captureWithGate(command, grant, budget));
+            if (demo == null) {
+                return inTransaction(effect, budget,
+                        () -> capture.captureWithGate(command, grant, budget));
+            }
+
+            if (!demo.permitsPrincipal(grant.principalId())
+                    || !demo.permitsPrincipal(command.ownerPrincipalId())) {
+                throw new PaymentException(409, "GATE_DENIED",
+                        "Isolated demo principal does not match");
+            }
+
+            return inTransaction(effect, budget,
+                    () -> capture.captureWithGate(command, grant, budget, demo));
         } catch (DataAccessException | TransactionException e) {
             throw CaptureAttemptBudget.unavailable();
         } finally {
