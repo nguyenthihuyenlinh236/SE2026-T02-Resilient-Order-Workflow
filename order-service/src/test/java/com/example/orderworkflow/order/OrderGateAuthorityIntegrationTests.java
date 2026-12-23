@@ -430,6 +430,46 @@ class OrderGateAuthorityIntegrationTests {
     }
 
     @Test
+    void refundRequiresOpenCompensationObligation() throws Exception {
+        var f = order();
+        var capture = capture(f, true);
+        send(step(capture.intent()), f.claim());
+        UUID captureEvidence = UUID.randomUUID();
+        String paymentId = "PAY-" + captureEvidence;
+        var captureBody = envelope(f, capture.intent(), captureEvidence.toString(), PAYMENT,
+                capture.attempt(), paymentId, "SUCCEEDED", 10);
+        assertThat(intake(captureBody, capture.intent(), captureResult("POSTED", false)
+                .put("paymentId", paymentId)).disposition()).isEqualTo(Disposition.ACCEPTED);
+        assertThat(persistence.applyCaptureEvidence(f.orderId(), f.claim().token(), f.claim().generation(), storedEvidenceId(PAYMENT, captureEvidence.toString())))
+                .isTrue();
+
+        jdbc.update("UPDATE orders SET expire_at=clock_timestamp() WHERE order_id=?", f.orderId());
+        var expiry = machine.claimExpired(f.orderId(), f.claim().token(), f.claim().generation());
+        assertThat(expiry).isNotNull();
+        var draft = canonicalIntent(f, "REFUND", Map.of("paymentId", paymentId, "reason", "ORDER_EXPIRED"));
+        var refund = new Intent(draft.id(), draft.operation(), draft.commandId(),
+                "payment:refund:" + f.orderId() + ":" + paymentId + ":v1",
+                draft.payload(), draft.hash(), draft.hashVersion());
+        assertThat(persistence.insertIntent(f.orderId(), expiry.token(), expiry.generation(), refund)).isTrue();
+        assertThat(jdbc.queryForObject("SELECT payment_attempt_id FROM saga_intents WHERE intent_id=?",
+                UUID.class, refund.id())).isEqualTo(capture.attempt());
+
+        assertThatThrownBy(() -> send(step(refund), expiry)).isInstanceOf(IllegalStateException.class);
+        // Reproduce the historical committed SEND, then lose the obligation before fresh Gate.
+        jdbc.update("""
+                INSERT INTO saga_obligations(obligation_id,saga_id,order_id,type,owner_service,related_entity_id,opened_at)
+                SELECT gen_random_uuid(),saga_id,order_id,'PAYMENT_REFUND','payment-service',?,clock_timestamp()
+                FROM sagas WHERE order_id=?
+                """, paymentId, f.orderId());
+        send(step(refund), expiry);
+        assertThat(jdbc.update("DELETE FROM saga_obligations WHERE order_id=? AND type='PAYMENT_REFUND'",
+                f.orderId())).isOne();
+        var gateRequest = invocation(f, refund, expiry, "refund-tx-1", PAYMENT, capture.attempt());
+        var accepted = post(gateRequest, PAYMENT_TOKEN, key(gateRequest), wire(gateRequest));
+        expect(accepted, 200, "DENIED");
+    }
+
+    @Test
     void refundGateAndEvidenceBindToVerifiedSuccessfulCaptureAttempt() throws Exception {
         var f = order();
         var capture = capture(f, true);

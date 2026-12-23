@@ -161,6 +161,8 @@ public class OrderGateAuthority {
                 SELECT EXISTS(SELECT FROM closure_dispatch_bindings b JOIN closure_dispatch_sends USING(c_intent_id)
                     WHERE b.o_intent_id=?)
                 """,Boolean.class,request.intentId())) return "GATE_DENIED";
+        if ("REFUND".equals(request.operation())
+                && !orders.committedRefundSend(request.intentId(), request.generation())) return "GATE_DENIED";
         return orders.permitsDispatch(request.orderId(), saga, intent.operation(), request.intentId(),
                 intent.attemptId(), intent.payload()) ? null : "GATE_DENIED";
     }

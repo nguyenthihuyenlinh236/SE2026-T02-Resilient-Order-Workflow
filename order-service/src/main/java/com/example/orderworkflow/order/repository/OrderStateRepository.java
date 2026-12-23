@@ -363,6 +363,45 @@ public class OrderStateRepository {
     }
 
     // Used after the canonical lock and clock by both SEND authorization and a new Gate decision.
+    // Called only under the canonical aggregate lock. A projection alone cannot authorize money movement.
+    boolean refundAuthority(SagaPersistenceRepository.LockedSaga saga, String orderId, UUID intent,
+            UUID attempt, JsonNode payload) {
+        var order = facts(orderId);
+        if (attempt == null || !attempt.equals(order.attempt()) || !attempt.equals(order.successfulAttempt())
+                || order.paymentId() == null || captureProof(orderId, order, "SUCCEEDED", true).isEmpty()) return false;
+        var command = jdbc.queryForList("""
+                SELECT i.command_id FROM saga_intents i JOIN payment_obligations p ON p.order_id=?
+                JOIN orders o ON o.order_id=p.order_id AND p.owner_principal_id=o.owner_principal_id
+                WHERE i.intent_id=? AND i.saga_id=? AND i.operation='REFUND' AND i.payment_attempt_id=?
+                  AND NOT EXISTS (SELECT FROM verified_evidence e WHERE e.order_id=o.order_id
+                    AND ((e.operation='REFUND' AND e.status IN ('SUCCEEDED','FAILED'))
+                      OR (e.operation='CAPTURE' AND e.payment_attempt_id=p.successful_attempt_id
+                          AND e.status IN ('FAILED','NO_EFFECT'))))
+                """, UUID.class, orderId, intent, saga.id(), attempt);
+        if (command.size()!=1) return false;
+        var expected = refundPayload(orderId, order.paymentId(), saga.branch(), intent, command.get(0));
+        return expected.equals(payload) && persistence.hasOpenCompensationBinding(saga, orderId, command.get(0),
+                "payment:refund:" + orderId + ":" + order.paymentId() + ":v1", CanonicalJson.sha256(expected));
+    }
+
+    boolean committedRefundSend(UUID intent, long generation) {
+        return jdbc.queryForObject("""
+                SELECT count(*)=1 FROM saga_intents i JOIN saga_steps st USING(intent_id)
+                JOIN saga_attempts a USING(step_id)
+                WHERE i.intent_id=? AND i.status='DISPATCH_AUTHORIZED' AND i.dispatch_generation=?
+                  AND st.saga_generation=i.dispatch_generation AND a.kind='SEND'
+                  AND a.sequence_no=st.attempt_count AND a.started_at=i.dispatch_authorized_at
+                  AND NOT EXISTS (SELECT FROM saga_attempts newer WHERE newer.step_id=st.step_id
+                        AND newer.kind='SEND' AND newer.sequence_no>a.sequence_no)
+                  AND (a.slot_generation=i.dispatch_generation OR (a.slot_generation IS NULL
+                      AND a.slot_revision IS NULL AND EXISTS (SELECT FROM saga_audit u
+                        WHERE u.saga_id=i.saga_id AND u.action='SEND_AUTHORIZED'
+                          AND u.new_state->>'intentId'=i.intent_id::text
+                          AND u.new_state->>'sendAttemptId'=a.attempt_id::text
+                          AND u.new_state->>'generation'=i.dispatch_generation::text)))
+                """, Boolean.class, intent, generation);
+    }
+
     boolean permitsDispatch(String orderId, SagaPersistenceRepository.LockedSaga saga,
             String operation, UUID intentId, UUID attemptId, JsonNode payload) {
         var order = facts(orderId);
@@ -415,8 +454,7 @@ public class OrderStateRepository {
                     && !unresolvedCommit(saga.id());
             case "UNDO_COMMIT" -> order.reservation().equals(payload.path("reservationId").asText())
                     && commit.filter(proof -> proof.commitId().equals(payload.path("commitId").asText())).isPresent();
-            case "REFUND" -> order.paymentId() != null && order.paymentId().equals(payload.path("paymentId").asText())
-                    && captureProof(orderId, order, "SUCCEEDED").isPresent();
+            case "REFUND" -> refundAuthority(saga, orderId, intentId, attemptId, payload);
             default -> false;
         };
     }
@@ -1154,7 +1192,8 @@ public class OrderStateRepository {
     private ObjectNode refundPayload(String orderId, String paymentId, String branch, UUID intentId, UUID commandId) {
         return json.createObjectNode().put("operation", "REFUND").put("orderId", orderId)
                 .put("intentId", intentId.toString()).put("paymentId", paymentId)
-                .put("reason", "FAILURE".equals(branch) ? "ORDER_FAILED" : "ORDER_EXPIRED")
+                .put("reason", "LATE_REFUND".equals(branch) ? "LATE_CAPTURE"
+                        : "FAILURE".equals(branch) ? "ORDER_FAILED" : "ORDER_EXPIRED")
                 .put("commandId", commandId.toString());
     }
 
