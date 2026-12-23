@@ -634,7 +634,7 @@ public class PaymentEffectRepository {
             Invocation invocation) {
 
         var journal = captureJdbc().queryForMap("""
-                SELECT j.journal_id, j.completed_at, j.final_status,
+                SELECT j.journal_id, j.completed_at, j.final_status, r.reason_code,
                     j.response_snapshot->>'orderId' AS order_id,
                     j.response_snapshot->>'paymentId' AS payment_id,
                     j.response_snapshot->>'refundId' AS refund_id,
@@ -665,8 +665,7 @@ public class PaymentEffectRepository {
                   AND r.successful_attempt_id = ?
                   AND a.payment_id = ?
                   AND o.order_id = ?
-                  AND j.final_status = 'SUCCEEDED'
-                  AND r.status = 'SUCCEEDED'
+                  AND j.final_status = r.status AND r.status IN ('SUCCEEDED','FAILED')
                   AND a.status = 'SUCCEEDED'
                   AND a.debit_evidence = 'POSTED'
                   AND j.completed_at = r.completed_at
@@ -678,14 +677,16 @@ public class PaymentEffectRepository {
                   AND j.response_snapshot->>'currency' = r.currency
                   AND j.response_snapshot->>'reason' = r.reason
                   AND j.response_snapshot->>'idempotencyKey' = r.idempotency_key
-                  AND EXISTS (
+                  AND r.amount=o.amount AND r.currency=o.currency
+                  AND ((r.status='SUCCEEDED' AND r.reason_code IS NULL AND EXISTS (
                       SELECT 1 FROM payment_ledger l
-                      WHERE l.refund_id = r.refund_id
-                        AND l.obligation_id = r.obligation_id
-                        AND l.direction = 'CREDIT'
-                        AND l.amount = r.amount
-                        AND l.currency = r.currency
-                  )
+                      WHERE l.refund_id=r.refund_id AND l.obligation_id=r.obligation_id
+                        AND l.account_id=o.account_id AND l.operation_key=r.idempotency_key
+                        AND l.direction='CREDIT' AND l.status='POSTED'
+                        AND l.amount=r.amount AND l.currency=r.currency))
+                    OR (r.status='FAILED' AND r.manual_intervention AND r.reason_code IS NOT NULL
+                        AND j.response_snapshot->'refundedAt'='null'::jsonb
+                        AND NOT EXISTS (SELECT FROM payment_ledger WHERE refund_id=r.refund_id)))
                 """, identity.commandId(), identity.intentId(),
                 invocation.targetTransactionId(), identity.idempotencyKey(),
                 identity.payloadHash(), obligationId, attemptId,
@@ -705,7 +706,6 @@ public class PaymentEffectRepository {
                 identity.payloadHash());
 
         fields.put("operation", "REFUND");
-        fields.put("reasonCode", null);
 
         var result = PROOF_JSON.createObjectNode()
                 .put("refundId", (String) journal.get("refund_id"))
@@ -731,8 +731,10 @@ public class PaymentEffectRepository {
 
             var proof = exact.get();
 
-            if (!"SUCCEEDED".equals(proof.path("status").asText())
-                    || !proof.path("reasonCode").isNull()
+            boolean failed = "FAILED".equals(proof.path("status").asText());
+            if ((!failed && !"SUCCEEDED".equals(proof.path("status").asText()))
+                    || (failed ? !proof.path("reasonCode").asText("").matches("[A-Za-z0-9][A-Za-z0-9_-]{0,127}")
+                               : !proof.path("reasonCode").isNull())
                     || !proof.path("resourceVersion").isIntegralNumber()
                     || !proof.path("evidenceId").asText()
                             .matches("[A-Za-z0-9][A-Za-z0-9_-]{0,127}")
@@ -786,7 +788,7 @@ public class PaymentEffectRepository {
                   AND j.idempotency_key = ?
                   AND j.request_hash = ?
                   AND j.hash_schema_version = 'canonical-v1'
-                  AND j.final_status = 'SUCCEEDED'
+                  AND j.final_status IN ('SUCCEEDED','FAILED')
                   AND p.attempt_id = ?
                   AND p.observed_at = j.completed_at
                 """, correlationId, identity.intentId(),
@@ -800,7 +802,7 @@ public class PaymentEffectRepository {
         var rows = captureJdbc().queryForList("""
                 SELECT p.attempt_id, p.evidence_id, p.resource_version,
                     p.observed_at, p.evidence_hash, p.result::text,
-                    j.idempotency_key, j.request_hash, j.final_status,
+                    j.idempotency_key, j.request_hash, j.final_status, r.reason_code,
                     o.order_id, a.payment_id, r.refund_id,
                     r.amount::text AS amount, r.currency
                 FROM payment_journal_proof_history p
@@ -834,8 +836,7 @@ public class PaymentEffectRepository {
                   AND j.owner_service = 'payment-service'
                   AND j.hash_schema_version = 'canonical-v1'
                   AND r.hash_schema_version = 'canonical-v1'
-                  AND j.final_status = 'SUCCEEDED'
-                  AND r.status = 'SUCCEEDED'
+                  AND j.final_status = r.status AND r.status IN ('SUCCEEDED','FAILED')
                   AND a.status = 'SUCCEEDED'
                   AND a.debit_evidence = 'POSTED'
                   AND p.observed_at = j.completed_at
@@ -848,14 +849,16 @@ public class PaymentEffectRepository {
                   AND j.response_snapshot->>'currency' = r.currency
                   AND j.response_snapshot->>'reason' = r.reason
                   AND j.response_snapshot->>'idempotencyKey' = r.idempotency_key
-                  AND EXISTS (
+                  AND r.amount=o.amount AND r.currency=o.currency
+                  AND ((r.status='SUCCEEDED' AND r.reason_code IS NULL AND EXISTS (
                       SELECT 1 FROM payment_ledger l
-                      WHERE l.refund_id = r.refund_id
-                        AND l.obligation_id = r.obligation_id
-                        AND l.direction = 'CREDIT'
-                        AND l.amount = r.amount
-                        AND l.currency = r.currency
-                  )
+                      WHERE l.refund_id=r.refund_id AND l.obligation_id=r.obligation_id
+                        AND l.account_id=o.account_id AND l.operation_key=r.idempotency_key
+                        AND l.direction='CREDIT' AND l.status='POSTED'
+                        AND l.amount=r.amount AND l.currency=r.currency))
+                    OR (r.status='FAILED' AND r.manual_intervention AND r.reason_code IS NOT NULL
+                        AND j.response_snapshot->'refundedAt'='null'::jsonb
+                        AND NOT EXISTS (SELECT FROM payment_ledger WHERE refund_id=r.refund_id)))
                 """, intentId, new BigDecimal(version), commandId);
 
         if (rows.isEmpty()) {
@@ -888,7 +891,6 @@ public class PaymentEffectRepository {
                 (String) saved.get("request_hash"));
 
         fields.put("operation", "REFUND");
-        fields.put("reasonCode", null);
 
         String hash = captureEvidenceHash(fields);
 
@@ -965,6 +967,22 @@ public class PaymentEffectRepository {
                 UPDATE refund_obligations SET status = 'SUCCEEDED', completed_at = statement_timestamp(),
                     updated_at = statement_timestamp() WHERE refund_id = ? AND status = 'IN_PROGRESS'
                 """, refundId));
+        appendRefundJournal(orderId, refundId, invocation);
+    }
+
+    @Transactional(propagation = Propagation.MANDATORY)
+    public void recordRejectedRefund(String orderId, UUID obligationId, String principalId, String refundId,
+            Invocation invocation, String reasonCode) {
+        lockRefund(orderId, obligationId, principalId, refundId, invocation);
+        requireOne(captureJdbc().update("""
+                UPDATE refund_obligations SET status='FAILED', manual_intervention=true, reason_code=?,
+                    completed_at=statement_timestamp(), updated_at=statement_timestamp()
+                WHERE refund_id=? AND status='IN_PROGRESS' AND command_id=? AND intent_id=?
+                """, reasonCode, refundId, invocation.commandId(), invocation.intentId()));
+        appendRefundJournal(orderId, refundId, invocation);
+    }
+
+    private void appendRefundJournal(String orderId, String refundId, Invocation invocation) {
         requireOne(captureJdbc().update("""
                 INSERT INTO operation_journal (owner_service, operation, command_id, intent_id, target_transaction_id,
                     idempotency_key, request_hash, hash_schema_version, response_snapshot, final_status, completed_at)
@@ -974,10 +992,12 @@ public class PaymentEffectRepository {
                         'status', r.status, 'amount', r.amount::text, 'currency', r.currency, 'reason', r.reason,
                         'idempotencyKey', r.idempotency_key,
                         'createdAt', to_char(r.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"'),
-                        'refundedAt', to_char(r.completed_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"')),
+                        'refundedAt', CASE WHEN r.status='SUCCEEDED' THEN
+                            to_char(r.completed_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') END),
                     r.status, r.completed_at FROM refund_obligations r
-                    JOIN payment_attempts a ON a.attempt_id = r.successful_attempt_id WHERE r.refund_id = ?
-                """, invocation.targetTransactionId(), orderId, refundId));
+                    JOIN payment_attempts a ON a.attempt_id = r.successful_attempt_id
+                    WHERE r.refund_id=? AND r.command_id=? AND r.intent_id=? AND r.status IN ('SUCCEEDED','FAILED')
+                """, invocation.targetTransactionId(), orderId, refundId, invocation.commandId(), invocation.intentId()));
     }
 
     /** Lock/create the verified, identity-only obligation without taking any account lock. */

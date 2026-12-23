@@ -1065,6 +1065,31 @@ class PaymentEvidenceEnqueueIntegrationTests {
         assertThat(jdbc.queryForObject("SELECT count(*) FROM payment_proof_versions", Integer.class)).isOne();
     }
 
+    @Test
+    void isolatedFailedRefundRetainsDebitAndReplaysManualOutcome() {
+        var capture = enqueueCapture();
+        var command = refundCommand(capture);
+        var effects = transactional(new PaymentEffectRepository(jdbc, mode, true, cohort(capture)), PaymentEffectRepository.class);
+        var bindings = new RefundCaptureBindingRepository(jdbc);
+        var replay = new RefundReplayRepository(jdbc, new ObjectMapper());
+        var writer = transactional(new com.example.orderworkflow.payment.service.FailedRefundTransaction(
+                effects, bindings, replay, gate), RefundTransaction.class);
+        allowRefund(capture);
+        var result = writer.execute(command, bindings.requireBinding(command.identity()));
+        assertThat(result.path("status").asText()).isEqualTo("FAILED");
+        assertThat(result.path("refundedAt").isNull()).isTrue();
+        assertThat(refundFacade(capture, "production").refund(command)).isEqualTo(result);
+        verify(gate).requireRefundAccepted(command, capture.attemptId());
+        assertThat(jdbc.queryForObject("SELECT manual_intervention FROM refund_obligations", Boolean.class)).isTrue();
+        assertThat(jdbc.queryForObject("SELECT balance FROM mock_accounts", Integer.class)).isEqualTo(75);
+        assertThat(jdbc.queryForList("SELECT direction FROM payment_ledger", String.class)).containsExactly("DEBIT");
+        var claims = deliveryClaims();
+        assertThat(claims.claimNext(Queue.DUE)).isPresent();
+        var envelope = effects.findDeliveryEnvelope(claims.claimNext(Queue.DUE).orElseThrow()).orElseThrow();
+        assertThat(envelope.path("status").asText()).isEqualTo("FAILED");
+        assertThat(envelope.path("reasonCode").asText()).isEqualTo("VERIFIED_FAILURE");
+    }
+
     private CanonicalCaptureCommand enqueueCapture() {
         seedAccount(175);
         var command = command();

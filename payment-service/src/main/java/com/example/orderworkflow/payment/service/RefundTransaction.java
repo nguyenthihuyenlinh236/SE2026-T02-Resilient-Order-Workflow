@@ -10,7 +10,7 @@ import org.springframework.transaction.annotation.Transactional;
 
 @Service
 public class RefundTransaction {
-    private final PaymentEffectRepository effects;
+    final PaymentEffectRepository effects;
     private final RefundCaptureBindingRepository bindings;
     private final RefundReplayRepository replay;
     private final PaymentOrderGateClient gate;
@@ -41,11 +41,15 @@ public class RefundTransaction {
         var decision = gate.requireRefundAccepted(command, binding.successfulAttemptId());
         var invocation = new PaymentEffectRepository.Invocation(identity.commandId(), identity.intentId(),
                 decision.targetTransactionId().toString(), decision.generation());
-        effects.postRefund(identity.orderId(), binding.obligationId(), binding.ownerPrincipalId(),
-                prepared.refundId(), invocation);
+        postOutcome(identity, binding, prepared.refundId(), invocation);
         effects.saveRefundProof(identity, binding.obligationId(), binding.successfulAttemptId(), invocation);
         effects.enqueueRefundEvidence(identity, binding.successfulAttemptId(), command.correlationId());
         return replay.findExactFinal(identity, binding.ownerPrincipalId(), binding.obligationId(),
                 binding.successfulAttemptId());
+    }
+
+    void postOutcome(CanonicalRefundIdentity identity, Binding binding, String refundId,
+            PaymentEffectRepository.Invocation invocation) {
+        effects.postRefund(identity.orderId(), binding.obligationId(), binding.ownerPrincipalId(), refundId, invocation);
     }
 }
