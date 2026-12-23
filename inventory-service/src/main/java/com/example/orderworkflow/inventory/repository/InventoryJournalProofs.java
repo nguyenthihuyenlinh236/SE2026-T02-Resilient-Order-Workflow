@@ -60,26 +60,33 @@ public class InventoryJournalProofs {
                 || !"canonical-v1".equals(identity.hashVersion())) {
             throw new IllegalStateException("Owner proof requires canonical command identity");
         }
+        boolean cancel = "CANCEL".equals(identity.operation());
+        if (cancel) {
+            // The caller holds this guard before observing the Reservation. Re-lock for allocation.
+            jdbc.queryForObject("SELECT order_id FROM inventory_order_guards WHERE order_id = ? FOR UPDATE",
+                    String.class, identity.orderId());
+        }
         var journal = jdbc.queryForMap("""
                 SELECT operation_id, completed_at, status, reason_code FROM inventory_operations
                 WHERE idempotency_key = ? AND intent_id = ? AND command_id = ? AND operation = ?
-                  AND order_id = ? AND reservation_id = ? AND payload_hash = ? AND hash_schema_version = ?
+                  AND order_id = ? AND reservation_id IS NOT DISTINCT FROM ?
+                  AND payload_hash = ? AND hash_schema_version = ?
                 """, identity.key(), identity.intentId(), identity.commandId(), identity.operation(),
                 identity.orderId(), identity.reservationId(), identity.hash(), identity.hashVersion());
 
         // The forward effect holds the Order guard through this insert and transaction commit.
-        var version = nextVersion(intentId, commandId, identity.operation(), identity.reservationId());
+        var version = nextVersion(intentId, commandId, identity.operation(), resourceId(identity));
         var evidenceId = UUID.randomUUID().toString();
         var observedAt = (Timestamp) journal.get("completed_at");
         var evidence = evidenceFields(identity, (String) journal.get("status"), (String) journal.get("reason_code"),
                 evidenceId, version, observedAt);
         jdbc.update("""
                 INSERT INTO inventory_journal_proof_history
-                    (operation_id, intent_id, command_id, operation, reservation_id, resource_version,
+                    (operation_id, intent_id, command_id, operation, reservation_id, cancel_order_id, resource_version,
                      evidence_id, observed_at, evidence_hash, result)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, CAST(? AS jsonb))
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CAST(? AS jsonb))
                 """, journal.get("operation_id"), intentId, commandId, identity.operation(), identity.reservationId(),
-                version, evidenceId, observedAt, evidenceHash(evidence), result.toString());
+                cancel ? identity.orderId() : null, version, evidenceId, observedAt, evidenceHash(evidence), result.toString());
         if (fixtureEnqueueEnabled) {
             jdbc.update("""
                     INSERT INTO inventory_evidence_delivery
@@ -89,23 +96,22 @@ public class InventoryJournalProofs {
         }
     }
 
+    private static String resourceId(CommandIdentity observed) {
+        return "CANCEL".equals(observed.operation()) ? observed.orderId() : observed.reservationId();
+    }
+
     /** Both proof writers hold the original Order guard until commit. */
     private BigDecimal nextVersion(UUID intentId, UUID commandId, String operation, String resourceId) {
-        var stream = jdbc.queryForList("""
-                SELECT intent_id, command_id, operation, resource_id, resource_version FROM inventory_proof_versions
+        var stream = jdbc.queryForMap("""
+                SELECT bool_and(intent_id = ? AND command_id = ? AND operation = ? AND resource_id = ?) AS matches,
+                       coalesce(max(resource_version), 0) + 1 AS next_version
+                FROM inventory_proof_versions
                 WHERE (operation = ? AND resource_id = ?) OR intent_id = ?
-                ORDER BY resource_version DESC LIMIT 1
-                """, operation, resourceId, intentId);
-        var version = BigDecimal.ONE;
-        if (!stream.isEmpty()) {
-            var previous = stream.get(0);
-            if (!intentId.equals(previous.get("intent_id")) || !commandId.equals(previous.get("command_id"))
-                    || !operation.equals(previous.get("operation")) || !resourceId.equals(previous.get("resource_id"))) {
-                throw new InventoryException(409, "IDEMPOTENCY_KEY_CONFLICT", "Proof stream belongs to another command");
-            }
-            version = ((BigDecimal) previous.get("resource_version")).add(BigDecimal.ONE);
+                """, intentId, commandId, operation, resourceId, operation, resourceId, intentId);
+        if (Boolean.FALSE.equals(stream.get("matches"))) {
+            throw new InventoryException(409, "IDEMPOTENCY_KEY_CONFLICT", "Proof stream belongs to another command");
         }
-        return version;
+        return (BigDecimal) stream.get("next_version");
     }
 
     /** Append after the journal mutation under the same guard as the Gate call. */
@@ -240,7 +246,7 @@ public class InventoryJournalProofs {
         evidence.put("operation", identity.operation());
         evidence.put("commandId", identity.commandId());
         evidence.put("attemptId", null);
-        evidence.put("resourceId", identity.reservationId());
+        evidence.put("resourceId", resourceId(identity));
         evidence.put("status", status);
         evidence.put("reasonCode", reasonCode);
         evidence.put("amount", null);
