@@ -541,6 +541,56 @@ class PaymentDemoAdmissionIntegrationTests {
 
             org.mockito.Mockito.clearInvocations(gate);
 
+            // Exact replay must be scoped to the persisted demo session.
+            assertThat(replay.replayForDemo(
+                    admitted, demo.sessionId(),
+                    demo.principalId(), demo.maxAttempts()))
+                    .contains(admittedResult);
+
+            assertThat(replay.replayForDemo(
+                    command("ORD-NOT-ADMITTED"), demo.sessionId(),
+                    demo.principalId(), demo.maxAttempts()))
+                    .isEmpty();
+
+            assertThatThrownBy(() -> replay.replayForDemo(
+                    historical, demo.sessionId(),
+                    demo.principalId(), demo.maxAttempts()))
+                    .isInstanceOf(PaymentException.class);
+
+            assertThatThrownBy(() -> replay.replayForDemo(
+                    admitted, UUID.randomUUID(),
+                    demo.principalId(), demo.maxAttempts()))
+                    .isInstanceOf(PaymentException.class);
+
+            assertThatThrownBy(() -> replay.replayForDemo(
+                    admitted, demo.sessionId(),
+                    "WRONG-OWNER", demo.maxAttempts()))
+                    .isInstanceOf(PaymentException.class);
+
+            assertThatThrownBy(() -> replay.replayForDemo(
+                    admitted, demo.sessionId(),
+                    demo.principalId(), demo.maxAttempts() + 1))
+                    .isInstanceOf(PaymentException.class);
+
+            // Exercise the replay path inside the effect transaction.
+            var replayed = tx.execute(status ->
+                    service.captureWithGate(
+                            admitted, grant(admitted), null, demo));
+
+            assertThat(replayed).isEqualTo(admittedResult);
+
+            assertThatThrownBy(() -> tx.execute(status ->
+                    service.captureWithGate(
+                            historical, grant(historical), null, demo)))
+                    .isInstanceOf(PaymentException.class);
+
+            assertThat(count(jdbc, "payment_demo_capture_admissions"))
+                    .isOne();
+
+            assertThat(balance(jdbc)).isEqualByComparingTo("300.00");
+
+            verifyNoMoreInteractions(gate);
+
             // Real admitted Capture must pass startup queue validation.
             ds.verifyQueue(effects);
 

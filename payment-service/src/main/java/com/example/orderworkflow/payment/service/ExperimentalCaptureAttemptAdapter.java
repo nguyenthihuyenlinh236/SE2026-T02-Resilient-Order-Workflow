@@ -63,8 +63,19 @@ final class ExperimentalCaptureAttemptAdapter {
             throw CaptureAttemptBudget.unavailable();
         }
         try {
+            if (demo != null && !demo.permitsPrincipal(command.ownerPrincipalId())) {
+                throw new PaymentException(409, "GATE_DENIED",
+                        "Isolated demo principal does not match");
+            }
+
             budget.beginReplay();
-            Optional<JsonNode> replay = inTransaction(read, budget, () -> journal.replayForAuthenticatedOrder(command));
+            Optional<JsonNode> replay = inTransaction(read, budget,
+                    () -> demo == null
+                            ? journal.replayForAuthenticatedOrder(command)
+                            : journal.replayForDemo(command,
+                                    demo.sessionId(),
+                                    demo.principalId(),
+                                    demo.maxAttempts()));
             if (replay.isPresent()) return replay.orElseThrow();
 
             var authorityTime = budget.beginAuthority();

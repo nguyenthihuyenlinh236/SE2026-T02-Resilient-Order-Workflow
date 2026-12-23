@@ -38,13 +38,30 @@ class PaymentEvidenceSchedulerConfiguration {
         public boolean matches(ConditionContext context, AnnotatedTypeMetadata metadata) {
             return switch (context.getEnvironment().getProperty(PREFIX + "scheduler.enabled", "false")) {
                 case "true" -> {
-                    validate(context.getEnvironment());
-                    // Require an out-of-band capability before Flyway or any application bean starts.
+                    var env = context.getEnvironment();
                     var factory = context.getBeanFactory();
-                    require(factory != null && factory.getSingleton("dataSource") instanceof FixtureDatabase);
+                    require(factory != null);
+
+                    Object db = factory.getSingleton("dataSource");
+
+                    if (dynamicEnabled(env)) {
+                        validateDynamic(env);
+                        require(db instanceof DynamicFixtureDatabase);
+                        ((DynamicFixtureDatabase) db).verifyTarget(env);
+                    } else {
+                        validate(env);
+                        require(db instanceof FixtureDatabase);
+                    }
+
                     yield true;
                 }
-                case "false" -> false;
+                case "false" -> {
+                    require(!dynamicEnabled(context.getEnvironment()));
+                    var factory = context.getBeanFactory();
+                    require(factory == null || !(factory.getSingleton("dataSource")
+                            instanceof DynamicFixtureDatabase));
+                    yield false;
+                }
                 default -> throw invalid();
             };
         }
@@ -107,15 +124,28 @@ class PaymentEvidenceSchedulerConfiguration {
     @Bean
     PaymentEvidenceScheduler paymentEvidenceScheduler(Environment env, ConfigurableListableBeanFactory beans,
             PaymentEvidenceSender sender, DataSource db, JdbcTemplate jdbc, PlatformTransactionManager manager) {
+        PaymentDemoAdmissionCapability demo =
+                db instanceof DynamicFixtureDatabase dynamic
+                        ? dynamic.capability() : null;
+
         return new PaymentEvidenceScheduler(sender, () -> {
-            require(beans.getBeansOfType(DataSource.class).size() == 1 && db instanceof FixtureDatabase);
+            require(beans.getBeansOfType(DataSource.class).size() == 1);
             require(beans.getBeansOfType(PlatformTransactionManager.class).size() == 1);
             require(beans.getSingleton("dataSource") == db);
             verifyWiring(sender, jdbc, manager, db);
-            FixtureDatabase fixture = (FixtureDatabase) db;
-            fixture.verifyTarget(env);
-            fixture.verifyQueue((PaymentEffectRepository) field(sender, "proofs"));
-        });
+
+            var proofs = (PaymentEffectRepository) field(sender, "proofs");
+
+            if (db instanceof DynamicFixtureDatabase dynamic) {
+                dynamic.verifyTarget(env);
+                dynamic.verifyQueue(proofs);
+            } else {
+                require(db instanceof FixtureDatabase);
+                FixtureDatabase fixture = (FixtureDatabase) db;
+                fixture.verifyTarget(env);
+                fixture.verifyQueue(proofs);
+            }
+        }, demo);
     }
 
     // Validate the actual graph, not just the primary pool. Reject routing proxies and dynamic targets.

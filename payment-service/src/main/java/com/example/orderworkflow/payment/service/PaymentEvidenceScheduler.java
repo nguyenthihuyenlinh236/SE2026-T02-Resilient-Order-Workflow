@@ -11,6 +11,7 @@ import org.springframework.context.SmartLifecycle;
 final class PaymentEvidenceScheduler implements SmartLifecycle, org.springframework.beans.factory.DisposableBean {
     private static final Logger LOG = LoggerFactory.getLogger(PaymentEvidenceScheduler.class);
     private final PaymentEvidenceSender sender;
+    private final PaymentDemoAdmissionCapability demo;
     private final Runnable verifyDatabase;
     private final Object admission = new Object();
     private ScheduledThreadPoolExecutor executor;
@@ -23,8 +24,14 @@ final class PaymentEvidenceScheduler implements SmartLifecycle, org.springframew
     private long stopAt;
 
     PaymentEvidenceScheduler(PaymentEvidenceSender sender, Runnable verifyDatabase) {
+        this(sender, verifyDatabase, null);
+    }
+
+    PaymentEvidenceScheduler(PaymentEvidenceSender sender,
+            Runnable verifyDatabase, PaymentDemoAdmissionCapability demo) {
         this.sender = sender;
         this.verifyDatabase = verifyDatabase;
+        this.demo = demo;
     }
 
     @Override
@@ -77,7 +84,11 @@ final class PaymentEvidenceScheduler implements SmartLifecycle, org.springframew
             // This invocation is admitted. Stop drains it outside the monitor.
         }
         try {
-            sender.runOnce();
+            if (demo == null) {
+                sender.runOnce();
+            } else {
+                sender.runDemoOnce(demo);
+            }
         } catch (RuntimeException failure) {
             LOG.warn("Payment Evidence poll failed; durable state retained");
         }

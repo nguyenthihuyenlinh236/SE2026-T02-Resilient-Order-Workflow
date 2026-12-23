@@ -55,7 +55,10 @@ public class CanonicalCaptureService {
             throw new PaymentException(409, "GATE_DENIED", "Capture does not match the verified Order Attempt");
         }
         effects.lockCaptureWriter(command.orderId(), grant.principalId());
-        var saved = journal.findReplay(command, grant.principalId());
+        var saved = demo == null
+                ? journal.findReplay(command, grant.principalId())
+                : journal.replayForDemo(command, demo.sessionId(),
+                        demo.principalId(), demo.maxAttempts());
         if (saved.isPresent()) return saved.get();
 
         effects.lockCaptureForGate(command, grant.principalId(), grant.payloadHash(), grant.ordinal());

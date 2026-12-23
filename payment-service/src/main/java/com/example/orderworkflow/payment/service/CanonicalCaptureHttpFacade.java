@@ -22,6 +22,7 @@ public final class CanonicalCaptureHttpFacade {
     private final CanonicalCaptureReplayRepository replay;
     private final Set<String> cohort;
     private final ExperimentalCaptureAttemptAdapter adapter;
+    private final PaymentDemoAdmissionCapability demo;
 
     public CanonicalCaptureHttpFacade(PlatformTransactionManager transactions,
             CanonicalCaptureReplayRepository replay, CanonicalCaptureService capture,
@@ -29,9 +30,40 @@ public final class CanonicalCaptureHttpFacade {
             @Value("${payment.capture.http.authority-origin:}") String authorityOrigin,
             @Value("${ORDER_INTERNAL_PAYMENT_TOKEN:}") String authorityToken,
             @Value("${payment.capture.http.authority-connect-timeout-ms:500}") long connectTimeoutMs) {
+        this(transactions, replay, capture, configuredCohort,
+                authorityOrigin, authorityToken, connectTimeoutMs, null);
+    }
+
+    @org.springframework.beans.factory.annotation.Autowired
+    public CanonicalCaptureHttpFacade(PlatformTransactionManager transactions,
+            CanonicalCaptureReplayRepository replay, CanonicalCaptureService capture,
+            @Value("${payment.capture.http.fixture-cohort:}") String configuredCohort,
+            @Value("${payment.capture.http.authority-origin:}") String authorityOrigin,
+            @Value("${ORDER_INTERNAL_PAYMENT_TOKEN:}") String authorityToken,
+            @Value("${payment.capture.http.authority-connect-timeout-ms:500}") long connectTimeoutMs,
+            org.springframework.core.env.Environment env,
+            javax.sql.DataSource db,
+            org.springframework.jdbc.core.JdbcTemplate jdbc,
+            org.springframework.beans.factory.config.ConfigurableListableBeanFactory beans) {
+        this(transactions, replay, capture, configuredCohort,
+                authorityOrigin, authorityToken, connectTimeoutMs,
+                verifiedDemo(env, db, jdbc, transactions, beans));
+    }
+
+    private CanonicalCaptureHttpFacade(PlatformTransactionManager transactions,
+            CanonicalCaptureReplayRepository replay, CanonicalCaptureService capture,
+            String configuredCohort, String authorityOrigin,
+            String authorityToken, long connectTimeoutMs,
+            PaymentDemoAdmissionCapability demo) {
         this.replay = replay;
+        this.demo = demo;
         this.cohort = parseCohort(configuredCohort);
-        if (cohort.isEmpty()) {
+
+        if (demo != null && !cohort.isEmpty()) {
+            throw new IllegalStateException("Mixed Capture fixture modes");
+        }
+
+        if (cohort.isEmpty() && demo == null) {
             this.adapter = null;
         } else {
             if (authorityOrigin.isBlank() || authorityToken.isBlank()) {
@@ -39,12 +71,43 @@ public final class CanonicalCaptureHttpFacade {
             }
             var authority = new PaymentAttemptAuthorityClient(authorityOrigin, authorityToken,
                     Duration.ofMillis(connectTimeoutMs));
-            this.adapter = new ExperimentalCaptureAttemptAdapter(transactions, replay, authority, capture);
+            this.adapter = new ExperimentalCaptureAttemptAdapter(
+                    transactions, replay, authority, capture, System::nanoTime, demo);
         }
     }
 
+    private static PaymentDemoAdmissionCapability verifiedDemo(
+            org.springframework.core.env.Environment env,
+            javax.sql.DataSource db,
+            org.springframework.jdbc.core.JdbcTemplate jdbc,
+            PlatformTransactionManager transactions,
+            org.springframework.beans.factory.config.ConfigurableListableBeanFactory beans) {
+        if (!PaymentEvidenceSchedulerConfiguration.dynamicEnabled(env)) {
+            if (db instanceof PaymentEvidenceSchedulerConfiguration.DynamicFixtureDatabase) {
+                throw new IllegalStateException("Dynamic Capture requires explicit opt-in");
+            }
+            return null;
+        }
+
+        PaymentEvidenceSchedulerConfiguration.validateDynamic(env);
+
+        if (!(db instanceof PaymentEvidenceSchedulerConfiguration.DynamicFixtureDatabase dynamic)
+                || beans.getSingleton("dataSource") != db
+                || beans.getBeansOfType(javax.sql.DataSource.class).size() != 1
+                || beans.getBeansOfType(PlatformTransactionManager.class).size() != 1
+                || jdbc.getClass() != org.springframework.jdbc.core.JdbcTemplate.class
+                || jdbc.getDataSource() != db
+                || transactions.getClass() != org.springframework.jdbc.support.JdbcTransactionManager.class
+                || ((org.springframework.jdbc.support.JdbcTransactionManager) transactions).getDataSource() != db) {
+            throw new IllegalStateException("Invalid dynamic Capture database wiring");
+        }
+
+        dynamic.verifyTarget(env);
+        return dynamic.capability();
+    }
+
     public JsonNode capture(CanonicalCaptureCommand command) {
-        if (adapter == null || !cohort.contains(cohortKey(command))) {
+        if (adapter == null || (demo == null && !cohort.contains(cohortKey(command)))) {
             return replay.replayForAuthenticatedOrder(command).orElseThrow(() ->
                     new PaymentException(503, "SERVICE_UNAVAILABLE", "Canonical Capture authority is unavailable"));
         }

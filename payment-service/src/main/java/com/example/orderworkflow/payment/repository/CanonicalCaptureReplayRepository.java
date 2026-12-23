@@ -74,6 +74,77 @@ public class CanonicalCaptureReplayRepository {
         return replayBound(command, binding);
     }
 
+    /** Dynamic replay must belong to the exact persisted demo session. */
+    @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
+    public Optional<JsonNode> replayForDemo(
+            CanonicalCaptureCommand command,
+            UUID sessionId, String principalId, int maxAttempts) {
+
+        if (sessionId == null || principalId == null
+                || !principalId.equals(command.ownerPrincipalId())
+                || maxAttempts < 1 || maxAttempts > 100) {
+            throw notFound();
+        }
+
+        var matched = findBinding(
+                " AND o.obligation_id = ? AND a.attempt_id = ?",
+                command.obligationId(), command.attemptId());
+
+        if (matched.isEmpty()) return Optional.empty();
+
+        var binding = matched.orElseThrow();
+
+        if (!binding.principalId().equals(principalId)) {
+            throw notFound();
+        }
+
+        var replay = replayBound(command, binding);
+
+        Boolean admitted = captureJdbc().queryForObject("""
+                SELECT EXISTS (
+                    SELECT 1
+                    FROM payment_demo_capture_admissions a
+                    JOIN payment_demo_sessions s
+                      ON s.session_id = a.session_id
+                     AND s.principal_id = a.principal_id
+                     AND s.max_attempts = a.max_attempts
+                    JOIN operation_journal j
+                      ON j.journal_id = a.journal_id
+                     AND j.operation = a.operation
+                     AND j.command_id = a.command_id
+                     AND j.intent_id = a.intent_id
+                     AND j.request_hash = a.payload_hash
+                    WHERE s.singleton = TRUE
+                      AND a.session_id = ?
+                      AND a.principal_id = ?
+                      AND a.max_attempts = ?
+                      AND a.admission_slot BETWEEN 1 AND s.max_attempts
+                      AND a.order_id = ?
+                      AND a.obligation_id = ?
+                      AND a.attempt_id = ?
+                      AND a.command_id = ?
+                      AND a.intent_id = ?
+                      AND a.payload_hash = ?
+                      AND a.operation = 'CAPTURE'
+                      AND j.owner_service = 'payment-service'
+                      AND j.idempotency_key = ?
+                      AND j.hash_schema_version = 'canonical-v1'
+                )
+                """, Boolean.class,
+                sessionId, principalId, maxAttempts,
+                command.orderId(), command.obligationId(),
+                command.attemptId(), command.commandId(),
+                command.intentId(), command.payloadHash(),
+                command.idempotencyKey());
+
+        if (!Boolean.TRUE.equals(admitted) || replay.isEmpty()) {
+            throw new PaymentException(409, "GATE_DENIED",
+                    "Capture does not belong to the active demo admission");
+        }
+
+        return replay;
+    }
+
     @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
     public JsonNode queryByPaymentId(String paymentId, String verifiedPrincipalId) {
         if (paymentId == null || !IDENTIFIER.matcher(paymentId).matches()) {
