@@ -148,6 +148,46 @@ Lưu revision/artifact digest, config profile đã lọc, UTC, operation, correl
 
 Lan Anh bàn giao evidence component, Linh đối chiếu [registry O08](../../tests/resilience/evidence-registry.json), Hà ghi kết quả rehearsal từ máy demo. Kit revision `29249311` đã [PASS checksum 15/15](https://github.com/nguyenthihuyenlinh236/SE2026-T02-Resilient-Order-Workflow/issues/52#issuecomment-7797546185). Xem checklist trên cho số đo máy demo. Cảnh báo thực tế, restore và nghiệm thu xuyên service cần log của đúng candidate. Để truy vết component trên dev, xem Capture domain [#92](https://github.com/nguyenthihuyenlinh236/SE2026-T02-Resilient-Order-Workflow/pull/92) (`d37886a`), Refund domain [#117](https://github.com/nguyenthihuyenlinh236/SE2026-T02-Resilient-Order-Workflow/pull/117) (`1ac4d35`), Inventory Commit/Undo [#78](https://github.com/nguyenthihuyenlinh236/SE2026-T02-Resilient-Order-Workflow/pull/78) (`a5bf983`), ledger [#84](https://github.com/nguyenthihuyenlinh236/SE2026-T02-Resilient-Order-Workflow/pull/84) (`373dfb0`), Capture conflict [#161](https://github.com/nguyenthihuyenlinh236/SE2026-T02-Resilient-Order-Workflow/pull/161) (`3023d8d`) và Inventory restart trước commit [#168](https://github.com/nguyenthihuyenlinh236/SE2026-T02-Resilient-Order-Workflow/pull/168) (`567569e`). Các SHA này là merge commit; đối chiếu ancestry với revision kit trước khi dùng fixture.
 
+## Provenance của các checkpoint đã tích hợp
+
+Đối chiếu trên dev `8e7e065d24387be5cd920a544a59789ce45d7bea`.
+Các kết quả dưới đây thuộc revision và phạm vi riêng của từng checkpoint,
+không thay thế evidence rehearsal lịch sử hoặc nghiệm thu xuyên service.
+
+| Checkpoint | Evidence và phạm vi |
+|---|---|
+| CP1 validator [#200](https://github.com/nguyenthihuyenlinh236/SE2026-T02-Resilient-Order-Workflow/pull/200) | Merge `393fa9b`. Validator kiểm resolved path, hash thực tế, thứ tự POSIX và repository/digest. Backend Delivery attempt 2 SUCCESS, health 3/3 UP, cleanup thành công. Attempt 1 FAIL, nguyên nhân UNKNOWN. Không publish/deploy. |
+| Inventory RELEASE [#255](https://github.com/nguyenthihuyenlinh236/SE2026-T02-Resilient-Order-Workflow/pull/255) | Merge `4f230dd`, focused correction HEAD `15340c5`. OWNER_REPORTED 14/14 PASS và PG16/HTTPS PASS cho negative input, historical replay và flag OFF. Seeded compensation authority và direct B1 admission; chưa nghiệm thu autonomous caller. |
+| Payment Closure delivery [#256](https://github.com/nguyenthihuyenlinh236/SE2026-T02-Resilient-Order-Workflow/pull/256) | Merge `8e7e065d`, final HEAD `b1ee26d3`, independent SOURCE PASS, hai required CI SUCCESS. OWNER_REPORTED focused rollback/fencing 8/8, sender regression 35/35, PG16/HTTPS lost receipt, restart/takeover và V009 -> V012 writer cutover PASS. Không cộng các checkpoint thành một final suite. |
+
+Nguồn review:
+[#200 CP1](https://github.com/nguyenthihuyenlinh236/SE2026-T02-Resilient-Order-Workflow/pull/200#issuecomment-7868822345),
+[#255 final correction](https://github.com/nguyenthihuyenlinh236/SE2026-T02-Resilient-Order-Workflow/pull/255#issuecomment-7955290179),
+[#256 final merge gate](https://github.com/nguyenthihuyenlinh236/SE2026-T02-Resilient-Order-Workflow/pull/256#issuecomment-7962649334).
+
+### Hướng dẫn đối soát bổ sung
+
+- **Offline validator:** dùng hướng dẫn hiện hành tại
+  [offline kit README](../../infra/cd/offline/README.md).
+  Không thay checksum hoặc manifest của kit lịch sử.
+- **RELEASE:** Gate ACCEPTED không chứng minh transaction đã commit.
+  Khi mất phản hồi, giữ identity gốc và đối chiếu journal/proof.
+  Không mở CANCEL hoặc bù trừ khác khi thiếu authority.
+- **Payment Closure:** khi mất receipt, giữ nguyên evidence identity và
+  đối soát exact historical proof. Worker cũ không được hoàn tất delivery
+  sau khi mất lease. Không sửa queue, proof hoặc ledger bằng SQL thủ công.
+- **V009 -> V012:** chỉ thực hiện cutover trong môi trường được duyệt.
+  Dừng toàn bộ writer cũ trước migration, kiểm database identity và
+  historical effect/proof/delivery snapshot. Dừng nếu snapshot lệch hoặc
+  còn writer cũ. Xem quy trình và evidence tại #256.
+
+Các checkpoint mới không thay đổi kết quả rehearsal `10cc682`.
+Không suy ra final RC, HP1/HP2 hoặc aggregate AC PASS từ evidence component.
+Refund runtime chưa nghiệm thu; QUERY B HOLD, CP4-B FROZEN.
+Giữ production/default OFF theo phạm vi đã duyệt.
+Alert thực tế và restore vẫn NOT_RUN; #69 publish/rollback runtime
+chưa verified.
+
 ## Kết quả kiểm tra runbook
 
 ### Rehearsal offline ngày 19/12/2026 (UTC+7)
