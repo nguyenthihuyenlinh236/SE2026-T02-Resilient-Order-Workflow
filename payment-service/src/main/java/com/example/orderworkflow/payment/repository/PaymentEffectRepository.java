@@ -372,6 +372,32 @@ public class PaymentEffectRepository {
 
     @Transactional(propagation = Propagation.REQUIRES_NEW, readOnly = true, timeout = 1)
     public Optional<JsonNode> findDeliveryEnvelope(Claim claim) {
+
+        var refundRefs = captureJdbc().queryForList("""
+                SELECT p.intent_id, p.resource_version, p.command_id
+                FROM payment_evidence_delivery d
+                JOIN payment_journal_proof_history p
+                  ON p.journal_id = d.journal_id
+                WHERE d.delivery_id = ?
+                  AND d.state = 'IN_FLIGHT'
+                  AND d.claim_token = ?
+                  AND d.next_action = ?
+                  AND d.lease_until > clock_timestamp()
+                  AND p.operation = 'REFUND'
+                """, claim.deliveryId(), claim.token(),
+                claim.action().name());
+
+        if (!refundRefs.isEmpty()) {
+            if (refundRefs.size() != 1) return Optional.empty();
+
+            var ref = refundRefs.get(0);
+
+            return findRefundDeliveryEnvelope(
+                    (UUID) ref.get("intent_id"),
+                    ((BigDecimal) ref.get("resource_version")).toBigIntegerExact(),
+                    (UUID) ref.get("command_id"));
+        }
+
         var envelopes = captureJdbc().query("""
                 SELECT p.intent_id, p.command_id, p.attempt_id, p.evidence_id, p.observed_at, p.evidence_hash, p.resource_version,
                        j.request_hash, j.final_status, j.response_snapshot->>'orderId' AS order_id,
@@ -468,7 +494,10 @@ public class PaymentEffectRepository {
 
     @Transactional(readOnly = true, timeout = 2)
     public Optional<JsonNode> findExactProof(UUID intentId, BigInteger version, String operation, UUID commandId) {
-        if (!"CAPTURE".equals(operation)) return findCaptureProof(intentId, version, operation, commandId);
+        if ("REFUND".equals(operation)) {
+            return findRefundProof(intentId, version, commandId);
+        }
+        if (!"CAPTURE".equals(operation)) return Optional.empty();
         var closure = captureJdbc().queryForList("""
                 SELECT snapshot::text, evidence_id, attempt_id FROM payment_closure_proof_history
                 WHERE intent_id = ? AND resource_version = ? AND command_id = ?
@@ -586,6 +615,312 @@ public class PaymentEffectRepository {
         }
         proof.putNull("closure");
         proof.putNull("tombstone");
+        return Optional.of(proof);
+    }
+
+    /**
+     * Append the final Refund proof in the same transaction as its owner effect.
+     * The caller must retain the verified Obligation lock through commit.
+     */
+    @Transactional(propagation = Propagation.MANDATORY)
+    public void saveRefundProof(
+            CanonicalRefundIdentity identity,
+            UUID obligationId,
+            UUID attemptId,
+            Invocation invocation) {
+
+        var journal = captureJdbc().queryForMap("""
+                SELECT j.journal_id, j.completed_at, j.final_status,
+                    j.response_snapshot->>'orderId' AS order_id,
+                    j.response_snapshot->>'paymentId' AS payment_id,
+                    j.response_snapshot->>'refundId' AS refund_id,
+                    j.response_snapshot->>'amount' AS amount,
+                    j.response_snapshot->>'currency' AS currency
+                FROM operation_journal j
+                JOIN refund_obligations r
+                  ON r.intent_id = j.intent_id
+                 AND r.command_id = j.command_id
+                 AND r.idempotency_key = j.idempotency_key
+                 AND r.payload_hash = j.request_hash
+                JOIN payment_attempts a
+                  ON a.attempt_id = r.successful_attempt_id
+                 AND a.obligation_id = r.obligation_id
+                JOIN payment_obligations o
+                  ON o.obligation_id = r.obligation_id
+                 AND o.successful_attempt_id = a.attempt_id
+                WHERE j.owner_service = 'payment-service'
+                  AND j.operation = 'REFUND'
+                  AND j.command_id = ?
+                  AND j.intent_id = ?
+                  AND j.target_transaction_id = ?
+                  AND j.idempotency_key = ?
+                  AND j.request_hash = ?
+                  AND j.hash_schema_version = 'canonical-v1'
+                  AND r.hash_schema_version = 'canonical-v1'
+                  AND r.obligation_id = ?
+                  AND r.successful_attempt_id = ?
+                  AND a.payment_id = ?
+                  AND o.order_id = ?
+                  AND j.final_status = 'SUCCEEDED'
+                  AND r.status = 'SUCCEEDED'
+                  AND a.status = 'SUCCEEDED'
+                  AND a.debit_evidence = 'POSTED'
+                  AND j.completed_at = r.completed_at
+                  AND j.response_snapshot->>'status' = r.status
+                  AND j.response_snapshot->>'refundId' = r.refund_id
+                  AND j.response_snapshot->>'paymentId' = a.payment_id
+                  AND j.response_snapshot->>'orderId' = o.order_id
+                  AND j.response_snapshot->>'amount' = r.amount::text
+                  AND j.response_snapshot->>'currency' = r.currency
+                  AND j.response_snapshot->>'reason' = r.reason
+                  AND j.response_snapshot->>'idempotencyKey' = r.idempotency_key
+                  AND EXISTS (
+                      SELECT 1 FROM payment_ledger l
+                      WHERE l.refund_id = r.refund_id
+                        AND l.obligation_id = r.obligation_id
+                        AND l.direction = 'CREDIT'
+                        AND l.amount = r.amount
+                        AND l.currency = r.currency
+                  )
+                """, identity.commandId(), identity.intentId(),
+                invocation.targetTransactionId(), identity.idempotencyKey(),
+                identity.payloadHash(), obligationId, attemptId,
+                identity.paymentId(), identity.orderId());
+
+        var version = PaymentProofVersionAllocator.nextRefund(
+                captureJdbc(), identity.intentId(), identity.commandId(),
+                attemptId, obligationId);
+
+        UUID journalId = (UUID) journal.get("journal_id");
+        String evidenceId = UUID.randomUUID().toString();
+        var observedAt = (java.sql.Timestamp) journal.get("completed_at");
+
+        var fields = captureEvidenceFields(
+                journal, identity.intentId(), identity.commandId(),
+                attemptId, evidenceId, version, observedAt,
+                identity.payloadHash());
+
+        fields.put("operation", "REFUND");
+        fields.put("reasonCode", null);
+
+        var result = PROOF_JSON.createObjectNode()
+                .put("refundId", (String) journal.get("refund_id"))
+                .put("paymentId", (String) journal.get("payment_id"));
+
+        requireOne(captureJdbc().update("""
+                INSERT INTO payment_journal_proof_history
+                    (journal_id, intent_id, command_id, operation,
+                     attempt_id, resource_version, evidence_id,
+                     observed_at, evidence_hash, result)
+                VALUES (?, ?, ?, 'REFUND', ?, ?, ?, ?, ?, CAST(? AS jsonb))
+                """, journalId, identity.intentId(), identity.commandId(),
+                attemptId, new BigDecimal(version), evidenceId,
+                observedAt, captureEvidenceHash(fields), result.toString()));
+    }
+
+    @Transactional(readOnly = true, timeout = 2)
+    public Optional<JsonNode> findRefundDeliveryEnvelope(
+            UUID intentId, BigInteger version, UUID commandId) {
+        try {
+            var exact = findRefundProof(intentId, version, commandId);
+            if (exact.isEmpty()) return Optional.empty();
+
+            var proof = exact.get();
+
+            if (!"SUCCEEDED".equals(proof.path("status").asText())
+                    || !proof.path("reasonCode").isNull()
+                    || !proof.path("resourceVersion").isIntegralNumber()
+                    || !proof.path("evidenceId").asText()
+                            .matches("[A-Za-z0-9][A-Za-z0-9_-]{0,127}")
+                    || !captureDeliveryCohort.contains(
+                            proof.path("orderId").asText() + ":"
+                            + proof.path("attemptId").asText())) {
+                return Optional.empty();
+            }
+
+            java.time.Instant.parse(proof.path("observedAt").asText());
+
+            var envelope =
+                    ((com.fasterxml.jackson.databind.node.ObjectNode) proof)
+                            .deepCopy();
+
+            envelope.remove(java.util.List.of(
+                    "commandKey", "result", "closure", "tombstone"));
+
+            return envelope.size() == 16
+                    ? Optional.of(envelope) : Optional.empty();
+
+        } catch (IllegalStateException | java.time.DateTimeException invalidProof) {
+            return Optional.empty();
+        }
+    }
+
+    @Transactional(propagation = Propagation.MANDATORY)
+    public void enqueueRefundEvidence(
+            CanonicalRefundIdentity identity,
+            UUID attemptId,
+            String correlationId) {
+
+        if (!captureDeliveryCohort.contains(
+                identity.orderId() + ":" + attemptId)) return;
+
+        requireOne(captureJdbc().update("""
+                INSERT INTO payment_evidence_delivery
+                    (delivery_id, journal_id, correlation_id,
+                     state, next_action, next_attempt_at)
+                SELECT j.journal_id, j.journal_id, ?,
+                       'PENDING', 'POST', clock_timestamp()
+                FROM operation_journal j
+                JOIN payment_journal_proof_history p
+                  ON p.journal_id = j.journal_id
+                 AND p.intent_id = j.intent_id
+                 AND p.command_id = j.command_id
+                 AND p.operation = j.operation
+                WHERE j.owner_service = 'payment-service'
+                  AND j.operation = 'REFUND'
+                  AND j.intent_id = ?
+                  AND j.command_id = ?
+                  AND j.idempotency_key = ?
+                  AND j.request_hash = ?
+                  AND j.hash_schema_version = 'canonical-v1'
+                  AND j.final_status = 'SUCCEEDED'
+                  AND p.attempt_id = ?
+                  AND p.observed_at = j.completed_at
+                """, correlationId, identity.intentId(),
+                identity.commandId(), identity.idempotencyKey(),
+                identity.payloadHash(), attemptId));
+    }
+
+    private Optional<JsonNode> findRefundProof(
+            UUID intentId, BigInteger version, UUID commandId) {
+
+        var rows = captureJdbc().queryForList("""
+                SELECT p.attempt_id, p.evidence_id, p.resource_version,
+                    p.observed_at, p.evidence_hash, p.result::text,
+                    j.idempotency_key, j.request_hash, j.final_status,
+                    o.order_id, a.payment_id, r.refund_id,
+                    r.amount::text AS amount, r.currency
+                FROM payment_journal_proof_history p
+                JOIN operation_journal j
+                  ON j.journal_id = p.journal_id
+                 AND j.operation = p.operation
+                 AND j.intent_id = p.intent_id
+                 AND j.command_id = p.command_id
+                JOIN refund_obligations r
+                  ON r.intent_id = p.intent_id
+                 AND r.command_id = p.command_id
+                 AND r.successful_attempt_id = p.attempt_id
+                 AND r.idempotency_key = j.idempotency_key
+                 AND r.payload_hash = j.request_hash
+                JOIN payment_attempts a
+                  ON a.attempt_id = r.successful_attempt_id
+                 AND a.obligation_id = r.obligation_id
+                JOIN payment_obligations o
+                  ON o.obligation_id = r.obligation_id
+                 AND o.successful_attempt_id = a.attempt_id
+                JOIN payment_proof_versions v
+                  ON v.evidence_id = p.evidence_id
+                 AND v.intent_id = p.intent_id
+                 AND v.command_id = p.command_id
+                 AND v.attempt_id = p.attempt_id
+                 AND v.resource_version = p.resource_version
+                WHERE p.intent_id = ?
+                  AND p.resource_version = ?
+                  AND p.command_id = ?
+                  AND p.operation = 'REFUND'
+                  AND j.owner_service = 'payment-service'
+                  AND j.hash_schema_version = 'canonical-v1'
+                  AND r.hash_schema_version = 'canonical-v1'
+                  AND j.final_status = 'SUCCEEDED'
+                  AND r.status = 'SUCCEEDED'
+                  AND a.status = 'SUCCEEDED'
+                  AND a.debit_evidence = 'POSTED'
+                  AND p.observed_at = j.completed_at
+                  AND j.completed_at = r.completed_at
+                  AND j.response_snapshot->>'refundId' = r.refund_id
+                  AND j.response_snapshot->>'paymentId' = a.payment_id
+                  AND j.response_snapshot->>'orderId' = o.order_id
+                  AND j.response_snapshot->>'status' = r.status
+                  AND j.response_snapshot->>'amount' = r.amount::text
+                  AND j.response_snapshot->>'currency' = r.currency
+                  AND j.response_snapshot->>'reason' = r.reason
+                  AND j.response_snapshot->>'idempotencyKey' = r.idempotency_key
+                  AND EXISTS (
+                      SELECT 1 FROM payment_ledger l
+                      WHERE l.refund_id = r.refund_id
+                        AND l.obligation_id = r.obligation_id
+                        AND l.direction = 'CREDIT'
+                        AND l.amount = r.amount
+                        AND l.currency = r.currency
+                  )
+                """, intentId, new BigDecimal(version), commandId);
+
+        if (rows.isEmpty()) {
+            Integer count = captureJdbc().queryForObject("""
+                    SELECT count(*) FROM payment_journal_proof_history
+                    WHERE intent_id = ? AND resource_version = ?
+                      AND command_id = ? AND operation = 'REFUND'
+                    """, Integer.class, intentId,
+                    new BigDecimal(version), commandId);
+
+            if (!Integer.valueOf(0).equals(count)) {
+                throw new IllegalStateException(
+                        "Historical Refund authority mismatch");
+            }
+
+            return Optional.empty();
+        }
+
+        if (rows.size() != 1) {
+            throw new IllegalStateException("Ambiguous historical Refund proof");
+        }
+
+        var saved = rows.get(0);
+
+        var fields = captureEvidenceFields(
+                saved, intentId, commandId,
+                (UUID) saved.get("attempt_id"),
+                (String) saved.get("evidence_id"), version,
+                (java.sql.Timestamp) saved.get("observed_at"),
+                (String) saved.get("request_hash"));
+
+        fields.put("operation", "REFUND");
+        fields.put("reasonCode", null);
+
+        String hash = captureEvidenceHash(fields);
+
+        if (!hash.equals(saved.get("evidence_hash"))) {
+            throw new IllegalStateException("Historical Refund proof hash mismatch");
+        }
+
+        var expectedResult = PROOF_JSON.createObjectNode()
+                .put("refundId", (String) saved.get("refund_id"))
+                .put("paymentId", (String) saved.get("payment_id"));
+
+        try {
+            var persistedResult = PROOF_JSON.readTree(
+                    (String) saved.get("result"));
+
+            if (!expectedResult.equals(persistedResult)) {
+                throw new IllegalStateException(
+                        "Historical Refund result mismatch");
+            }
+        } catch (JsonProcessingException e) {
+            throw new IllegalStateException(
+                    "Invalid persisted Refund proof", e);
+        }
+
+        var proof = PROOF_JSON.createObjectNode();
+
+        fields.forEach((name, value) ->
+                proof.set(name, PROOF_JSON.valueToTree(value)));
+
+        proof.put("evidenceHash", hash);
+        proof.put("commandKey", (String) saved.get("idempotency_key"));
+        proof.set("result", expectedResult);
+        proof.putNull("closure");
+        proof.putNull("tombstone");
+
         return Optional.of(proof);
     }
 
