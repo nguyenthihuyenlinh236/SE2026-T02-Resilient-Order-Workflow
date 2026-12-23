@@ -7,6 +7,7 @@ import com.example.orderworkflow.payment.service.RefundTransaction;
 
 import com.example.orderworkflow.payment.PaymentServiceApplication;
 import com.example.orderworkflow.payment.repository.PaymentEffectRepository;
+import com.example.orderworkflow.payment.repository.PaymentEvidenceDeliveryClaims;
 import com.example.orderworkflow.payment.repository.RefundCaptureBindingRepository;
 import com.example.orderworkflow.payment.repository.RefundReplayRepository;
 import org.springframework.boot.SpringApplication;
@@ -35,7 +36,13 @@ public final class RefundFixtureLauncher {
         else if (!"SUCCEEDED".equals(outcome)) throw new IllegalArgumentException("Missing owner outcome");
         try (var context = app.run(args)) {
             var sender = context.getBean(PaymentEvidenceSender.class);
-            while ("SEND".equals(input.readLine())) {
+            for (String action; (action = input.readLine()) != null;) {
+                if ("CLAIM_AND_EXIT".equals(action)) {
+                    context.getBean(PaymentEvidenceDeliveryClaims.class)
+                            .claimNext(PaymentEvidenceDeliveryClaims.Queue.DUE).orElseThrow();
+                    return;
+                }
+                if (!"SEND".equals(action)) throw new IllegalArgumentException("Unexpected fixture action");
                 System.out.println("Refund fixture sender tick=" + sender.runOnce());
             }
         }
