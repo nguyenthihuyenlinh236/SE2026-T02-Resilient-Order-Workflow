@@ -14,11 +14,11 @@ const payload = { storeId: 'STORE-001', items: [{ sku: 'SKU-001', quantity: 2 }]
   paymentMethod: 'MOCK_BALANCE', paymentConsent: true };
 const headers = { 'Idempotency-Key': 'key', 'X-Correlation-Id': 'trace' };
 
-function fixture(capture = async () => true) {
+function fixture(capture = async () => true, expectedQuantity = 2) {
   const phases = [], ipc = [], bodies = new Map();
   const outcome = Promise.withResolvers();
   const result = outcome.promise.then(() => 'ok', () => 'failed');
-  const watcher = observer({ origin, outcome, capture, loggedIn() {},
+  const watcher = observer({ origin, outcome, capture, expectedQuantity, loggedIn() {},
     record: (phase, data) => phases.push({ phase, data }), admit: line => ipc.push(line),
     tab: async (method, { requestId }) => {
       assert.equal(method, 'Network.getResponseBody');
@@ -209,4 +209,38 @@ test('abort before login receipt, other network failures and aborted Create rema
     assert.equal(await f.result, 'failed');
     assert.equal(f.ipc.length, 0);
   }
+});
+
+for (const quantity of [1, 2, 3]) {
+  test(`observer accepts expected quantity ${quantity}`, async () => {
+    const f = fixture(undefined, quantity);
+    const cart = structuredClone(payload);
+    cart.items[0].quantity = quantity;
+    await f.login();
+    await f.post(pending, {
+      request: { postData: JSON.stringify(cart) }
+    });
+    await f.get();
+    assert.equal(await f.result, 'ok');
+    assert.equal(f.ipc.length, 1);
+    assert.deepEqual(JSON.parse(f.ipc[0].payload), cart);
+  });
+}
+
+for (const quantity of [0, -1, 1.5, '2', true, null, 2147483648]) {
+  test(`reject invalid expected quantity ${quantity}`, () => {
+    assert.throws(() => fixture(undefined, quantity), assert.AssertionError);
+  });
+}
+
+test('fixed regression still rejects unexpected quantity', async () => {
+  const f = fixture();
+  const cart = structuredClone(payload);
+  cart.items[0].quantity = 3;
+  await f.login();
+  await f.post(pending, {
+    request: { postData: JSON.stringify(cart) }
+  });
+  assert.equal(await f.result, 'failed');
+  assert.equal(f.ipc.length, 0);
 });
