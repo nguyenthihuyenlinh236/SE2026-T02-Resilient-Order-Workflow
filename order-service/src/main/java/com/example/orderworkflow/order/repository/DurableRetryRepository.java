@@ -365,25 +365,31 @@ public class DurableRetryRepository {
 
     // Same transaction as the caller's locked authority check. Preserve registered waiters
     // between scans. Only an expired generation may abandon an in-flight transmission.
-    Optional<Started> refundSlot(UUID id, Owner owner) {
+    record RefundSlot(Started started, Awaited waiting) {}
+
+    RefundSlot refundSlot(UUID id, Owner owner, Awaited local) {
+        var idle=new RefundSlot(null,null);
         var step = lock(id, owner).filter(s -> s.operation()==Operation.REFUND).orElseThrow();
         if (step.revision()==null) {
-            if (!enroll(id,owner,OrderRetryPolicyConfig.demo())) return Optional.empty();
+            if (!enroll(id,owner,OrderRetryPolicyConfig.demo())) return idle;
         } else if (step.generation()<owner.generation()) {
-            if (!recoverLocked(step,owner)) return Optional.empty();
-        } else if (step.generation()!=owner.generation() || step.inFlight()!=null) return Optional.empty();
+            if (!recoverLocked(step,owner)) return idle;
+        } else if (step.generation()!=owner.generation() || step.inFlight()!=null) return idle;
         step=lock(id,owner).orElseThrow();
-        if (!currentSlot(step,owner)) return Optional.empty();
+        if (!currentSlot(step,owner)) return idle;
         if (step.waiter()==null && paymentSlot(step.slot().action()) && step.now().isAfter(step.slot().dueAt())) {
             resumeLocked(step,owner);
             step=lock(id,owner).orElseThrow();
         }
-        var waiter=step.waiter()==null ? await(id,owner).orElse(null)
-                : new Awaited(id,step.revision(),step.waiter(),step.slot().dueAt());
-        if (waiter==null || step.now().isBefore(waiter.dueAt())) return Optional.empty();
+        // Never recreate a live waiter's credentials from a scan or a database snapshot.
+        var waiter=step.waiter()==null ? await(id,owner).orElse(null) : local;
+        if (waiter==null || !waiter.stepId().equals(id) || waiter.revision()!=step.revision()
+                || !waiter.dueAt().equals(step.slot().dueAt())
+                || (step.waiter()!=null && !step.waiter().equals(waiter.nonce()))) return idle;
+        if (step.now().isBefore(waiter.dueAt())) return new RefundSlot(null,waiter);
         var started=consumeLocked(waiter,owner);
         if (started.isEmpty()) resumeLocked(lock(id,owner).orElseThrow(),owner);
-        return started;
+        return new RefundSlot(started.orElse(null),null);
     }
 
     boolean drainRefund(UUID id, Owner owner, UUID evidence, boolean failed) {

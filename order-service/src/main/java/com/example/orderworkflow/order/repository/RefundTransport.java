@@ -13,6 +13,7 @@ import org.springframework.stereotype.Component;
 import org.springframework.web.util.UriUtils;
 
 @Component
+@org.springframework.context.annotation.Profile("(integration | test) & !prod & !production")
 @ConditionalOnProperty(name="order.refund.enabled", havingValue="true")
 class RefundTransport {
     private final OwnerJournalProofProperties settings;

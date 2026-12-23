@@ -338,6 +338,19 @@ class OrderStateMachineIntegrationTests {
     void durableRefundQueriesPreserveCanonicalIdentityAcrossGridAndRestart(boolean restart) {
         String id = order(databaseNow().plusSeconds(300));
         String payment = "PAY-R2-REFUND";
+        // The retry grid must start with the same compensation authority as live dispatch.
+        jdbc.update("INSERT INTO users(principal_id,username,password_hash,status) VALUES (?,?,?,'ACTIVE')",
+                id,id,"fixture");
+        jdbc.update("""
+                UPDATE orders SET owner_principal_id=?,consent_status='VERIFIED',payment_method='MOCK_ACCOUNT',
+                    payment_consent_at=clock_timestamp(),payment_consent_reference='CONSENT-1' WHERE order_id=?
+                """,id,id);
+        jdbc.update("UPDATE payment_obligations SET owner_principal_id=? WHERE order_id=?",id,id);
+        jdbc.update("""
+                INSERT INTO saga_obligations(obligation_id,saga_id,order_id,type,owner_service,related_entity_id,opened_at)
+                SELECT gen_random_uuid(),saga_id,order_id,'PAYMENT_REFUND','payment-service',?,clock_timestamp()
+                FROM sagas WHERE order_id=?
+                """,payment,id);
         recordCapture(id, id, payment, "SUCCEEDED", true, new BigDecimal("100.00"), "VND");
         jdbc.update("UPDATE orders SET status='COMPENSATING' WHERE order_id=?", id);
         jdbc.update("UPDATE sagas SET branch='FAILURE',status='COMPENSATING' WHERE order_id=?", id);

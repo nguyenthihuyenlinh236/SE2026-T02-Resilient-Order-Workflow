@@ -12,12 +12,15 @@ import org.springframework.context.SmartLifecycle;
 import org.springframework.stereotype.Component;
 
 @Component
+@org.springframework.context.annotation.Profile("(integration | test) & !prod & !production")
 @ConditionalOnProperty(name="order.refund.enabled", havingValue="true")
 final class RefundWorker implements SmartLifecycle {
     private static final org.slf4j.Logger LOG = LoggerFactory.getLogger(RefundWorker.class);
     private final RefundCaller caller;
     private final RefundTransport transport;
-    private final Map<UUID,DurableRetryRepository.Owner> owners = new HashMap<>();
+    private record Local(DurableRetryRepository.Owner owner, DurableRetryRepository.Awaited waiter) {}
+    private final Map<UUID,Local> owners = new HashMap<>();
+    private final java.util.Set<UUID> seen = new java.util.HashSet<>();
     private volatile ScheduledExecutorService executor;
     private UUID fence;
     private UUID cursor;
@@ -49,18 +52,22 @@ final class RefundWorker implements SmartLifecycle {
             for (var row:rows) {
                 if (!permit(lane)) return;
                 cursor=row.saga();
-                var work=caller.admit(row,owners.get(cursor));
+                var local=owners.get(cursor);
+                var work=caller.admit(row,local==null ? null : local.owner(),local==null ? null : local.waiter());
                 if (work==null) {
                     owners.remove(cursor);
                     continue;
                 }
-                owners.put(cursor,work.owner());
+                seen.add(cursor);
+                owners.put(cursor,new Local(work.owner(),work.waiting()));
                 if (work.started()!=null || work.terminal()) {
                     if (permit(lane)) caller.execute(work,transport);
                     return;
                 }
             }
             if (rows.size()==32) return;
+            owners.keySet().retainAll(seen);
+            seen.clear();
             cursor=null;
             fence=null;
         } catch (RuntimeException failure) {

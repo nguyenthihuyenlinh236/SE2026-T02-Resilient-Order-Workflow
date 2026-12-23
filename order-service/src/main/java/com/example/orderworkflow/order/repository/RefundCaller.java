@@ -5,6 +5,7 @@ import java.util.List;
 import java.util.UUID;
 
 import com.example.orderworkflow.order.recovery.OrderRetryPolicy.Observation;
+import com.example.orderworkflow.order.repository.DurableRetryRepository.Awaited;
 import com.example.orderworkflow.order.repository.DurableRetryRepository.Owner;
 import com.example.orderworkflow.order.repository.DurableRetryRepository.Started;
 import com.example.orderworkflow.order.repository.OrderStateRepository.ContinuationBranch;
@@ -19,11 +20,14 @@ import org.springframework.transaction.support.TransactionSynchronizationManager
 import org.springframework.transaction.support.TransactionTemplate;
 
 @Component
+@org.springframework.context.annotation.Profile("(integration | test) & !prod & !production")
 @ConditionalOnProperty(name="order.refund.enabled", havingValue="true")
 final class RefundCaller {
     record Candidate(UUID saga, String order, String branch, long generation, UUID step, UUID lateProof) {}
     record Work(Candidate candidate, Owner owner, Started started, String payment, String reason,
-                String correlation, boolean terminal) {}
+                String correlation, boolean terminal, Awaited waiting) {
+        @Override public String toString() { return "RefundWork[redacted]"; }
+    }
     private record Binding(UUID intent, UUID attempt, JsonNode payload, String correlation, UUID proof,
                            String outcome, boolean closed) {}
     private final JdbcTemplate jdbc;
@@ -98,7 +102,7 @@ final class RefundCaller {
         return rows.size()==1 ? rows.get(0) : null;
     }
 
-    Work admit(Candidate c, Owner local) {
+    Work admit(Candidate c, Owner local, Awaited waiting) {
         if (TransactionSynchronizationManager.isActualTransactionActive()) throw new IllegalStateException("Ambient TX");
         return tx.execute(status -> {
             jdbc.execute("SET LOCAL lock_timeout='1s'");
@@ -134,12 +138,12 @@ final class RefundCaller {
             }
             saga=persistence.lock(c.order(),c.step()).orElseThrow();
             if (!saga.owns(owner.token(),owner.generation())) throw new IllegalStateException("Lost claim");
-            var idle=new Work(c,owner,null,null,null,null,false);
+            var idle=new Work(c,owner,null,null,null,null,false,null);
             if (b==null) {
                 orders.createRefund(saga,c.order());
                 return idle;
             }
-            if (b.closed()) return new Work(c,owner,null,null,null,null,true);
+            if (b.closed()) return new Work(c,owner,null,null,null,null,true,null);
             if (b.proof()!=null) {
                 boolean failed="FAILED".equals(b.outcome());
                 if (!retries.drainRefund(c.step(),owner,b.proof(),failed)) return idle;
@@ -158,9 +162,9 @@ final class RefundCaller {
             }
             if (!orders.permitsDispatch(c.order(),saga,"REFUND",b.intent(),b.attempt(),b.payload()))
                 throw new IllegalStateException("Refund authority changed");
-            var started=retries.refundSlot(c.step(),owner);
-            return new Work(c,owner,started.orElse(null),b.payload().path("paymentId").asText(),
-                    b.payload().path("reason").asText(),b.correlation(),false);
+            var slot=retries.refundSlot(c.step(),owner,waiting);
+            return new Work(c,owner,slot.started(),b.payload().path("paymentId").asText(),
+                    b.payload().path("reason").asText(),b.correlation(),false,slot.waiting());
         });
     }
 

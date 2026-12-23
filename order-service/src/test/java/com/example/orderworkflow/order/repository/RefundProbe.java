@@ -25,10 +25,10 @@ public class RefundProbe {
                 cursor=c.saga();
                 if (order.equals(c.order())) {
                     if (c.lateProof()!=null) {
-                        assertThat(caller.admit(c,null)).isNull();
+                        assertThat(caller.admit(c,null,null)).isNull();
                         return;
                     }
-                    work=caller.admit(c,new DurableRetryRepository.Owner(owner.token(),owner.generation()));
+                    work=caller.admit(c,new DurableRetryRepository.Owner(owner.token(),owner.generation()),work==null ? null : work.waiting());
                     assertThat(work).isNotNull();
                     return;
                 }
@@ -36,6 +36,10 @@ public class RefundProbe {
             if (page.size()<32) break;
         } while (true);
         throw new AssertionError("Missing refund candidate");
+    }
+
+    public org.springframework.context.SmartLifecycle worker() {
+        return new RefundWorker(caller,transport);
     }
 
     public void send() {
