@@ -570,7 +570,7 @@ Một service/worker khởi động lại sau crash hoặc phát hiện công vi
 2. Đọc trạng thái bền vững và xác định bước cuối đã commit.
 3. Phân biệt chưa cấp quyền, đã cấp quyền nhưng chưa rõ đã gửi, đã gửi chưa lưu kết quả và kết quả đã lưu. Nếu đã cấp quyền hoặc gửi mà chưa rõ tác dụng, đối soát đích và giữ nghĩa vụ mở.
 4. Chỉ Technical Retry cùng định danh và khóa khi đủ guard; quyền tác dụng mới cần phân xử lại TTL và nhánh. Worker mất claim không cấp quyền mới hoặc ghi đè.
-5. Sau restart, service/worker phải phục hồi công việc trong tối đa 30 giây theo NFR-04.
+5. Sau restart, công việc đủ điều kiện không bị lease của worker khác chặn phải có hành động xử lý bền vững đã commit trong tối đa 30 giây. Khi crash giữ claim, áp dụng đồng thời hai giới hạn recovery và takeover theo NFR-04 §7.
 6. Worker khác tiếp quản công việc hết lease theo D-06 và mục tiêu demo của NFR-04. Kết quả của worker mất claim không được ghi đè.
 7. Ghi kết quả và tiếp tục đến khi hoàn tất hoặc chuyển Operator theo D-14. Giữ nghĩa vụ mở; lưu nguồn xác minh và kết quả vào Audit Log.
 
