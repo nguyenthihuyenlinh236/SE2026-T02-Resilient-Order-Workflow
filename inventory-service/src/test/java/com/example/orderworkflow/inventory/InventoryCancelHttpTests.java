@@ -92,6 +92,14 @@ class InventoryCancelHttpTests {
         var before = snapshot();
         http.perform(send(b)).andExpect(status().isConflict()).andExpect(content().string(
                 org.hamcrest.Matchers.containsString("GATE_DENIED")));
+        // API14 JCS preserves supplementary characters and whitespace without escaping '/'.
+        String reason = " " + Character.toString(0x1f680) + "/e\u0301 ";
+        String preimage = "[\"CANCEL\",\"ORD-003\",\"" + reason + "\",\"" + b.get("intentId").asText()
+                + "\",\"" + b.get("commandId").asText() + "\"]";
+        String digest = HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256")
+                .digest(preimage.getBytes(java.nio.charset.StandardCharsets.UTF_8)));
+        http.perform(send(b.deepCopy().put("reason",reason).put("payloadHash",digest)))
+                .andExpect(status().isConflict()).andExpect(content().string(org.hamcrest.Matchers.containsString("GATE_DENIED")));
         for (var field : List.of("reason","commandId","correlationId","intentId","claimToken","generation","payloadHash")) {
             var missing = b.deepCopy();
             missing.remove(field);

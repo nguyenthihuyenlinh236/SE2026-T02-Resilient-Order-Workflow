@@ -36,7 +36,7 @@ public class OrderGateClient {
             .enable(JsonParser.Feature.STRICT_DUPLICATE_DETECTION)
             .enable(DeserializationFeature.FAIL_ON_TRAILING_TOKENS);
 
-    public enum Operation { RESERVE, COMMIT, RELEASE, CLOSURE }
+    public enum Operation { RESERVE, COMMIT, RELEASE, CANCEL, CLOSURE }
 
     public record Invocation(UUID invocationId, String orderId, UUID intentId, Operation operation,
             UUID commandId, String targetTransactionId, String payloadHash, UUID claimToken, long generation) {}
@@ -70,7 +70,23 @@ public class OrderGateClient {
 
     /** Requires a matching ACCEPTED response for the supplied local transaction invocation. */
     public void requireAccepted(Invocation invocation, String correlationId) {
+        if (invocation != null && invocation.operation() == Operation.CANCEL) {
+            throw new IllegalArgumentException("CANCEL requires a fresh locked owner invocation");
+        }
         send(invocation, correlationId, null);
+    }
+
+    // Only the locked owner adapter may dispatch CANCEL. Never accept caller-selected invocation IDs.
+    AcceptedDecision sendCancel(ForwardInventoryEnvelope.Cancel cancel) {
+        if (!org.springframework.transaction.support.TransactionSynchronizationManager.isActualTransactionActive()) {
+            throw new IllegalStateException("Cancel Gate requires an active owner transaction");
+        }
+        var id = cancel.identity();
+        var fence = cancel.fence();
+        var invocation = new Invocation(UUID.randomUUID(), id.orderId(), UUID.fromString(id.intentId()),
+                Operation.CANCEL, UUID.fromString(id.commandId()), UUID.randomUUID().toString(), id.hash(),
+                fence.claimToken(), fence.generation());
+        return send(invocation, fence.correlationId(), null);
     }
 
     public record AcceptedDecision(UUID invocationId, String targetTransactionId, UUID decisionId,

@@ -182,7 +182,8 @@ public final class ForwardInventoryEnvelope {
         }
         try {
             byte[] bytes = WIRE_JSON.writer().without(JsonWriteFeature.WRITE_HEX_UPPER_CASE)
-                    .writeValueAsBytes(java.util.List.of("CANCEL", order, reason, intent, command));
+                    .writeValueAsString(java.util.List.of("CANCEL", order, reason, intent, command))
+                    .getBytes(StandardCharsets.UTF_8);
             String hash = HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(bytes));
             if (!hash.equals(request.path("payloadHash").textValue())) {
                 throw new InventoryException(400, "INVALID_PAYLOAD_HASH", "Invalid Cancel hash");
