@@ -622,14 +622,19 @@ class RealForwardWorkflowIntegrationTests {
                             assertThat(inventoryBefore.equals(snapshot(inventory, inventoryTables))).as("Stock stable").isTrue();
                             assertThat(paymentBefore.equals(snapshot(payment, paymentTables))).as("Debit stable").isTrue();
                             if (env.containsKey("H08_INTERNAL")) {
-                                json.writeValue(artifacts.resolve("admission.json").toFile(), Map.of(
-                                        "accepted", reopened.queryForObject("SELECT response_code FROM order_idempotency", Integer.class),
-                                        "initial", accepted.path("status"), "order_id", accepted.path("orderId"),
-                                        "correlation_id", accepted.path("correlationId"), "attempt_id", attempt.attemptId(),
-                                        "owner_poll", terminal.path("orderId").asText().equals(orderId),
-                                        "replay_unchanged", replay.equals(accepted), "status", terminal.path("status"),
-                                        "debits", debits(payment), "commits", inventory.queryForObject(
-                                                "SELECT count(*) FROM inventory_operations WHERE operation='COMMIT'", Integer.class)));
+                                json.writeValue(artifacts.resolve("admission.json").toFile(), Map.ofEntries(
+                                        Map.entry("source", "cross-service-runtime"),
+                                        Map.entry("accepted", reopened.queryForObject("SELECT response_code FROM order_idempotency", Integer.class)),
+                                        Map.entry("initial", accepted.path("status")),
+                                        Map.entry("order_id", accepted.path("orderId")),
+                                        Map.entry("correlation_id", accepted.path("correlationId")),
+                                        Map.entry("attempt_id", attempt.attemptId()),
+                                        Map.entry("owner_poll", terminal.path("orderId").asText().equals(orderId)),
+                                        Map.entry("replay_unchanged", replay.equals(accepted)),
+                                        Map.entry("status", terminal.path("status")),
+                                        Map.entry("debits", debits(payment)),
+                                        Map.entry("commits", inventory.queryForObject(
+                                                "SELECT count(*) FROM inventory_operations WHERE operation='COMMIT'", Integer.class))));
                             }
                             System.out.println("forward45 autonomous Order restart unchanged across business tables");
                         }
