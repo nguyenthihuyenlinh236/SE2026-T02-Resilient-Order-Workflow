@@ -236,6 +236,28 @@ class PaymentEvidenceSchedulerConfiguration {
         }
     }
 
+    /**
+     * Out-of-band demo capability bound to an exact pinned datasource.
+     * This checkpoint does not authorize Capture or Evidence delivery.
+     */
+    record DemoDatabase(
+            FixtureDatabase database,
+            PaymentDemoAdmissionCapability capability) {
+
+        DemoDatabase {
+            require(database != null && capability != null);
+        }
+
+        void verifyIdentity(DataSource actual) {
+            require(actual == database);
+            try (var connection = database.getConnection()) {
+                require(connection.isValid(2));
+            } catch (SQLException failure) {
+                throw invalid();
+            }
+        }
+    }
+
     private static void require(boolean valid) {
         if (!valid) throw invalid();
     }

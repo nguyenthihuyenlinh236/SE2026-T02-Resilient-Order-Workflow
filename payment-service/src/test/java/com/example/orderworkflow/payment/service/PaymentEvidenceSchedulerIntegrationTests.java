@@ -59,6 +59,78 @@ class PaymentEvidenceSchedulerIntegrationTests {
     }
 
     @Test
+    void demoCapabilityBindsExactPinnedDatasource() {
+        var capability = new PaymentDemoAdmissionCapability(
+                UUID.randomUUID(), "OWNER-1", 10);
+
+        var pinned = (FixtureDatabase) database;
+
+        var admission =
+                new PaymentEvidenceSchedulerConfiguration.DemoDatabase(
+                        pinned, capability);
+
+        admission.verifyIdentity(pinned);
+
+        assertThat(admission.capability()).isEqualTo(capability);
+
+        var alternate = pinned(
+                PG.getFirstMappedPort(), systemId, oid, role);
+
+        assertThatThrownBy(() -> admission.verifyIdentity(alternate))
+                .isInstanceOf(IllegalStateException.class);
+
+        var routing =
+                new org.springframework.jdbc.datasource.DelegatingDataSource(pinned);
+
+        assertThatThrownBy(() -> admission.verifyIdentity(routing))
+                .isInstanceOf(IllegalStateException.class);
+
+        assertThatThrownBy(() -> admission.verifyIdentity(null))
+                .isInstanceOf(IllegalStateException.class);
+    }
+
+    @Test
+    void demoCapabilityRejectsWrongDatabaseIdentity() {
+        var capability = new PaymentDemoAdmissionCapability(
+                UUID.randomUUID(), "OWNER-1", 10);
+
+        int port = PG.getFirstMappedPort();
+
+        for (var wrong : java.util.List.of(
+                pinned(port, "0", oid, role),
+                pinned(port, systemId, oid + 1, role),
+                pinned(port, systemId, oid, role + 1))) {
+
+            var admission =
+                    new PaymentEvidenceSchedulerConfiguration.DemoDatabase(
+                            wrong, capability);
+
+            assertThatThrownBy(() -> admission.verifyIdentity(wrong))
+                    .isInstanceOf(IllegalStateException.class);
+        }
+
+        assertThat(jdbc.queryForObject(
+                "SELECT count(*) FROM payment_evidence_delivery",
+                Integer.class)).isZero();
+    }
+
+    @Test
+    void demoCapabilityRequiresBothDatabaseAndAdmission() {
+        var capability = new PaymentDemoAdmissionCapability(
+                UUID.randomUUID(), "OWNER-1", 10);
+
+        assertThatThrownBy(() ->
+                new PaymentEvidenceSchedulerConfiguration.DemoDatabase(
+                        null, capability))
+                .isInstanceOf(IllegalStateException.class);
+
+        assertThatThrownBy(() ->
+                new PaymentEvidenceSchedulerConfiguration.DemoDatabase(
+                        (FixtureDatabase) database, null))
+                .isInstanceOf(IllegalStateException.class);
+    }
+
+    @Test
     void copiedCommentAloneCannotAdmit() {
         var invoked = new AtomicBoolean();
         enabled().withBean(DataSource.class, () -> database)
