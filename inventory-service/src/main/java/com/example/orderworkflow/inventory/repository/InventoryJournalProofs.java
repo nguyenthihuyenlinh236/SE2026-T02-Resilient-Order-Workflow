@@ -96,6 +96,53 @@ public class InventoryJournalProofs {
         }
     }
 
+    /** A historical CANCEL can have no Reservation even when one exists today. */
+    public Optional<JsonNode> replayCancel(CommandIdentity id) {
+        var rows = jdbc.query("""
+                SELECT j.*, p.evidence_id, p.resource_version, p.observed_at, p.evidence_hash,
+                       v.evidence_id AS registered
+                FROM inventory_operations j
+                LEFT JOIN inventory_journal_proof_history p ON p.operation_id=j.operation_id
+                  AND p.operation=j.operation AND p.intent_id::text=j.intent_id AND p.command_id::text=j.command_id
+                  AND p.cancel_order_id=j.order_id AND p.reservation_id IS NOT DISTINCT FROM j.reservation_id
+                  AND p.observed_at=j.completed_at
+                  AND p.result->'reservationStatus'=j.response_payload->'reservationStatus'
+                  AND j.response_payload->'reservationId'=coalesce(to_jsonb(j.reservation_id),'null'::jsonb)
+                LEFT JOIN inventory_proof_versions v ON v.evidence_id=p.evidence_id
+                  AND v.resource_version=p.resource_version AND v.operation=p.operation
+                  AND v.resource_id=p.cancel_order_id AND v.intent_id=p.intent_id AND v.command_id=p.command_id
+                WHERE j.idempotency_key=? OR j.intent_id=? OR j.command_id=?
+                """, (rs, n) -> {
+            if (!"CANCEL".equals(rs.getString("operation")) || !id.orderId().equals(rs.getString("order_id"))
+                    || !id.key().equals(rs.getString("idempotency_key")) || !id.hash().equals(rs.getString("payload_hash"))
+                    || !id.intentId().equals(rs.getString("intent_id")) || !id.commandId().equals(rs.getString("command_id"))
+                    || !"canonical-v1".equals(rs.getString("hash_schema_version"))) {
+                throw new InventoryException(409, "IDEMPOTENCY_KEY_CONFLICT", "Cancel identity conflict");
+            }
+            if (rs.getString("registered") == null || !"CANCELLATION_RECORDED".equals(rs.getString("status"))
+                    || rs.getString("reason_code") != null) throw incompleteCancel();
+            var fields = evidenceFields(id, rs.getString("status"), null, rs.getString("evidence_id"),
+                    rs.getBigDecimal("resource_version"), rs.getTimestamp("observed_at"));
+            if (!evidenceHash(fields).equals(rs.getString("evidence_hash"))) throw incompleteCancel();
+            try {
+                var snapshot = CANONICAL_JSON.readTree(rs.getString("response_payload"));
+                if (snapshot.size() != 6 || !id.orderId().equals(snapshot.path("orderId").textValue())
+                        || !id.key().equals(snapshot.path("idempotencyKey").textValue())
+                        || !"CANCELLATION_RECORDED".equals(snapshot.path("status").textValue())
+                        || !snapshot.path("cancelledAt").asText().endsWith("Z")) throw incompleteCancel();
+                java.time.Instant.parse(snapshot.get("cancelledAt").textValue());
+                return snapshot;
+            } catch (JsonProcessingException | java.time.format.DateTimeParseException e) {
+                throw incompleteCancel();
+            }
+        }, id.key(), id.intentId(), id.commandId());
+        return rows.stream().findFirst();
+    }
+
+    private static InventoryException incompleteCancel() {
+        return new InventoryException(503, "SERVICE_UNAVAILABLE", "Incomplete Cancel history");
+    }
+
     private static String resourceId(CommandIdentity observed) {
         return "CANCEL".equals(observed.operation()) ? observed.orderId() : observed.reservationId();
     }
