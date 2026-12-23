@@ -29,7 +29,7 @@ BASE: `f82b472ace3167f59a0f54506eda211214e7b21e`. “Ý nghĩa mới” giữ ng
 | SW-11 | Worker chết sau lease | Takeover conditional, continue state/evidence | 17 §5; SD-08 | AC-09.3 | Bổ sung four operations |
 | SW-12 | Capture replay ≥10 | Một debit/obligation | 10 §7 | AC-11.5 | Giữ + unique debit |
 | SW-13 | Hai branch cạnh tranh | Một branch thắng guard | 09 §9 | AC-03.2 | Giữ |
-| SW-14 | Restart | Phục hồi ≤30s; takeover target ≤45s | 17 §5–6 | AC-11.6 | Khôi phục NFR-04 |
+| SW-14 | Restart | Phục hồi ≤30s từ restart nếu không bị lease chặn. Khi crash giữ claim, ≤30s từ max(restart, persisted lease expiry) và mục tiêu demo takeover ≤45s từ restart | 17 §5–6 | AC-11.6 | NFR-04 §7 · CR-AC11.6 |
 
 ## Payment, Refund, Inventory, Outbox và Notification
 

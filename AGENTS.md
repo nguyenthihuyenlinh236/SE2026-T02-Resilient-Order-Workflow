@@ -353,7 +353,18 @@ Tối đa hai issue hoạt động trên toàn bộ agent và session của cùn
 
 Ưu tiên một issue chính trên critical path. Issue thứ hai phải độc lập hoặc đã nhận đủ dependency cho checkpoint. Giải phóng một slot trước khi bắt đầu issue thứ ba. Không chuyển label giả hoặc chia branch để né giới hạn. Ngoại lệ do nhóm trưởng xác nhận, kèm phạm vi và lý do.
 
-**Ngoại lệ nước rút do nhóm trưởng phê duyệt ngày 19/12/2026 (giờ Việt Nam):** thay thế ngoại lệ ngày 14/12 kể từ quyết định này đến hết 23/12/2026. Tối đa 3 issue hoạt động cho mỗi assignee (Linh, Hà, Lan Anh), tính chung mọi agent/session. Chỉ bắt đầu khi đủ dependency của checkpoint, không chồng file/branch/writer, ưu tiên critical path. Không dùng slot bổ sung để bỏ invariant, HOLD kỹ thuật hoặc review bắt buộc. Trước 00:00 ngày 24/12, hoàn tất hoặc bàn giao/dừng để trở lại tối đa 2. Quyền approve/merge hiện hành không thay đổi.
+**Ngoại lệ WIP theo [quyết định 23/12/2026](https://github.com/nguyenthihuyenlinh236/SE2026-T02-Resilient-Order-Workflow/issues/67#issuecomment-7960811533):** tối đa 3 issue hoạt động trên mỗi assignee đến hết 25/12/2026 (giờ Việt Nam), tính chung mọi agent, tài khoản và session. Từ 00:00 ngày 26/12/2026, trở lại tối đa 2 issue. Chỉ bắt đầu khi đủ dependency của checkpoint, không chồng file, branch hoặc writer. Giữ nguyên scoped GO, ownership, independent review, CI, HOLD/FROZEN và quyền approve/merge.
+
+**Ưu tiên nghiệm thu – chính sách thường trực**
+
+Theo [quyết định 7957239489](https://github.com/nguyenthihuyenlinh236/SE2026-T02-Resilient-Order-Workflow/issues/67#issuecomment-7957239489) và [quyết định 7960792871](https://github.com/nguyenthihuyenlinh236/SE2026-T02-Resilient-Order-Workflow/issues/67#issuecomment-7960792871), áp dụng đến khi nhóm trưởng thay thế.
+
+- Ưu tiên HP1, HP2, các fault scenario đã cam kết, recovery, data consistency, evidence và offline rehearsal trên baseline tích hợp. Số lượng issue đóng không phải release gate độc lập.
+- Hoãn cải tiến ngoài phạm vi nghiệm thu bắt buộc. Ưu tiên xử lý finding ảnh hưởng correctness, contract, reliability hoặc acceptance.
+- Reuse evidence khi đúng provenance, phạm vi và baseline hoặc có impact assessment phù hợp. Gộp regression và acceptance khi có thể, tránh chạy lại test đã đạt nếu không có finding hoặc thay đổi liên quan.
+- Không xin lại GO khi phạm vi, quyền, dependency và preflight đã đạt. GO theo checkpoint không tự mở rộng sang phạm vi khác.
+- Giữ đầy đủ AC, FR, NFR, DoD, invariant, independent review, CI, ownership và HOLD/FROZEN. Thay đổi phạm vi bắt buộc phải qua Change Request.
+- Issue còn mở cần ghi rõ gap, owner và hành động tiếp theo. Khi mandatory acceptance đạt, freeze release candidate, rehearsal và bàn giao.
 
 ### 17.3 Preflight và implementation plan
 

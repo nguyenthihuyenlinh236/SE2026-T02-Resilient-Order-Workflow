@@ -157,8 +157,10 @@ def main():
                 for point in CRASH_BOUNDARIES for timing in ("before", "after")
             ]
             result["clock_notes"] = {
-                "restart_resume": "NFR-04: restart to Saga/Outbox/TTL processing <=30s",
-                "ttl_takeover": "NFR-04: AFTER_CLAIM_BEFORE_RELEASE crash to another TTL worker processing <=45s",
+                "restart_resume": "NFR-04: eligible work without a live foreign lease, restart to durable committed action <=30s",
+                "lease_recovery": "NFR-04: max(restart, persisted lease expiry) to durable committed action <=30s",
+                "ttl_takeover": "NFR-04: AFTER_CLAIM_BEFORE_RELEASE demo takeover, restart to durable committed action <=45s",
+                "measurement": "Report restart-to-action, lease wait and expiry-to-action separately. Readiness does not reset the clock. Claim or log alone is insufficient.",
             }
         faults = list(fault_plan(args.case, args.seed))
         if faults:

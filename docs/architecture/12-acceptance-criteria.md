@@ -355,7 +355,7 @@ Không dùng clock máy test làm bằng chứng quyết định branch. Test ph
 
 - **Given** Saga/Outbox/TTL Worker dở dang và fault `AFTER_CLAIM_BEFORE_RELEASE`.
 - **When** Restart service/worker và takeover lease hết.
-- **Then** Công việc được tiếp tục không quá 30 giây sau restart; mục tiêu demo takeover không quá 45 giây, gồm lease 30 giây + scan 5 giây + dự phòng.
+- **Then** Công việc đủ điều kiện không bị lease của worker khác chặn có hành động xử lý bền vững đã commit trong tối đa 30 giây từ restart. Khi crash giữ claim, hành động này phải xảy ra trong tối đa 30 giây từ mốc muộn hơn giữa restart và thời điểm hết lease đã lưu, đồng thời đạt mục tiêu demo takeover không quá 45 giây từ restart với lease 30 giây, scan 5 giây và dự phòng.
 - **Invariant** Log/audit đủ order/operation/correlation nhưng không chứa token phiên, thông tin thanh toán nhạy cảm hoặc dữ liệu không cần thiết.
 - **Bằng chứng** DB-clock timeline, recovery trace đã redaction, alert khi vượt SLA.
 
