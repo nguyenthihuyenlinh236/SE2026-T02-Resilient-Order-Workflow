@@ -4,6 +4,7 @@ import static java.util.UUID.randomUUID;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import com.example.orderworkflow.order.ClosureDiscoveryProbe;
 import com.example.orderworkflow.order.repository.ClosureBindingLookup.Binding;
 import com.example.orderworkflow.order.repository.ClosureBindingLookup.Target;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -131,7 +132,95 @@ class ClosureRuntimeIntegrationTests {
     }
     static volatile JdbcTemplate db;
     static volatile byte[] proof;
+    @ParameterizedTest
+    @CsvSource({"SUCCESS,PENDING,DRAIN", "EXPIRY,EXPIRING,", "FAILURE,COMPENSATING,"})
+    void existingClosureDiscovery(String branch, String status, String expectedLane) throws Exception {
+        db = jdbc;
+        proof = null;
+        var fixture = new ClosureBindingLookupIntegrationTests();
+        fixture.jdbc = jdbc;
+        fixture.json = json;
+        fixture.originalOnly = true;
+        var original = fixture.seed("CAPTURE", null, null).original();
+        if (!branch.equals("SUCCESS")) {
+            jdbc.update("UPDATE orders SET status=? WHERE order_id=?", status, original.orderId());
+            jdbc.update("UPDATE sagas SET branch=?,forward_dispatch_open=false WHERE order_id=?",
+                    branch, original.orderId());
+        }
+        var owner = new Owner(fixture.token, 7);
+        var step = runtime.prepare(original.orderId(), original.intentId(), owner);
+        assertDiscovery(step, expectedLane);
+        assertEquals(branch, jdbc.queryForObject("SELECT retry_branch FROM saga_steps WHERE step_id=?",
+                String.class, step));
+        if (expectedLane == null) assertExcluded(step, owner);
+        var slot = retry.await(step, owner).orElseThrow();
+        if (expectedLane == null) assertExcluded(step, owner);
+        assertDiscovery(step, expectedLane);
+        var sent = runtime.execute(slot, owner).orElseThrow();
+        assertEquals(200, sent.httpStatus());
+        assertDiscovery(step, expectedLane);
+        // Simulate a branch change before recording the receipt. Discovery must remain read-only.
+        String changed = branch.equals("SUCCESS") ? "FAILURE" : "SUCCESS";
+        jdbc.update("UPDATE sagas SET branch=?,forward_dispatch_open=false WHERE order_id=?",
+                changed, original.orderId());
+        var before = jdbc.queryForMap("SELECT * FROM saga_steps WHERE step_id=?", step);
+        assertEquals(sent.attemptId(), before.get("retry_in_flight"));
+        assertDiscovery(step, expectedLane);
+        assertDiscovery(step, expectedLane);
+        assertEquals(before, jdbc.queryForMap("SELECT * FROM saga_steps WHERE step_id=?", step));
+        assertEquals(1, jdbc.queryForObject("""
+                SELECT count(*) FROM closure_dispatch_sends d JOIN closure_dispatch_bindings b USING(c_intent_id)
+                WHERE b.o_intent_id=?
+                """, Integer.class, original.intentId()));
+        if (expectedLane == null) {
+            assertExcluded(step, owner);
+            jdbc.update("""
+                    UPDATE sagas SET claimed_at=clock_timestamp()-interval '31 seconds',
+                        lease_until=clock_timestamp()-interval '1 second' WHERE order_id=?
+                    """, original.orderId());
+            assertExcluded(step, null);
+        } else {
+            var row = caller.read(step);
+            var started = new DurableRetryRepository.Started(sent.attemptId(), row.intent(), null, null, null, null);
+            var work = new CaptureClosureCaller.Work(row, owner, started);
+            assertTrue(caller.complete(work));
+            assertFalse(caller.complete(work));
+            assertTrue(jdbc.queryForObject("""
+                    SELECT retry_branch='SUCCESS' AND retry_in_flight IS NULL AND attempt_count=1
+                        AND query_count=0 AND retry_revision=? FROM saga_steps WHERE step_id=?
+                    """, Boolean.class, ((Number) before.get("retry_revision")).longValue()+1, step));
+        }
+    }
+
+    private void assertExcluded(UUID step, Owner owner) {
+        var row = caller.read(step);
+        var forced = new CaptureClosureCaller.Row(row.id(),row.order(),row.saga(),row.generation(),
+                row.intent(),row.original(),row.status(),row.sends(),row.snapshot(),"DRAIN");
+        String snapshot = """
+                SELECT to_jsonb(st)::text AS step_state, to_jsonb(s)::text AS saga_state,
+                    (SELECT count(*) FROM saga_audit WHERE saga_id=s.saga_id) AS audit_count,
+                    (SELECT jsonb_agg(a ORDER BY attempt_id)::text FROM saga_attempts a WHERE step_id=st.step_id) AS journal,
+                    (SELECT count(*) FROM closure_dispatch_sends WHERE c_intent_id=st.intent_id) AS sends
+                FROM saga_steps st JOIN sagas s USING(saga_id) WHERE st.step_id=?
+                """;
+        var before = jdbc.queryForMap(snapshot, step);
+        assertEquals(null, caller.admit(forced, owner));
+        assertEquals(before, jdbc.queryForMap(snapshot, step));
+    }
+
+    private void assertDiscovery(UUID step, String expectedLane) throws Exception {
+        String snapshot = """
+                SELECT to_jsonb(st)::text AS step_state, to_jsonb(s)::text AS saga_state,
+                       (SELECT count(*) FROM saga_attempts a WHERE a.step_id=st.step_id)
+                FROM saga_steps st JOIN sagas s USING(saga_id) WHERE st.step_id=?
+                """;
+        var before = jdbc.queryForList(snapshot, step);
+        assertEquals(expectedLane, ClosureDiscoveryProbe.lane(jdbc, step));
+        assertEquals(before, jdbc.queryForList(snapshot, step));
+    }
+
     @Autowired JdbcTemplate jdbc;
+    @Autowired CaptureClosureCaller caller;
     @Autowired ClosureRuntime runtime;
     @Autowired com.example.orderworkflow.order.service.OrderStateMachine machine;
     @Autowired DurableRetryRepository retry;
@@ -165,7 +254,7 @@ class ClosureRuntimeIntegrationTests {
 
     @ParameterizedTest
     @CsvSource({"COMMIT,complete","COMMIT,restart","COMMIT,queued","COMMIT,scan","COMMIT,late",
-            "COMMIT,mismatch","RESERVE,complete","CANCEL,complete","CAPTURE,complete"})
+            "COMMIT,mismatch","RESERVE,complete","CANCEL,complete","CAPTURE,complete","CAPTURE,queued","CAPTURE,crash","CAPTURE,mismatch","CAPTURE,originalFirst"})
     void effectFoundRequiresVerifiedOriginal(String operation,String mode) throws Exception {
         exercise(operation,mode);
     }
@@ -185,14 +274,21 @@ class ClosureRuntimeIntegrationTests {
         env.put("evidenceHash",CanonicalJson.sha256(env));
         var found=env.deepCopy().putNull("result").putNull("tombstone").put("commandKey",journal.get("commandKey").asText());
         found.set("closure",((ObjectNode)journal.get("closure")).put("effectId","mismatch".equals(mode)?"different":effect));
-        proof=json.writeValueAsBytes(found);
-        assertEquals(202,post(env,receipt,caller).statusCode());
-        var cId=jdbc.queryForObject("SELECT evidence_id FROM closure_evidence_bindings WHERE c_intent_id=?",
-                UUID.class,b.closureIntentId());
-        assertFalse(retry.complete(step,owner,attempt,Observation.SUCCEEDED,cId,null));
-        assertFalse(new ClosureHistory(jdbc,json).canSend(b.closureIntentId(),7));
-        assertEquals(1,jdbc.queryForObject("SELECT count(*) FROM verified_evidence WHERE intent_id=?",
-                Integer.class,t.intentId()));
+        UUID cId;
+        boolean originalFirst = "originalFirst".equals(mode);
+        if (originalFirst) {
+            cId = null;
+            assertTrue(retry.complete(step,owner,attempt,Observation.UNKNOWN,null,null));
+        } else {
+            proof=json.writeValueAsBytes(found);
+            assertEquals(202,post(env,receipt,caller).statusCode());
+            cId=jdbc.queryForObject("SELECT evidence_id FROM closure_evidence_bindings WHERE c_intent_id=?",
+                    UUID.class,b.closureIntentId());
+            assertFalse(retry.complete(step,owner,attempt,Observation.SUCCEEDED,cId,null));
+            assertFalse(new ClosureHistory(jdbc,json).canSend(b.closureIntentId(),7));
+            assertEquals(1,jdbc.queryForObject("SELECT count(*) FROM verified_evidence WHERE intent_id=?",
+                    Integer.class,t.intentId()));
+        }
         String oid="E-"+randomUUID();
         var o=env.deepCopy().put("status","COMMITTED").put("resourceVersion",2).put("evidenceId",oid);
         switch (operation) {
@@ -216,12 +312,35 @@ class ClosureRuntimeIntegrationTests {
         var originalId=jdbc.queryForObject("SELECT evidence_id FROM verified_evidence WHERE intent_id=? AND status=?",
                 UUID.class,t.intentId(),o.get("status").asText());
         assertFalse(retry.complete(step,owner,attempt,Observation.SUCCEEDED,originalId,null));
-        if (!"queued".equals(mode)) assertFalse(retry.recover(step,owner));
+        if (originalFirst) {
+            var single = this.caller.admit(this.caller.read(step), owner);
+            assertNull(single.started());
+            assertEquals("DRAIN", this.caller.read(step).lane());
+            assertEquals(0,jdbc.queryForObject("SELECT query_count FROM saga_steps WHERE step_id=?",Integer.class,step));
+            proof=json.writeValueAsBytes(found);
+            assertEquals(202,post(env,receipt,caller).statusCode());
+        } else if (!"queued".equals(mode)) assertFalse(retry.recover(step,owner));
         if ("mismatch".equals(mode)) {
             assertFalse(retry.complete(step,owner,attempt,Observation.SUCCEEDED,cId,null));
             return;
         }
-        if ("late".equals(mode)) {
+        if ("CAPTURE".equals(operation) && (originalFirst || "queued".equals(mode) || "crash".equals(mode))) {
+            var row = this.caller.read(step);
+            boolean crash = "crash".equals(mode);
+            if (crash) {
+                jdbc.update("""
+                        UPDATE sagas SET claimed_at=clock_timestamp()-interval '31 seconds',
+                            lease_until=clock_timestamp()-interval '1 second' WHERE order_id=?
+                        """,t.orderId());
+            }
+            var work = this.caller.admit(row, crash ? null : owner);
+            assertNotNull(work);
+            assertNull(work.started());
+            assertEquals(crash ? 8 : 7, work.owner().generation());
+            assertNull(this.caller.admit(row, owner));
+            assertFalse(retry.complete(step,owner,attempt,Observation.UNKNOWN,null,null));
+            owner = work.owner();
+        } else if ("late".equals(mode)) {
             assertTrue(retry.complete(step,owner,attempt,Observation.UNKNOWN,null,null));
         } else if ("complete".equals(mode)) {
             assertTrue(retry.complete(step,owner,attempt,Observation.SUCCEEDED,cId,null));
@@ -245,7 +364,7 @@ class ClosureRuntimeIntegrationTests {
                    AND retry_waiter IS NULL AND next_attempt_at IS NULL AND next_query_at IS NULL AND attempt_count=1
                 FROM saga_steps WHERE step_id=?
                 """,Boolean.class,step));
-        if (!"queued".equals(mode) && !"late".equals(mode)) assertEquals(cId,jdbc.queryForObject(
+        if (!originalFirst && !"queued".equals(mode) && !"late".equals(mode)) assertEquals(cId,jdbc.queryForObject(
                 "SELECT retry_evidence_id FROM saga_attempts WHERE attempt_id=? AND outcome='SUCCEEDED'",
                 UUID.class,attempt));
         assertEquals(1,jdbc.queryForObject("SELECT count(*) FROM closure_dispatch_sends WHERE c_intent_id=?",
@@ -509,6 +628,16 @@ class ClosureRuntimeIntegrationTests {
             var expiry=machine.claimExpired(t.orderId(),current,8);
             assertNotNull(expiry);
             assertEquals(9,expiry.generation());
+            var row = this.caller.read(step);
+            var drained = this.caller.admit(row, new Owner(expiry.token(),expiry.generation()));
+            assertNotNull(drained);
+            assertNull(drained.started());
+            assertNull(this.caller.admit(row, owner));
+            assertTrue(jdbc.queryForObject("""
+                    SELECT retry_reason='FINAL_OUTCOME' AND retry_branch='SUCCESS' AND attempt_count=1
+                      AND retry_in_flight IS NULL AND retry_waiter IS NULL AND retry_phase IS NULL
+                      AND query_count=0 AND retry_generation=9 FROM saga_steps WHERE step_id=?
+                    """,Boolean.class,step));
         }
         jdbc.update("UPDATE saga_intents SET dispatch_generation=8 WHERE intent_id=?",t.intentId());
         assertEquals(0,countCovered(t));

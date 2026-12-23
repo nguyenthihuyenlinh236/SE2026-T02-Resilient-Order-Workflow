@@ -655,6 +655,64 @@ public class DurableRetryRepository {
                 """, Boolean.class, step.intentId(), step.commandId(), step.hash(), id, id, status, status));
     }
 
+    // Called only inside the caller's fenced TX. Never relax lock() for ordinary recovery.
+    @Transactional(propagation=org.springframework.transaction.annotation.Propagation.MANDATORY)
+    boolean drainCapture(CaptureClosureCaller.Row row, SagaPersistenceRepository.LockedSaga saga,
+            Owner owner, UUID receipt) {
+        if (!saga.claimable() || !saga.owns(owner.token(), owner.generation())) return false;
+        var step = jdbc.queryForObject("""
+                SELECT st.* FROM saga_steps st JOIN closure_dispatch_bindings b ON b.c_intent_id=st.intent_id
+                WHERE st.saga_id=? AND st.step_id=? AND st.intent_id=? AND st.operation='CLOSURE'
+                  AND b.saga_id=st.saga_id AND b.original_operation='CAPTURE' AND b.o_intent_id=?
+                  AND st.retry_branch='SUCCESS' AND st.retry_revision>=1 AND st.status NOT IN ('SUCCEEDED','FAILED')
+                """, (rs,n) -> step(rs,row.order(),saga), saga.id(),row.id(),row.intent(),row.original());
+        if (step.generation() > owner.generation()) return false;
+        var proof = confirmedEffect(step).or(() -> jdbc.queryForList("""
+                SELECT e.evidence_id FROM covered_order_evidence e
+                JOIN closure_evidence_bindings l USING(evidence_id)
+                JOIN closure_dispatch_bindings b USING(c_intent_id)
+                JOIN saga_intents i ON i.intent_id=b.o_intent_id
+                WHERE b.c_intent_id=? AND e.intent_id=i.intent_id AND e.status='NO_EFFECT'
+                  AND e.closure_generation>=i.dispatch_generation AND e.closure_closed_at IS NOT NULL
+                  AND NOT EXISTS (SELECT FROM verified_evidence v WHERE v.intent_id=i.intent_id
+                                  AND v.status IN ('SUCCEEDED','EFFECT_FOUND'))
+                """, UUID.class,step.intentId()).stream().findFirst());
+        if (step.inFlight() != null) {
+            boolean successor = step.generation() < owner.generation();
+            if (successor ? receipt != null : !step.inFlight().equals(receipt)) return false;
+            if (!jdbc.queryForObject("""
+                    SELECT EXISTS(SELECT FROM saga_attempts WHERE step_id=? AND attempt_id=?
+                        AND slot_revision=? AND slot_generation=? AND finished_at IS NULL)
+                    """, Boolean.class,step.id(),step.inFlight(),step.revision(),step.generation())) return false;
+            if (proof.isPresent()) return finish(step,owner,step.inFlight(),Observation.SUCCEEDED,proof.get(),null);
+            if (successor) return recoverLocked(step,owner);
+            return finish(step,owner,receipt,Observation.UNKNOWN,null,null);
+        }
+        if (receipt != null) return false;
+        if (proof.isPresent()) {
+            store(step,step.revision()+1,owner.generation(),
+                    new Decision(Reason.FINAL_OUTCOME,null,step.state().unknownSince()));
+            return true;
+        }
+        return "SUCCESS".equals(saga.branch()) && step.generation()<owner.generation()
+                && step.slot()!=null && recoverLocked(step,owner);
+    }
+
+    @Transactional(propagation=org.springframework.transaction.annotation.Propagation.MANDATORY)
+    Optional<Started> startCapture(UUID stepId, Owner owner,
+            java.util.function.Predicate<SagaPersistenceRepository.LockedSaga> eligible) {
+        return lock(stepId,owner).filter(step -> step.operation()==Operation.CLOSURE
+                && currentSlot(step,owner) && step.waiter()==null && !step.now().isBefore(step.slot().dueAt())
+                && !finalEvidence(step) && executable(step)).flatMap(step -> {
+            var waiter = await(stepId,owner).orElseThrow();
+            var ready = lock(stepId,owner).filter(next -> currentSlot(next,owner)
+                    && next.revision()==waiter.revision() && waiter.nonce().equals(next.waiter())
+                    && next.slot().equals(step.slot()) && !next.now().isBefore(waiter.dueAt())
+                    && eligible.test(next.saga()) && executable(next)).orElseThrow();
+            return Optional.of(start(ready,owner));
+        });
+    }
+
     private Optional<Step> lock(UUID stepId, Owner owner) {
         return jdbc.query("SELECT s.order_id FROM saga_steps st JOIN sagas s USING(saga_id) WHERE st.step_id=?",
                 (rs, row) -> rs.getString(1), stepId).stream().findFirst().flatMap(orderId ->
