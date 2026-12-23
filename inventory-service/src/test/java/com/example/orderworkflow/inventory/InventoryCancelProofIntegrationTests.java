@@ -5,6 +5,8 @@ import static org.assertj.core.api.Assertions.*;
 import com.example.orderworkflow.inventory.repository.InventoryClosureBindings;
 import com.example.orderworkflow.inventory.repository.InventoryClosureBindings.Binding;
 import com.example.orderworkflow.inventory.repository.InventoryJournalProofs;
+import com.example.orderworkflow.inventory.repository.InventoryEvidenceDeliveryClaims;
+import com.example.orderworkflow.inventory.repository.InventoryEvidenceDeliveryClaims.*;
 import com.example.orderworkflow.inventory.repository.InventoryOperations;
 import com.example.orderworkflow.inventory.repository.InventoryOperations.CommandIdentity;
 import com.example.orderworkflow.inventory.repository.InventoryRepository;
@@ -19,6 +21,9 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.boot.test.web.client.TestRestTemplate;
+import org.springframework.http.*;
+import com.fasterxml.jackson.databind.JsonNode;
 import org.springframework.dao.DataAccessException;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.test.context.DynamicPropertyRegistry;
@@ -32,8 +37,10 @@ import org.testcontainers.junit.jupiter.Testcontainers;
 
 /** Owner persistence fixtures only. No caller, stock transition or runtime Gate authority. */
 @Testcontainers
-@SpringBootTest(properties = {"spring.flyway.enabled=true", "spring.sql.init.mode=never",
-        "management.health.rabbit.enabled=false"})
+@SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT,
+        properties = {"spring.flyway.enabled=true", "spring.sql.init.mode=never",
+                "management.health.rabbit.enabled=false",
+                "INVENTORY_INTERNAL_ORDER_TOKEN=order_service_test_token_012345678901234567890"})
 class InventoryCancelProofIntegrationTests {
     @Container
     static final PostgreSQLContainer<?> POSTGRES = new PostgreSQLContainer<>("postgres:16");
@@ -46,9 +53,11 @@ class InventoryCancelProofIntegrationTests {
     }
 
     @Autowired JdbcTemplate jdbc;
+    @Autowired TestRestTemplate http;
     @Autowired InventoryOperations operations;
     @Autowired InventoryRepository inventory;
     @Autowired InventoryJournalProofs proofs;
+    @Autowired InventoryEvidenceDeliveryClaims claims;
     @Autowired PlatformTransactionManager manager;
     private TransactionTemplate tx;
     private InventoryJournalProofs enqueue;
@@ -125,6 +134,454 @@ class InventoryCancelProofIntegrationTests {
                     """, Integer.class, id.orderId(), UUID.fromString(id.intentId()),
                     UUID.fromString(id.commandId()), "trace-" + id.orderId())).isOne();
         }
+    }
+
+    @Test
+    void exactCancelGetSeparatesNullReservationsAndRejectsWrongIdentity() {
+        var a = command("GetCancelA", null);
+        var b = command("GetCancelB", null);
+
+        for (var id : new CommandIdentity[]{a, b}) {
+            tx.executeWithoutResult(t -> {
+                journal(id, "NOT_CREATED", false);
+                save(enqueue, id, "NOT_CREATED");
+            });
+        }
+
+        var ai = UUID.fromString(a.intentId());
+        var ac = UUID.fromString(a.commandId());
+        var bi = UUID.fromString(b.intentId());
+        var bc = UUID.fromString(b.commandId());
+
+        var first = proofs.findExact(ai, BigInteger.ONE, "CANCEL", ac).orElseThrow();
+        var second = proofs.findExact(bi, BigInteger.ONE, "CANCEL", bc).orElseThrow();
+
+        assertThat(first.required("resourceId").textValue()).isEqualTo(a.orderId());
+        assertThat(second.required("resourceId").textValue()).isEqualTo(b.orderId());
+        assertThat(first.required("evidenceId")).isNotEqualTo(second.required("evidenceId"));
+        assertThat(first.required("evidenceHash")).isNotEqualTo(second.required("evidenceHash"));
+
+        for (var proof : java.util.List.of(first, second)) {
+            assertThat(proof.required("status").textValue()).isEqualTo(STATUS);
+            assertThat(proof.required("resourceVersion").bigIntegerValue()).isEqualTo(BigInteger.ONE);
+            assertThat(proof.required("result").size()).isEqualTo(1);
+            assertThat(proof.required("result").has("reservationId")).isFalse();
+            assertThat(proof.required("result").required("reservationStatus").textValue())
+                    .isEqualTo("NOT_CREATED");
+        }
+
+        assertThat(proofs.findExact(ai, BigInteger.ONE, "CANCEL", bc)).isEmpty();
+        assertThat(proofs.findExact(bi, BigInteger.ONE, "CANCEL", ac)).isEmpty();
+        assertThat(proofs.findExact(ai, BigInteger.TWO, "CANCEL", ac)).isEmpty();
+        assertThat(proofs.findExact(ai, BigInteger.ONE, "RELEASE", ac)).isEmpty();
+
+        for (int i = 0; i < 10; i++) {
+            assertThat(proofs.findExact(ai, BigInteger.ONE, "CANCEL", ac)).contains(first);
+            assertThat(proofs.findExact(bi, BigInteger.ONE, "CANCEL", bc)).contains(second);
+        }
+    }
+
+    private UUID enqueueCancel(CommandIdentity id, String status) {
+        tx.executeWithoutResult(t -> {
+            journal(id, status, false);
+            save(enqueue, id, status);
+        });
+
+        return jdbc.queryForObject("""
+                SELECT operation_id FROM inventory_operations
+                WHERE idempotency_key=?
+                """, UUID.class, id.key());
+    }
+
+    private Claim claimCancel(UUID operationId) {
+        // Isolate the target row in this disposable test database.
+        jdbc.update("""
+                UPDATE inventory_evidence_delivery
+                SET next_attempt_at=clock_timestamp()+interval '1 day'
+                WHERE state='PENDING' AND operation_id<>?
+                """, operationId);
+
+        var claim = claims.claimNext(Queue.DUE).orElseThrow();
+        assertThat(claim.operationId()).isEqualTo(operationId);
+        assertThat(claim.action()).isEqualTo(Action.POST);
+        assertThat(claim.attemptCount()).isEqualTo(1L);
+        return claim;
+    }
+
+    private String deliverySnapshot(UUID operationId) {
+        return jdbc.queryForObject("""
+                SELECT to_jsonb(d)::text
+                FROM inventory_evidence_delivery d
+                WHERE operation_id=?
+                """, String.class, operationId);
+    }
+
+    @Test
+    void cancelDeliveryEnvelopeMatchesHistoricalProofForAllOutcomes() {
+        for (String status : new String[]{"NOT_CREATED", "RELEASED", "REJECTED"}) {
+            var id = command("Delivery" + status,
+                    "NOT_CREATED".equals(status) ? null : "Reservation" + status);
+
+            var operationId = enqueueCancel(id, status);
+            var historical = proofs.findExact(UUID.fromString(id.intentId()),
+                    BigInteger.ONE, "CANCEL", UUID.fromString(id.commandId())).orElseThrow();
+
+            assertThat(historical.required("result").required("reservationStatus").textValue())
+                    .isEqualTo(status);
+
+            var claim = claimCancel(operationId);
+            var envelope = proofs.findDeliveryEnvelope(claim).orElseThrow();
+
+            assertThat(envelope.size()).isEqualTo(16);
+            assertThat(envelope.required("resourceId").textValue()).isEqualTo(id.orderId());
+            assertThat(envelope.required("orderId").textValue()).isEqualTo(id.orderId());
+            assertThat(envelope.required("operation").textValue()).isEqualTo("CANCEL");
+            assertThat(envelope.required("status").textValue()).isEqualTo(STATUS);
+
+            for (String field : new String[]{"evidenceId", "evidenceHash", "resourceVersion",
+                    "intentId", "commandId", "observedAt", "commandPayloadHash"}) {
+                assertThat(envelope.required(field)).isEqualTo(historical.required(field));
+            }
+
+            assertThat(envelope.has("result")).isFalse();
+            assertThat(envelope.has("closure")).isFalse();
+            assertThat(envelope.has("tombstone")).isFalse();
+
+            var before = history(id.orderId());
+            assertThat(proofs.findDeliveryEnvelope(claim)).contains(envelope);
+
+            // Simulated validated receipt: repository transition only.
+            assertThat(claims.completePost(claim, PostDisposition.DUPLICATE, Instant.now())).isTrue();
+            assertThat(proofs.findDeliveryEnvelope(claim)).isEmpty();
+            assertThat(history(id.orderId())).isEqualTo(before);
+        }
+    }
+
+    @Test
+    void cancelDeliveryRejectsWrongTokenActionAndExpiredLeaseThenReclaimsExactEnvelope() {
+        var id = command("CancelFence", null);
+        var operationId = enqueueCancel(id, "NOT_CREATED");
+        var original = claimCancel(operationId);
+
+        var envelope = proofs.findDeliveryEnvelope(original).orElseThrow();
+        var historical = history(id.orderId());
+        var receivedAt = Instant.now();
+
+        var wrongToken = new Claim(original.operationId(), UUID.randomUUID(),
+                original.correlationId(), original.action(),
+                original.attemptCount(), original.leaseUntil());
+
+        var wrongAction = new Claim(original.operationId(), original.token(),
+                original.correlationId(), Action.GET,
+                original.attemptCount(), original.leaseUntil());
+
+        var before = deliverySnapshot(operationId);
+
+        assertThat(proofs.findDeliveryEnvelope(wrongToken)).isEmpty();
+        assertThat(proofs.findDeliveryEnvelope(wrongAction)).isEmpty();
+
+        assertThat(claims.completePost(wrongToken, PostDisposition.ACCEPTED, receivedAt)).isFalse();
+        assertThat(claims.completeGet(wrongAction, receivedAt)).isFalse();
+        assertThat(claims.retry(wrongToken, Action.GET, Failure.POST_UNCERTAIN)).isFalse();
+        assertThat(claims.hold(wrongAction, Failure.LOCAL_PROOF_MISMATCH)).isFalse();
+
+        assertThat(deliverySnapshot(operationId)).isEqualTo(before);
+
+        // Deterministic expiry in the isolated queue fixture.
+        assertThat(jdbc.update("""
+                UPDATE inventory_evidence_delivery
+                SET lease_until=clock_timestamp()-interval '1 second'
+                WHERE operation_id=? AND claim_token=?
+                """, operationId, original.token())).isOne();
+
+        var expired = deliverySnapshot(operationId);
+
+        assertThat(proofs.findDeliveryEnvelope(original)).isEmpty();
+        assertThat(claims.completePost(original, PostDisposition.ACCEPTED, receivedAt)).isFalse();
+        assertThat(claims.retry(original, Action.GET, Failure.POST_UNCERTAIN)).isFalse();
+        assertThat(claims.hold(original, Failure.LOCAL_PROOF_MISMATCH)).isFalse();
+        assertThat(deliverySnapshot(operationId)).isEqualTo(expired);
+
+        var successor = claims.claimNext(Queue.EXPIRED).orElseThrow();
+
+        assertThat(successor.operationId()).isEqualTo(operationId);
+        assertThat(successor.token()).isNotEqualTo(original.token());
+        assertThat(successor.attemptCount()).isEqualTo(2L);
+        assertThat(successor.action()).isEqualTo(Action.POST);
+        assertThat(successor.correlationId()).isEqualTo(original.correlationId());
+
+        var reclaimed = deliverySnapshot(operationId);
+
+        assertThat(proofs.findDeliveryEnvelope(original)).isEmpty();
+        assertThat(claims.completePost(original, PostDisposition.ACCEPTED, receivedAt)).isFalse();
+        assertThat(claims.retry(original, Action.GET, Failure.POST_UNCERTAIN)).isFalse();
+        assertThat(claims.hold(original, Failure.LOCAL_PROOF_MISMATCH)).isFalse();
+        assertThat(deliverySnapshot(operationId)).isEqualTo(reclaimed);
+
+        assertThat(proofs.findDeliveryEnvelope(successor)).contains(envelope);
+        assertThat(claims.retry(successor, Action.GET, Failure.POST_UNCERTAIN)).isTrue();
+
+        assertThat(jdbc.update("""
+                UPDATE inventory_evidence_delivery
+                SET next_attempt_at=clock_timestamp()
+                WHERE operation_id=? AND state='PENDING'
+                """, operationId)).isOne();
+
+        var get = claims.claimNext(Queue.DUE).orElseThrow();
+
+        assertThat(get.operationId()).isEqualTo(operationId);
+        assertThat(get.action()).isEqualTo(Action.GET);
+        assertThat(get.attemptCount()).isEqualTo(3L);
+        assertThat(get.token()).isNotEqualTo(successor.token());
+        assertThat(proofs.findDeliveryEnvelope(successor)).isEmpty();
+        assertThat(proofs.findDeliveryEnvelope(get)).contains(envelope);
+
+        var beforeGet = deliverySnapshot(operationId);
+        assertThat(claims.completePost(get, PostDisposition.ACCEPTED, receivedAt)).isFalse();
+        assertThat(deliverySnapshot(operationId)).isEqualTo(beforeGet);
+
+        assertThat(claims.completeGet(get, receivedAt)).isTrue();
+        assertThat(claims.completeGet(get, receivedAt)).isFalse();
+        assertThat(proofs.findDeliveryEnvelope(get)).isEmpty();
+
+        assertThat(jdbc.queryForMap("""
+                SELECT state, next_action, claim_token, lease_until,
+                       attempt_count, confirmation_source, receipt_disposition
+                FROM inventory_evidence_delivery WHERE operation_id=?
+                """, operationId))
+                .containsEntry("state", "DELIVERED")
+                .containsEntry("attempt_count", 3L)
+                .containsEntry("confirmation_source", "GET")
+                .containsEntry("next_action", null)
+                .containsEntry("claim_token", null)
+                .containsEntry("lease_until", null)
+                .containsEntry("receipt_disposition", null);
+
+        assertThat(history(id.orderId())).isEqualTo(historical);
+    }
+
+    @Test
+    void cancelGetAndSenderRejectCorruptedHashAndRegistryBinding() {
+        var id = command("CancelCorruption", null);
+        var operationId = enqueueCancel(id, "NOT_CREATED");
+        var claim = claimCancel(operationId);
+
+        var intent = UUID.fromString(id.intentId());
+        var commandId = UUID.fromString(id.commandId());
+
+        var original = proofs.findExact(intent, BigInteger.ONE,
+                "CANCEL", commandId).orElseThrow();
+        var envelope = proofs.findDeliveryEnvelope(claim).orElseThrow();
+
+        var historical = history(id.orderId());
+        var delivery = deliverySnapshot(operationId);
+
+        // Deliberate corruption inside a rollback-only disposable DB transaction.
+        tx.executeWithoutResult(t -> {
+            t.setRollbackOnly();
+
+            jdbc.execute("""
+                    ALTER TABLE inventory_journal_proof_history
+                    DISABLE TRIGGER USER
+                    """);
+
+            String invalidHash = original.required("evidenceHash").textValue()
+                    .equals("0".repeat(64)) ? "1".repeat(64) : "0".repeat(64);
+
+            assertThat(jdbc.update("""
+                    UPDATE inventory_journal_proof_history
+                    SET evidence_hash=?
+                    WHERE operation_id=?
+                    """, invalidHash, operationId)).isOne();
+
+            assertThat(proofs.findExact(intent, BigInteger.ONE,
+                    "CANCEL", commandId)).isEmpty();
+
+            assertThat(proofs.findDeliveryEnvelope(claim)).isEmpty();
+            assertThat(deliverySnapshot(operationId)).isEqualTo(delivery);
+        });
+
+        assertThat(history(id.orderId())).isEqualTo(historical);
+        assertThat(proofs.findExact(intent, BigInteger.ONE,
+                "CANCEL", commandId)).contains(original);
+        assertThat(proofs.findDeliveryEnvelope(claim)).contains(envelope);
+
+        tx.executeWithoutResult(t -> {
+            t.setRollbackOnly();
+
+            jdbc.execute("""
+                    ALTER TABLE inventory_proof_versions
+                    DISABLE TRIGGER inventory_proof_versions_immutable
+                    """);
+
+            assertThat(jdbc.update("""
+                    UPDATE inventory_proof_versions
+                    SET resource_id='WrongCancelOrder'
+                    WHERE intent_id=? AND command_id=?
+                      AND operation='CANCEL' AND resource_version=1
+                    """, intent, commandId)).isOne();
+
+            assertThat(proofs.findExact(intent, BigInteger.ONE,
+                    "CANCEL", commandId)).isEmpty();
+
+            assertThat(proofs.findDeliveryEnvelope(claim)).isEmpty();
+            assertThat(deliverySnapshot(operationId)).isEqualTo(delivery);
+        });
+
+        assertThat(history(id.orderId())).isEqualTo(historical);
+        assertThat(deliverySnapshot(operationId)).isEqualTo(delivery);
+
+        assertThat(proofs.findExact(intent, BigInteger.ONE,
+                "CANCEL", commandId)).contains(original);
+        assertThat(proofs.findDeliveryEnvelope(claim)).contains(envelope);
+
+        // The rollback must restore the original append-only protection.
+        assertThatThrownBy(() -> tx.executeWithoutResult(t ->
+                jdbc.update("""
+                        UPDATE inventory_journal_proof_history
+                        SET evidence_hash=evidence_hash
+                        WHERE operation_id=?
+                        """, operationId)))
+                .isInstanceOf(DataAccessException.class);
+
+        assertThatThrownBy(() -> tx.executeWithoutResult(t ->
+                jdbc.update("""
+                        UPDATE inventory_proof_versions
+                        SET resource_id=resource_id
+                        WHERE intent_id=? AND command_id=?
+                        """, intent, commandId)))
+                .isInstanceOf(DataAccessException.class);
+
+        assertThat(history(id.orderId())).isEqualTo(historical);
+    }
+
+    private ResponseEntity<JsonNode> cancelProofGet(
+            String path, String token, boolean idempotencyKey) {
+        var headers = new HttpHeaders();
+        headers.set("X-Correlation-Id", "trace-cancel-proof");
+        if (token != null) headers.setBearerAuth(token);
+        if (idempotencyKey) headers.set("Idempotency-Key", "unexpected-key");
+        return http.exchange(java.net.URI.create(http.getRootUri() + path),
+                HttpMethod.GET, new HttpEntity<>(headers), JsonNode.class);
+    }
+
+    @Test
+    void cancelHistoricalHttpGetRequiresAuthAndExactIdentity() {
+        String token = "order_service_test_token_012345678901234567890";
+
+        var a = command("HttpCancelA", null);
+        var b = command("HttpCancelB", null);
+
+        tx.executeWithoutResult(t -> {
+            journal(a, "NOT_CREATED", false);
+            save(proofs, a, "NOT_CREATED");
+            journal(b, "NOT_CREATED", false);
+            save(proofs, b, "NOT_CREATED");
+        });
+
+        String base = "/internal/v1/journal-proofs/" + a.intentId() + "/versions/";
+        String path = base + "1?operation=CANCEL&commandId=" + a.commandId();
+
+        String otherPath = "/internal/v1/journal-proofs/" + b.intentId()
+                + "/versions/1?operation=CANCEL&commandId=" + b.commandId();
+
+        var tables = java.util.List.of(
+                "inventory", "inventory_order_guards", "reservations",
+                "reservation_items", "inventory_operations",
+                "inventory_journal_proof_history", "inventory_evidence_delivery",
+                "inventory_proof_versions", "inventory_closure_bindings",
+                "inventory_closure_journal", "inventory_closure_tombstones",
+                "inventory_closure_proof_versions");
+
+        var before = tables.stream().map(table -> jdbc.queryForList(
+                "SELECT to_jsonb(t)::text FROM " + table
+                        + " t ORDER BY to_jsonb(t)::text", String.class)).toList();
+
+        // Authentication must precede validation and lookup.
+        for (String unauthorizedPath : new String[]{
+                path,
+                base + "2?operation=CANCEL&commandId=" + a.commandId(),
+                base + "invalid?operation=CANCEL&commandId=" + a.commandId()}) {
+            assertThat(cancelProofGet(unauthorizedPath, null, false).getStatusCode())
+                    .isEqualTo(HttpStatus.UNAUTHORIZED);
+            assertThat(cancelProofGet(unauthorizedPath, "x".repeat(45), false).getStatusCode())
+                    .isEqualTo(HttpStatus.UNAUTHORIZED);
+        }
+
+        var response = cancelProofGet(path, token, false);
+        assertThat(response.getStatusCode())
+                .as("CANCEL GET path=%s body=%s", path, response.getBody())
+                .isEqualTo(HttpStatus.OK);
+        var proof = response.getBody();
+        assertThat(proof).isNotNull();
+
+        var otherResponse = cancelProofGet(otherPath, token, false);
+        assertThat(otherResponse.getStatusCode()).isEqualTo(HttpStatus.OK);
+        var other = otherResponse.getBody();
+        assertThat(other).isNotNull();
+
+        assertThat(proof.size()).isEqualTo(20);
+        assertThat(proof.required("operation").textValue()).isEqualTo("CANCEL");
+        assertThat(proof.required("orderId").textValue()).isEqualTo(a.orderId());
+        assertThat(proof.required("resourceId").textValue()).isEqualTo(a.orderId());
+        assertThat(proof.required("intentId").textValue()).isEqualTo(a.intentId());
+        assertThat(proof.required("commandId").textValue()).isEqualTo(a.commandId());
+        assertThat(proof.required("commandKey").textValue()).isEqualTo(a.key());
+        assertThat(proof.required("status").textValue()).isEqualTo(STATUS);
+        assertThat(proof.required("resourceVersion").intValue()).isOne();
+        assertThat(proof.required("result").size()).isOne();
+        assertThat(proof.required("result").required("reservationStatus").textValue())
+                .isEqualTo("NOT_CREATED");
+
+        assertThat(other.required("resourceId").textValue()).isEqualTo(b.orderId());
+        assertThat(other.required("resourceVersion").intValue()).isOne();
+        assertThat(other.required("evidenceId")).isNotEqualTo(proof.required("evidenceId"));
+        assertThat(other.required("evidenceHash")).isNotEqualTo(proof.required("evidenceHash"));
+
+        var stored = proofs.findExact(UUID.fromString(a.intentId()), BigInteger.ONE,
+                "CANCEL", UUID.fromString(a.commandId())).orElseThrow();
+
+        assertThat(proof.required("evidenceHash")).isEqualTo(stored.required("evidenceHash"));
+        assertThat(proof.required("evidenceId")).isEqualTo(stored.required("evidenceId"));
+        assertThat(proof.required("result")).isEqualTo(stored.required("result"));
+
+        for (String missing : new String[]{
+                base + "1?operation=CANCEL&commandId=" + b.commandId(),
+                base + "2?operation=CANCEL&commandId=" + a.commandId(),
+                base + "1?operation=RELEASE&commandId=" + a.commandId()}) {
+            assertThat(cancelProofGet(missing, token, false).getStatusCode())
+                    .isEqualTo(HttpStatus.NOT_FOUND);
+        }
+
+        for (String invalid : new String[]{
+                base + "invalid?operation=CANCEL&commandId=" + a.commandId(),
+                base + "1?operation=UNKNOWN&commandId=" + a.commandId(),
+                base + "1?operation=CANCEL&commandId=invalid",
+                base + "1?operation=CANCEL",
+                path + "&unexpected=true",
+                path + "&operation=CANCEL",
+                path + "&commandId=" + b.commandId()}) {
+            assertThat(cancelProofGet(invalid, token, false).getStatusCode())
+                    .isEqualTo(HttpStatus.BAD_REQUEST);
+        }
+
+        assertThat(cancelProofGet(path, token, true).getStatusCode())
+                .isEqualTo(HttpStatus.BAD_REQUEST);
+
+        for (int replay = 0; replay < 10; replay++) {
+            var again = cancelProofGet(path, token, false);
+            assertThat(again.getStatusCode()).isEqualTo(HttpStatus.OK);
+            assertThat(again.getBody()).isEqualTo(proof);
+
+            var againOther = cancelProofGet(otherPath, token, false);
+            assertThat(againOther.getStatusCode()).isEqualTo(HttpStatus.OK);
+            assertThat(againOther.getBody()).isEqualTo(other);
+        }
+
+        assertThat(tables.stream().map(table -> jdbc.queryForList(
+                "SELECT to_jsonb(t)::text FROM " + table
+                        + " t ORDER BY to_jsonb(t)::text", String.class)).toList())
+                .isEqualTo(before);
     }
 
     @Test

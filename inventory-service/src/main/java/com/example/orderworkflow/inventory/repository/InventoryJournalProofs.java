@@ -240,8 +240,28 @@ public class InventoryJournalProofs {
                 FROM inventory_journal_proof_history p
                 JOIN inventory_operations j ON j.operation_id = p.operation_id
                  AND j.intent_id = p.intent_id::text AND j.command_id = p.command_id::text
-                 AND j.operation = p.operation AND j.reservation_id = p.reservation_id
+                 AND j.operation = p.operation AND j.reservation_id IS NOT DISTINCT FROM p.reservation_id
                 WHERE j.hash_schema_version = 'canonical-v1'
+                  AND (p.operation <> 'CANCEL' OR (
+                    p.cancel_order_id = j.order_id
+                    AND p.observed_at = j.completed_at
+                    AND p.result->'reservationStatus' = j.response_payload->'reservationStatus'
+                    AND j.response_payload->'reservationId' =
+                        COALESCE(to_jsonb(j.reservation_id), 'null'::jsonb)
+                    AND j.response_payload->>'orderId' = j.order_id
+                    AND j.response_payload->>'idempotencyKey' = j.idempotency_key
+                    AND j.response_payload->>'status' = j.status
+                    AND j.generation > 0
+                    AND EXISTS (
+                        SELECT 1 FROM inventory_proof_versions v
+                        WHERE v.evidence_id = p.evidence_id
+                          AND v.resource_version = p.resource_version
+                          AND v.intent_id = p.intent_id
+                          AND v.command_id = p.command_id
+                          AND v.operation = p.operation
+                          AND v.resource_id = j.order_id
+                    )
+                  ))
                 """ + predicate, (row, number) -> {
             var identity = new CommandIdentity(row.getString("operation"), row.getString("order_id"),
                     row.getString("reservation_id"), row.getString("command_id"), row.getString("intent_id"),
@@ -253,11 +273,13 @@ public class InventoryJournalProofs {
             fields.forEach((name, value) -> proof.set(name, CANONICAL_JSON.valueToTree(value)));
             String storedHash = row.getString("evidence_hash");
             proof.put("evidenceHash", storedHash);
-            if (delivery) {
+            boolean cancel = "CANCEL".equals(identity.operation());
+            if (delivery || cancel) {
                 String expectedKey = switch (identity.operation()) {
                     case "RESERVE" -> "reserve:" + identity.orderId() + ":v1";
                     case "COMMIT" -> "inventory:commit:" + identity.orderId() + ":" + identity.reservationId() + ":v1";
                     case "RELEASE" -> "inventory:release:" + identity.orderId() + ":" + identity.reservationId() + ":v1";
+                    case "CANCEL" -> "inventory:cancel:" + identity.orderId() + ":v1";
                     default -> "";
                 };
                 String status = row.getString("status");
@@ -265,11 +287,17 @@ public class InventoryJournalProofs {
                     case "RESERVE" -> "RESERVED".equals(status) || "REJECTED".equals(status);
                     case "COMMIT" -> "COMMITTED".equals(status);
                     case "RELEASE" -> "RELEASED".equals(status);
+                    case "CANCEL" -> "CANCELLATION_RECORDED".equals(status)
+                            && row.getString("reason_code") == null;
                     default -> false;
                 };
-                return validStatus && expectedKey.equals(identity.key()) && HASH.matcher(identity.hash()).matches()
+                boolean valid = validStatus && expectedKey.equals(identity.key())
+                        && HASH.matcher(identity.hash()).matches()
                         && IDENTIFIER.matcher(row.getString("evidence_id")).matches()
-                        && evidenceHash(fields).equals(storedHash) ? (JsonNode) proof : null;
+                        && evidenceHash(fields).equals(storedHash);
+                if (!valid) return null;
+                if (cancel && !validCancelResult(identity, row.getString("result"))) return null;
+                if (delivery) return (JsonNode) proof;
             }
             proof.put("commandKey", identity.key());
             try {
@@ -281,6 +309,24 @@ public class InventoryJournalProofs {
             proof.putNull("tombstone");
             return (JsonNode) proof;
         }, parameters).stream().filter(java.util.Objects::nonNull).findFirst();
+    }
+
+    private static boolean validCancelResult(CommandIdentity identity, String payload) {
+        if (payload == null) return false;
+        try {
+            var result = CANONICAL_JSON.readTree(payload);
+            if (result == null || !result.isObject() || result.size() != 1) {
+                return false;
+            }
+            String status = result.path("reservationStatus").textValue();
+            if (identity.reservationId() == null) {
+                return "NOT_CREATED".equals(status);
+            }
+            return IDENTIFIER.matcher(identity.reservationId()).matches()
+                    && ("RELEASED".equals(status) || "REJECTED".equals(status));
+        } catch (JsonProcessingException invalid) {
+            return false;
+        }
     }
 
     private static TreeMap<String, Object> evidenceFields(CommandIdentity identity, String status, String reasonCode,
