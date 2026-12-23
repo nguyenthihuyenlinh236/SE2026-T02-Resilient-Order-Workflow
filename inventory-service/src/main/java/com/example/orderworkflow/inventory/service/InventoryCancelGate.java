@@ -1,5 +1,6 @@
 package com.example.orderworkflow.inventory.service;
 
+import com.example.orderworkflow.inventory.repository.InventoryClosures;
 import com.example.orderworkflow.inventory.repository.InventoryJournalProofs;
 import com.example.orderworkflow.inventory.repository.InventoryRepository;
 import org.springframework.jdbc.core.JdbcTemplate;
@@ -14,13 +15,15 @@ public class InventoryCancelGate {
     private final InventoryRepository inventory;
     private final InventoryJournalProofs proofs;
     private final OrderGateClient client;
+    private final InventoryClosures closures;
 
     public InventoryCancelGate(JdbcTemplate jdbc, InventoryRepository inventory,
-            InventoryJournalProofs proofs, OrderGateClient client) {
+            InventoryJournalProofs proofs, OrderGateClient client, InventoryClosures closures) {
         this.jdbc = jdbc;
         this.inventory = inventory;
         this.proofs = proofs;
         this.client = client;
+        this.closures = closures;
     }
 
     @Transactional(propagation = Propagation.MANDATORY)
@@ -37,12 +40,33 @@ public class InventoryCancelGate {
                 String.class, order);
         inventory.byOrder(order).ifPresent(reservation -> {
             var locked = inventory.lockReservation(order, reservation.reservationId()).orElseThrow();
+            if (!locked.storeId().equals(reservation.storeId()) || !locked.status().equals(reservation.status())) {
+                throw new InventoryException(409, "RESERVATION_STATE_CHANGED", "Reservation changed before lock");
+            }
             switch (locked.status()) {
-                case "RESERVED" -> inventory.lockReservationStock(reservation.reservationId(), locked.storeId());
-                case "REJECTED", "RELEASED" -> { }
+                case "RESERVED" -> {
+                    var items = inventory.lockReservationStock(reservation.reservationId(), locked.storeId());
+                    for (var item : items) {
+                        if (inventory.stock(locked.storeId(), item.sku(), false).orElseThrow().reservedQuantity()
+                                < item.quantity()) throw new IllegalStateException("Inconsistent reserved stock");
+                    }
+                }
+                case "RELEASED" -> {
+                    if (inventory.releasedAt(reservation.reservationId()) == null) {
+                        throw new InventoryException(409, "RELEASE_HISTORY_UNAVAILABLE", "Missing release timestamp");
+                    }
+                }
+                case "REJECTED" -> { }
+                case "COMMITTED" -> throw new InventoryException(409, "RESERVATION_COMMITTED",
+                        "Committed stock cannot be cancelled");
                 default -> throw new InventoryException(409, "GATE_DENIED", "Reservation cannot be cancelled");
             }
         });
+        // Recheck after acquiring the full lock set, before dispatch.
+        if (proofs.replayCancel(id).isPresent()) {
+            throw new InventoryException(409, "IDEMPOTENCY_KEY_CONFLICT", "Cancel already recorded");
+        }
+        closures.requireOpen(id, cancel.fence().generation());
         return client.sendCancel(cancel);
     }
 }

@@ -2,7 +2,7 @@ package com.example.orderworkflow.inventory.api;
 
 import com.example.orderworkflow.inventory.api.InventoryDtos.CancelRequest;
 import com.example.orderworkflow.inventory.api.InventoryDtos.CancelResult;
-import com.example.orderworkflow.inventory.repository.InventoryJournalProofs;
+import com.example.orderworkflow.inventory.service.InventoryCancelService;
 import com.example.orderworkflow.inventory.service.ForwardInventoryEnvelope;
 import com.example.orderworkflow.inventory.service.InventoryException;
 import com.example.orderworkflow.inventory.service.InventoryLifecycleService;
@@ -13,11 +13,11 @@ import org.springframework.web.bind.annotation.*;
 @RestController
 public class InventoryCancelController {
     private final InventoryLifecycleService lifecycle;
-    private final InventoryJournalProofs proofs;
+    private final InventoryCancelService cancels;
 
-    public InventoryCancelController(InventoryLifecycleService lifecycle, InventoryJournalProofs proofs) {
+    public InventoryCancelController(InventoryLifecycleService lifecycle, InventoryCancelService cancels) {
         this.lifecycle = lifecycle;
-        this.proofs = proofs;
+        this.cancels = cancels;
     }
 
     @PostMapping("/api/v1/inventory/orders/{orderId}/cancel")
@@ -43,9 +43,7 @@ public class InventoryCancelController {
         if (legacyShape(request)) return legacyReplay(orderId, request, key);
         var cancel = ForwardInventoryEnvelope.validateCancel(request, single(http, "X-Command-Id"),
                 single(http, "X-Correlation-Id"), key, orderId);
-        // Replay only. No activation path until the owner transaction is available.
-        return proofs.replayCancel(cancel.identity()).orElseThrow(() ->
-                new InventoryException(409, "GATE_DENIED", "Canonical Cancel is disabled"));
+        return cancels.cancel(cancel);
     }
 
     private static String single(HttpServletRequest request, String name) {
