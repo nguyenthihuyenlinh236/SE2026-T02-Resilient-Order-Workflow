@@ -676,6 +676,160 @@ class PaymentDemoAdmissionIntegrationTests {
         }
     }
 
+    @Test
+    void multipleOrdersShareBalanceAndBoundedAdmissionWithoutReset() {
+        try (var database = new PostgreSQLContainer<>("postgres:16-alpine")) {
+            database.start();
+
+            var ds = new DriverManagerDataSource(
+                    database.getJdbcUrl(),
+                    database.getUsername(),
+                    database.getPassword());
+
+            Flyway.configure().dataSource(ds).load().migrate();
+
+            var jdbc = new JdbcTemplate(ds);
+            var tx = new TransactionTemplate(new JdbcTransactionManager(ds));
+            var mode = new PaymentWriteModeRepository(jdbc);
+            var effects = new PaymentEffectRepository(jdbc, mode);
+            var replay = new CanonicalCaptureReplayRepository(
+                    jdbc, new ObjectMapper());
+            var gate = mock(PaymentOrderGateClient.class);
+            var service = new CanonicalCaptureService(effects, replay, gate);
+
+            tx.executeWithoutResult(s -> mode.cutOverToCanonical());
+
+            jdbc.update("""
+                    INSERT INTO mock_accounts
+                    VALUES ('ACCT-1', 'OWNER-1', 'VND', 250, 0)
+                    """);
+
+            var demo = new PaymentDemoAdmissionCapability(
+                    UUID.randomUUID(), "OWNER-1", 3);
+
+            jdbc.update("""
+                    INSERT INTO payment_demo_sessions
+                        (session_id, principal_id, max_attempts)
+                    VALUES (?, ?, ?)
+                    """, demo.sessionId(), demo.principalId(),
+                    demo.maxAttempts());
+
+            var first = command("ORD-MULTI-1");
+            var second = command("ORD-MULTI-2");
+            var third = command("ORD-MULTI-3");
+            var fourth = command("ORD-MULTI-4");
+
+            var firstResult = tx.execute(s ->
+                    service.captureWithGate(
+                            first, grant(first), null, demo));
+
+            assertThat(firstResult.path("status").asText())
+                    .isEqualTo("SUCCEEDED");
+            assertThat(balance(jdbc)).isEqualByComparingTo("150.00");
+
+            var secondResult = tx.execute(s ->
+                    service.captureWithGate(
+                            second, grant(second), null, demo));
+
+            assertThat(secondResult.path("status").asText())
+                    .isEqualTo("SUCCEEDED");
+            assertThat(balance(jdbc)).isEqualByComparingTo("50.00");
+
+            var thirdResult = tx.execute(s ->
+                    service.captureWithGate(
+                            third, grant(third), null, demo));
+
+            assertThat(thirdResult.path("status").asText())
+                    .isEqualTo("FAILED");
+            assertThat(balance(jdbc)).isEqualByComparingTo("50.00");
+
+            assertThat(count(jdbc, "payment_demo_sessions"))
+                    .isOne();
+
+            assertThat(count(jdbc, "payment_demo_capture_admissions"))
+                    .isEqualTo(3);
+
+            assertThat(count(jdbc, "payment_attempts"))
+                    .isEqualTo(3);
+
+            assertThat(count(jdbc, "payment_obligations"))
+                    .isEqualTo(3);
+
+            assertThat(count(jdbc, "operation_journal"))
+                    .isEqualTo(3);
+
+            assertThat(count(jdbc, "payment_journal_proof_history"))
+                    .isEqualTo(3);
+
+            assertThat(count(jdbc, "payment_evidence_delivery"))
+                    .isEqualTo(3);
+
+            assertThat(jdbc.queryForList("""
+                    SELECT admission_slot
+                    FROM payment_demo_capture_admissions
+                    ORDER BY admission_slot
+                    """, Integer.class))
+                    .containsExactly(1, 2, 3);
+
+            var journals = jdbc.queryForList("""
+                    SELECT journal_id
+                    FROM payment_demo_capture_admissions
+                    ORDER BY admission_slot
+                    """, UUID.class);
+
+            for (UUID journal : journals) {
+                assertThat(effects.hasValidatedDemoCaptureAdmission(
+                        journal, demo.sessionId(),
+                        demo.principalId(), demo.maxAttempts()))
+                        .isTrue();
+            }
+
+            org.mockito.Mockito.clearInvocations(gate);
+
+            assertThat(replay.replayForDemo(
+                    first, demo.sessionId(),
+                    demo.principalId(), demo.maxAttempts()))
+                    .contains(firstResult);
+
+            assertThat(replay.replayForDemo(
+                    second, demo.sessionId(),
+                    demo.principalId(), demo.maxAttempts()))
+                    .contains(secondResult);
+
+            assertThat(replay.replayForDemo(
+                    third, demo.sessionId(),
+                    demo.principalId(), demo.maxAttempts()))
+                    .contains(thirdResult);
+
+            assertThatThrownBy(() -> tx.execute(s ->
+                    service.captureWithGate(
+                            fourth, grant(fourth), null, demo)))
+                    .isInstanceOf(PaymentException.class);
+
+            verifyNoMoreInteractions(gate);
+
+            assertThat(count(jdbc, "payment_demo_capture_admissions"))
+                    .isEqualTo(3);
+
+            assertThat(count(jdbc, "payment_attempts"))
+                    .isEqualTo(3);
+
+            assertThat(count(jdbc, "payment_obligations"))
+                    .isEqualTo(3);
+
+            assertThat(count(jdbc, "operation_journal"))
+                    .isEqualTo(3);
+
+            assertThat(count(jdbc, "payment_journal_proof_history"))
+                    .isEqualTo(3);
+
+            assertThat(count(jdbc, "payment_evidence_delivery"))
+                    .isEqualTo(3);
+
+            assertThat(balance(jdbc)).isEqualByComparingTo("50.00");
+        }
+    }
+
     private static void assertDemoClaimFencing(
             PaymentEffectRepository effects,
             JdbcTemplate jdbc,
