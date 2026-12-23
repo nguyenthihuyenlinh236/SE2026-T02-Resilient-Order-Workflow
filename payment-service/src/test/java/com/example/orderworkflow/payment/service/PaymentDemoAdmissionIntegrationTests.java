@@ -567,8 +567,124 @@ class PaymentDemoAdmissionIntegrationTests {
 
             assertThat(balance(jdbc)).isEqualByComparingTo("300.00");
 
+            assertDemoClaimFencing(effects, jdbc, tx, demo);
+
             verifyNoMoreInteractions(gate);
         }
+    }
+
+    private static void assertDemoClaimFencing(
+            PaymentEffectRepository effects,
+            JdbcTemplate jdbc,
+            TransactionTemplate tx,
+            PaymentDemoAdmissionCapability demo) {
+
+        var claims = new com.example.orderworkflow.payment.repository
+                .PaymentEvidenceDeliveryClaims(jdbc);
+
+        var claimed = tx.execute(s -> claims.claimNext(
+                com.example.orderworkflow.payment.repository
+                        .PaymentEvidenceDeliveryClaims.Queue.DUE));
+
+        var claim = claimed.orElseThrow();
+
+        var envelope = effects.findDemoDeliveryEnvelope(
+                claim, demo.sessionId(),
+                demo.principalId(), demo.maxAttempts());
+
+        assertThat(envelope).isPresent();
+
+        assertThat(effects.findDemoDeliveryEnvelope(
+                claim, UUID.randomUUID(),
+                demo.principalId(), demo.maxAttempts()))
+                .isEmpty();
+
+        assertThat(effects.findDemoDeliveryEnvelope(
+                claim, demo.sessionId(),
+                "WRONG-OWNER", demo.maxAttempts()))
+                .isEmpty();
+
+        assertThat(effects.findDemoDeliveryEnvelope(
+                claim, demo.sessionId(),
+                demo.principalId(), demo.maxAttempts() + 1))
+                .isEmpty();
+
+        var wrongToken = new com.example.orderworkflow.payment.repository
+                .PaymentEvidenceDeliveryClaims.Claim(
+                        claim.deliveryId(), UUID.randomUUID(),
+                        claim.correlationId(), claim.action(),
+                        claim.attemptCount(), claim.leaseUntil());
+
+        assertThat(effects.findDemoDeliveryEnvelope(
+                wrongToken, demo.sessionId(),
+                demo.principalId(), demo.maxAttempts()))
+                .isEmpty();
+
+        var wrongAction = new com.example.orderworkflow.payment.repository
+                .PaymentEvidenceDeliveryClaims.Claim(
+                        claim.deliveryId(), claim.token(),
+                        claim.correlationId(),
+                        com.example.orderworkflow.payment.repository
+                                .PaymentEvidenceDeliveryClaims.Action.GET,
+                        claim.attemptCount(), claim.leaseUntil());
+
+        assertThat(effects.findDemoDeliveryEnvelope(
+                wrongAction, demo.sessionId(),
+                demo.principalId(), demo.maxAttempts()))
+                .isEmpty();
+
+        var wrongDelivery = new com.example.orderworkflow.payment.repository
+                .PaymentEvidenceDeliveryClaims.Claim(
+                        UUID.randomUUID(), claim.token(),
+                        claim.correlationId(), claim.action(),
+                        claim.attemptCount(), claim.leaseUntil());
+
+        assertThat(effects.findDemoDeliveryEnvelope(
+                wrongDelivery, demo.sessionId(),
+                demo.principalId(), demo.maxAttempts()))
+                .isEmpty();
+
+        // Wait for actual database lease expiry; no queue state edits.
+        org.awaitility.Awaitility.await()
+                .atMost(java.time.Duration.ofSeconds(25))
+                .pollInterval(java.time.Duration.ofMillis(200))
+                .until(() -> Boolean.TRUE.equals(jdbc.queryForObject("""
+                        SELECT lease_until <= clock_timestamp()
+                        FROM payment_evidence_delivery
+                        WHERE delivery_id = ?
+                        """, Boolean.class, claim.deliveryId())));
+
+        assertThat(effects.findDemoDeliveryEnvelope(
+                claim, demo.sessionId(),
+                demo.principalId(), demo.maxAttempts()))
+                .isEmpty();
+
+        var restartedClaims = new com.example.orderworkflow.payment.repository
+                .PaymentEvidenceDeliveryClaims(jdbc);
+
+        var restartedEffects = new PaymentEffectRepository(
+                jdbc, new PaymentWriteModeRepository(jdbc));
+
+        var reclaimed = tx.execute(s -> restartedClaims.claimNext(
+                com.example.orderworkflow.payment.repository
+                        .PaymentEvidenceDeliveryClaims.Queue.EXPIRED));
+
+        var next = reclaimed.orElseThrow();
+
+        assertThat(next.deliveryId()).isEqualTo(claim.deliveryId());
+        assertThat(next.token()).isNotEqualTo(claim.token());
+        assertThat(next.attemptCount())
+                .isEqualTo(claim.attemptCount() + 1);
+
+        assertThat(restartedEffects.findDemoDeliveryEnvelope(
+                claim, demo.sessionId(),
+                demo.principalId(), demo.maxAttempts()))
+                .isEmpty();
+
+        assertThat(restartedEffects.findDemoDeliveryEnvelope(
+                next, demo.sessionId(),
+                demo.principalId(), demo.maxAttempts()))
+                .isEqualTo(envelope);
     }
 
     private static void assertDurableAdmission(

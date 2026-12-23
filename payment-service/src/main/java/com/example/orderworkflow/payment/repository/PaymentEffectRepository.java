@@ -621,6 +621,41 @@ public class PaymentEffectRepository {
                 """, UUID.randomUUID(), binding.originalIntent(), new BigDecimal(version), correlationId));
     }
 
+    /**
+     * Dynamic demo delivery is restricted to an exact admitted Capture
+     * and a currently owned, unexpired delivery claim.
+     * Refund and Closure have no dynamic delivery path.
+     */
+    @Transactional(propagation = Propagation.REQUIRES_NEW, readOnly = true, timeout = 1)
+    public Optional<JsonNode> findDemoDeliveryEnvelope(
+            Claim claim, UUID sessionId,
+            String principalId, int maxAttempts) {
+
+        if (claim == null || sessionId == null
+                || principalId == null
+                || !principalId.matches("[A-Za-z0-9][A-Za-z0-9_-]{0,127}")
+                || maxAttempts < 1 || maxAttempts > 100
+                || !captureDeliveryCohort.isEmpty()) {
+            return Optional.empty();
+        }
+
+        return findValidatedCaptureEnvelope(
+                DEMO_ADMISSION_PREDICATE + """
+                  AND EXISTS (
+                      SELECT 1
+                      FROM payment_evidence_delivery d
+                      WHERE d.journal_id = p.journal_id
+                        AND d.delivery_id = ?
+                        AND d.state = 'IN_FLIGHT'
+                        AND d.claim_token = ?
+                        AND d.next_action = ?
+                        AND d.lease_until > clock_timestamp()
+                  )
+                """, sessionId, principalId, maxAttempts,
+                claim.deliveryId(), claim.token(),
+                claim.action().name());
+    }
+
     @Transactional(propagation = Propagation.REQUIRES_NEW, readOnly = true, timeout = 1)
     public Optional<JsonNode> findDeliveryEnvelope(Claim claim) {
 
