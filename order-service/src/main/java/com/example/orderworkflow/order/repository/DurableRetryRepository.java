@@ -258,6 +258,10 @@ public class DurableRetryRepository {
         if (!TransactionAspectSupport.currentTransactionStatus().isNewTransaction()) {
             throw new IllegalStateException("Retry slot consumption requires a transaction that commits before return");
         }
+        return consumeLocked(awaited,owner);
+    }
+
+    private Optional<Started> consumeLocked(Awaited awaited, Owner owner) {
         return lock(awaited.stepId(), owner).filter(step -> currentSlot(step, owner)
                 && step.revision() == awaited.revision() && Objects.equals(step.waiter(), awaited.nonce())
                 && awaited.nonce() != null && !step.now().isBefore(step.slot().dueAt())
@@ -357,6 +361,48 @@ public class DurableRetryRepository {
         return matching && finish(s, scope.owner(), s.inFlight(),
                 verifiedId.isPresent() ? Observation.SUCCEEDED : Observation.UNKNOWN,
                 verifiedId.orElse(null), verifiedId.isPresent() ? null : "RELEASE_UNCONFIRMED");
+    }
+
+    // Same transaction as the caller's locked authority check. Preserve registered waiters
+    // between scans. Only an expired generation may abandon an in-flight transmission.
+    record RefundSlot(Started started, Awaited waiting) {}
+
+    RefundSlot refundSlot(UUID id, Owner owner, Awaited local) {
+        var idle=new RefundSlot(null,null);
+        var step = lock(id, owner).filter(s -> s.operation()==Operation.REFUND).orElseThrow();
+        if (step.revision()==null) {
+            if (!enroll(id,owner,OrderRetryPolicyConfig.demo())) return idle;
+        } else if (step.generation()<owner.generation()) {
+            if (!recoverLocked(step,owner)) return idle;
+        } else if (step.generation()!=owner.generation() || step.inFlight()!=null) return idle;
+        step=lock(id,owner).orElseThrow();
+        if (!currentSlot(step,owner)) return idle;
+        if (step.waiter()==null && paymentSlot(step.slot().action()) && step.now().isAfter(step.slot().dueAt())) {
+            resumeLocked(step,owner);
+            step=lock(id,owner).orElseThrow();
+        }
+        // Never recreate a live waiter's credentials from a scan or a database snapshot.
+        var waiter=step.waiter()==null ? await(id,owner).orElse(null) : local;
+        if (waiter==null || !waiter.stepId().equals(id) || waiter.revision()!=step.revision()
+                || !waiter.dueAt().equals(step.slot().dueAt())
+                || (step.waiter()!=null && !step.waiter().equals(waiter.nonce()))) return idle;
+        if (step.now().isBefore(waiter.dueAt())) return new RefundSlot(null,waiter);
+        var started=consumeLocked(waiter,owner);
+        if (started.isEmpty()) resumeLocked(lock(id,owner).orElseThrow(),owner);
+        return new RefundSlot(started.orElse(null),null);
+    }
+
+    boolean drainRefund(UUID id, Owner owner, UUID evidence, boolean failed) {
+        var step=lock(id,owner).filter(s -> s.operation()==Operation.REFUND).orElseThrow();
+        if (step.revision()==null) return false;
+        if (step.generation()>owner.generation()) return false;
+        if (step.inFlight()!=null) {
+            return step.generation()<owner.generation() && finish(step,owner,step.inFlight(),
+                    failed ? Observation.FAILED : Observation.SUCCEEDED,evidence,null);
+        }
+        store(step,step.revision()+1,owner.generation(),new Decision(
+                failed ? Reason.MANUAL_INTERVENTION : Reason.FINAL_OUTCOME,null,step.state().unknownSince()));
+        return true;
     }
 
     private boolean currentSlot(Step step, Owner owner) {
