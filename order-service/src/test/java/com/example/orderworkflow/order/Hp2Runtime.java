@@ -9,13 +9,13 @@ import com.github.dockerjava.api.model.Ports;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.security.SecureRandom;
+import java.util.concurrent.TimeUnit;
 import java.util.Base64;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
-import java.util.concurrent.TimeUnit;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.datasource.DriverManagerDataSource;
 import org.testcontainers.DockerClientFactory;
@@ -67,11 +67,12 @@ final class Hp2Runtime {
         trace.put("acquisition", acquisitions);
     }
 
-    static void run(Path root, Path temp, Map<String, String> env, DockerImageName image) throws Exception {
-        new Hp2Runtime(root, temp, env).exercise(image);
+    static void run(Path root, Path temp, Map<String, String> env, DockerImageName image,
+                    PostgreSQLContainer<?> compact) throws Exception {
+        new Hp2Runtime(root, temp, env).exercise(image, compact);
     }
 
-    private void exercise(DockerImageName image) throws Exception {
+    private void exercise(DockerImageName image, PostgreSQLContainer<?> compact) throws Exception {
         trace.put("driver", JSON.readTree(temp.resolve("admission.json").toFile()));
         var timeline = new java.util.ArrayList<String>();
         trace.put("timeline", timeline);
@@ -95,8 +96,8 @@ final class Hp2Runtime {
             broker.put("RABBITMQ_QUEUE_MAX_LENGTH_BYTES", "4096");
             trace.put("empty", python("provision", broker));
             System.out.println("h08 topology verified");
-            pg.start();
-            prepare(pg);
+            if (compact == null) pg.start();
+            prepare(compact == null ? pg : compact, compact == null ? 5432 : 5435);
             int amqp = port(rabbit, 5672);
             Hp2Publisher.publish(order, amqp, publisher, trace);
             timeline.add("publish");
@@ -148,19 +149,89 @@ final class Hp2Runtime {
         return container.getMappedPort(port);
     }
 
-    private void prepare(PostgreSQLContainer<?> pg) throws Exception {
-        String password = secret(), migration = secret();
-        var result = pg.execInContainer("psql", "-U", pg.getUsername(), "-d", "notification_db",
-                "-v", "ON_ERROR_STOP=1", "-c", """
-                CREATE ROLE notification_app LOGIN PASSWORD '%s';
-                CREATE ROLE notification_migrator LOGIN PASSWORD '%s';
+    // VFS duplicates the entire root filesystem per container. Keep separate initdb,
+    // postmasters, roles, sockets and ports in one disposable namespace on this profile.
+    static void clusters(PostgreSQLContainer<?> pg, Map<String, String> env) throws Exception {
+        pg.withExposedPorts(5432, 5433, 5434, 5435).withCreateContainerCmdModifier(cmd ->
+                cmd.getHostConfig().withPortBindings(bind(5432), bind(5433), bind(5434), bind(5435)));
+        pg.start();
+        for (int number = 5432; number <= 5435; number++) {
+            String service = List.of("order", "inventory", "payment", "notification").get(number - 5432);
+            String name = switch (service) {
+                case "order" -> "test";
+                case "notification" -> "notification_db";
+                default -> "gate_" + service + "_" + secret().replace("-", "");
+            };
+            if (number != 5432) {
+                var setup = pg.execInContainer("gosu", "postgres", "sh", "-ec", """
+                        dir=/tmp/cluster-$1
+                        initdb -D "$dir" -U test -A trust --locale=C --encoding=UTF8 >/dev/null
+                        printf 'local all all trust\nhost all all all scram-sha-256\n' > "$dir/pg_hba.conf"
+                        pg_ctl -D "$dir" -l "$dir/server.log" -o "-p $1 -k $dir -h 0.0.0.0" -w start
+                        createdb -h "$dir" -p "$1" -U test "$2"
+                        """, "cluster", Integer.toString(number), name);
+                if (setup.getExitCode() != 0) throw new IllegalStateException("initdb " + service);
+            }
+            if (number == 5435) continue;
+            String login = "fixture_" + secret().replace("-", "").substring(0, 16);
+            var result = pg.execInContainer("sh", "-ec", """
+                    export H08_PASS=$(head -c32 /dev/urandom | base64)
+                    echo "$H08_PASS"
+                    psql -h "$1" -p "$2" -U test -d "$3" -Atq -v ON_ERROR_STOP=1 <<'SQL'
+                    \\getenv secret H08_PASS
+                    CREATE ROLE %1$s LOGIN PASSWORD :'secret';
+                    ALTER DATABASE %2$s OWNER TO %1$s;
+                    REVOKE CONNECT ON DATABASE %2$s FROM PUBLIC;
+                    GRANT EXECUTE ON FUNCTION pg_control_system() TO %1$s;
+                    ALTER ROLE test NOLOGIN;
+                    SELECT system_identifier,d.oid,r.oid FROM pg_control_system(),pg_database d
+                      JOIN pg_roles r ON d.datdba=r.oid WHERE datname=current_database();
+                    SQL
+                    """.formatted(login, name), "bootstrap", socket(number), Integer.toString(number), name);
+            if (result.getExitCode() != 0) throw new IllegalStateException("Bootstrap " + service);
+            var parts = result.getStdout().strip().split("\n");
+            String prefix = service.toUpperCase(java.util.Locale.ROOT) + "_";
+            String url = "jdbc:postgresql://127.0.0.1:" + port(pg, number) + "/" + name
+                    + (number == 5433 ? "?connectTimeout=2&socketTimeout=2" : "");
+            env.put(prefix + "URL", url);
+            env.put(prefix + "LOGIN", login);
+            env.put(prefix + "PASSWORD", parts[0]);
+            env.put(prefix + "PIN", parts[1]);
+            env.put(prefix + "DATABASE", name);
+            database(env, prefix);
+            if (number == 5432) {
+                env.put("SPRING_DATASOURCE_URL", url);
+                env.put("SPRING_DATASOURCE_USERNAME", login);
+                env.put("SPRING_DATASOURCE_PASSWORD", parts[0]);
+            }
+        }
+    }
+
+    private static String socket(int number) {
+        return number == 5432 ? "/var/run/postgresql" : "/tmp/cluster-" + number;
+    }
+
+    private void prepare(PostgreSQLContainer<?> pg, int number) throws Exception {
+        var result = pg.execInContainer("sh", "-ec", """
+                export APP_PASS=$(head -c32 /dev/urandom | base64)
+                export MIG_PASS=$(head -c32 /dev/urandom | base64)
+                echo "$APP_PASS"
+                echo "$MIG_PASS"
+                psql -h "$1" -p "$2" -U test -d notification_db -Atq -v ON_ERROR_STOP=1 <<'SQL'
+                \\getenv app APP_PASS
+                \\getenv migration MIG_PASS
+                CREATE ROLE notification_app LOGIN PASSWORD :'app';
+                CREATE ROLE notification_migrator LOGIN PASSWORD :'migration';
                 REVOKE CONNECT ON DATABASE notification_db FROM PUBLIC;
                 GRANT CONNECT ON DATABASE notification_db TO notification_app;
                 GRANT CONNECT, CREATE ON DATABASE notification_db TO notification_migrator;
                 ALTER ROLE test NOLOGIN;
-                """.formatted(password, migration));
+                SQL
+                """, "bootstrap", socket(number), Integer.toString(number));
         if (result.getExitCode() != 0) throw new IllegalStateException("Notification bootstrap failed");
-        String port = Integer.toString(port(pg, 5432));
+        String[] secrets = result.getStdout().strip().split("\n");
+        String password = secrets[0], migration = secrets[1];
+        String port = Integer.toString(port(pg, number));
         app.put("POSTGRES_HOST", "127.0.0.1");
         app.put("POSTGRES_PORT", port);
         app.put("NOTIFICATION_DB_USER", "notification_app");
@@ -266,13 +337,27 @@ final class Hp2Runtime {
             try (var stdin = process.getOutputStream()) {
                 if (input != null) stdin.write(input);
             }
+            if (phase.equals("intake")) {
+                // Keep the channel open until RabbitMQ itself reports the session ACK.
+                var ready = dir.resolve("ready");
+                long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(timeout);
+                while (!Files.exists(ready) && process.isAlive() && System.nanoTime() < deadline) Thread.sleep(100);
+                if (Files.exists(ready)) {
+                    var data = new HashMap<>(broker);
+                    data.put("H08_SESSION", Files.readString(ready));
+                    trace.put("channel", python("channel", data));
+                    Files.createFile(dir.resolve("release"));
+                }
+            }
             if (!process.waitFor(timeout, TimeUnit.SECONDS) || process.exitValue() != 0) {
                 throw new AssertionError("H08 " + phase + " failed, private log " + log);
             }
         } finally {
             if (process.isAlive()) {
                 process.destroy();
-                if (!process.waitFor(5, TimeUnit.SECONDS)) process.destroyForcibly().waitFor(5, TimeUnit.SECONDS);
+                if (!process.waitFor(5, TimeUnit.SECONDS) && !process.destroyForcibly().waitFor(5, TimeUnit.SECONDS)) {
+                    throw new IllegalStateException("Process cleanup failed: " + phase);
+                }
             }
         }
     }

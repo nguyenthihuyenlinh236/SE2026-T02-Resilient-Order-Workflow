@@ -1,5 +1,6 @@
 """Private subprocess of Hp2Runtime. No public endpoint, replay or aggregate verdict."""
 import json
+import os
 import re
 import sys
 import time
@@ -29,6 +30,36 @@ def matches(mode, row):
         row["unacked"] == row["redeliver"] == row["consumers"] == 0)
 
 
+def channel_sample(api, session):
+    # Docker NAT may change the peer port. Require the only consumer connection
+    # in this fresh broker, its client name, user, channel number and sole queue.
+    name, local_port, number = session.split("/")
+    require(name == "notification-intake" and int(local_port) > 0 and int(number) > 0, "session")
+    connections = [c for c in api.request("GET", "/connections") if c["user"] == topology.CONSUMER_DEFAULT]
+    if not connections:
+        return None
+    connection, = connections
+    require(connection["client_properties"]["connection_name"] == name, "consumer connection")
+    channels = [ch for ch in api.request("GET", "/channels")
+                if ch["connection_details"]["name"] == connection["name"]]
+    if not channels:
+        return None
+    channel, = channels
+    require(channel["number"] == int(number) and channel["user"] == topology.CONSUMER_DEFAULT, "channel")
+    detail = api.request("GET", "/channels/" + topology.encoded(channel["name"]))
+    consumers = detail.get("consumer_details", [])
+    if not consumers:
+        return None
+    consumer, = consumers
+    require(consumer["queue"]["name"] == topology.QUEUE and consumer["ack_required"] is True
+            and consumer["prefetch_count"] == 1, "manual consumer")
+    stats = detail.get("message_stats", {})
+    if stats.get("ack") == 1 and stats.get("deliver") == 1:
+        return dict(session=session, queue=consumer["queue"]["name"], channel=channel["number"],
+                    ack=stats["ack"], deliver=stats["deliver"], user=channel["user"])
+    return None
+
+
 def broker(mode):
     config = topology.Settings.from_environment()
     require(re.fullmatch(r"http://127\.0\.0\.1:[1-9][0-9]{0,4}/api", config.api_url)
@@ -41,6 +72,12 @@ def broker(mode):
         topology.provision(api, config)
     deadline = time.monotonic() + 35
     while time.monotonic() < deadline:
+        if mode == "channel":
+            row = channel_sample(api, os.environ["H08_SESSION"])
+            if row:
+                return row
+            time.sleep(.4)
+            continue
         row = sample(api)
         if matches(mode, row) and not topology.check(api, config):
             return row
@@ -54,7 +91,10 @@ def validate_broker(data):
     require(data["confirm_ack"] is True and data["returned"] is False, "publisher confirm")
     delivery = data["wire"]["delivery"]
     require(delivery["redelivered"] is False, "unexpected redelivery")
-    delivery["queue"] = data["broker"]["queue"]
+    channel = data["channel"]
+    require(channel["session"] == delivery["channel_session"] and channel["queue"] == topology.QUEUE
+            and channel["ack"] == channel["deliver"] == 1, "broker session")
+    delivery["queue"] = channel["queue"]
     return data["broker"]["ack"] - data["routed"]["ack"]
 
 
@@ -95,7 +135,7 @@ def verify(data):
                  notification_id=task["notification_id"])
     evidence.hp2(trace)
     return {k: trace[k] for k in ("hp1", "publish_metadata", "confirm_ack", "returned", "routed",
-            "broker", "delivery", "intake_commit", "ack", "acquisition", "notification_id",
+            "broker", "channel", "delivery", "intake_commit", "ack", "acquisition", "notification_id",
             "task_id", "loss", "retry")} | dict(
                 history=trace["sent"]["attempts"], receipt=trace["sent"]["receipts"][0],
                 inbox=trace["intake"]["inbox"][0], published_at=before["published_at"],
@@ -111,6 +151,6 @@ if __name__ == "__main__":
     elif mode == "verify":
         output = verify(json.load(sys.stdin))
     else:
-        require(mode in ("provision", "routed", "acked"), "mode")
+        require(mode in ("provision", "routed", "acked", "channel"), "mode")
         output = broker(mode)
     print(json.dumps(output, separators=(",", ":")))

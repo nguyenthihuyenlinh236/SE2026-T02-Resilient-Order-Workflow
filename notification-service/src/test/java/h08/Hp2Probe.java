@@ -25,6 +25,7 @@ public final class Hp2Probe implements BeanPostProcessor {
     private final CompletableFuture<Void> observed = new CompletableFuture<>();
     private final JdbcTemplate db;
     private final String phase;
+    private String session;
     private final ObjectMapper json = new ObjectMapper();
 
     private Hp2Probe(String phase) {
@@ -43,7 +44,15 @@ public final class Hp2Probe implements BeanPostProcessor {
                 .initializers(ctx -> ctx.getBeanFactory().registerSingleton("hp2Probe", probe))
                 .run()) {
             probe.observed.get(45, TimeUnit.SECONDS);
-            if (!probe.phase.equals("intake")) {
+            if (probe.phase.equals("intake")) {
+                Files.writeString(Path.of("session"), probe.session);
+                Files.move(Path.of("session"), Path.of("ready"));
+                long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(70);
+                while (!Files.exists(Path.of("release"))) {
+                    if (System.nanoTime() >= deadline) throw new IllegalStateException("Broker observation");
+                    Thread.sleep(100);
+                }
+            } else {
                 var expected = probe.phase.equals("loss") ? "UNKNOWN" : "SENT";
                 long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
                 while (!expected.equals(probe.db.queryForObject(
@@ -98,7 +107,7 @@ public final class Hp2Probe implements BeanPostProcessor {
     private Channel instrument(Channel channel, Delivery delivery) throws Exception {
         var p = delivery.getProperties();
         var wire = delivery.getEnvelope();
-        String session = ((com.rabbitmq.client.impl.NetworkConnection) channel.getConnection()).getLocalPort() + "/" + channel.getChannelNumber();
+        session = channel.getConnection().getClientProvidedName() + "/" + ((com.rabbitmq.client.impl.NetworkConnection) channel.getConnection()).getLocalPort() + "/" + channel.getChannelNumber();
         long tag = wire.getDeliveryTag();
         String id = p.getMessageId();
         var point = new LinkedHashMap<String, Object>();

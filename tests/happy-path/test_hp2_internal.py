@@ -13,7 +13,8 @@ class BrokerEvidence(unittest.TestCase):
                      deliver_get=0, ack=0, redeliver=0)
         self.trace = dict(empty=empty, routed=dict(empty, ready=1, publish=1),
                           broker=dict(empty, publish=1, deliver_get=1, ack=1),
-                          confirm_ack=True, returned=False, wire=dict(delivery=dict(redelivered=False)))
+                          confirm_ack=True, returned=False, channel=dict(session="s", queue=h.topology.QUEUE, ack=1, deliver=1),
+                          wire=dict(delivery=dict(redelivered=False, channel_session="s")))
 
     def test_single_message_only(self):
         self.assertEqual(h.validate_broker(self.trace), 1)
@@ -39,3 +40,19 @@ class BrokerEvidence(unittest.TestCase):
             with self.assertRaises(ValueError):
                 h.broker("provision")
             api.assert_not_called()
+
+    def test_ack_from_another_channel_rejected(self):
+        self.trace["channel"]["session"] = "other"
+        with self.assertRaisesRegex(ValueError, "broker session"):
+            h.validate_broker(self.trace)
+
+    def test_missing_channel_counter(self):
+        api = unittest.mock.Mock()
+        api.request.side_effect = [
+            [dict(user=h.topology.CONSUMER_DEFAULT, name="connection",
+                  client_properties=dict(connection_name="notification-intake"))],
+            [dict(user=h.topology.CONSUMER_DEFAULT, connection_details=dict(name="connection"),
+                  number=1, name="channel")],
+            dict(consumer_details=[dict(queue=dict(name=h.topology.QUEUE), ack_required=True, prefetch_count=1)],
+                 message_stats=dict(deliver=1))]
+        self.assertIsNone(h.channel_sample(api, "notification-intake/12345/1"))

@@ -140,7 +140,10 @@ class RealForwardWorkflowIntegrationTests {
         try (var pg = new PostgreSQLContainer<>(image).withPassword(token());
                 var inventory = new PostgreSQLContainer<>(image).withPassword(token());
                 var payment = new PostgreSQLContainer<>(image).withPassword(token())) {
-            if (autonomous) {
+            boolean compact = hp2 && Boolean.getBoolean("test.h08.localPg");
+            if (compact) {
+                Hp2Runtime.clusters(pg, env);
+            } else if (autonomous) {
                 provision(pg, "order", env);
                 provision(inventory, "inventory", env);
                 provision(payment, "payment", env);
@@ -187,7 +190,7 @@ class RealForwardWorkflowIntegrationTests {
             }
             // Only after the original xmin, replay and restart proofs. All three DBs are still live.
             if (hp2) {
-                Hp2Runtime.run(root, temp, env, image);
+                Hp2Runtime.run(root, temp, env, image, compact ? pg : null);
             }
         }
     }
@@ -783,6 +786,9 @@ class RealForwardWorkflowIntegrationTests {
                     "-Djavax.net.ssl.trustStorePassword=" + env.get("SERVER_SSL_KEYSTOREPASSWORD"),
                     "-Dloader.path=" + env.get("FIXTURE_LOADER_PATH"), "-Dloader.main=" + (autonomous ? AutonomousForwardFixture.class : OwnerDriver.class).getName(),
                     "-cp", env.get(upper + "_FIXTURE_JAR"), "org.springframework.boot.loader.launch.PropertiesLauncher");
+            if (env.containsKey("H08_INTERNAL")) {
+                builder.command().addAll(1, List.of("-XX:+UseSerialGC", "-XX:ActiveProcessorCount=2"));
+            }
             var ownerEnv = new java.util.HashMap<String, String>();
             COMMON_ENV.forEach(key -> ownerEnv.put(key, env.get(key)));
             ownerEnv.putAll(options);
@@ -1131,9 +1137,15 @@ class RealForwardWorkflowIntegrationTests {
 
         private void observed(JdbcTemplate db, SagaStep step, long generation) throws Exception {
             assertThat(step.correlationId()).isEqualTo(trace);
-            await(step.operation() + " successful SEND", () -> db.queryForObject("""
-                    SELECT count(*) FROM saga_attempts WHERE step_id=? AND kind='SEND' AND outcome='OBSERVED'
-                    """, Integer.class, step.stepId()) == 1);
+            try {
+                await(step.operation() + " successful SEND", () -> db.queryForObject("""
+                        SELECT count(*) FROM saga_attempts WHERE step_id=? AND kind='SEND' AND outcome='OBSERVED'
+                        """, Integer.class, step.stepId()) == 1);
+            } catch (AssertionError failure) {
+                System.out.printf("forward45 %s attempts=%s%n", step.operation(), db.queryForList(
+                        "SELECT kind,outcome FROM saga_attempts WHERE step_id=?", step.stepId()));
+                throw failure;
+            }
             assertThat(db.queryForMap("""
                     SELECT g.decision,g.generation,i.dispatch_authorized_at<=g.decided_at AS send_before_gate,
                            a.outcome
