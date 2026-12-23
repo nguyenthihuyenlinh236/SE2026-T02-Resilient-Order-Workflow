@@ -319,6 +319,21 @@ class RealRefundB2Tests {
         return call(request(PORT,path,TO_PAYMENT).GET().build(),200);
     }
 
+    private UUID journalId(JdbcTemplate payment, String operation, UUID attempt, JsonNode proof) {
+        return payment.queryForObject("""
+                SELECT journal_id FROM payment_journal_proof_history
+                WHERE operation=? AND intent_id=? AND command_id=? AND attempt_id=? AND resource_version=?
+                """, UUID.class, operation, UUID.fromString(proof.required("intentId").asText()),
+                UUID.fromString(proof.required("commandId").asText()), attempt, proof.required("resourceVersion").asInt());
+    }
+
+    private boolean reclaimedDuplicate(JdbcTemplate payment, UUID journalId) {
+        return payment.queryForObject("""
+                SELECT EXISTS (SELECT 1 FROM payment_evidence_delivery
+                    WHERE journal_id=? AND state='DELIVERED' AND attempt_count=2 AND receipt_disposition='DUPLICATE')
+                """, Boolean.class, journalId);
+    }
+
     private void verifyRefund(Path temp, JdbcTemplate payment,String order,UUID attempt,SagaPersistenceRepository.Claim expiry,
             RefundProbe probe, JsonNode before) throws Exception {
         String expected=failed ? "FAILED" : "SUCCEEDED";
@@ -332,6 +347,9 @@ class RealRefundB2Tests {
         String rid=historical.at("/result/refundId").asText();
         String key=historical.required("commandKey").asText();
         String path="/internal/v1/payments/";
+        UUID refundJournal = journalId(payment, "REFUND", attempt, historical);
+        UUID captureJournal = journalId(payment, "CAPTURE", attempt, before);
+        assertNotEquals(captureJournal, refundJournal);
         // Leave a real claim outstanding. Submit the proof independently after restart.
         signal("CLAIM_AND_EXIT");
         assertTrue(ownerJvm.waitFor(20, TimeUnit.SECONDS));
@@ -342,8 +360,8 @@ class RealRefundB2Tests {
             org.awaitility.Awaitility.await().atMost(Duration.ofSeconds(25)).until(() ->
                     payment.queryForObject("""
                             SELECT count(*) FROM payment_evidence_delivery
-                            WHERE state='IN_FLIGHT' AND lease_until<=clock_timestamp()
-                            """, Integer.class)==1);
+                            WHERE journal_id=? AND state='IN_FLIGHT' AND lease_until<=clock_timestamp()
+                            """, Integer.class, refundJournal)==1);
             var snapshot=call(request(PORT,path+"refunds/"+rid,TO_PAYMENT).GET().build(),200);
             assertEquals(10,snapshot.size());
             assertEquals(expected,snapshot.required("status").asText());
@@ -375,10 +393,9 @@ class RealRefundB2Tests {
                     Integer.class,UUID.fromString(historical.required("intentId").asText())));
             signal("SEND");
             org.awaitility.Awaitility.await().atMost(Duration.ofSeconds(15)).until(() ->
-                    payment.queryForObject("""
-                            SELECT count(*) FROM payment_evidence_delivery
-                            WHERE state='DELIVERED' AND attempt_count=2 AND receipt_disposition='DUPLICATE'
-                            """, Integer.class)==1);
+                    reclaimedDuplicate(payment, refundJournal));
+            // A table-wide predicate would also match when given the unrelated Capture journal.
+            assertFalse(reclaimedDuplicate(payment, captureJournal));
             waitEvidence(order,"REFUND");
             probe.admit(expiry);
             assertEquals(failed ? "OPEN":"CLOSED",jdbc.queryForObject(
@@ -393,7 +410,10 @@ class RealRefundB2Tests {
             assertEquals(failed ? 400 : 500,payment.queryForObject("SELECT balance FROM mock_accounts",Integer.class));
             assertEquals(before,proof(payment,"CAPTURE"));
             assertEquals(historical,proof(payment,"REFUND"));
-            assertEquals(2,payment.queryForObject("SELECT count(*) FROM payment_evidence_delivery WHERE state='DELIVERED'",Integer.class));
+            assertEquals(2, payment.queryForObject("""
+                    SELECT count(*) FROM payment_evidence_delivery
+                    WHERE journal_id IN (?, ?) AND state='DELIVERED'
+                    """, Integer.class, captureJournal, refundJournal));
         });
         System.out.println("Refund B2 verified "+expected+" debit=1 credit="+(failed?0:1)+" delivery=2");
     }
