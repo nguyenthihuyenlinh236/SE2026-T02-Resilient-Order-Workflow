@@ -303,8 +303,8 @@ class PaymentEvidenceDeliveryMigrationTests {
         var versions = jdbc.queryForList(
                 "SELECT * FROM payment_proof_versions ORDER BY evidence_id");
 
-        assertThat(migrations().target("014").load()
-                .migrate().migrationsExecuted).isOne();
+        assertThat(migrations().target("015").load()
+                .migrate().migrationsExecuted).isEqualTo(2);
 
         migrations().load().validate();
 
@@ -666,6 +666,61 @@ class PaymentEvidenceDeliveryMigrationTests {
             executor.awaitTermination(
                     20, java.util.concurrent.TimeUnit.SECONDS);
         }
+    }
+
+    @Test
+    void demoAdmissionRejectsEachMismatchedJournalIdentity() {
+        migrations().load().migrate();
+
+        UUID journal = seedProof("D01-JOURNAL");
+        UUID session = UUID.randomUUID();
+
+        insertDemoSession(session, "OWNER-D01-JOURNAL", 1);
+
+        var tx = new org.springframework.transaction.support.TransactionTemplate(
+                new org.springframework.jdbc.support.JdbcTransactionManager(database));
+
+        var mutations = java.util.Map.<String, Object>of(
+                "operation", "REFUND",
+                "intent_id", UUID.randomUUID(),
+                "command_id", UUID.randomUUID(),
+                "request_hash", "c".repeat(64));
+
+        for (var mutation : mutations.entrySet()) {
+            assertSqlState("23503", () -> tx.executeWithoutResult(status -> {
+                jdbc.execute("""
+                        ALTER TABLE operation_journal
+                        DISABLE TRIGGER payment_operation_journal_append_only
+                        """);
+
+                assertThat(jdbc.update(
+                        "UPDATE operation_journal SET "
+                        + mutation.getKey() + " = ? WHERE journal_id = ?",
+                        mutation.getValue(), journal)).isOne();
+
+                // Transaction rollback restores the trigger state.
+                // Do not issue DDL with pending deferred FK events.
+
+                insertDemoAdmission(session, journal, 1, null);
+
+                // Force the new deferred FK to validate before commit.
+                jdbc.execute("""
+                        SET CONSTRAINTS
+                        payment_demo_admission_journal_fk IMMEDIATE
+                        """);
+            }));
+
+            assertThat(jdbc.queryForObject("""
+                    SELECT count(*) FROM payment_demo_capture_admissions
+                    """, Integer.class)).isZero();
+        }
+
+        // All corrupt test mutations rolled back; exact identity still works.
+        insertDemoAdmission(session, journal, 1, null);
+
+        assertThat(jdbc.queryForObject("""
+                SELECT count(*) FROM payment_demo_capture_admissions
+                """, Integer.class)).isOne();
     }
 
     private void insertDemoSession(UUID session, String principal, int cap) {
