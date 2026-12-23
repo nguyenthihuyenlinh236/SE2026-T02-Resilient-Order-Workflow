@@ -61,6 +61,232 @@ public class PaymentEffectRepository {
         return captureDeliveryCohort.contains(orderId + ":" + attemptId);
     }
 
+    /**
+     * Reserve the next bounded demo slot under the session row lock.
+     * Called only after authenticated replay and verified Attempt checks.
+     * The lock must remain held through Gate, effect, proof and commit.
+     */
+    @Transactional(propagation = Propagation.MANDATORY)
+    public int lockDemoAdmissionSlot(
+            UUID sessionId, String principalId, int maxAttempts,
+            CanonicalCaptureCommand command, String verifiedPrincipalId) {
+
+        if (sessionId == null || principalId == null
+                || maxAttempts < 1 || maxAttempts > 100
+                || !principalId.equals(verifiedPrincipalId)
+                || !principalId.equals(command.ownerPrincipalId())
+                || !captureDeliveryCohort.isEmpty()) {
+            throw rejected("Capture does not match isolated demo admission");
+        }
+
+        var sessions = captureJdbc().queryForList("""
+                SELECT session_id FROM payment_demo_sessions
+                WHERE session_id = ? AND principal_id = ?
+                  AND max_attempts = ? AND singleton = TRUE
+                FOR UPDATE
+                """, UUID.class, sessionId, principalId, maxAttempts);
+
+        if (sessions.size() != 1) {
+            throw new PaymentException(409, "GATE_DENIED",
+                    "Isolated demo session does not match");
+        }
+
+        Integer existing = captureJdbc().queryForObject("""
+                SELECT count(*) FROM payment_demo_capture_admissions
+                WHERE attempt_id = ? OR intent_id = ? OR command_id = ?
+                """, Integer.class, command.attemptId(),
+                command.intentId(), command.commandId());
+
+        if (!Integer.valueOf(0).equals(existing)) {
+            throw rejected("Capture admission already exists without replay");
+        }
+
+        Integer used = captureJdbc().queryForObject("""
+                SELECT count(*) FROM payment_demo_capture_admissions
+                WHERE session_id = ?
+                """, Integer.class, sessionId);
+
+        if (used == null || used >= maxAttempts) {
+            throw new PaymentException(409, "GATE_DENIED",
+                    "Isolated demo Attempt cap exhausted");
+        }
+
+        return used + 1;
+    }
+
+    /**
+     * Persist admission against the exact terminal Capture journal and proof.
+     * No independent transaction, reset or historical backfill.
+     */
+    @Transactional(propagation = Propagation.MANDATORY)
+    public void persistDemoCaptureAdmission(
+            UUID sessionId, String principalId, int maxAttempts,
+            int slot, CanonicalCaptureCommand command,
+            int verifiedOrdinal, Invocation invocation) {
+
+        if (sessionId == null || principalId == null
+                || !principalId.equals(command.ownerPrincipalId())
+                || maxAttempts < 1 || maxAttempts > 100
+                || slot < 1 || slot > maxAttempts
+                || verifiedOrdinal < 1 || invocation == null
+                || !command.commandId().equals(invocation.commandId())
+                || !command.intentId().equals(invocation.intentId())
+                || command.generation() != invocation.generation()
+                || !captureDeliveryCohort.isEmpty()) {
+            throw rejected("Invalid isolated demo Capture admission");
+        }
+
+        requireOne(captureJdbc().update("""
+                INSERT INTO payment_demo_capture_admissions(
+                    session_id, principal_id, max_attempts,
+                    admission_slot, order_id, obligation_id,
+                    attempt_id, journal_id, intent_id,
+                    command_id, ordinal, payload_hash)
+                SELECT s.session_id, s.principal_id, s.max_attempts,
+                       ?, o.order_id, o.obligation_id,
+                       a.attempt_id, j.journal_id, a.intent_id,
+                       a.command_id, a.ordinal, a.payload_hash
+                FROM payment_demo_sessions s
+                JOIN payment_obligations o
+                  ON o.owner_principal_id = s.principal_id
+                JOIN payment_attempts a
+                  ON a.obligation_id = o.obligation_id
+                JOIN payment_journal_proof_history p
+                  ON p.attempt_id = a.attempt_id
+                 AND p.intent_id = a.intent_id
+                 AND p.command_id = a.command_id
+                 AND p.operation = 'CAPTURE'
+                JOIN operation_journal j
+                  ON j.journal_id = p.journal_id
+                 AND j.operation = p.operation
+                 AND j.intent_id = p.intent_id
+                 AND j.command_id = p.command_id
+                WHERE s.session_id = ?
+                  AND s.principal_id = ?
+                  AND s.max_attempts = ?
+                  AND o.order_id = ?
+                  AND o.obligation_id = ?
+                  AND a.attempt_id = ?
+                  AND a.intent_id = ?
+                  AND a.command_id = ?
+                  AND a.ordinal = ?
+                  AND a.payload_hash = ?
+                  AND a.hash_schema_version = 'canonical-v1'
+                  AND j.owner_service = 'payment-service'
+                  AND j.target_transaction_id = ?
+                  AND j.idempotency_key = a.idempotency_key
+                  AND j.request_hash = a.payload_hash
+                  AND j.hash_schema_version = 'canonical-v1'
+                  AND j.final_status = a.status
+                  AND p.observed_at = j.completed_at
+                  AND j.response_snapshot->>'orderId' = o.order_id
+                  AND j.response_snapshot->>'obligationId' = o.obligation_id::text
+                  AND j.response_snapshot->>'attemptId' = a.attempt_id::text
+                  AND j.response_snapshot->>'commandId' = a.command_id::text
+                  AND ((a.status = 'SUCCEEDED' AND a.debit_evidence = 'POSTED')
+                    OR (a.status = 'FAILED' AND a.debit_evidence = 'NO_DEBIT'))
+                """, slot, sessionId, principalId, maxAttempts,
+                command.orderId(), command.obligationId(),
+                command.attemptId(), command.intentId(),
+                command.commandId(), verifiedOrdinal,
+                command.payloadHash(), invocation.targetTransactionId()));
+    }
+
+    /**
+     * Enqueue only the exact terminal Capture admitted in this transaction.
+     * Does not grant dynamic Refund or Closure delivery.
+     */
+    @Transactional(propagation = Propagation.MANDATORY)
+    public void enqueueDemoCaptureEvidence(
+            UUID sessionId, String principalId, int maxAttempts,
+            int slot, CanonicalCaptureCommand command, Invocation invocation) {
+
+        var validated = findValidatedCaptureEnvelope("""
+                  AND j.owner_service = 'payment-service'
+                  AND j.target_transaction_id = ?
+                  AND j.idempotency_key = ?
+                  AND EXISTS (
+                      SELECT 1
+                      FROM payment_demo_capture_admissions admission
+                      WHERE admission.journal_id = p.journal_id
+                        AND admission.operation = p.operation
+                        AND admission.intent_id = p.intent_id
+                        AND admission.command_id = p.command_id
+                        AND admission.attempt_id = p.attempt_id
+                        AND admission.obligation_id = a.obligation_id
+                        AND admission.ordinal = a.ordinal
+                        AND admission.payload_hash = j.request_hash
+                        AND admission.order_id = o.order_id
+                        AND admission.principal_id = o.owner_principal_id
+                        AND admission.session_id = ?
+                        AND admission.principal_id = ?
+                        AND admission.max_attempts = ?
+                        AND admission.admission_slot = ?
+                        AND admission.order_id = ?
+                        AND admission.obligation_id = ?
+                        AND admission.attempt_id = ?
+                        AND admission.intent_id = ?
+                        AND admission.command_id = ?
+                        AND admission.payload_hash = ?
+                  )
+                """, invocation.targetTransactionId(),
+                command.idempotencyKey(),
+                sessionId, principalId, maxAttempts, slot,
+                command.orderId(), command.obligationId(),
+                command.attemptId(), command.intentId(),
+                command.commandId(), command.payloadHash());
+
+        if (validated.isEmpty()) {
+            throw new IllegalStateException(
+                    "Invalid persisted demo Capture proof");
+        }
+
+        requireOne(captureJdbc().update("""
+                INSERT INTO payment_evidence_delivery
+                    (delivery_id, journal_id, correlation_id,
+                     state, next_action, next_attempt_at)
+                SELECT j.journal_id, j.journal_id, ?,
+                       'PENDING', 'POST', clock_timestamp()
+                FROM payment_demo_capture_admissions d
+                JOIN payment_journal_proof_history p
+                  ON p.journal_id = d.journal_id
+                 AND p.operation = 'CAPTURE'
+                 AND p.attempt_id = d.attempt_id
+                 AND p.intent_id = d.intent_id
+                 AND p.command_id = d.command_id
+                JOIN operation_journal j
+                  ON j.journal_id = p.journal_id
+                 AND j.operation = p.operation
+                 AND j.intent_id = p.intent_id
+                 AND j.command_id = p.command_id
+                WHERE d.session_id = ?
+                  AND d.principal_id = ?
+                  AND d.max_attempts = ?
+                  AND d.admission_slot = ?
+                  AND d.order_id = ?
+                  AND d.obligation_id = ?
+                  AND d.attempt_id = ?
+                  AND d.intent_id = ?
+                  AND d.command_id = ?
+                  AND d.payload_hash = ?
+                  AND j.owner_service = 'payment-service'
+                  AND j.target_transaction_id = ?
+                  AND j.request_hash = d.payload_hash
+                  AND j.idempotency_key = ?
+                  AND j.hash_schema_version = 'canonical-v1'
+                  AND p.observed_at = j.completed_at
+                  AND ((j.final_status = 'SUCCEEDED'
+                        AND j.response_snapshot->>'debitEvidence' = 'POSTED')
+                    OR (j.final_status = 'FAILED'
+                        AND j.response_snapshot->>'debitEvidence' = 'NO_DEBIT'))
+                """, command.correlationId(),
+                sessionId, principalId, maxAttempts, slot,
+                command.orderId(), command.obligationId(),
+                command.attemptId(), command.intentId(),
+                command.commandId(), command.payloadHash(),
+                invocation.targetTransactionId(), command.idempotencyKey()));
+    }
+
     /** Refresh the current transaction limit immediately before Spring commits. */
     public void boundCaptureCommit() {
         CaptureSqlDeadline.apply(jdbc);
@@ -402,57 +628,21 @@ public class PaymentEffectRepository {
                     (UUID) ref.get("command_id"));
         }
 
-        var envelopes = captureJdbc().query("""
-                SELECT p.intent_id, p.command_id, p.attempt_id, p.evidence_id, p.observed_at, p.evidence_hash, p.resource_version,
-                       j.request_hash, j.final_status, j.response_snapshot->>'orderId' AS order_id,
-                       j.response_snapshot->>'paymentId' AS payment_id, j.response_snapshot->>'reasonCode' AS reason_code,
-                       j.response_snapshot->>'amount' AS amount, j.response_snapshot->>'currency' AS currency
-                FROM payment_evidence_delivery d
-                JOIN payment_journal_proof_history p USING (journal_id)
-                JOIN operation_journal j ON j.journal_id = p.journal_id AND j.operation = p.operation
-                    AND j.intent_id = p.intent_id AND j.command_id = p.command_id
-                JOIN payment_attempts a ON a.attempt_id = p.attempt_id AND a.command_id = p.command_id
-                    AND a.intent_id = p.intent_id
-                JOIN payment_obligations o ON o.obligation_id = a.obligation_id
-                WHERE d.delivery_id = ? AND d.state = 'IN_FLIGHT' AND d.claim_token = ?
-                  AND d.next_action = ? AND d.lease_until > clock_timestamp()
-                  AND p.operation = 'CAPTURE' AND p.observed_at = j.completed_at
-                  AND j.hash_schema_version = 'canonical-v1' AND j.request_hash = a.payload_hash
-                  AND j.idempotency_key = a.idempotency_key
-                  AND j.idempotency_key = 'payment:capture:' || a.obligation_id || ':' || a.attempt_id || ':v1'
-                  AND j.response_snapshot->>'attemptId' = a.attempt_id::text
-                  AND j.response_snapshot->>'obligationId' = a.obligation_id::text
-                  AND j.response_snapshot->>'orderId' = o.order_id
-                  AND j.response_snapshot->>'commandId' = j.command_id::text
-                  AND j.response_snapshot->>'idempotencyKey' = j.idempotency_key
-                  AND j.response_snapshot->>'paymentId' = a.payment_id
-                  AND j.response_snapshot->>'amount' = a.amount::text AND j.response_snapshot->>'currency' = a.currency
-                  AND j.response_snapshot->>'status' = j.final_status
-                  AND j.response_snapshot->>'debitEvidence' = a.debit_evidence
-                  AND j.response_snapshot->'retryable' = to_jsonb(a.retryable)
-                  AND j.final_status = a.status
-                  AND ((j.final_status = 'SUCCEEDED' AND j.response_snapshot->>'debitEvidence' = 'POSTED')
-                    OR (j.final_status = 'FAILED' AND j.response_snapshot->>'debitEvidence' = 'NO_DEBIT'))
-                  AND p.result = jsonb_build_object('paymentId', j.response_snapshot->'paymentId',
-                      'debitEvidence', j.response_snapshot->'debitEvidence', 'retryable', j.response_snapshot->'retryable')
-                """, (row, number) -> {
-            var journalFields = new HashMap<String, Object>();
-            for (String field : new String[] {"order_id", "payment_id", "reason_code", "amount", "currency", "final_status"}) {
-                journalFields.put(field, row.getString(field));
-            }
-            String evidenceId = row.getString("evidence_id");
-            if (!evidenceId.matches("[A-Za-z0-9][A-Za-z0-9_-]{0,127}")) return null;
-            var fields = captureEvidenceFields(journalFields, row.getObject("intent_id", UUID.class),
-                    row.getObject("command_id", UUID.class), row.getObject("attempt_id", UUID.class),
-                    evidenceId, row.getBigDecimal("resource_version").toBigIntegerExact(), row.getTimestamp("observed_at"), row.getString("request_hash"));
-            String hash = captureEvidenceHash(fields);
-            if (!hash.equals(row.getString("evidence_hash"))) return null;
-            var envelope = PROOF_JSON.createObjectNode();
-            fields.forEach((name, value) -> envelope.set(name, PROOF_JSON.valueToTree(value)));
-            return (JsonNode) envelope.put("evidenceHash", hash);
-        }, claim.deliveryId(), claim.token(), claim.action().name());
-        CaptureSqlDeadline.apply(jdbc);
-        if (!envelopes.isEmpty()) return envelopes.stream().filter(Objects::nonNull).findFirst();
+        var captureEnvelope = findValidatedCaptureEnvelope("""
+                  AND EXISTS (
+                      SELECT 1
+                      FROM payment_evidence_delivery d
+                      WHERE d.journal_id = p.journal_id
+                        AND d.delivery_id = ?
+                        AND d.state = 'IN_FLIGHT'
+                        AND d.claim_token = ?
+                        AND d.next_action = ?
+                        AND d.lease_until > clock_timestamp()
+                  )
+                """, claim.deliveryId(), claim.token(),
+                claim.action().name());
+
+        if (captureEnvelope.isPresent()) return captureEnvelope;
         var refs = captureJdbc().queryForList("""
                 SELECT p.intent_id, p.resource_version, p.command_id
                 FROM payment_evidence_delivery d JOIN payment_closure_proof_history p
@@ -484,6 +674,66 @@ public class PaymentEffectRepository {
         } catch (IllegalStateException | java.time.DateTimeException invalidProof) {
             return Optional.empty();
         }
+    }
+
+    /**
+     * Validate the persisted terminal Capture proof independently of delivery
+     * state. Claim fencing remains a separate mandatory reader predicate.
+     */
+    private Optional<JsonNode> findValidatedCaptureEnvelope(
+            String identityPredicate, Object... args) {
+        var envelopes = captureJdbc().query("""
+                SELECT p.intent_id, p.command_id, p.attempt_id, p.evidence_id, p.observed_at, p.evidence_hash, p.resource_version,
+                       j.request_hash, j.final_status, j.response_snapshot->>'orderId' AS order_id,
+                       j.response_snapshot->>'paymentId' AS payment_id, j.response_snapshot->>'reasonCode' AS reason_code,
+                       j.response_snapshot->>'amount' AS amount, j.response_snapshot->>'currency' AS currency
+                FROM payment_journal_proof_history p
+                JOIN operation_journal j ON j.journal_id = p.journal_id AND j.operation = p.operation
+                    AND j.intent_id = p.intent_id AND j.command_id = p.command_id
+                JOIN payment_attempts a ON a.attempt_id = p.attempt_id AND a.command_id = p.command_id
+                    AND a.intent_id = p.intent_id
+                JOIN payment_obligations o ON o.obligation_id = a.obligation_id
+                WHERE p.operation = 'CAPTURE' AND p.observed_at = j.completed_at
+                  AND j.hash_schema_version = 'canonical-v1' AND j.request_hash = a.payload_hash
+                  AND j.idempotency_key = a.idempotency_key
+                  AND j.idempotency_key = 'payment:capture:' || a.obligation_id || ':' || a.attempt_id || ':v1'
+                  AND j.response_snapshot->>'attemptId' = a.attempt_id::text
+                  AND j.response_snapshot->>'obligationId' = a.obligation_id::text
+                  AND j.response_snapshot->>'orderId' = o.order_id
+                  AND j.response_snapshot->>'commandId' = j.command_id::text
+                  AND j.response_snapshot->>'idempotencyKey' = j.idempotency_key
+                  AND j.response_snapshot->>'paymentId' = a.payment_id
+                  AND j.response_snapshot->>'amount' = a.amount::text AND j.response_snapshot->>'currency' = a.currency
+                  AND j.response_snapshot->>'status' = j.final_status
+                  AND j.response_snapshot->>'debitEvidence' = a.debit_evidence
+                  AND j.response_snapshot->'retryable' = to_jsonb(a.retryable)
+                  AND j.final_status = a.status
+                  AND ((j.final_status = 'SUCCEEDED' AND j.response_snapshot->>'debitEvidence' = 'POSTED')
+                    OR (j.final_status = 'FAILED' AND j.response_snapshot->>'debitEvidence' = 'NO_DEBIT'))
+                  AND p.result = jsonb_build_object('paymentId', j.response_snapshot->'paymentId',
+                      'debitEvidence', j.response_snapshot->'debitEvidence', 'retryable', j.response_snapshot->'retryable')
+                """ + identityPredicate, (row, number) -> {
+            var journalFields = new HashMap<String, Object>();
+            for (String field : new String[] {"order_id", "payment_id", "reason_code", "amount", "currency", "final_status"}) {
+                journalFields.put(field, row.getString(field));
+            }
+            String evidenceId = row.getString("evidence_id");
+            if (!evidenceId.matches("[A-Za-z0-9][A-Za-z0-9_-]{0,127}")) return null;
+            var fields = captureEvidenceFields(journalFields, row.getObject("intent_id", UUID.class),
+                    row.getObject("command_id", UUID.class), row.getObject("attempt_id", UUID.class),
+                    evidenceId, row.getBigDecimal("resource_version").toBigIntegerExact(), row.getTimestamp("observed_at"), row.getString("request_hash"));
+            String hash = captureEvidenceHash(fields);
+            if (!hash.equals(row.getString("evidence_hash"))) return null;
+            var envelope = PROOF_JSON.createObjectNode();
+            fields.forEach((name, value) -> envelope.set(name, PROOF_JSON.valueToTree(value)));
+            return (JsonNode) envelope.put("evidenceHash", hash);
+        }, args);
+
+        CaptureSqlDeadline.apply(jdbc);
+
+        return envelopes.size() == 1
+                ? Optional.ofNullable(envelopes.get(0))
+                : Optional.empty();
     }
 
     static String captureEvidenceHash(TreeMap<String, Object> fields) {

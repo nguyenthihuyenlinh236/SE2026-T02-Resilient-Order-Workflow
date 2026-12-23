@@ -35,6 +35,20 @@ public class CanonicalCaptureService {
     }
 
     JsonNode captureWithGate(CanonicalCaptureCommand command, VerifiedAttempt grant, CaptureAttemptBudget budget) {
+        return captureWithGate(command, grant, budget, null);
+    }
+
+    JsonNode captureWithGate(
+            CanonicalCaptureCommand command, VerifiedAttempt grant,
+            CaptureAttemptBudget budget, PaymentDemoAdmissionCapability demo) {
+        if (demo != null && (grant == null
+                || !demo.permitsPrincipal(grant.principalId())
+                || !demo.permitsPrincipal(command.ownerPrincipalId())
+                || !org.springframework.transaction.support.TransactionSynchronizationManager
+                        .isActualTransactionActive())) {
+            throw new PaymentException(409, "GATE_DENIED",
+                    "Capture does not match isolated demo capability");
+        }
         if (grant == null || grant.ordinal() < 1
                 || !command.ownerPrincipalId().equals(grant.principalId())
                 || !command.payloadHash().equals(grant.payloadHash())) {
@@ -45,6 +59,11 @@ public class CanonicalCaptureService {
         if (saved.isPresent()) return saved.get();
 
         effects.lockCaptureForGate(command, grant.principalId(), grant.payloadHash(), grant.ordinal());
+
+        int admissionSlot = demo == null ? 0 : effects.lockDemoAdmissionSlot(
+                demo.sessionId(), demo.principalId(), demo.maxAttempts(),
+                command, grant.principalId());
+
         UUID invocationId = UUID.randomUUID();
         UUID targetTransactionId = UUID.randomUUID();
         if (budget == null) {
@@ -64,6 +83,17 @@ public class CanonicalCaptureService {
                 command.generation());
         var result = applyCapture(command, grant.principalId(), grant.payloadHash(), grant.ordinal(), accepted);
         effects.saveCaptureProof(command, accepted);
+
+        if (demo != null) {
+            effects.persistDemoCaptureAdmission(
+                    demo.sessionId(), demo.principalId(), demo.maxAttempts(),
+                    admissionSlot, command, grant.ordinal(), accepted);
+
+            effects.enqueueDemoCaptureEvidence(
+                    demo.sessionId(), demo.principalId(), demo.maxAttempts(),
+                    admissionSlot, command, accepted);
+        }
+
         if (budget != null) budget.finishPhase();
         return result;
     }
