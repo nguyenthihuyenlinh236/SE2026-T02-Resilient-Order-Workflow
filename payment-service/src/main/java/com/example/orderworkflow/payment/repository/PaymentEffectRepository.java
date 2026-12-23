@@ -57,6 +57,10 @@ public class PaymentEffectRepository {
                 ? Set.copyOf(StringUtils.commaDelimitedListToSet(fixtureCaptureCohort)) : Set.of();
     }
 
+    public boolean deliveryEnabled(String orderId, UUID attemptId) {
+        return captureDeliveryCohort.contains(orderId + ":" + attemptId);
+    }
+
     /** Refresh the current transaction limit immediately before Spring commits. */
     public void boundCaptureCommit() {
         CaptureSqlDeadline.apply(jdbc);
@@ -482,7 +486,7 @@ public class PaymentEffectRepository {
         }
     }
 
-    private static String captureEvidenceHash(TreeMap<String, Object> fields) {
+    static String captureEvidenceHash(TreeMap<String, Object> fields) {
         try {
             var preimage = PROOF_JSON.writer().without(JsonWriteFeature.WRITE_HEX_UPPER_CASE)
                     .writeValueAsString(fields).getBytes(StandardCharsets.UTF_8);
@@ -761,8 +765,7 @@ public class PaymentEffectRepository {
             UUID attemptId,
             String correlationId) {
 
-        if (!captureDeliveryCohort.contains(
-                identity.orderId() + ":" + attemptId)) return;
+        if (!deliveryEnabled(identity.orderId(), attemptId)) return;
 
         requireOne(captureJdbc().update("""
                 INSERT INTO payment_evidence_delivery
@@ -924,7 +927,7 @@ public class PaymentEffectRepository {
         return Optional.of(proof);
     }
 
-    private static TreeMap<String, Object> captureEvidenceFields(Map<String, Object> journal, UUID intentId,
+    static TreeMap<String, Object> captureEvidenceFields(Map<String, Object> journal, UUID intentId,
             UUID commandId, UUID attemptId, String evidenceId, BigInteger version, java.sql.Timestamp observedAt,
             String commandHash) {
         var fields = new TreeMap<String, Object>();

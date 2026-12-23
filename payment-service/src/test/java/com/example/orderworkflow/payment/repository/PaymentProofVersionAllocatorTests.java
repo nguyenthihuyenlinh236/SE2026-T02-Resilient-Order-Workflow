@@ -438,4 +438,164 @@ class PaymentProofVersionAllocatorTests {
                 """, Integer.class)).isEqualTo(2);
     }
 
+
+    @org.junit.jupiter.api.Test
+    void refundBindingAndExactReplay() {
+        String schema = "refund_proof_" + UUID.randomUUID().toString().replace("-", "");
+        String url = POSTGRES.getJdbcUrl();
+
+        Flyway.configure()
+                .dataSource(url, POSTGRES.getUsername(), POSTGRES.getPassword())
+                .schemas(schema).defaultSchema(schema).load().migrate();
+
+        var db = new DriverManagerDataSource(
+                url + (url.contains("?") ? "&" : "?") + "currentSchema=" + schema,
+                POSTGRES.getUsername(), POSTGRES.getPassword());
+
+        var jdbc = new JdbcTemplate(db);
+        var tx = new TransactionTemplate(new DataSourceTransactionManager(db));
+        var mode = new PaymentWriteModeRepository(jdbc);
+        var effects = new PaymentEffectRepository(jdbc, mode);
+
+        tx.executeWithoutResult(s -> mode.cutOverToCanonical());
+
+        jdbc.update("INSERT INTO mock_accounts VALUES ('ACCT-1', 'OWNER-1', 'VND', 200, 0)");
+
+        UUID obligation = UUID.randomUUID();
+        UUID attempt = UUID.randomUUID();
+
+        var capture = new CanonicalCaptureCommand(
+                UUID.randomUUID(), "trace", UUID.randomUUID(), UUID.randomUUID(),
+                1, "a".repeat(64), "ORDER-1", obligation, attempt,
+                "OWNER-1", "100.00", "VND",
+                "payment:capture:" + obligation + ":" + attempt + ":v1");
+
+        String payment = tx.execute(s -> {
+            var grant = new Invocation(
+                    capture.commandId(), capture.intentId(), "TX-CAPTURE", 1);
+
+            String id = effects.prepareCapture(
+                    capture, "OWNER-1", capture.payloadHash(), 1, grant);
+
+            assertThat(effects.postCapture(
+                    "ORDER-1", obligation, "OWNER-1", attempt, grant))
+                    .isEqualTo("SUCCEEDED");
+
+            effects.saveCaptureProof(capture, grant);
+            return id;
+        });
+
+        var captureBefore = jdbc.queryForList(
+                "SELECT * FROM payment_journal_proof_history WHERE operation='CAPTURE'");
+
+        var refund = new CanonicalRefundIdentity(
+                "ORDER-1", payment, CanonicalRefundIdentity.Reason.ORDER_FAILED,
+                UUID.randomUUID(), UUID.randomUUID());
+
+
+        var bindings = new RefundCaptureBindingRepository(jdbc);
+
+        var replay = new RefundReplayRepository(
+                jdbc, new com.fasterxml.jackson.databind.ObjectMapper());
+
+        tx.executeWithoutResult(state -> {
+            jdbc.execute("ALTER TABLE payment_journal_proof_history DISABLE TRIGGER USER");
+            jdbc.update("UPDATE payment_journal_proof_history SET evidence_hash=repeat('0',64)");
+            assertThatThrownBy(() -> bindings.requireBinding(refund))
+                    .isInstanceOfSatisfying(com.example.orderworkflow.payment.service.PaymentException.class, error -> {
+                        assertThat(error.status()).isEqualTo(503);
+                        assertThat(error.code()).isEqualTo("SERVICE_UNAVAILABLE");
+                    });
+            state.setRollbackOnly();
+        });
+        var binding = bindings.requireBinding(refund);
+
+        assertThat(binding.obligationId()).isEqualTo(obligation);
+        assertThat(binding.successfulAttemptId()).isEqualTo(attempt);
+        assertThat(binding.ownerPrincipalId()).isEqualTo("OWNER-1");
+        assertThat(binding.amount()).isEqualByComparingTo("100.00");
+        assertThat(binding.currency()).isEqualTo("VND");
+
+        assertThat(replay.findReplay(refund, binding)).isEmpty();
+
+        var wrongOrder = new CanonicalRefundIdentity(
+                "OTHER-ORDER", payment, refund.reason(),
+                refund.intentId(), refund.commandId());
+
+        var wrongPayment = new CanonicalRefundIdentity(
+                "ORDER-1", "OTHER-PAYMENT", refund.reason(),
+                refund.intentId(), refund.commandId());
+
+        org.assertj.core.api.Assertions.assertThatThrownBy(
+                () -> bindings.requireBinding(wrongOrder))
+                .isInstanceOfSatisfying(com.example.orderworkflow.payment.service.PaymentException.class, error -> {
+                    assertThat(error.status()).isEqualTo(404);
+                    assertThat(error.code()).isEqualTo("PAYMENT_NOT_FOUND");
+                });
+
+        org.assertj.core.api.Assertions.assertThatThrownBy(
+                () -> bindings.requireBinding(wrongPayment))
+                .isInstanceOfSatisfying(com.example.orderworkflow.payment.service.PaymentException.class, error -> {
+                    assertThat(error.status()).isEqualTo(404);
+                    assertThat(error.code()).isEqualTo("PAYMENT_NOT_FOUND");
+                });
+
+        var grant = new Invocation(
+                refund.commandId(), refund.intentId(), "TX-REFUND", 1);
+
+        tx.executeWithoutResult(s -> {
+            var prepared = effects.prepareRefund(
+                    refund, obligation, "OWNER-1");
+
+            org.assertj.core.api.Assertions.assertThatThrownBy(
+                    () -> replay.findReplay(refund, binding))
+                    .isInstanceOfSatisfying(com.example.orderworkflow.payment.service.PaymentException.class, error -> {
+                    assertThat(error.status()).isEqualTo(409);
+                    assertThat(error.code()).isEqualTo("IDEMPOTENCY_KEY_CONFLICT");
+                });
+
+            effects.postRefund(
+                    "ORDER-1", obligation, "OWNER-1",
+                    prepared.refundId(), grant);
+
+            effects.saveRefundProof(
+                    refund, obligation, attempt, grant);
+        });
+
+        var snapshot = replay.findReplay(refund, binding).orElseThrow();
+
+        assertThat(snapshot.path("status").asText()).isEqualTo("SUCCEEDED");
+        assertThat(snapshot.path("paymentId").asText()).isEqualTo(payment);
+        assertThat(snapshot.size()).isEqualTo(10);
+
+        assertThat(replay.findReplay(refund, binding))
+                .contains(snapshot);
+
+        var conflict = new CanonicalRefundIdentity(
+                "ORDER-1", payment, refund.reason(),
+                UUID.randomUUID(), UUID.randomUUID());
+
+        org.assertj.core.api.Assertions.assertThatThrownBy(
+                () -> replay.findReplay(conflict, binding))
+                .isInstanceOfSatisfying(com.example.orderworkflow.payment.service.PaymentException.class, error -> {
+                    assertThat(error.status()).isEqualTo(409);
+                    assertThat(error.code()).isEqualTo("IDEMPOTENCY_KEY_CONFLICT");
+                });
+
+        assertThat(jdbc.queryForObject("""
+                SELECT count(*) FROM payment_ledger
+                WHERE direction = 'CREDIT'
+                """, Integer.class)).isOne();
+
+        assertThat(jdbc.queryForObject("""
+                SELECT count(*) FROM operation_journal
+                WHERE operation = 'REFUND'
+                """, Integer.class)).isOne();
+
+        assertThat(jdbc.queryForList("""
+                SELECT * FROM payment_journal_proof_history
+                WHERE operation = 'CAPTURE'
+                """)).isEqualTo(captureBefore);
+    }
+
 }
