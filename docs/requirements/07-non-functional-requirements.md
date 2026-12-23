@@ -120,8 +120,9 @@ Kiểm thử phục hồi phải bao phủ các điểm crash được định n
 5. Với `AFTER_CLAIM_BEFORE_RELEASE`, tiến trình hết hạn được tiếp tục hoặc claim lại an toàn sau khi lease hết hạn; reservation không bị bỏ quên.
 6. Theo ngưỡng đề xuất, không mất dữ liệu đã commit (RPO = 0).
 7. Theo ngưỡng đề xuất:
-   - Sau khi restart service, Publisher hoặc TTL Worker, Saga, Outbox và TTL Worker tiếp tục xử lý trong không quá 30 giây.
-   - Khi worker đang giữ claim bị crash tại `AFTER_CLAIM_BEFORE_RELEASE`, mục tiêu demo là TTL Worker khác tiếp quản và tiếp tục xử lý trong không quá 45 giây, gồm lease 30 giây, chu kỳ quét 5 giây và khoảng dự phòng.
+   - Với công việc đủ điều kiện và không bị lease còn hiệu lực của worker khác chặn, Saga, Outbox và TTL Worker phải có hành động xử lý bền vững đã commit trong tối đa 30 giây từ restart.
+   - Khi crash tại `AFTER_CLAIM_BEFORE_RELEASE`, thời gian từ mốc muộn hơn giữa restart và thời điểm hết lease đã lưu đến hành động xử lý bền vững đã commit không quá 30 giây. Đồng thời, mục tiêu demo takeover không quá 45 giây từ restart với lease 30 giây, chu kỳ quét 5 giây và khoảng dự phòng.
+   - Ghi riêng thời gian từ restart đến hành động đã commit, thời gian chờ lease và thời gian từ hết lease đến hành động đã commit. Không đặt lại mốc restart khi readiness chậm. Claim hoặc log đơn lẻ không chứng minh hoàn tất xử lý.
 8. Bằng chứng kiểm thử gồm trạng thái trước crash, điểm crash, dữ liệu sau restart, log phục hồi và kết quả tác dụng phụ.
 
 **Truy vết:** FR-12, FR-13, FR-14, FR-15; BR-08, BR-10, BR-12, BR-13; EC-06, EC-08, EC-09, EC-11; D-02, D-03, D-06, D-08.2.

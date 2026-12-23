@@ -95,8 +95,22 @@ operation. Cùng key/hash giữ snapshot và effect; khác hash xung đột ho�
 quarantine theo loại operation. Các plan reserve/capture/failure/ttl/refund
 hiển thị 13 fault definitions cùng requirement, boundary, blocker và
 assertion chuẩn bị. Plan crash tách before/after cho chín boundary, gồm
-broker delivery, ACK và Task. NFR-04 dùng mốc restart đến xử lý lại ≤30s,
-và crash sau claim đến TTL worker khác tiếp tục ≤45s; fixture không đo SLA.
+broker delivery, ACK và Task.
+
+Theo [CR-AC11.6](https://github.com/nguyenthihuyenlinh236/SE2026-T02-Resilient-Order-Workflow/issues/67#issuecomment-7957094755),
+NFR-04 phân biệt ba tiêu chí đo recovery.
+
+- Công việc đủ điều kiện không bị lease của worker khác chặn phải có
+  hành động xử lý bền vững đã commit trong ≤30s từ restart.
+- Khi crash giữ claim, đo ≤30s từ mốc muộn hơn giữa restart và
+  persisted lease expiry đến hành động xử lý bền vững đã commit.
+- Đồng thời giữ mục tiêu demo takeover ≤45s từ restart.
+
+Báo riêng restart-to-action, lease wait và expiry-to-action.
+Readiness chậm không đặt lại đồng hồ. Claim hoặc log đơn lẻ không
+chứng minh hoàn tất. Giữ fencing, chống lặp effect, alert và redaction.
+Fixture chỉ mô tả kế hoạch đo. Kết quả lịch sử giữ nguyên theo
+baseline và phạm vi evidence của từng lượt.
 
 `plan race|replay|invariants --fixture PATH` chỉ đối chiếu normalized
 synthetic observations bằng `observations.py`. CLI giữ `executed=false` và
