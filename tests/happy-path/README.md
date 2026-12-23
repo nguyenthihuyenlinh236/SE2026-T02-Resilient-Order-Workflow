@@ -208,3 +208,52 @@ Chỉ so giờ Notification với started_at/finished_at của chính DB đó.
 Không dùng đồng hồ giữa hai DB hoặc suy thứ tự từ tên pha. Thiếu mốc thực
 thì không đủ bằng chứng. Dữ liệu trong unittest là tổng hợp, chưa có collector
 runtime được kích hoạt.
+
+### Integrated runtime internal-only (#32, PR #260)
+
+Theo [LEADER GO 7955395580](https://github.com/nguyenthihuyenlinh236/SE2026-T02-Resilient-Order-Workflow/issues/32#issuecomment-7955395580),
+harness Maven riêng kiểm HP2 trên cùng cohort HP1 thật, không mở CLI HP2
+hoặc external admission.
+
+Chạy từ repo root với Java 17, Maven, Python 3 và Docker:
+
+```bash
+mvn -B -ntp clean package -DskipTests
+python3 -B -m unittest discover -s tests/happy-path -v
+
+umask 077
+dir=$(mktemp -d)
+mvn -B -ntp -pl order-service \
+  -Dtest=RealForwardWorkflowIntegrationTests#autonomousThreeServices \
+  -Dtest.real.forward.workflow=true \
+  -Dtest.h08.internal=true \
+  -Dtest.h08.scope=internal-only \
+  -Djava.io.tmpdir="$dir" \
+  -DargLine="-Djava.io.tmpdir=$dir -XX:TieredStopAtLevel=1" \
+  test >"$dir/maven.log" 2>&1
+```
+
+Harness kiểm Outbox, publisher confirm, delivery, Inbox/Task commit,
+ACK nội bộ, mất phản hồi sau receipt và worker recovery tới SENT.
+Không dùng production hook hoặc migration mới.
+
+Các mô tả collector chưa nối ở trên áp dụng cho CLI H08, không phải
+harness Maven internal-only này. CLI hp1/hp2 vẫn BLOCKED.
+
+Checkpoint OWNER_REPORTED tại revision `fa8eb5a2496f5b7e2b7a2ce5ed712050b273dc3c`:
+[xem runtime result và artifact fingerprints](https://github.com/nguyenthihuyenlinh236/SE2026-T02-Resilient-Order-Workflow/pull/260#issuecomment-7979525061).
+Không chuyển kết quả lịch sử thành PASS của revision mới.
+
+Adapter giữ counter thiếu là unknown, không tự điền 0.
+Provision kiểm broker mới và queue rỗng. Routed yêu cầu publish=1,
+ready=1 trước khi consumer khởi động. Counter hoạt động chưa xuất
+hiện được giữ unknown; nếu xuất hiện phải đúng giá trị kỳ vọng.
+Sau ACK, yêu cầu đủ queue counter và đúng một delivery, một ACK
+trên channel consumer cô lập. Kiểm event_id, channel_session, tag,
+multiple=false và thứ tự delivery < intake_commit < ACK.
+`broker_ack_delta` hiện lấy từ channel ACK counter đã đối chiếu.
+Đây là quan sát internal-only, chưa cấp verdict external ACK.
+Không đính kèm raw log, envelope, session xác thực hoặc secret.
+
+HP2 aggregate BLOCKED. External ACK/admission và T03/T17 HOLD.
+CP4-B FROZEN. Production OFF.

@@ -67,7 +67,7 @@ public final class CanonicalCaptureHttpFacade {
         return command.orderId() + ":" + command.attemptId();
     }
 
-    private static Set<String> parseCohort(String raw) {
+    static Set<String> parseCohort(String raw) {
         if (raw == null || raw.isBlank()) return Set.of();
         var values = Arrays.stream(raw.split(",", -1)).map(String::trim).collect(Collectors.toSet());
         if (values.stream().anyMatch(value -> !validEntry(value))) {

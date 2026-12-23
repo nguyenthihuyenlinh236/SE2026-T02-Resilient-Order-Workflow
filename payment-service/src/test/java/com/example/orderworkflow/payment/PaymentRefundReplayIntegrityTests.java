@@ -114,6 +114,118 @@ class PaymentRefundReplayIntegrityTests {
         assertThat(state(jdbc)).isEqualTo(before);
     }
 
+    @org.junit.jupiter.api.Test
+    void refundProofSharesSuccessfulCaptureAttemptVersionSpace() {
+        String schema = "refund_proof_" + UUID.randomUUID().toString().replace("-", "");
+        String url = POSTGRES.getJdbcUrl();
+
+        Flyway.configure()
+                .dataSource(url, POSTGRES.getUsername(), POSTGRES.getPassword())
+                .schemas(schema).defaultSchema(schema).load().migrate();
+
+        var db = new DriverManagerDataSource(
+                url + (url.contains("?") ? "&" : "?") + "currentSchema=" + schema,
+                POSTGRES.getUsername(), POSTGRES.getPassword());
+
+        var jdbc = new JdbcTemplate(db);
+        var tx = new TransactionTemplate(new DataSourceTransactionManager(db));
+        var mode = new PaymentWriteModeRepository(jdbc);
+        var effects = new PaymentEffectRepository(jdbc, mode);
+
+        tx.executeWithoutResult(s -> mode.cutOverToCanonical());
+
+        jdbc.update("INSERT INTO mock_accounts VALUES ('ACCT-1', 'OWNER-1', 'VND', 200, 0)");
+
+        UUID obligation = UUID.randomUUID();
+        UUID attempt = UUID.randomUUID();
+
+        var capture = new CanonicalCaptureCommand(
+                UUID.randomUUID(), "trace", UUID.randomUUID(), UUID.randomUUID(),
+                1, "a".repeat(64), "ORDER-1", obligation, attempt,
+                "OWNER-1", "100.00", "VND",
+                "payment:capture:" + obligation + ":" + attempt + ":v1");
+
+        String payment = tx.execute(s -> {
+            var grant = new Invocation(
+                    capture.commandId(), capture.intentId(), "TX-CAPTURE", 1);
+
+            String id = effects.prepareCapture(
+                    capture, "OWNER-1", capture.payloadHash(), 1, grant);
+
+            assertThat(effects.postCapture(
+                    "ORDER-1", obligation, "OWNER-1", attempt, grant))
+                    .isEqualTo("SUCCEEDED");
+
+            effects.saveCaptureProof(capture, grant);
+            return id;
+        });
+
+        var captureBefore = jdbc.queryForList(
+                "SELECT * FROM payment_journal_proof_history WHERE operation='CAPTURE'");
+
+        var refund = new CanonicalRefundIdentity(
+                "ORDER-1", payment, CanonicalRefundIdentity.Reason.ORDER_FAILED,
+                UUID.randomUUID(), UUID.randomUUID());
+
+        tx.executeWithoutResult(s -> {
+            var prepared = effects.prepareRefund(refund, obligation, "OWNER-1");
+            assertThat(prepared.replay()).isFalse();
+
+            effects.postRefund("ORDER-1", obligation, "OWNER-1",
+                    prepared.refundId(),
+                    new Invocation(refund.commandId(), refund.intentId(), "TX-REFUND", 1));
+        });
+
+        // Schema-only fixture: not a canonical Evidence hash or runtime proof writer.
+        String insertProof = """
+                INSERT INTO payment_journal_proof_history
+                    (journal_id, intent_id, command_id, operation, attempt_id,
+                     resource_version, evidence_id, observed_at, evidence_hash, result)
+                SELECT journal_id, intent_id, command_id, operation, ?, ?, ?,
+                    completed_at, ?,
+                    jsonb_build_object(
+                        'refundId', response_snapshot->'refundId',
+                        'paymentId', response_snapshot->'paymentId')
+                FROM operation_journal
+                WHERE operation='REFUND' AND intent_id=? AND command_id=?
+                """;
+
+        assertThatThrownBy(() -> tx.executeWithoutResult(s ->
+                jdbc.update(insertProof, attempt, 1, UUID.randomUUID().toString(),
+                        "b".repeat(64), refund.intentId(), refund.commandId())))
+                .rootCause().isInstanceOfSatisfying(java.sql.SQLException.class,
+                        error -> assertThat(error.getSQLState()).isEqualTo("23505"));
+
+        assertThat(jdbc.queryForObject(
+                "SELECT count(*) FROM payment_journal_proof_history WHERE operation='REFUND'",
+                Integer.class)).isZero();
+
+        assertThat(jdbc.queryForObject(
+                "SELECT count(*) FROM payment_proof_versions", Integer.class)).isOne();
+
+        tx.executeWithoutResult(s -> assertThat(
+                jdbc.update(insertProof, attempt, 2, UUID.randomUUID().toString(),
+                        "b".repeat(64), refund.intentId(), refund.commandId()))
+                .isOne());
+
+        assertThat(jdbc.queryForList("""
+                SELECT resource_version::text FROM payment_proof_versions
+                WHERE attempt_id=? ORDER BY resource_version
+                """, String.class, attempt)).containsExactly("1", "2");
+
+        assertThat(jdbc.queryForList(
+                "SELECT * FROM payment_journal_proof_history WHERE operation='CAPTURE'"))
+                .isEqualTo(captureBefore);
+
+        assertThat(jdbc.queryForList(
+                "SELECT direction FROM payment_ledger", String.class))
+                .containsExactlyInAnyOrder("DEBIT", "CREDIT");
+
+        assertThat(jdbc.queryForObject(
+                "SELECT balance FROM mock_accounts WHERE account_id='ACCT-1'",
+                java.math.BigDecimal.class)).isEqualByComparingTo("200.00");
+    }
+
     private static List<String> state(JdbcTemplate jdbc) {
         return jdbc.queryForList("""
                 SELECT to_jsonb(t)::text FROM mock_accounts t UNION ALL

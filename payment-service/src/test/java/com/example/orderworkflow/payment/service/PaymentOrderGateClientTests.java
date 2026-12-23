@@ -260,6 +260,361 @@ class PaymentOrderGateClientTests {
                 COMMAND.attemptId(), COMMAND.payloadHash(), "b".repeat(64), COMMAND.claimToken(), 7, COMMAND.correlationId());
     }
 
+    private static final CanonicalRefundIdentity REFUND_IDENTITY =
+            new CanonicalRefundIdentity(
+                    "ORD-001",
+                    "PAY-001",
+                    CanonicalRefundIdentity.Reason.ORDER_FAILED,
+                    UUID.randomUUID(),
+                    UUID.randomUUID());
+
+    private static final CanonicalRefundCommand REFUND_COMMAND =
+            new CanonicalRefundCommand(
+                    REFUND_IDENTITY,
+                    "refund-corr-123",
+                    UUID.randomUUID(),
+                    7);
+
+    private static final UUID SUCCESSFUL_CAPTURE_ATTEMPT =
+            COMMAND.attemptId();
+
+    @Test
+    void refundRequiresActiveOwnerTransaction() {
+        assertThatThrownBy(() -> client.requireRefundAccepted(
+                REFUND_COMMAND, SUCCESSFUL_CAPTURE_ATTEMPT))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("active owner transaction");
+
+        verifyNoInteractions(http);
+    }
+
+    @Test
+    void refundSendsExactGateContractAndUsesFreshTransactionIdentity() {
+        stubRefundDecision("accepted");
+
+        var first = invokeRefund(client);
+        var second = invokeRefund(client);
+
+        var captor = ArgumentCaptor.forClass(HttpRequest.class);
+
+        verify(http, org.mockito.Mockito.times(2))
+                .sendAsync(captor.capture(),
+                        any(HttpResponse.BodyHandler.class));
+
+        var requests = captor.getAllValues();
+        var decisions = java.util.List.of(first, second);
+
+        for (int i = 0; i < requests.size(); i++) {
+            var request = requests.get(i);
+            var decision = decisions.get(i);
+
+            com.fasterxml.jackson.databind.JsonNode body;
+            try {
+                body = new ObjectMapper().readTree(readBody(request));
+            } catch (Exception e) {
+                throw new AssertionError(e);
+            }
+
+            assertThat(request.method()).isEqualTo("POST");
+            assertThat(request.uri().toString()).isEqualTo(
+                    "https://order.example/internal/v1/saga/gate-invocations");
+
+            assertThat(request.timeout())
+                    .contains(Duration.ofSeconds(1));
+
+            assertThat(body.size()).isEqualTo(11);
+
+            assertThat(body.path("operation").asText())
+                    .isEqualTo("REFUND");
+
+            assertThat(body.path("destinationService").asText())
+                    .isEqualTo("payment-service");
+
+            assertThat(body.path("orderId").asText())
+                    .isEqualTo(REFUND_IDENTITY.orderId());
+
+            assertThat(body.path("intentId").asText())
+                    .isEqualTo(REFUND_IDENTITY.intentId().toString());
+
+            assertThat(body.path("commandId").asText())
+                    .isEqualTo(REFUND_IDENTITY.commandId().toString());
+
+            assertThat(body.path("attemptId").asText())
+                    .isEqualTo(SUCCESSFUL_CAPTURE_ATTEMPT.toString());
+
+            assertThat(body.path("payloadHash").asText())
+                    .isEqualTo(REFUND_IDENTITY.payloadHash());
+
+            assertThat(body.path("claimToken").asText())
+                    .isEqualTo(REFUND_COMMAND.claimToken().toString());
+
+            assertThat(body.path("generation").isIntegralNumber())
+                    .isTrue();
+
+            assertThat(body.path("generation").asLong())
+                    .isEqualTo(7);
+
+            assertThat(body.path("invocationId").asText())
+                    .isEqualTo(decision.invocationId().toString());
+
+            assertThat(body.path("targetTransactionId").asText())
+                    .isEqualTo(decision.targetTransactionId().toString());
+
+            assertThat(request.headers().allValues("Authorization"))
+                    .containsExactly("Bearer " + TOKEN);
+
+            assertThat(request.headers().allValues("X-Correlation-Id"))
+                    .containsExactly(REFUND_COMMAND.correlationId());
+
+            assertThat(request.headers().allValues("X-Command-Id"))
+                    .containsExactly(REFUND_IDENTITY.commandId().toString());
+
+            assertThat(request.headers().allValues("Idempotency-Key"))
+                    .containsExactly("gate:" + REFUND_IDENTITY.intentId()
+                            + ":" + decision.targetTransactionId() + ":v1");
+
+            assertThat(request.headers().allValues("Content-Type"))
+                    .containsExactly("application/json");
+
+            assertThat(request.headers().allValues("Accept"))
+                    .containsExactly("application/json");
+
+            assertThat(request.headers().allValues("X-Closure-Intent-Id"))
+                    .isEmpty();
+
+            assertThat(request.headers().allValues("X-Closure-Command-Id"))
+                    .isEmpty();
+
+            assertThat(request.headers().allValues("X-Closure-Request-Hash"))
+                    .isEmpty();
+
+            assertThat(decision.generation()).isEqualTo(7);
+
+            assertThat(decision.decisionId().toString())
+                    .isEqualTo("00000001-0000-4000-8000-000000000002");
+
+            assertThat(decision.decidedAt())
+                    .isEqualTo(java.time.Instant.parse(
+                            "2026-12-09T04:00:00Z"));
+        }
+
+        assertThat(second.invocationId())
+                .isNotEqualTo(first.invocationId());
+
+        assertThat(second.targetTransactionId())
+                .isNotEqualTo(first.targetTransactionId());
+
+        org.mockito.Mockito.verifyNoMoreInteractions(http);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {
+            "denied", "invocation", "generation",
+            "malformed", "duplicate", "extra", "trailing", "http404"
+    })
+    void refundRejectsInvalidAuthorityWithoutRetry(String variant) {
+        stubRefundDecision(variant);
+
+        assertThatThrownBy(() -> invokeRefund(client))
+                .isInstanceOfSatisfying(PaymentException.class, error -> {
+                    assertThat(error.status())
+                            .isEqualTo("denied".equals(variant) ? 409 : 503);
+
+                    assertThat(error.code())
+                            .isEqualTo("denied".equals(variant)
+                                    ? "GATE_DENIED"
+                                    : "SERVICE_UNAVAILABLE");
+                });
+
+        verify(http).sendAsync(
+                any(HttpRequest.class),
+                any(HttpResponse.BodyHandler.class));
+
+        org.mockito.Mockito.verifyNoMoreInteractions(http);
+    }
+
+    @Test
+    void refundLostResponseCancelsExchangeWithoutRetry() {
+        var pending = new CompletableFuture<HttpResponse<byte[]>>();
+
+        when(http.sendAsync(
+                any(HttpRequest.class),
+                any(HttpResponse.BodyHandler.class)))
+                .thenReturn(pending);
+
+        assertThatThrownBy(() ->
+                invokeRefund(client(Duration.ofMillis(20))))
+                .isInstanceOfSatisfying(PaymentException.class, error -> {
+                    assertThat(error.status()).isEqualTo(503);
+                    assertThat(error.code()).isEqualTo("SERVICE_UNAVAILABLE");
+                });
+
+        assertThat(pending.isCancelled()).isTrue();
+
+        verify(http).sendAsync(
+                any(HttpRequest.class),
+                any(HttpResponse.BodyHandler.class));
+
+        org.mockito.Mockito.verifyNoMoreInteractions(http);
+    }
+
+    @Test
+    void refundGateTimeoutIsBoundedByOwnerTransactionDeadline() {
+        stubRefundDecision("accepted");
+
+        Object resourceKey = new Object();
+
+        var holder = mock(
+                org.springframework.jdbc.datasource.ConnectionHolder.class);
+
+        when(holder.hasTimeout()).thenReturn(true);
+        when(holder.getTimeToLiveInMillis()).thenReturn(5000L);
+
+        var managerWasActive =
+                org.springframework.transaction.support
+                        .TransactionSynchronizationManager
+                        .isActualTransactionActive();
+
+        org.springframework.transaction.support
+                .TransactionSynchronizationManager
+                .bindResource(resourceKey, holder);
+
+        try {
+            org.springframework.transaction.support
+                    .TransactionSynchronizationManager
+                    .setActualTransactionActive(true);
+
+            client(Duration.ofSeconds(10))
+                    .requireRefundAccepted(
+                            REFUND_COMMAND,
+                            SUCCESSFUL_CAPTURE_ATTEMPT);
+        } finally {
+            org.springframework.transaction.support
+                    .TransactionSynchronizationManager
+                    .unbindResource(resourceKey);
+
+            org.springframework.transaction.support
+                    .TransactionSynchronizationManager
+                    .setActualTransactionActive(managerWasActive);
+        }
+
+        var captor = ArgumentCaptor.forClass(HttpRequest.class);
+
+        verify(http).sendAsync(
+                captor.capture(),
+                any(HttpResponse.BodyHandler.class));
+
+        assertThat(captor.getValue().timeout())
+                .contains(Duration.ofSeconds(5));
+
+        org.mockito.Mockito.verifyNoMoreInteractions(http);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {
+            "command", "identity", "attempt",
+            "claim", "generation", "correlation"
+    })
+    void refundRejectsInvalidBindingBeforeNetwork(String variant) {
+        var command = new CanonicalRefundCommand(
+                "identity".equals(variant) ? null : REFUND_IDENTITY,
+                "correlation".equals(variant)
+                        ? "invalid correlation"
+                        : REFUND_COMMAND.correlationId(),
+                "claim".equals(variant)
+                        ? null
+                        : REFUND_COMMAND.claimToken(),
+                "generation".equals(variant) ? 0 : 7);
+
+        assertThatThrownBy(() -> client.requireRefundAccepted(
+                "command".equals(variant) ? null : command,
+                "attempt".equals(variant)
+                        ? null
+                        : SUCCESSFUL_CAPTURE_ATTEMPT))
+                .isInstanceOfSatisfying(PaymentException.class, error -> {
+                    assertThat(error.status()).isEqualTo(400);
+                    assertThat(error.code()).isEqualTo("VALIDATION_ERROR");
+                });
+
+        verifyNoInteractions(http);
+    }
+
+    /*
+     * Component fixture only: this sets Spring transaction context,
+     * not a real PostgreSQL transaction or owner lock.
+     */
+    private static PaymentOrderGateClient.AcceptedDecision invokeRefund(
+            PaymentOrderGateClient gate) {
+
+        boolean previous =
+                org.springframework.transaction.support
+                        .TransactionSynchronizationManager
+                        .isActualTransactionActive();
+
+        try {
+            org.springframework.transaction.support
+                    .TransactionSynchronizationManager
+                    .setActualTransactionActive(true);
+
+            return gate.requireRefundAccepted(
+                    REFUND_COMMAND,
+                    SUCCESSFUL_CAPTURE_ATTEMPT);
+        } finally {
+            org.springframework.transaction.support
+                    .TransactionSynchronizationManager
+                    .setActualTransactionActive(previous);
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    private void stubRefundDecision(String variant) {
+        when(http.sendAsync(
+                any(HttpRequest.class),
+                any(HttpResponse.BodyHandler.class)))
+                .thenAnswer(call -> {
+                    HttpRequest request = call.getArgument(0);
+
+                    var body = new ObjectMapper()
+                            .readTree(readBody(request));
+
+                    String valid = ACCEPTED.replace(
+                            INVOCATION_ID.toString(),
+                            body.path("invocationId").asText());
+
+                    String responseBody = switch (variant) {
+                        case "denied" -> valid
+                                .replace("ACCEPTED", "DENIED")
+                                .replace("null", "\"STALE_GENERATION\"");
+                        case "invocation" -> valid.replace(
+                                body.path("invocationId").asText(),
+                                UUID.randomUUID().toString());
+                        case "generation" -> valid.replace(
+                                "\"generation\":7",
+                                "\"generation\":8");
+                        case "malformed" -> "{invalid";
+                        case "duplicate" -> valid.replace(
+                                "\"generation\":7",
+                                "\"generation\":7,\"generation\":7");
+                        case "extra" -> valid.replace(
+                                "\"generation\":7",
+                                "\"generation\":7,\"extra\":true");
+                        case "trailing" -> valid + "{}";
+                        default -> valid;
+                    };
+
+                    HttpResponse<byte[]> response =
+                            mock(HttpResponse.class);
+
+                    when(response.statusCode()).thenReturn(
+                            "http404".equals(variant) ? 404 : 200);
+
+                    when(response.body()).thenReturn(
+                            responseBody.getBytes(StandardCharsets.UTF_8));
+
+                    return CompletableFuture.completedFuture(response);
+                });
+    }
+
     private PaymentOrderGateClient client(Duration timeout) {
         return new PaymentOrderGateClient(http, "https://order.example", TOKEN, timeout);
     }

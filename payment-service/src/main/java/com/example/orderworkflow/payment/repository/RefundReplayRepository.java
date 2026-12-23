@@ -5,6 +5,7 @@ import com.example.orderworkflow.payment.service.PaymentException;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import java.util.Optional;
 import java.util.UUID;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Repository;
@@ -44,12 +45,14 @@ public class RefundReplayRepository {
                     AND j.command_id = r.command_id AND j.intent_id = r.intent_id
                     AND j.request_hash = r.payload_hash AND j.hash_schema_version = r.hash_schema_version
                     AND j.final_status = r.status
+                    AND j.owner_service = 'payment-service'
                 WHERE o.order_id = ? AND o.owner_principal_id = ? AND o.obligation_id = ?
                     AND a.attempt_id = ? AND a.payment_id = ? AND a.status = 'SUCCEEDED' AND a.debit_evidence = 'POSTED'
                     AND r.status IN ('SUCCEEDED','FAILED') AND r.hash_schema_version = 'canonical-v1'
                     AND (r.status = 'FAILED' OR EXISTS (
                         SELECT 1 FROM payment_ledger credit WHERE credit.refund_id = r.refund_id
                           AND credit.obligation_id = r.obligation_id AND credit.direction = 'CREDIT'
+                          AND credit.account_id=o.account_id AND credit.amount=r.amount AND credit.currency=r.currency
                           AND credit.operation_key = r.idempotency_key AND credit.status = 'POSTED'))
                     AND r.idempotency_key = ? AND r.command_id = ? AND r.intent_id = ?
                     AND r.payload_hash = ? AND r.reason = ?
@@ -69,6 +72,49 @@ public class RefundReplayRepository {
         }, identity.orderId(), verifiedOwner, obligationId, successfulAttemptId, identity.paymentId(),
                 identity.idempotencyKey(), identity.commandId(), identity.intentId(), identity.payloadHash(),
                 identity.reason().name()).stream().findFirst().orElseThrow(RefundReplayRepository::unbound);
+    }
+
+    /**
+     * Absence is not authorization. The runtime must repeat this
+     * classification under the destination writer locks before Gate.
+     */
+    @Transactional(readOnly = true)
+    public Optional<JsonNode> findReplay(
+            CanonicalRefundIdentity identity,
+            RefundCaptureBindingRepository.Binding binding) {
+
+        if (binding == null) {
+            throw unbound();
+        }
+
+        Integer count = jdbc.queryForObject("""
+                SELECT count(*)
+                FROM refund_obligations
+                WHERE obligation_id = ?
+                   OR successful_attempt_id = ?
+                   OR idempotency_key = ?
+                   OR command_id = ?
+                   OR intent_id = ?
+                """, Integer.class,
+                binding.obligationId(),
+                binding.successfulAttemptId(),
+                identity.idempotencyKey(),
+                identity.commandId(),
+                identity.intentId());
+
+        if (count == null || count > 1) {
+            throw unbound();
+        }
+
+        if (count == 0) {
+            return Optional.empty();
+        }
+
+        return Optional.of(findExactFinal(
+                identity,
+                binding.ownerPrincipalId(),
+                binding.obligationId(),
+                binding.successfulAttemptId()));
     }
 
     private static PaymentException unbound() {
