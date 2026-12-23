@@ -152,13 +152,16 @@ final class Hp2Runtime {
     // VFS duplicates the entire root filesystem per container. Keep separate initdb,
     // postmasters, roles, sockets and ports in one disposable namespace on this profile.
     static void clusters(PostgreSQLContainer<?> pg, Map<String, String> env) throws Exception {
-        pg.withExposedPorts(5432, 5433, 5434, 5435).withCreateContainerCmdModifier(cmd ->
+        // Payment checks inet_server_port()=5432 independently of the mapped host port.
+        String paymentDb = "gate_payment_" + secret().replace("-", "");
+        pg.withDatabaseName(paymentDb).withExposedPorts(5432, 5433, 5434, 5435).withCreateContainerCmdModifier(cmd ->
                 cmd.getHostConfig().withPortBindings(bind(5432), bind(5433), bind(5434), bind(5435)));
         pg.start();
         for (int number = 5432; number <= 5435; number++) {
-            String service = List.of("order", "inventory", "payment", "notification").get(number - 5432);
+            String service = List.of("payment", "inventory", "order", "notification").get(number - 5432);
             String name = switch (service) {
                 case "order" -> "test";
+                case "payment" -> paymentDb;
                 case "notification" -> "notification_db";
                 default -> "gate_" + service + "_" + secret().replace("-", "");
             };
@@ -199,7 +202,7 @@ final class Hp2Runtime {
             env.put(prefix + "PIN", parts[1]);
             env.put(prefix + "DATABASE", name);
             database(env, prefix);
-            if (number == 5432) {
+            if (service.equals("order")) {
                 env.put("SPRING_DATASOURCE_URL", url);
                 env.put("SPRING_DATASOURCE_USERNAME", login);
                 env.put("SPRING_DATASOURCE_PASSWORD", parts[0]);
