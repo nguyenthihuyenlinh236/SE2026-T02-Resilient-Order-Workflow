@@ -167,6 +167,97 @@ class PaymentEvidenceDeliveryMigrationTests {
         assertThat(jdbc.queryForObject("SELECT count(*) FROM payment_proof_versions", Integer.class)).isEqualTo(2);
     }
 
+    @Test
+    void upgradeToV013PreservesCaptureHistory() {
+        migrations().target("012").load().migrate();
+        UUID journal = seedProof("B2-UPGRADE");
+        insertPending(journal, "b2-upgrade");
+
+        var journalBefore = jdbc.queryForMap(
+                "SELECT * FROM operation_journal WHERE journal_id=?", journal);
+        var proofBefore = jdbc.queryForMap(
+                "SELECT * FROM payment_journal_proof_history WHERE journal_id=?", journal);
+        var versionsBefore = jdbc.queryForList(
+                "SELECT * FROM payment_proof_versions ORDER BY evidence_id");
+        var deliveryBefore = jdbc.queryForMap(
+                "SELECT * FROM payment_evidence_delivery WHERE journal_id=?", journal);
+
+        assertThat(migrations().target("013").load().migrate()
+                .migrationsExecuted).isOne();
+
+        assertThat(jdbc.queryForMap(
+                "SELECT * FROM operation_journal WHERE journal_id=?", journal))
+                .isEqualTo(journalBefore);
+        assertThat(jdbc.queryForMap(
+                "SELECT * FROM payment_journal_proof_history WHERE journal_id=?", journal))
+                .isEqualTo(proofBefore);
+        assertThat(jdbc.queryForList(
+                "SELECT * FROM payment_proof_versions ORDER BY evidence_id"))
+                .isEqualTo(versionsBefore);
+        assertThat(jdbc.queryForMap(
+                "SELECT * FROM payment_evidence_delivery WHERE journal_id=?", journal))
+                .isEqualTo(deliveryBefore);
+
+        migrations().target("013").load().validate();
+        seedProof("B2-AFTER-UPGRADE");
+        assertThat(jdbc.queryForObject(
+                "SELECT count(*) FROM payment_proof_versions", Integer.class))
+                .isEqualTo(2);
+    }
+
+    @Test
+    void freshV013PreservesOperationAndAppendOnlyGuards() {
+        migrations().target("013").load().migrate();
+
+        String definition = jdbc.queryForObject("""
+                SELECT pg_get_constraintdef(oid)
+                FROM pg_constraint
+                WHERE conrelid = 'payment_journal_proof_history'::regclass
+                  AND conname = 'payment_journal_proof_history_operation_check'
+                """, String.class);
+
+        assertThat(definition).contains("'CAPTURE'", "'REFUND'");
+
+        UUID journal = seedProof("B2-FRESH");
+
+        assertSqlState("23514", () -> jdbc.update(
+                "UPDATE payment_journal_proof_history SET operation='REFUND' WHERE journal_id=?",
+                journal));
+        assertSqlState("23514", () -> jdbc.update(
+                "DELETE FROM payment_journal_proof_history WHERE journal_id=?",
+                journal));
+        var proofBefore = jdbc.queryForMap(
+                "SELECT * FROM payment_journal_proof_history WHERE journal_id=?", journal);
+        var versionsBefore = jdbc.queryForList(
+                "SELECT * FROM payment_proof_versions ORDER BY evidence_id");
+
+        assertThatThrownBy(() -> jdbc.execute(
+                "TRUNCATE payment_journal_proof_history"))
+                .rootCause().isInstanceOfSatisfying(SQLException.class, error -> {
+                    assertThat(error.getSQLState()).isEqualTo("0A000");
+                    assertThat(error.getMessage()).contains("foreign key");
+                });
+
+        assertThatThrownBy(() -> jdbc.execute(
+                "TRUNCATE payment_journal_proof_history CASCADE"))
+                .rootCause().isInstanceOfSatisfying(SQLException.class, error -> {
+                    assertThat(error.getSQLState()).isEqualTo("23514");
+                    assertThat(error.getMessage()).contains("Payment history is append-only");
+                });
+
+        assertThat(jdbc.queryForMap(
+                "SELECT * FROM payment_journal_proof_history WHERE journal_id=?", journal))
+                .isEqualTo(proofBefore);
+        assertThat(jdbc.queryForList(
+                "SELECT * FROM payment_proof_versions ORDER BY evidence_id"))
+                .isEqualTo(versionsBefore);
+
+        assertThat(jdbc.queryForObject(
+                "SELECT count(*) FROM payment_proof_versions", Integer.class))
+                .isOne();
+    }
+
+
     private FluentConfiguration migrations() {
         return Flyway.configure().dataSource(database).defaultSchema(schema);
     }
