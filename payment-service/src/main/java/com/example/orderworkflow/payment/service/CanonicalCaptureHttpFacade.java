@@ -47,7 +47,7 @@ public final class CanonicalCaptureHttpFacade {
             org.springframework.beans.factory.config.ConfigurableListableBeanFactory beans) {
         this(transactions, replay, capture, configuredCohort,
                 authorityOrigin, authorityToken, connectTimeoutMs,
-                verifiedDemo(env, db, jdbc, transactions, beans));
+                verifiedDemo(env, db, jdbc, transactions, beans, replay, capture));
     }
 
     private CanonicalCaptureHttpFacade(PlatformTransactionManager transactions,
@@ -81,7 +81,9 @@ public final class CanonicalCaptureHttpFacade {
             javax.sql.DataSource db,
             org.springframework.jdbc.core.JdbcTemplate jdbc,
             PlatformTransactionManager transactions,
-            org.springframework.beans.factory.config.ConfigurableListableBeanFactory beans) {
+            org.springframework.beans.factory.config.ConfigurableListableBeanFactory beans,
+            CanonicalCaptureReplayRepository replay,
+            CanonicalCaptureService capture) {
         if (!PaymentEvidenceSchedulerConfiguration.dynamicEnabled(env)) {
             if (db instanceof PaymentEvidenceSchedulerConfiguration.DynamicFixtureDatabase) {
                 throw new IllegalStateException("Dynamic Capture requires explicit opt-in");
@@ -103,6 +105,15 @@ public final class CanonicalCaptureHttpFacade {
         }
 
         dynamic.verifyTarget(env);
+
+        var sender = beans.getBean(PaymentEvidenceSender.class);
+
+        PaymentEvidenceSchedulerConfiguration.verifyWiring(
+                sender, jdbc, transactions, db);
+
+        PaymentEvidenceSchedulerConfiguration.verifyCaptureWiring(
+                capture, replay, sender, jdbc);
+
         return dynamic.capability();
     }
 

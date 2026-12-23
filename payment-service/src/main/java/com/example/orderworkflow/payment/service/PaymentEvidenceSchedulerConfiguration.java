@@ -172,6 +172,31 @@ class PaymentEvidenceSchedulerConfiguration {
         }
     }
 
+    static void verifyCaptureWiring(
+            CanonicalCaptureService capture,
+            com.example.orderworkflow.payment.repository.CanonicalCaptureReplayRepository replay,
+            PaymentEvidenceSender sender, JdbcTemplate jdbc) {
+
+        Object target = AopProxyUtils.getSingletonTarget(capture);
+        require(target != null
+                && target.getClass() == CanonicalCaptureService.class);
+
+        require(field(target, "journal") == replay);
+
+        verifyRepository(replay,
+                com.example.orderworkflow.payment.repository.CanonicalCaptureReplayRepository.class,
+                jdbc);
+
+        Object effects = field(target, "effects");
+        Object proofs = verifyRepository(
+                effects, PaymentEffectRepository.class, jdbc);
+
+        require(sender.getClass() == PaymentEvidenceSender.class);
+        require(field(sender, "proofs") == effects);
+        require(java.util.Set.of().equals(
+                field(proofs, "captureDeliveryCohort")));
+    }
+
     private static Object verifyRepository(Object proxy, Class<?> type, JdbcTemplate jdbc) {
         Object target = AopProxyUtils.getSingletonTarget(proxy);
         require(target != null && target.getClass() == type && field(target, "jdbc") == jdbc);

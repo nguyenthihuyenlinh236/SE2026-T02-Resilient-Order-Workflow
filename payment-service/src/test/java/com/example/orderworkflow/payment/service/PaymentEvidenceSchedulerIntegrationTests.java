@@ -335,6 +335,79 @@ class PaymentEvidenceSchedulerIntegrationTests {
 
             valid.verifyTarget(env);
 
+            jdbc.update("""
+                    INSERT INTO mock_accounts
+                    VALUES ('ACCT-1', 'OWNER-1', 'VND', 250, 0)
+                    """);
+
+            String[] bootArgs = {
+                    "--spring.profiles.active=payment-evidence-it",
+                    "--server.port=0",
+                    "--server.ssl.enabled=false",
+                    "--spring.flyway.enabled=false",
+                    "--spring.sql.init.mode=never",
+                    "--spring.datasource.url=jdbc:postgresql://127.0.0.1:"
+                            + port + "/" + DB,
+                    "--spring.datasource.username=" + LOGIN,
+                    "--payment.capture.http.demo-admission-enabled=true",
+                    "--payment.capture.http.fixture-cohort=",
+                    "--payment.capture.http.authority-origin=https://127.0.0.1:8443",
+                    "--payment.evidence-delivery.scheduler.enabled=true",
+                    "--payment.evidence-delivery.fixture-sender-enabled=true",
+                    "--payment.evidence-delivery.fixture-enqueue-enabled=true",
+                    "--payment.evidence-delivery.fixture-capture-cohort=",
+                    "--payment.evidence-delivery.order-origin=https://127.0.0.1:8443",
+                    "--payment.evidence-delivery.ssl-bundle=fixture",
+                    "--spring.ssl.bundle.pem.fixture.reload-on-update=false",
+                    "--ORDER_INTERNAL_PAYMENT_TOKEN=" + "a".repeat(43)
+            };
+
+            for (int restart = 0; restart < 2; restart++) {
+                var app = new org.springframework.boot.SpringApplication(
+                        com.example.orderworkflow.payment.PaymentServiceApplication.class);
+
+                app.addInitializers(ctx ->
+                        ctx.getBeanFactory().registerSingleton(
+                                "dataSource", valid));
+
+                try (var context = app.run(bootArgs)) {
+                    assertThat(context.getBean(javax.sql.DataSource.class))
+                            .isSameAs(valid);
+
+                    assertThat(context.getBean(JdbcTemplate.class)
+                            .getDataSource()).isSameAs(valid);
+
+                    var facade = context.getBean(
+                            CanonicalCaptureHttpFacade.class);
+
+                    var capabilityField =
+                            org.springframework.util.ReflectionUtils.findField(
+                                    CanonicalCaptureHttpFacade.class, "demo");
+
+                    org.springframework.util.ReflectionUtils.makeAccessible(
+                            capabilityField);
+
+                    assertThat(org.springframework.util.ReflectionUtils.getField(
+                            capabilityField, facade))
+                            .isSameAs(valid.capability());
+
+                    assertThat(context.getBean(PaymentEvidenceScheduler.class))
+                            .isNotNull();
+
+                    valid.verifySession();
+
+                    assertThat(jdbc.queryForObject(
+                            "SELECT balance FROM mock_accounts",
+                            java.math.BigDecimal.class))
+                            .isEqualByComparingTo("250.00");
+
+                    System.out.println(
+                            "DYNAMIC_BOOT_GRAPH_VERIFIED cycle=" + restart);
+                }
+
+                valid.verifySession();
+            }
+
             assertThat(jdbc.queryForObject(
                     "SELECT count(*) FROM payment_demo_sessions",
                     Integer.class)).isOne();
