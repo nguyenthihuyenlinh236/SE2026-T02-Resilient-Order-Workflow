@@ -3244,7 +3244,42 @@ class OrderGateAuthorityIntegrationTests {
         return capture(f, false);
     }
 
+    @Test
+    void committedCaptureDiscovery() throws Exception {
+        var f = order();
+        var c = capture(f, true, true);
+        var id = step(c.intent());
+        assertThat(ClosureDiscoveryProbe.lane(jdbc, id)).isNull();
+        send(id, f.claim());
+        assertThat(ClosureDiscoveryProbe.lane(jdbc, id)).isNull();
+        jdbc.update("UPDATE orders SET expire_at=clock_timestamp() WHERE order_id=?", f.orderId());
+        assertThat(jdbc.queryForObject("SELECT status FROM payment_attempts WHERE attempt_id=?",
+                String.class, c.attempt())).isEqualTo("NOT_STARTED");
+        assertThat(ClosureDiscoveryProbe.lane(jdbc, id)).isEqualTo("ADMIT");
+        assertThat(machine.claimExpired(f.orderId(), f.claim().token(), f.claim().generation())).isNull();
+        for (var status : java.util.List.of("IN_PROGRESS", "UNKNOWN")) {
+            jdbc.update("UPDATE payment_attempts SET status=? WHERE attempt_id=?", status, c.attempt());
+            assertThat(ClosureDiscoveryProbe.lane(jdbc, id)).isEqualTo(status.equals("UNKNOWN") ? "ADMIT" : null);
+        }
+        assertThat(sagas.findAttempts(id)).hasSize(1);
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM outbox_events WHERE aggregate_id=?",
+                Integer.class, f.orderId())).isZero();
+    }
+
+    @Test
+    void pristineCaptureExcluded() throws Exception {
+        var f = order();
+        var id = step(capture(f, true, true).intent());
+        jdbc.update("UPDATE orders SET expire_at=clock_timestamp() WHERE order_id=?", f.orderId());
+        assertThat(ClosureDiscoveryProbe.lane(jdbc, id)).isNull();
+        assertThat(sagas.findAttempts(id)).isEmpty();
+    }
+
     private Capture capture(Fixture f, boolean canonical) throws Exception {
+        return capture(f, canonical, false);
+    }
+
+    private Capture capture(Fixture f, boolean canonical, boolean paymentKey) throws Exception {
         var reserve = intent(f, f.claim(), "RESERVE", Map.of("reservationId", f.reservation()));
         assertThat(persistence.recordVerifiedEvidence(f.orderId(), new Evidence(UUID.randomUUID(), reserve.id(),
                 reserve.commandId(), null, f.reservation(), INVENTORY, "RESERVE", f.reservation(), "1", "RESERVED",
@@ -3254,6 +3289,8 @@ class OrderGateAuthorityIntegrationTests {
         var payload = Map.of("attemptId", attempt.toString(), "obligationId", obligation.toString(),
                 "ownerPrincipalId", f.owner(), "amount", "100.00", "currency", "VND");
         var capture = canonical ? canonicalIntent(f, "CAPTURE", payload) : newIntent(f, "CAPTURE", payload);
+        if (paymentKey) capture = new Intent(capture.id(), "CAPTURE", capture.commandId(),
+                "payment:capture:" + obligation + ":" + attempt + ":v1", capture.payload(), capture.hash(), "canonical-v1");
         assertThat(persistence.insertCaptureAttempt(f.orderId(), f.claim().token(), f.claim().generation(),
                 obligation, null, attempt, capture)).isTrue();
         return new Capture(capture, attempt, obligation);
