@@ -15,6 +15,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.UUID;
 import javax.sql.DataSource;
 import org.flywaydb.core.Flyway;
 import org.junit.jupiter.api.BeforeAll;
@@ -233,6 +234,131 @@ class PaymentEvidenceSchedulerIntegrationTests {
         assertThat(destroyedAfterDrain).isTrue();
         thread.get().join(2000);
         assertThat(thread.get().isAlive()).isFalse();
+    }
+
+    @Test
+    void refundQueueAdmissionValidatesCommittedProof() {
+        try (var isolated = new PostgreSQLContainer<>("postgres:16-alpine")
+                .withDatabaseName(DB).withUsername(LOGIN)
+                .withPassword(PG.getPassword())) {
+
+            isolated.start();
+
+            var probe = new JdbcTemplate(new DriverManagerDataSource(
+                    isolated.getJdbcUrl(), LOGIN, PG.getPassword()));
+
+            probe.execute("REVOKE CONNECT ON DATABASE " + DB + " FROM PUBLIC");
+
+            var pinned = pinned(
+                    isolated.getFirstMappedPort(),
+                    probe.queryForObject(
+                            "SELECT system_identifier::text FROM pg_control_system()",
+                            String.class),
+                    probe.queryForObject(
+                            "SELECT oid FROM pg_database WHERE datname=current_database()",
+                            Long.class),
+                    probe.queryForObject(
+                            "SELECT oid FROM pg_roles WHERE rolname=current_user",
+                            Long.class));
+
+            var jdbc = new JdbcTemplate(pinned);
+
+            Flyway.configure().dataSource(pinned).load().migrate();
+
+            jdbc.execute("COMMENT ON DATABASE " + DB
+                    + " IS 'payment-evidence-it:" + MARKER + ":" + PAIR + "'");
+
+            var tx = new org.springframework.transaction.support.TransactionTemplate(
+                    new JdbcTransactionManager(pinned));
+
+            var mode = new PaymentWriteModeRepository(jdbc);
+            var effects = new PaymentEffectRepository(jdbc, mode);
+
+            tx.executeWithoutResult(s -> mode.cutOverToCanonical());
+
+            jdbc.update("INSERT INTO mock_accounts VALUES ('ACCT-1', 'OWNER-1', 'VND', 200, 0)");
+
+            String orderId = PAIR.split(":", 2)[0];
+            UUID attempt = UUID.fromString(PAIR.split(":", 2)[1]);
+            UUID obligation = UUID.randomUUID();
+
+        var capture = new CanonicalCaptureCommand(
+                UUID.randomUUID(), "trace", UUID.randomUUID(), UUID.randomUUID(),
+                1, "a".repeat(64), orderId, obligation, attempt,
+                "OWNER-1", "100.00", "VND",
+                "payment:capture:" + obligation + ":" + attempt + ":v1");
+
+        String payment = tx.execute(s -> {
+            var grant = new PaymentEffectRepository.Invocation(
+                    capture.commandId(), capture.intentId(), "TX-CAPTURE", 1);
+
+            String id = effects.prepareCapture(
+                    capture, "OWNER-1", capture.payloadHash(), 1, grant);
+
+            assertThat(effects.postCapture(
+                    orderId, obligation, "OWNER-1", attempt, grant))
+                    .isEqualTo("SUCCEEDED");
+
+            effects.saveCaptureProof(capture, grant);
+            return id;
+        });
+
+        var captureBefore = jdbc.queryForList(
+                "SELECT * FROM payment_journal_proof_history WHERE operation='CAPTURE'");
+
+        var refund = new CanonicalRefundIdentity(
+                orderId, payment, CanonicalRefundIdentity.Reason.ORDER_FAILED,
+                UUID.randomUUID(), UUID.randomUUID());
+
+
+
+            var deliveryEffects = new PaymentEffectRepository(
+                    jdbc, mode, true, PAIR);
+
+            tx.executeWithoutResult(s -> {
+                var grant = new PaymentEffectRepository.Invocation(
+                        refund.commandId(), refund.intentId(), "TX-REFUND", 1);
+
+                var prepared = effects.prepareRefund(
+                        refund, obligation, "OWNER-1");
+
+                effects.postRefund(
+                        orderId, obligation, "OWNER-1",
+                        prepared.refundId(), grant);
+
+                effects.saveRefundProof(
+                        refund, obligation, attempt, grant);
+
+                deliveryEffects.enqueueRefundEvidence(
+                        refund, attempt, "trace");
+            });
+
+            assertThat(jdbc.queryForObject("""
+                    SELECT count(*) FROM payment_evidence_delivery
+                    WHERE state = 'PENDING'
+                    """, Integer.class)).isOne();
+
+            pinned.verifyQueue(deliveryEffects);
+
+            // A mismatched repository cohort must fail admission.
+            assertThatThrownBy(() -> pinned.verifyQueue(effects))
+                    .isInstanceOf(IllegalStateException.class);
+
+            // Corrupt history only in this disposable test database.
+            jdbc.execute("""
+                    ALTER TABLE payment_journal_proof_history
+                    DISABLE TRIGGER payment_journal_proof_history_append_only
+                    """);
+
+            jdbc.update("""
+                    UPDATE payment_journal_proof_history
+                    SET evidence_hash = repeat('c', 64)
+                    WHERE operation = 'REFUND'
+                    """);
+
+            assertThatThrownBy(() -> pinned.verifyQueue(deliveryEffects))
+                    .isInstanceOf(IllegalStateException.class);
+        }
     }
 
     /** Test classpath only. The parent passes its private container identity via an anonymous pipe. */

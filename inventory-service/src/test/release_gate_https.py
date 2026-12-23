@@ -356,6 +356,39 @@ class ReleaseFixture(Fixture):
         after = self.snapshot()
         decisions = len(self.decisions)
 
+        replay_requests = self.gate_requests
+        release_proof = self.read_proof(body, "RELEASE")
+
+        require(release_proof["result"] == result
+                and release_proof["commandKey"] == key
+                and release_proof["resourceVersion"] == 1
+                and release_proof["commandPayloadHash"] == body["payloadHash"],
+                "Invalid RELEASE proof before replay campaign")
+
+        for replay_number in range(1, 11):
+            require(self.post(path, key, body) == (200, result),
+                    f"RELEASE replay {replay_number}: response changed")
+
+            require(self.read_proof(body, "RELEASE") == release_proof,
+                    f"RELEASE replay {replay_number}: proof changed")
+
+            require(self.read_proof(reserve, "RESERVE") == reserve_proof,
+                    f"RELEASE replay {replay_number}: Reserve proof changed")
+
+            require(self.snapshot() == after,
+                    f"RELEASE replay {replay_number}: Inventory mutated")
+
+            require(self.gate_requests == replay_requests
+                    and len(self.decisions) == decisions,
+                    f"RELEASE replay {replay_number}: unexpected Gate call")
+
+            print(f"PASS canonical RELEASE replay {replay_number}/10",
+                  flush=True)
+
+        print("PASS canonical RELEASE 10/10 immutable replays, "
+              "zero additional Gate requests/decisions, "
+              "unchanged Inventory and historical proofs", flush=True)
+
         require(self.post(
             path, key,
             dict(body, generation=8, claimToken=uid())
