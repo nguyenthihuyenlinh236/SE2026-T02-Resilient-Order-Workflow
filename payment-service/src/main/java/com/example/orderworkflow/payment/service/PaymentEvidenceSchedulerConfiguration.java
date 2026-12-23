@@ -188,10 +188,16 @@ class PaymentEvidenceSchedulerConfiguration {
                 try (var rows = query.executeQuery("""
                         SELECT CASE WHEN d.journal_id IS NOT NULL THEN j.response_snapshot->>'orderId'
                                     ELSE b.order_id END,
-                               CASE WHEN d.journal_id IS NOT NULL THEN j.response_snapshot->>'attemptId'
-                                    ELSE b.attempt_id::text END, d.closure_original_intent_id, d.closure_resource_version, p.command_id
+                               CASE WHEN j.operation='REFUND' THEN rp.attempt_id::text
+                                    WHEN d.journal_id IS NOT NULL THEN j.response_snapshot->>'attemptId'
+                                    ELSE b.attempt_id::text END,
+                               d.closure_original_intent_id, d.closure_resource_version, p.command_id,
+                               j.operation, rp.intent_id, rp.resource_version, rp.command_id
                         FROM payment_evidence_delivery d LEFT JOIN operation_journal j
-                          ON j.journal_id=d.journal_id AND j.operation='CAPTURE'
+                          ON j.journal_id=d.journal_id AND j.operation IN ('CAPTURE','REFUND')
+                        LEFT JOIN payment_journal_proof_history rp
+                          ON rp.journal_id=j.journal_id AND rp.operation='REFUND'
+                          AND rp.intent_id=j.intent_id AND rp.command_id=j.command_id
                         LEFT JOIN payment_closure_proof_history p ON p.intent_id=d.closure_original_intent_id
                           AND p.resource_version=d.closure_resource_version
                         LEFT JOIN payment_closure_decisions c ON c.original_intent_id=p.intent_id
@@ -206,6 +212,17 @@ class PaymentEvidenceSchedulerConfiguration {
                         """)) {
                     while (rows.next()) {
                         require(rows.getString(1) != null && cohort.contains(rows.getString(1) + ":" + rows.getString(2)));
+                        if ("REFUND".equals(rows.getString(6))) {
+                            require(rows.getObject(7, UUID.class) != null
+                                    && rows.getBigDecimal(8) != null
+                                    && rows.getObject(9, UUID.class) != null);
+
+                            require(proofs.findRefundDeliveryEnvelope(
+                                    rows.getObject(7, UUID.class),
+                                    rows.getBigDecimal(8).toBigIntegerExact(),
+                                    rows.getObject(9, UUID.class)).isPresent());
+                        }
+
                         UUID intent = rows.getObject(3, UUID.class);
                         if (intent != null) {
                             require(proofs.findClosureDeliveryEnvelope(intent, rows.getBigDecimal(4).toBigIntegerExact(),

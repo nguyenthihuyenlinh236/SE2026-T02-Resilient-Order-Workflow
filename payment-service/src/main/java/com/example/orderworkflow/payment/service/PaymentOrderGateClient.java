@@ -78,7 +78,7 @@ public class PaymentOrderGateClient {
 
     void requireAccepted(CanonicalCaptureCommand command, UUID invocationId, UUID targetTransactionId,
             Duration remaining) {
-        send(new GateCall(command.orderId(), command.intentId(), command.commandId(), command.attemptId(),
+        send(new GateCall("CAPTURE", command.orderId(), command.intentId(), command.commandId(), command.attemptId(),
                 command.payloadHash(), command.claimToken(), command.generation(), command.correlationId(),
                 null), invocationId, targetTransactionId, remaining);
     }
@@ -86,7 +86,7 @@ public class PaymentOrderGateClient {
     public record AcceptedDecision(UUID invocationId, UUID targetTransactionId, UUID decisionId,
             Instant decidedAt, long generation) {}
 
-    private record GateCall(String orderId, UUID intentId, UUID commandId, UUID attemptId, String payloadHash,
+    private record GateCall(String operation, String orderId, UUID intentId, UUID commandId, UUID attemptId, String payloadHash,
             UUID claimToken, long generation, String correlationId, String closureHash) {}
 
     /** One call per new target transaction under the owner lock, after authentication and local binding checks. */
@@ -111,9 +111,71 @@ public class PaymentOrderGateClient {
                 if (transactionRemaining.compareTo(remaining) < 0) remaining = transactionRemaining;
             }
         }
-        return send(new GateCall(orderId, closureIntentId, closureCommandId, originalAttemptId,
+        return send(new GateCall("CLOSURE", orderId, closureIntentId, closureCommandId, originalAttemptId,
                 originalHash, claimToken, generation, correlationId, closureHash),
                 UUID.randomUUID(), UUID.randomUUID(), remaining);
+    }
+
+    /**
+     * Refund uses the verified successful Capture Attempt.
+     * Invocation identifiers belong to the current owner transaction.
+     */
+    public AcceptedDecision requireRefundAccepted(
+            CanonicalRefundCommand command,
+            UUID successfulAttemptId) {
+
+        if (command == null || command.identity() == null
+                || successfulAttemptId == null
+                || command.claimToken() == null
+                || command.generation() < 1
+                || command.correlationId() == null
+                || !command.correlationId().matches("[!-~]{1,128}")) {
+            throw new PaymentException(
+                    400, "VALIDATION_ERROR",
+                    "Invalid Refund Gate binding");
+        }
+
+        if (!org.springframework.transaction.support
+                .TransactionSynchronizationManager
+                .isActualTransactionActive()) {
+            throw new IllegalStateException(
+                    "Refund Gate requires an active owner transaction");
+        }
+
+        Duration remaining = timeout;
+
+        for (Object resource : org.springframework.transaction.support
+                .TransactionSynchronizationManager
+                .getResourceMap().values()) {
+
+            if (resource instanceof org.springframework.jdbc.datasource
+                    .ConnectionHolder holder && holder.hasTimeout()) {
+
+                Duration transactionRemaining =
+                        Duration.ofMillis(holder.getTimeToLiveInMillis());
+
+                if (transactionRemaining.compareTo(remaining) < 0) {
+                    remaining = transactionRemaining;
+                }
+            }
+        }
+
+        var identity = command.identity();
+
+        return send(new GateCall(
+                "REFUND",
+                identity.orderId(),
+                identity.intentId(),
+                identity.commandId(),
+                successfulAttemptId,
+                identity.payloadHash(),
+                command.claimToken(),
+                command.generation(),
+                command.correlationId(),
+                null),
+                UUID.randomUUID(),
+                UUID.randomUUID(),
+                remaining);
     }
 
     private AcceptedDecision send(GateCall command, UUID invocationId, UUID targetTransactionId, Duration remaining) {
@@ -125,7 +187,7 @@ public class PaymentOrderGateClient {
                 .put("invocationId", invocationId.toString())
                 .put("orderId", command.orderId())
                 .put("intentId", command.intentId().toString())
-                .put("operation", command.closureHash() == null ? "CAPTURE" : "CLOSURE")
+                .put("operation", command.operation())
                 .put("commandId", command.commandId().toString())
                 .put("targetTransactionId", targetTransactionId.toString())
                 .put("attemptId", command.attemptId().toString())

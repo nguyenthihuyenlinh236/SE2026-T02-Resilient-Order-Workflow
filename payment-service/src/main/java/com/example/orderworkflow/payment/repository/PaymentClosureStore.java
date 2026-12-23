@@ -28,18 +28,9 @@ public class PaymentClosureStore {
     }
 
     public JsonNode append(Binding b, AcceptedDecision accepted, String status, String effectId) {
-        var prior = jdbc.queryForList("""
-                SELECT intent_id, command_id, attempt_id, resource_version FROM payment_proof_versions
-                WHERE intent_id=? OR attempt_id=? ORDER BY resource_version DESC
-                """, b.originalIntent(), b.attemptId());
-        for (var row : prior) {
-            if (!b.originalIntent().equals(row.get("intent_id")) || !b.originalCommand().equals(row.get("command_id"))
-                    || !b.attemptId().equals(row.get("attempt_id"))) {
-                throw new IllegalStateException("Closure proof stream identity mismatch");
-            }
-        }
-        BigInteger version = prior.isEmpty() ? BigInteger.ONE
-                : ((BigDecimal) prior.get(0).get("resource_version")).toBigIntegerExact().add(BigInteger.ONE);
+        BigInteger version = PaymentProofVersionAllocator.next(
+                jdbc, b.originalIntent(), b.originalCommand(),
+                b.attemptId(), "Closure proof stream identity mismatch");
         Timestamp now = jdbc.queryForObject("SELECT clock_timestamp()", Timestamp.class);
         Timestamp closed = "EFFECT_UNRESOLVED".equals(status) ? null : now;
         jdbc.update("""

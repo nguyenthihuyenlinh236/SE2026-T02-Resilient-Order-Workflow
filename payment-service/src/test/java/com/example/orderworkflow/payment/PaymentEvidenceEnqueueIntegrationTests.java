@@ -18,6 +18,12 @@ import com.example.orderworkflow.payment.repository.PaymentEvidenceDeliveryClaim
 import com.example.orderworkflow.payment.repository.PaymentEvidenceDeliveryClaims.Queue;
 import com.example.orderworkflow.payment.repository.PaymentEffectRepository;
 import com.example.orderworkflow.payment.repository.PaymentWriteModeRepository;
+import com.example.orderworkflow.payment.repository.RefundCaptureBindingRepository;
+import com.example.orderworkflow.payment.repository.RefundReplayRepository;
+import com.example.orderworkflow.payment.service.CanonicalRefundCommand;
+import com.example.orderworkflow.payment.service.CanonicalRefundHttpFacade;
+import com.example.orderworkflow.payment.service.CanonicalRefundIdentity;
+import com.example.orderworkflow.payment.service.RefundTransaction;
 import com.example.orderworkflow.payment.service.CanonicalCaptureCommand;
 import com.example.orderworkflow.payment.service.CanonicalCaptureService;
 import com.example.orderworkflow.payment.service.PaymentException;
@@ -943,6 +949,145 @@ class PaymentEvidenceEnqueueIntegrationTests {
         assertThat(jdbc.queryForObject(
                 "SELECT count(*) FROM payment_ledger", Integer.class)).isZero();
         return command;
+    }
+
+    private CanonicalRefundHttpFacade refundFacade(CanonicalCaptureCommand capture, String profile) {
+        var pair = cohort(capture);
+        var effects = transactional(new PaymentEffectRepository(jdbc, mode, true, pair), PaymentEffectRepository.class);
+        var bindings = new RefundCaptureBindingRepository(jdbc);
+        var replay = new RefundReplayRepository(jdbc, new ObjectMapper());
+        var writer = transactional(new RefundTransaction(effects, bindings, replay, gate), RefundTransaction.class);
+        var environment = new org.springframework.mock.env.MockEnvironment();
+        environment.setActiveProfiles(profile);
+        return new CanonicalRefundHttpFacade(bindings, replay, writer, environment, pair, pair);
+    }
+
+    private CanonicalRefundCommand refundCommand(CanonicalCaptureCommand capture) {
+        String payment = jdbc.queryForObject("SELECT payment_id FROM payment_attempts WHERE attempt_id=?",
+                String.class, capture.attemptId());
+        var identity = new CanonicalRefundIdentity(capture.orderId(), payment,
+                CanonicalRefundIdentity.Reason.ORDER_EXPIRED, UUID.randomUUID(), UUID.randomUUID());
+        return new CanonicalRefundCommand(identity, "trace", UUID.randomUUID(), 2);
+    }
+
+    private void allowRefund(CanonicalCaptureCommand capture) {
+        org.mockito.Mockito.when(gate.requireRefundAccepted(any(), eq(capture.attemptId()))).thenAnswer(call -> {
+            assertThat(org.springframework.transaction.support.TransactionSynchronizationManager
+                    .isActualTransactionActive()).isTrue();
+            // A second connection cannot acquire any of the financial locks during Gate.
+            try (var connection = jdbc.getDataSource().getConnection(); var statement = connection.createStatement()) {
+                for (String table : List.of("mock_accounts", "payment_obligations", "payment_attempts")) {
+                    try (var rows = statement.executeQuery("SELECT * FROM " + table + " FOR UPDATE SKIP LOCKED")) {
+                        assertThat(rows.next()).as(table).isFalse();
+                    }
+                }
+                try (var rows = statement.executeQuery("SELECT * FROM refund_obligations")) {
+                    assertThat(rows.next()).isFalse();
+                }
+            }
+            return new PaymentOrderGateClient.AcceptedDecision(UUID.randomUUID(), UUID.randomUUID(),
+                    UUID.randomUUID(), Instant.now(), 2);
+        });
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void concurrentRefundUnderOwnerLocks(boolean conflict) throws Exception {
+        var capture = enqueueCapture();
+        var command = refundCommand(capture);
+        var other = conflict ? refundCommand(capture) : command;
+        var facade = refundFacade(capture, "integration");
+        var disabled = refundFacade(capture, "production");
+        assertThatThrownBy(() -> disabled.refund(command)).isInstanceOfSatisfying(PaymentException.class,
+                error -> assertThat(error.status()).isEqualTo(503));
+        var history = jdbc.queryForMap("SELECT * FROM payment_journal_proof_history");
+        allowRefund(capture);
+        var start = new CyclicBarrier(2);
+        var pool = Executors.newFixedThreadPool(2);
+        try {
+            var results = List.of(command, other).stream().map(request -> pool.submit(() -> {
+                start.await(5, TimeUnit.SECONDS);
+                try {
+                    return facade.refund(request);
+                } catch (PaymentException ex) {
+                    assertThat(ex.status()).isEqualTo(409);
+                    assertThat(ex.code()).isEqualTo("IDEMPOTENCY_KEY_CONFLICT");
+                    return null;
+                }
+            })).toList();
+            var first = results.get(0).get(15, TimeUnit.SECONDS);
+            var second = results.get(1).get(15, TimeUnit.SECONDS);
+            if (conflict) assertThat((first == null) != (second == null)).isTrue();
+            else assertThat(first).isNotNull().isEqualTo(second);
+            var winner = first == null ? other : command;
+            var saved = disabled.refund(winner);
+            assertThat(saved).isEqualTo(first == null ? second : first);
+            assertThat(saved.size()).isEqualTo(10);
+            assertThat(saved.path("status").asText()).isEqualTo("SUCCEEDED");
+        } finally {
+            pool.shutdownNow();
+        }
+        verify(gate).requireRefundAccepted(any(), eq(capture.attemptId()));
+        assertThat(jdbc.queryForObject("SELECT balance FROM mock_accounts", java.math.BigDecimal.class))
+                .isEqualByComparingTo("175");
+        assertThat(jdbc.queryForList("SELECT direction FROM payment_ledger", String.class))
+                .containsExactlyInAnyOrder("DEBIT", "CREDIT");
+        assertThat(jdbc.queryForMap("SELECT * FROM payment_journal_proof_history WHERE operation='CAPTURE'"))
+                .isEqualTo(history);
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM payment_evidence_delivery", Integer.class)).isEqualTo(2);
+        assertThat(jdbc.queryForObject("SELECT resource_version FROM payment_journal_proof_history WHERE operation='REFUND'",
+                Integer.class)).isEqualTo(2);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"DENIED", "TIMEOUT", "payment_ledger", "operation_journal",
+            "payment_journal_proof_history", "payment_evidence_delivery"})
+    void refundFailureRollsBackAllWrites(String point) {
+        var capture = enqueueCapture();
+        var command = refundCommand(capture);
+        var facade = refundFacade(capture, "integration");
+        String before = snapshot();
+        if (point.equals("DENIED") || point.equals("TIMEOUT")) {
+            int status = point.equals("DENIED") ? 409 : 503;
+            doThrow(new PaymentException(status, point, "fixture")).when(gate).requireRefundAccepted(any(), any());
+            assertThatThrownBy(() -> facade.refund(command)).isInstanceOfSatisfying(PaymentException.class,
+                    error -> assertThat(error.status()).isEqualTo(status));
+        } else {
+            allowRefund(capture);
+            jdbc.execute("CREATE FUNCTION reject_write() RETURNS trigger LANGUAGE plpgsql AS $$ "
+                    + "BEGIN RAISE EXCEPTION 'rollback'; END $$");
+            jdbc.execute("CREATE TRIGGER deny BEFORE INSERT ON " + point + " FOR EACH ROW EXECUTE FUNCTION reject_write()");
+            assertThatThrownBy(() -> facade.refund(command)).isInstanceOf(org.springframework.dao.DataAccessException.class);
+        }
+        verify(gate).requireRefundAccepted(command, capture.attemptId());
+        assertThat(snapshot()).isEqualTo(before);
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM refund_obligations", Integer.class)).isZero();
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM payment_proof_versions", Integer.class)).isOne();
+    }
+
+    @Test
+    void isolatedFailedRefundRetainsDebitAndReplaysManualOutcome() {
+        var capture = enqueueCapture();
+        var command = refundCommand(capture);
+        var effects = transactional(new PaymentEffectRepository(jdbc, mode, true, cohort(capture)), PaymentEffectRepository.class);
+        var bindings = new RefundCaptureBindingRepository(jdbc);
+        var replay = new RefundReplayRepository(jdbc, new ObjectMapper());
+        var writer = transactional(new com.example.orderworkflow.payment.service.FailedRefundTransaction(
+                effects, bindings, replay, gate), RefundTransaction.class);
+        allowRefund(capture);
+        var result = writer.execute(command, bindings.requireBinding(command.identity()));
+        assertThat(result.path("status").asText()).isEqualTo("FAILED");
+        assertThat(result.path("refundedAt").isNull()).isTrue();
+        assertThat(refundFacade(capture, "production").refund(command)).isEqualTo(result);
+        verify(gate).requireRefundAccepted(command, capture.attemptId());
+        assertThat(jdbc.queryForObject("SELECT manual_intervention FROM refund_obligations", Boolean.class)).isTrue();
+        assertThat(jdbc.queryForObject("SELECT balance FROM mock_accounts", Integer.class)).isEqualTo(75);
+        assertThat(jdbc.queryForList("SELECT direction FROM payment_ledger", String.class)).containsExactly("DEBIT");
+        var claims = deliveryClaims();
+        assertThat(claims.claimNext(Queue.DUE)).isPresent();
+        var envelope = effects.findDeliveryEnvelope(claims.claimNext(Queue.DUE).orElseThrow()).orElseThrow();
+        assertThat(envelope.path("status").asText()).isEqualTo("FAILED");
+        assertThat(envelope.path("reasonCode").asText()).isEqualTo("VERIFIED_FAILURE");
     }
 
     private CanonicalCaptureCommand enqueueCapture() {
