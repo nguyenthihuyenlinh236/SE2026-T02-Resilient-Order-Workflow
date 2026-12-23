@@ -76,7 +76,13 @@ const me = '/api/v1/auth/me';
 const expected = { storeId: 'STORE-001', items: [{ sku: 'SKU-001', quantity: 2 }],
   paymentMethod: 'MOCK_BALANCE', paymentConsent: true };
 
-export function observer({ origin, tab, record, admit, capture, loggedIn, outcome }) {
+export function observer({ origin, tab, record, admit, capture, loggedIn, outcome, expectedQuantity = 2 }) {
+  assert.ok(Number.isInteger(expectedQuantity)
+    && expectedQuantity >= 1 && expectedQuantity <= 2147483647);
+  const expectedCart = {
+    ...expected,
+    items: [{ ...expected.items[0], quantity: expectedQuantity }],
+  };
   const requests = new Map(), finished = new Set(), earlyReads = [];
   let queue = Promise.resolve(), authenticated = false, customer = false, post, admission;
   let pending, finalCapture, confirmed = false, closed = false;
@@ -124,7 +130,7 @@ export function observer({ origin, tab, record, admit, capture, loggedIn, outcom
         const values = new Headers(headers);
         const key = values.get('idempotency-key'), trace = values.get('x-correlation-id');
         assert.ok(key && /^[!-~]{1,512}$/.test(key) && trace && /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/.test(trace));
-        assert.deepEqual(JSON.parse(postData), expected);
+        assert.deepEqual(JSON.parse(postData), expectedCart);
         req.ipc = { key, trace, payload: postData };
         post = req;
       } else {
