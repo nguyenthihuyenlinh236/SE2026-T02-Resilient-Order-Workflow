@@ -258,26 +258,470 @@ class PaymentEvidenceDeliveryMigrationTests {
     }
 
 
+    @Test
+    void freshV014DoesNotProvisionDemoAdmission() {
+        migrations().load().migrate();
+        migrations().load().validate();
+
+        assertThat(jdbc.queryForObject(
+                "SELECT count(*) FROM payment_demo_sessions",
+                Integer.class)).isZero();
+
+        assertThat(jdbc.queryForObject(
+                "SELECT count(*) FROM payment_demo_capture_admissions",
+                Integer.class)).isZero();
+
+        seedProof("STATIC-AFTER-V014");
+
+        assertThat(jdbc.queryForObject(
+                "SELECT count(*) FROM payment_journal_proof_history",
+                Integer.class)).isOne();
+
+        assertThat(jdbc.queryForObject(
+                "SELECT count(*) FROM payment_demo_capture_admissions",
+                Integer.class)).isZero();
+    }
+
+    @Test
+    void upgradeFromV013PreservesHistoryWithoutDemoBackfill() {
+        migrations().target("013").load().migrate();
+
+        UUID journal = seedProof("D01-UPGRADE");
+        insertPending(journal, "d01-upgrade");
+
+        String snapshot = """
+                SELECT to_jsonb(j)::text AS journal,
+                       to_jsonb(p)::text AS proof,
+                       to_jsonb(d)::text AS delivery
+                FROM operation_journal j
+                JOIN payment_journal_proof_history p USING(journal_id)
+                JOIN payment_evidence_delivery d USING(journal_id)
+                WHERE journal_id=?
+                """;
+
+        var before = jdbc.queryForMap(snapshot, journal);
+        var versions = jdbc.queryForList(
+                "SELECT * FROM payment_proof_versions ORDER BY evidence_id");
+
+        assertThat(migrations().target("014").load()
+                .migrate().migrationsExecuted).isOne();
+
+        migrations().load().validate();
+
+        assertThat(jdbc.queryForMap(snapshot, journal))
+                .isEqualTo(before);
+
+        assertThat(jdbc.queryForList(
+                "SELECT * FROM payment_proof_versions ORDER BY evidence_id"))
+                .isEqualTo(versions);
+
+        assertThat(jdbc.queryForObject(
+                "SELECT count(*) FROM payment_demo_sessions",
+                Integer.class)).isZero();
+
+        assertThat(jdbc.queryForObject(
+                "SELECT count(*) FROM payment_demo_capture_admissions",
+                Integer.class)).isZero();
+    }
+
+    @Test
+    void demoSessionRejectsInvalidCapWildcardAndReset() {
+        migrations().load().migrate();
+
+        for (int cap : new int[]{-1, 0, 101}) {
+            assertSqlState("23514", () ->
+                    insertDemoSession(UUID.randomUUID(), "OWNER-D01", cap));
+        }
+
+        assertSqlState("23514", () ->
+                insertDemoSession(UUID.randomUUID(), "*", 1));
+
+        UUID session = UUID.randomUUID();
+        insertDemoSession(session, "OWNER-D01", 1);
+
+        assertSqlState("23505", () ->
+                insertDemoSession(UUID.randomUUID(), "OWNER-D01", 1));
+
+        assertSqlState("23514", () -> jdbc.update(
+                "UPDATE payment_demo_sessions SET max_attempts=2"));
+
+        assertSqlState("23514", () -> jdbc.update(
+                "DELETE FROM payment_demo_sessions"));
+
+        assertThat(jdbc.queryForObject(
+                "SELECT max_attempts FROM payment_demo_sessions",
+                Integer.class)).isEqualTo(1);
+    }
+
+    @Test
+    void demoAdmissionRequiresExactAttemptObligationAndProof() {
+        migrations().load().migrate();
+
+        UUID journal = seedProof("D01");
+        UUID session = UUID.randomUUID();
+
+        insertDemoSession(session, "OWNER-D01", 1);
+
+        assertSqlState("23514", () ->
+                insertDemoAdmission(session, journal, 0, null));
+
+        assertSqlState("23514", () ->
+                insertDemoAdmission(session, journal, 2, null));
+
+        assertSqlState("23503", () ->
+                insertDemoAdmission(session, journal, 1, "WRONG-ORDER"));
+
+        assertThat(jdbc.queryForObject(
+                "SELECT count(*) FROM payment_demo_capture_admissions",
+                Integer.class)).isZero();
+
+        insertDemoAdmission(session, journal, 1, null);
+
+        assertThat(jdbc.queryForObject(
+                "SELECT operation FROM payment_demo_capture_admissions",
+                String.class)).isEqualTo("CAPTURE");
+
+        assertThat(jdbc.queryForObject(
+                "SELECT count(*) FROM payment_demo_capture_admissions",
+                Integer.class)).isOne();
+
+        assertSqlState("23505", () ->
+                insertDemoAdmission(session, journal, 1, null));
+
+        assertSqlState("23514", () -> jdbc.update(
+                "UPDATE payment_demo_capture_admissions SET admission_slot=1"));
+
+        assertSqlState("23514", () -> jdbc.update(
+                "DELETE FROM payment_demo_capture_admissions"));
+
+        assertSqlState("23514", () -> jdbc.execute(
+                "TRUNCATE payment_demo_capture_admissions"));
+    }
+
+    @Test
+    void demoAdmissionRejectsWrongPrincipalAndSession() {
+        migrations().load().migrate();
+
+        UUID journal = seedProof("D01");
+        UUID session = UUID.randomUUID();
+
+        insertDemoSession(session, "OTHER-OWNER", 1);
+
+        assertSqlState("23503", () ->
+                insertDemoAdmission(session, journal, 1, null));
+
+        assertSqlState("23503", () ->
+                insertDemoAdmission(UUID.randomUUID(), journal, 1, null));
+
+        assertThat(jdbc.queryForObject(
+                "SELECT count(*) FROM payment_demo_capture_admissions",
+                Integer.class)).isZero();
+    }
+
+    @Test
+    void demoAdmissionRejectsEachMismatchedIdentityIndependently() {
+        migrations().load().migrate();
+
+        UUID journal = seedProof("D01");
+        UUID otherJournal = seedProof("OTHER");
+        UUID session = UUID.randomUUID();
+
+        insertDemoSession(session, "OWNER-D01", 1);
+
+        var identity = jdbc.queryForMap("""
+                SELECT o.order_id, o.obligation_id, o.owner_principal_id,
+                       a.attempt_id, a.ordinal, a.intent_id,
+                       a.command_id, a.payload_hash
+                FROM payment_journal_proof_history p
+                JOIN payment_attempts a USING(attempt_id)
+                JOIN payment_obligations o USING(obligation_id)
+                WHERE p.journal_id=?
+                """, journal);
+
+        var mutations = java.util.Map.<String, Object>of(
+                "attempt_id", UUID.randomUUID(),
+                "obligation_id", UUID.randomUUID(),
+                "intent_id", UUID.randomUUID(),
+                "command_id", UUID.randomUUID(),
+                "journal_id", otherJournal,
+                "ordinal", 2,
+                "payload_hash", "c".repeat(64),
+                "order_id", "WRONG-ORDER");
+
+        for (var mutation : mutations.entrySet()) {
+            var candidate = new java.util.HashMap<String, Object>(identity);
+            candidate.put("journal_id", journal);
+            candidate.put(mutation.getKey(), mutation.getValue());
+
+            assertSqlState("23503", () -> jdbc.update("""
+                    INSERT INTO payment_demo_capture_admissions(
+                        session_id, principal_id, max_attempts,
+                        admission_slot, order_id, obligation_id,
+                        attempt_id, journal_id, intent_id,
+                        command_id, ordinal, payload_hash)
+                    VALUES (?, ?, 1, 1, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """, session,
+                    candidate.get("owner_principal_id"),
+                    candidate.get("order_id"),
+                    candidate.get("obligation_id"),
+                    candidate.get("attempt_id"),
+                    candidate.get("journal_id"),
+                    candidate.get("intent_id"),
+                    candidate.get("command_id"),
+                    candidate.get("ordinal"),
+                    candidate.get("payload_hash")));
+
+            assertThat(jdbc.queryForObject(
+                    "SELECT count(*) FROM payment_demo_capture_admissions",
+                    Integer.class))
+                    .as("Rejected mutation: %s", mutation.getKey())
+                    .isZero();
+        }
+
+        insertDemoAdmission(session, journal, 1, null);
+
+        assertThat(jdbc.queryForObject(
+                "SELECT count(*) FROM payment_demo_capture_admissions",
+                Integer.class)).isOne();
+    }
+
+    @Test
+    void rolledBackAdmissionDoesNotConsumeSlot() {
+        migrations().load().migrate();
+
+        UUID session = UUID.randomUUID();
+        UUID journal = seedProof("D01");
+
+        insertDemoSession(session, "OWNER-D01", 1);
+
+        var tx = new org.springframework.transaction.support.TransactionTemplate(
+                new org.springframework.jdbc.support.JdbcTransactionManager(database));
+
+        tx.executeWithoutResult(status -> {
+            insertDemoAdmission(session, journal, 1, null);
+
+            assertThat(jdbc.queryForObject(
+                    "SELECT count(*) FROM payment_demo_capture_admissions",
+                    Integer.class)).isOne();
+
+            status.setRollbackOnly();
+        });
+
+        assertThat(jdbc.queryForObject(
+                "SELECT count(*) FROM payment_demo_capture_admissions",
+                Integer.class)).isZero();
+
+        insertDemoAdmission(session, journal, 1, null);
+
+        assertThat(jdbc.queryForObject(
+                "SELECT count(*) FROM payment_demo_capture_admissions",
+                Integer.class)).isOne();
+    }
+
+    @Test
+    void deferredProofForeignKeyRejectsCommitWithoutProof() {
+        migrations().load().migrate();
+
+        UUID session = UUID.randomUUID();
+        UUID journal = seedProof("D01");
+
+        insertDemoSession(session, "OWNER-D01", 1);
+
+        var tx = new org.springframework.transaction.support.TransactionTemplate(
+                new org.springframework.jdbc.support.JdbcTransactionManager(database));
+
+        UUID missingProof = UUID.randomUUID();
+
+        assertSqlState("23503", () -> tx.executeWithoutResult(status -> {
+            jdbc.update("""
+                    INSERT INTO payment_demo_capture_admissions(
+                        session_id, principal_id, max_attempts,
+                        admission_slot, order_id, obligation_id,
+                        attempt_id, journal_id, intent_id,
+                        command_id, ordinal, payload_hash)
+                    SELECT ?, o.owner_principal_id, 1, 1,
+                           o.order_id, o.obligation_id, a.attempt_id,
+                           ?, a.intent_id, a.command_id,
+                           a.ordinal, a.payload_hash
+                    FROM payment_journal_proof_history p
+                    JOIN payment_attempts a USING(attempt_id)
+                    JOIN payment_obligations o USING(obligation_id)
+                    WHERE p.journal_id=?
+                    """, session, missingProof, journal);
+
+            assertThat(jdbc.queryForObject(
+                    "SELECT count(*) FROM payment_demo_capture_admissions",
+                    Integer.class)).isOne();
+        }));
+
+        assertThat(jdbc.queryForObject(
+                "SELECT count(*) FROM payment_demo_capture_admissions",
+                Integer.class)).isZero();
+
+        insertDemoAdmission(session, journal, 1, null);
+    }
+
+    @Test
+    void concurrentDistinctAttemptsCannotExceedSessionCap() throws Exception {
+        migrations().load().migrate();
+
+        UUID session = UUID.randomUUID();
+        String principal = "OWNER-RACE";
+        String account = "ACCT-RACE";
+
+        UUID first = seedProof("RACE-1", principal, account, true);
+        UUID second = seedProof("RACE-2", principal, account, false);
+
+        insertDemoSession(session, principal, 1);
+
+        var tx = new org.springframework.transaction.support.TransactionTemplate(
+                new org.springframework.jdbc.support.JdbcTransactionManager(database));
+        tx.setTimeout(20);
+
+        var executor = java.util.concurrent.Executors.newSingleThreadExecutor();
+        var secondPid = new java.util.concurrent.CompletableFuture<Integer>();
+
+        var outcome = new java.util.concurrent.CompletableFuture<String>();
+        try {
+            tx.executeWithoutResult(status -> {
+                int firstPid = jdbc.queryForObject(
+                        "SELECT pg_backend_pid()", Integer.class);
+
+                insertDemoAdmission(session, first, 1, null);
+
+                executor.submit(() -> {
+                    try {
+                        tx.executeWithoutResult(otherStatus -> {
+                            jdbc.execute("SET LOCAL lock_timeout = '15s'");
+
+                            secondPid.complete(jdbc.queryForObject(
+                                    "SELECT pg_backend_pid()", Integer.class));
+
+                            insertDemoAdmission(session, second, 1, null);
+                        });
+                        outcome.complete("UNEXPECTED_SUCCESS");
+                    } catch (Exception error) {
+                        Throwable cause = error;
+                        while (cause != null) {
+                            if (cause instanceof SQLException sql) {
+                                outcome.complete(sql.getSQLState());
+                                return;
+                            }
+                            cause = cause.getCause();
+                        }
+                        outcome.completeExceptionally(error);
+                    }
+                });
+
+                try {
+                    int pid = secondPid.get(
+                            5, java.util.concurrent.TimeUnit.SECONDS);
+
+                    assertThat(pid).isNotEqualTo(firstPid);
+
+                    boolean blocked = false;
+                    long deadline = System.nanoTime()
+                            + java.util.concurrent.TimeUnit.SECONDS.toNanos(5);
+
+                    while (System.nanoTime() < deadline) {
+                        blocked = Boolean.TRUE.equals(jdbc.queryForObject(
+                                "SELECT ? = ANY(pg_blocking_pids(?))",
+                                Boolean.class, firstPid, pid));
+
+                        if (blocked) break;
+                        Thread.sleep(25);
+                    }
+
+                    assertThat(blocked)
+                            .as("Second transaction waits on first transaction")
+                            .isTrue();
+                } catch (Exception error) {
+                    throw new IllegalStateException(error);
+                }
+            });
+
+            assertThat(outcome.get(20, java.util.concurrent.TimeUnit.SECONDS))
+                    .isEqualTo("23505");
+
+            executor.shutdown();
+
+            assertThat(executor.awaitTermination(
+                    20, java.util.concurrent.TimeUnit.SECONDS)).isTrue();
+
+            assertThat(jdbc.queryForObject(
+                    "SELECT count(*) FROM payment_demo_capture_admissions",
+                    Integer.class)).isOne();
+
+            assertThat(jdbc.queryForObject(
+                    "SELECT journal_id FROM payment_demo_capture_admissions",
+                    UUID.class)).isEqualTo(first);
+
+            assertSqlState("23505", () ->
+                    insertDemoAdmission(session, second, 1, null));
+
+            assertSqlState("23514", () ->
+                    insertDemoAdmission(session, second, 2, null));
+        } finally {
+            executor.shutdownNow();
+            executor.awaitTermination(
+                    20, java.util.concurrent.TimeUnit.SECONDS);
+        }
+    }
+
+    private void insertDemoSession(UUID session, String principal, int cap) {
+        jdbc.update("""
+                INSERT INTO payment_demo_sessions(
+                    session_id, principal_id, max_attempts)
+                VALUES (?, ?, ?)
+                """, session, principal, cap);
+    }
+
+    private void insertDemoAdmission(
+            UUID session, UUID journal, int slot, String wrongOrder) {
+
+        jdbc.update("""
+                INSERT INTO payment_demo_capture_admissions(
+                    session_id, principal_id, max_attempts,
+                    admission_slot, order_id, obligation_id,
+                    attempt_id, journal_id, intent_id,
+                    command_id, ordinal, payload_hash)
+                SELECT ?, o.owner_principal_id, 1, ?,
+                       COALESCE(CAST(? AS varchar), o.order_id),
+                       o.obligation_id, a.attempt_id,
+                       p.journal_id, a.intent_id,
+                       a.command_id, a.ordinal, a.payload_hash
+                FROM payment_journal_proof_history p
+                JOIN payment_attempts a USING(attempt_id)
+                JOIN payment_obligations o USING(obligation_id)
+                WHERE p.journal_id=?
+                """, session, slot, wrongOrder, journal);
+    }
+
     private FluentConfiguration migrations() {
         return Flyway.configure().dataSource(database).defaultSchema(schema);
     }
 
     private UUID seedProof(String order) {
+        return seedProof(order, "OWNER-" + order, "ACCT-" + order, true);
+    }
+
+    private UUID seedProof(
+            String order, String principal, String account, boolean createAccount) {
         UUID journal = UUID.randomUUID();
         UUID obligation = UUID.randomUUID();
         UUID attempt = UUID.randomUUID();
         UUID intent = UUID.randomUUID();
         UUID command = UUID.randomUUID();
-        String account = "ACCT-" + order;
-        String principal = "OWNER-" + order;
         String payment = "PAY-" + order;
         String key = "capture:" + order + ":v1";
         String snapshot = """
                 {"paymentId":"%s","reasonCode":"INSUFFICIENT_FUNDS","debitEvidence":"NO_DEBIT","retryable":true}
                 """.formatted(payment);
 
-        jdbc.update("INSERT INTO mock_accounts(account_id, principal_id, currency, balance) VALUES (?, ?, 'VND', 50)",
-                account, principal);
+        if (createAccount) {
+            jdbc.update("INSERT INTO mock_accounts(account_id, principal_id, currency, balance) VALUES (?, ?, 'VND', 50)",
+                    account, principal);
+        }
         jdbc.update("""
                 INSERT INTO payment_obligations(obligation_id, order_id, owner_principal_id, account_id, amount,
                     currency, status)
