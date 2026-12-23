@@ -29,7 +29,7 @@ final class RefundCaller {
         @Override public String toString() { return "RefundWork[redacted]"; }
     }
     private record Binding(UUID intent, UUID attempt, JsonNode payload, String correlation, UUID proof,
-                           String outcome, boolean closed) {}
+                           String outcome, boolean closed, boolean enrolled) {}
     private final JdbcTemplate jdbc;
     private final TransactionTemplate tx;
     private final SagaPersistenceRepository persistence;
@@ -82,7 +82,7 @@ final class RefundCaller {
     private Binding binding(Candidate c) {
         var rows=jdbc.query("""
                 SELECT i.intent_id,i.payment_attempt_id,i.request_payload,o.correlation_id,e.evidence_id,
-                       e.status,b.status='CLOSED'
+                       e.status,b.status='CLOSED',st.retry_revision IS NOT NULL
                 FROM saga_steps st JOIN saga_intents i USING(intent_id)
                 JOIN sagas s ON s.saga_id=i.saga_id JOIN orders o USING(order_id)
                 JOIN saga_obligations b ON b.saga_id=i.saga_id AND b.order_id=o.order_id
@@ -92,11 +92,15 @@ final class RefundCaller {
                 WHERE st.step_id=? AND st.saga_id=? AND i.saga_id=st.saga_id AND i.operation='REFUND'
                   AND st.operation='REFUND' AND st.retry_reason IS DISTINCT FROM 'MANUAL_INTERVENTION'
                   AND (st.retry_branch IS NULL OR st.retry_branch=s.branch)
+                  AND (st.retry_revision IS NOT NULL OR e.evidence_id IS NOT NULL
+                    OR (st.attempt_count=0 AND st.status='NOT_STARTED' AND i.status='AUTHORIZED'
+                        AND i.dispatch_authorized_at IS NULL AND st.next_attempt_at IS NULL
+                        AND st.next_query_at IS NULL AND st.failure_class='NONE'))
                 """,(r,n) -> {
                     try {
                         return new Binding(r.getObject(1,UUID.class),r.getObject(2,UUID.class),
                                 json.readTree(r.getString(3)),r.getString(4),r.getObject(5,UUID.class),
-                                r.getString(6),r.getBoolean(7));
+                                r.getString(6),r.getBoolean(7),r.getBoolean(8));
                     } catch (java.io.IOException ex) { throw new IllegalStateException("Invalid Refund payload"); }
                 },c.step(),c.saga());
         return rows.size()==1 ? rows.get(0) : null;
@@ -121,8 +125,7 @@ final class RefundCaller {
             } else if (b==null) return null;
             else if (b.closed()) {
                 if (!"SUCCEEDED".equals(b.outcome()) || "LATE_REFUND".equals(saga.branch())
-                        || jdbc.queryForObject("SELECT EXISTS(SELECT FROM saga_obligations WHERE saga_id=? AND status='OPEN')",
-                                Boolean.class,c.saga())) return null;
+                        || !orders.refundTerminalReady(saga,c.order())) return null;
             } else if (b.proof()!=null) {
                 if (!orders.refundFinal(saga,c.order(),c.step(),b.proof(),"FAILED".equals(b.outcome()))) return null;
             } else if (!"COMPENSATING".equals(saga.status()) || !orders.permitsDispatch(c.order(),saga,"REFUND",
@@ -146,7 +149,8 @@ final class RefundCaller {
             if (b.closed()) return new Work(c,owner,null,null,null,null,true,null);
             if (b.proof()!=null) {
                 boolean failed="FAILED".equals(b.outcome());
-                if (!retries.drainRefund(c.step(),owner,b.proof(),failed)) return idle;
+                // Legacy journaled SEND may consume verified proof, never enroll a fresh SEND.
+                if (b.enrolled() && !retries.drainRefund(c.step(),owner,b.proof(),failed)) return idle;
                 if (!orders.progressRefund(saga,c.order(),c.step(),b.proof(),failed))
                     throw new IllegalStateException("Refund evidence changed");
                 if (!"LATE_REFUND".equals(c.branch()) || failed) {

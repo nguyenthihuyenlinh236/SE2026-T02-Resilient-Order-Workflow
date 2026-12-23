@@ -1426,6 +1426,11 @@ public class OrderStateRepository {
     }
 
     // The caller owns the canonical aggregate lock. Never materialize a sibling Inventory operation.
+    boolean refundTerminalReady(SagaPersistenceRepository.LockedSaga saga, String id) {
+        return "COMPENSATING".equals(saga.status()) && evaluateCompensation(saga,facts(id)).action()
+                ==CompensationAction.TERMINAL_CHECK;
+    }
+
     boolean refundReady(SagaPersistenceRepository.LockedSaga saga, String orderId) {
         return "COMPENSATING".equals(saga.status())
                 && evaluateCompensation(saga, facts(orderId)).action()==CompensationAction.REFUND;

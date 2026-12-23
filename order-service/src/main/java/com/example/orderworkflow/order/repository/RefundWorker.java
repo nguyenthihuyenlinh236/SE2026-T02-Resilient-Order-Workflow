@@ -53,7 +53,14 @@ final class RefundWorker implements SmartLifecycle {
                 if (!permit(lane)) return;
                 cursor=row.saga();
                 var local=owners.get(cursor);
-                var work=caller.admit(row,local==null ? null : local.owner(),local==null ? null : local.waiter());
+                RefundCaller.Work work;
+                try {
+                    work=caller.admit(row,local==null ? null : local.owner(),local==null ? null : local.waiter());
+                } catch (RuntimeException failure) {
+                    // A blocked aggregate must not starve the rest of this bounded page.
+                    LOG.warn("Refund admission blocked saga={} failure={}",cursor,failure.getClass().getSimpleName());
+                    continue;
+                }
                 if (work==null) {
                     owners.remove(cursor);
                     continue;

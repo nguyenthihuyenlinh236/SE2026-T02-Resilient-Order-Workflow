@@ -394,7 +394,7 @@ public class DurableRetryRepository {
 
     boolean drainRefund(UUID id, Owner owner, UUID evidence, boolean failed) {
         var step=lock(id,owner).filter(s -> s.operation()==Operation.REFUND).orElseThrow();
-        if (step.revision()==null) return true; // legacy committed SEND without a retry slot
+        if (step.revision()==null) return false;
         if (step.generation()>owner.generation()) return false;
         if (step.inFlight()!=null) {
             return step.generation()<owner.generation() && finish(step,owner,step.inFlight(),
