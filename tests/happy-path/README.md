@@ -244,11 +244,15 @@ Checkpoint OWNER_REPORTED tại revision `fa8eb5a2496f5b7e2b7a2ce5ed712050b273dc
 [xem runtime result và artifact fingerprints](https://github.com/nguyenthihuyenlinh236/SE2026-T02-Resilient-Order-Workflow/pull/260#issuecomment-7979525061).
 Không chuyển kết quả lịch sử thành PASS của revision mới.
 
-Giới hạn đang review: queue adapter mặc định missing message_stats
-counter thành 0; chưa chứng minh tương đương counter quan sát được.
-Channel ACK có quan sát riêng. Hiện `broker_ack_delta` vẫn lấy từ
-chênh lệch queue ACK counter. Finding này còn mở, chưa đủ để
-nghiệm thu ACK theo từng delivery.
+Adapter giữ counter thiếu là unknown, không tự điền 0.
+Provision kiểm broker mới và queue rỗng. Routed yêu cầu publish=1,
+ready=1 trước khi consumer khởi động. Counter hoạt động chưa xuất
+hiện được giữ unknown; nếu xuất hiện phải đúng giá trị kỳ vọng.
+Sau ACK, yêu cầu đủ queue counter và đúng một delivery, một ACK
+trên channel consumer cô lập. Kiểm event_id, channel_session, tag,
+multiple=false và thứ tự delivery < intake_commit < ACK.
+`broker_ack_delta` hiện lấy từ channel ACK counter đã đối chiếu.
+Đây là quan sát internal-only, chưa cấp verdict external ACK.
 Không đính kèm raw log, envelope, session xác thực hoặc secret.
 
 HP2 aggregate BLOCKED. External ACK/admission và T03/T17 HOLD.

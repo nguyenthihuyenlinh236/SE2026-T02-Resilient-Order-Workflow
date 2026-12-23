@@ -21,11 +21,31 @@ def sample(api):
     stats = queue.get("message_stats", {})
     return dict(queue=queue["name"], ready=queue.get("messages_ready"),
                 unacked=queue.get("messages_unacknowledged"), consumers=queue.get("consumers"),
-                **{k: stats.get(k, 0) for k in ("publish", "ack", "deliver_get", "redeliver")})
+                **{k: stats.get(k) for k in ("publish", "ack", "deliver_get", "redeliver")})
 
 
 def matches(mode, row):
-    expected = {"provision": (0, 0, 0, 0), "routed": (1, 1, 0, 0), "acked": (0, 1, 1, 1)}
+    if mode == "provision":
+        # Fresh broker checked before provisioning. Missing activity
+        # counters remain unknown; never manufacture zero observations.
+        gauges = ("ready", "unacked", "consumers")
+        activity = ("publish", "ack", "deliver_get", "redeliver")
+        return (all(type(row.get(k)) is int and row[k] == 0 for k in gauges)
+                and all(k in row and (row[k] is None or
+                        (type(row[k]) is int and row[k] == 0)) for k in activity))
+    if mode == "routed":
+        # Publisher completed before the consumer starts.
+        # Preserve unavailable consumer counters as unknown.
+        required = {"ready": 1, "publish": 1, "unacked": 0, "consumers": 0}
+        activity = ("ack", "deliver_get", "redeliver")
+        return (all(type(row.get(k)) is int and row[k] == v
+                    for k, v in required.items())
+                and all(k in row and (row[k] is None or
+                        (type(row[k]) is int and row[k] == 0)) for k in activity))
+    expected = {"acked": (0, 1, 1, 1)}
+    fields = ("ready", "publish", "deliver_get", "ack", "unacked", "redeliver", "consumers")
+    if not all(type(row.get(k)) is int and row[k] >= 0 for k in fields):
+        return False
     return (row["ready"], row["publish"], row["deliver_get"], row["ack"]) == expected[mode] and (
         row["unacked"] == row["redeliver"] == row["consumers"] == 0)
 
@@ -54,7 +74,7 @@ def channel_sample(api, session):
     require(consumer["queue"]["name"] == topology.QUEUE and consumer["ack_required"] is True
             and consumer["prefetch_count"] == 1, "manual consumer")
     stats = detail.get("message_stats", {})
-    if stats.get("ack") == 1 and stats.get("deliver") == 1:
+    if all(type(stats.get(k)) is int and stats[k] == 1 for k in ("ack", "deliver")):
         return dict(session=session, queue=consumer["queue"]["name"], channel=channel["number"],
                     ack=stats["ack"], deliver=stats["deliver"], user=channel["user"])
     return None
@@ -93,9 +113,27 @@ def validate_broker(data):
     require(delivery["redelivered"] is False, "unexpected redelivery")
     channel = data["channel"]
     require(channel["session"] == delivery["channel_session"] and channel["queue"] == topology.QUEUE
-            and channel["ack"] == channel["deliver"] == 1, "broker session")
+            and all(type(channel.get(k)) is int and channel[k] == 1
+                    for k in ("ack", "deliver")), "broker session")
+    wire = data["wire"]
+    commit = wire.get("intake_commit")
+    ack = wire.get("ack")
+    require(isinstance(commit, dict) and isinstance(ack, dict), "missing ACK evidence")
+    points = (delivery, commit, ack)
+    require(all(type(point.get("tag")) is int and point["tag"] > 0
+                and type(point.get("seq")) is int and point["seq"] > 0
+                for point in points), "ACK observation")
+    require(all(isinstance(delivery.get(k), str) and delivery[k].strip()
+                for k in ("event_id", "channel_session")), "delivery identity")
+    identity = ("event_id", "channel_session", "tag")
+    require(all(point.get(k) == delivery[k]
+                for point in (commit, ack) for k in identity), "ACK identity")
+    require(ack.get("multiple") is False
+            and delivery["seq"] < commit["seq"] < ack["seq"], "ACK chronology")
     delivery["queue"] = channel["queue"]
-    return data["broker"]["ack"] - data["routed"]["ack"]
+    # The isolated channel independently reports one delivery and one ACK.
+    # Queue counters remain separate consistency checks.
+    return channel["ack"]
 
 
 def verify(data):

@@ -14,7 +14,13 @@ class BrokerEvidence(unittest.TestCase):
         self.trace = dict(empty=empty, routed=dict(empty, ready=1, publish=1),
                           broker=dict(empty, publish=1, deliver_get=1, ack=1),
                           confirm_ack=True, returned=False, channel=dict(session="s", queue=h.topology.QUEUE, ack=1, deliver=1),
-                          wire=dict(delivery=dict(redelivered=False, channel_session="s")))
+                          wire=dict(
+                              delivery=dict(redelivered=False, channel_session="s",
+                                            event_id="e", tag=1, seq=1),
+                              intake_commit=dict(channel_session="s", event_id="e",
+                                                 tag=1, seq=2, write_xid="750"),
+                              ack=dict(channel_session="s", event_id="e",
+                                       tag=1, seq=3, multiple=False)))
 
     def test_single_message_only(self):
         self.assertEqual(h.validate_broker(self.trace), 1)
@@ -56,3 +62,77 @@ class BrokerEvidence(unittest.TestCase):
             dict(consumer_details=[dict(queue=dict(name=h.topology.QUEUE), ack_required=True, prefetch_count=1)],
                  message_stats=dict(deliver=1))]
         self.assertIsNone(h.channel_sample(api, "notification-intake/12345/1"))
+
+    def test_missing_queue_counters(self):
+        api = unittest.mock.Mock()
+        api.request.return_value = dict(
+            name=h.topology.QUEUE, vhost="/",
+            messages_ready=0, messages_unacknowledged=0, consumers=0)
+        row = h.sample(api)
+        for key in ("publish", "ack", "deliver_get", "redeliver"):
+            with self.subTest(key=key):
+                self.assertIsNone(row[key])
+
+    def test_boolean_channel_counter_rejected(self):
+        for key in ("ack", "deliver"):
+            damaged = deepcopy(self.trace)
+            damaged["channel"][key] = True
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                h.validate_broker(damaged)
+
+    def test_boolean_queue_counter_rejected(self):
+        damaged = deepcopy(self.trace)
+        damaged["broker"]["ack"] = True
+        with self.assertRaises(ValueError):
+            h.validate_broker(damaged)
+
+    def test_unbound_ack_rejected(self):
+        for point, field, value in (
+                ("ack", "event_id", "other"),
+                ("ack", "channel_session", "other"),
+                ("ack", "tag", 2),
+                ("ack", "tag", True),
+                ("ack", "multiple", True),
+                ("ack", "seq", 2),
+                ("intake_commit", "tag", 2),
+                ("intake_commit", "seq", 4)):
+            with self.subTest(point=point, field=field, value=value):
+                damaged = deepcopy(self.trace)
+                damaged["wire"][point][field] = value
+                with self.assertRaises(ValueError):
+                    h.validate_broker(damaged)
+
+    def test_missing_ack_rejected(self):
+        damaged = deepcopy(self.trace)
+        del damaged["wire"]["ack"]
+        with self.assertRaises(ValueError):
+            h.validate_broker(damaged)
+
+    def test_fresh_provision(self):
+        row = dict(self.trace["empty"], publish=None, ack=None,
+                   deliver_get=None, redeliver=None)
+        self.assertTrue(h.matches("provision", row))
+        for key in ("ready", "unacked", "consumers"):
+            for value in (None, 1, True):
+                with self.subTest(key=key, value=value):
+                    self.assertFalse(h.matches("provision", row | {key: value}))
+        for key in ("publish", "ack", "deliver_get", "redeliver"):
+            for value in (1, False, -1):
+                with self.subTest(key=key, value=value):
+                    self.assertFalse(h.matches("provision", row | {key: value}))
+        self.assertFalse(h.matches("routed", row))
+        self.assertFalse(h.matches("acked", row))
+
+    def test_routed_without_consumer_stats(self):
+        row = dict(self.trace["routed"], ack=None,
+                   deliver_get=None, redeliver=None)
+        self.assertTrue(h.matches("routed", row))
+        for key in ("ready", "publish", "unacked", "consumers"):
+            for value in (None, True, -1, 2):
+                with self.subTest(key=key, value=value):
+                    self.assertFalse(h.matches("routed", row | {key: value}))
+        for key in ("ack", "deliver_get", "redeliver"):
+            for value in (1, False, -1):
+                with self.subTest(key=key, value=value):
+                    self.assertFalse(h.matches("routed", row | {key: value}))
+        self.assertFalse(h.matches("acked", row))
