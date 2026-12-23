@@ -429,6 +429,86 @@ class OrderGateAuthorityIntegrationTests {
                 .isEqualTo("DENIED");
     }
 
+    @Autowired org.springframework.beans.factory.config.AutowireCapableBeanFactory beans;
+
+    @ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings={"SUCCEEDED","FAILED","RESTART"})
+    void refundCallerRequiresIndependentProof(String mode) throws Exception {
+        var f = order();
+        var capture = capture(f, true);
+        send(step(capture.intent()), f.claim());
+        UUID captureEvidence = UUID.randomUUID();
+        String paymentId = "PAY-" + captureEvidence;
+        var captureBody = envelope(f, capture.intent(), captureEvidence.toString(), PAYMENT,
+                capture.attempt(), paymentId, "SUCCEEDED", 10);
+        assertThat(intake(captureBody, capture.intent(), captureResult("POSTED", false)
+                .put("paymentId", paymentId)).disposition()).isEqualTo(Disposition.ACCEPTED);
+        assertThat(persistence.applyCaptureEvidence(f.orderId(), f.claim().token(), f.claim().generation(), storedEvidenceId(PAYMENT, captureEvidence.toString())))
+                .isTrue();
+
+        jdbc.update("UPDATE orders SET expire_at=clock_timestamp() WHERE order_id=?", f.orderId());
+        var expiry = machine.claimExpired(f.orderId(), f.claim().token(), f.claim().generation());
+        assertThat(expiry).isNotNull();
+
+        var probe=new com.example.orderworkflow.order.repository.RefundProbe(beans,f.orderId());
+        probe.admit(expiry);
+        var refund=jdbc.queryForObject("""
+                SELECT i.* FROM saga_intents i JOIN sagas s USING(saga_id)
+                WHERE s.order_id=? AND i.operation='REFUND'
+                """,(rs,n) -> new Intent(rs.getObject("intent_id",UUID.class),"REFUND",rs.getObject("command_id",UUID.class),
+                rs.getString("idempotency_key"),rs.getString("request_payload"),rs.getString("payload_hash"),
+                rs.getString("hash_schema_version")),f.orderId());
+        probe.admit(expiry);
+        UUID step=step(refund);
+        assertThat(sendCount(step)).isOne();
+        var invocation=invocation(f,refund,expiry,"refund-caller",PAYMENT,capture.attempt());
+        assertThat(decide(invocation).decision()).isEqualTo("ACCEPTED");
+        String path="/internal/v1/payments/"+paymentId+"/refunds";
+        var received=new java.util.concurrent.CompletableFuture<com.fasterxml.jackson.databind.JsonNode>();
+        OWNER.createContext(path, exchange -> {
+            try {
+                received.complete(json.readTree(exchange.getRequestBody()));
+                // Loss after the request was received. No owner proof in this transport.
+            } finally { exchange.close(); }
+        });
+        Claim owner=expiry;
+        try {
+            if ("RESTART".equals(mode)) {
+                owner=takeover(new Fixture(f.orderId(), f.reservation(), f.owner(), expiry));
+                var successor=new com.example.orderworkflow.order.repository.RefundProbe(beans,f.orderId());
+                successor.admit(owner);
+                probe=successor;
+            } else {
+                probe.send();
+                var body=received.get(5,java.util.concurrent.TimeUnit.SECONDS);
+                assertThat(body.path("reason").asText()).isEqualTo("ORDER_EXPIRED");
+                assertThat(body.path("payloadHash").asText()).isEqualTo(refund.hash());
+                assertThat(body.path("claimToken").asText()).isEqualTo(expiry.token().toString());
+            }
+        } finally { OWNER.removeContext(path); }
+        assertThat(jdbc.queryForMap("SELECT retry_in_flight, retry_reason FROM saga_steps WHERE step_id=?",step))
+                .containsEntry("retry_in_flight",null).containsEntry("retry_reason","EFFECT_UNRESOLVED");
+        boolean failed="FAILED".equals(mode);
+        String result=failed ? "FAILED" : "SUCCEEDED";
+        var eid=UUID.randomUUID().toString();
+        var envelope=envelope(f,refund,eid,PAYMENT,capture.attempt(),paymentId,result,1);
+        var journal=ownerJournal(refundFacts(f,refund,capture.attempt(),paymentId,result,1),refund,
+                json.createObjectNode().put("paymentId",paymentId).put("refundId","REF-"+eid));
+        assertThat(evidence.intake(PAYMENT,evidenceKey(envelope),wire(envelope),journal).disposition())
+                .isEqualTo(Disposition.ACCEPTED);
+        probe.admit(owner);
+        assertThat(jdbc.queryForMap("""
+                SELECT st.retry_reason,st.retry_waiter,st.retry_in_flight,st.next_query_at,st.next_attempt_at,
+                       st.attempt_count,b.status FROM saga_steps st JOIN saga_obligations b USING(saga_id)
+                WHERE st.step_id=? AND b.type='PAYMENT_REFUND'
+                """,step)).containsEntry("retry_reason",failed ? "MANUAL_INTERVENTION":"FINAL_OUTCOME")
+                .containsEntry("retry_waiter",null).containsEntry("retry_in_flight",null)
+                .containsEntry("next_query_at",null).containsEntry("next_attempt_at",null)
+                .containsEntry("attempt_count",1).containsEntry("status",failed ? "OPEN":"CLOSED");
+        if (failed) assertThat(jdbc.queryForObject("SELECT count(*) FROM saga_audit WHERE order_id=? AND action='REFUND_MANUAL'",
+                Integer.class,f.orderId())).isOne();
+    }
+
     @Test
     void refundRequiresOpenCompensationObligation() throws Exception {
         var f = order();
@@ -1035,8 +1115,9 @@ class OrderGateAuthorityIntegrationTests {
         assertThat(machine.claimExpired(f.orderId(), current.token(), current.generation())).isNull();
     }
 
-    @Test
-    void completesLateRefundThroughHttpsGateAndIndependentOwnerJournal() throws Exception {
+    @ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans={true,false})
+    void completesLateRefundThroughHttpsGateAndIndependentOwnerJournal(boolean automatic) throws Exception {
         var f = order();
         var capture = capture(f, true);
         var cancel = intent(f, f.claim(), "CANCEL", Map.of());
@@ -1063,7 +1144,9 @@ class OrderGateAuthorityIntegrationTests {
                 capture.attempt().toString(), "10", "SUCCEEDED", captureJournal.toString(), capture.intent().hash(),
                 digest(json.writeValueAsBytes(captureJournal)), "canonical-v1", null, new BigDecimal("100.00"), "VND",
                 Instant.now()))).isTrue();
-        assertThat(machine.reopenLateCapture(f.orderId(), captureEvidenceId)).isTrue();
+        var lateProbe=new com.example.orderworkflow.order.repository.RefundProbe(beans,f.orderId());
+        if (automatic) lateProbe.admit(null);
+        else assertThat(machine.reopenLateCapture(f.orderId(), captureEvidenceId)).isTrue();
         assertThat(machine.reopenLateCapture(f.orderId(), captureEvidenceId)).isFalse();
         var refund = jdbc.queryForObject("""
                 SELECT i.* FROM saga_intents i JOIN sagas s USING(saga_id)
@@ -1081,7 +1164,10 @@ class OrderGateAuthorityIntegrationTests {
         assertThat(jdbc.queryForObject("SELECT payment_attempt_id FROM saga_intents WHERE intent_id=?",
                 UUID.class, refund.id())).isEqualTo(capture.attempt());
         var claim = persistence.initialClaim(f.orderId(), Duration.ofSeconds(30)).orElseThrow();
-        send(step(refund), claim);
+        if (automatic) {
+            lateProbe.admit(claim);
+            lateProbe.send();
+        } else send(step(refund), claim);
         var invocation = invocation(f, refund, claim, "late-refund-tx", PAYMENT, capture.attempt());
         var response = post(invocation, PAYMENT_TOKEN, key(invocation), wire(invocation));
         expect(response, 200, "ACCEPTED");
@@ -1105,11 +1191,12 @@ class OrderGateAuthorityIntegrationTests {
         assertThat(refundAuthoritySnapshot(f, refund)).isEqualTo(authority);
         assertThat(persistence.findOpenObligations(f.orderId())).singleElement().satisfies(obligation -> {
             assertThat(obligation.type()).isEqualTo("PAYMENT_REFUND");
-            assertThat(persistence.closeObligation(f.orderId(), claim.token(), claim.generation(), obligation.id(),
+            if (!automatic) assertThat(persistence.closeObligation(f.orderId(), claim.token(), claim.generation(), obligation.id(),
                     storedEvidenceId(PAYMENT, refundEvidenceId.toString()))).isTrue();
         });
+        if (automatic) lateProbe.admit(claim);
+        else assertThat(machine.completeLateRefund(f.orderId(), claim.token(), claim.generation())).isTrue();
         assertThat(persistence.findOpenObligations(f.orderId())).isEmpty();
-        assertThat(machine.completeLateRefund(f.orderId(), claim.token(), claim.generation())).isTrue();
         assertThat(jdbc.queryForMap("SELECT status,completed_at FROM sagas WHERE order_id=?", f.orderId()))
                 .containsEntry("status", "COMPLETED").hasEntrySatisfying("completed_at",
                         completedAt -> assertThat(completedAt).isNotNull());

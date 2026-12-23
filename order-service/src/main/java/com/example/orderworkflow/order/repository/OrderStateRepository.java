@@ -1105,7 +1105,11 @@ public class OrderStateRepository {
         var locked = persistence.lock(orderId, step)
                 .filter(s -> s.owns(token, generation) && s.claimable());
         if (locked.isEmpty()) return false;
-        var saga = locked.get();
+        return applyLockedRefund(locked.get(),orderId,token,generation,step,evidenceId);
+    }
+
+    private boolean applyLockedRefund(SagaPersistenceRepository.LockedSaga saga, String orderId,
+            UUID token, long generation, UUID step, UUID evidenceId) {
         var order = facts(orderId);
         if (!compensationEvidenceBranch(saga, order)) return false;
         if (order.attempt() == null || !order.attempt().equals(order.successfulAttempt())
@@ -1163,8 +1167,10 @@ public class OrderStateRepository {
                   AND e.payload_hash=e.evidence_hash
                   AND c.hash_schema_version=a.hash_schema_version AND c.idempotency_key=a.idempotency_key
                   AND i.dispatch_generation BETWEEN i.issued_generation AND ?
-                  AND c.status='DISPATCH_AUTHORIZED' AND c.dispatch_authorized_at IS NOT NULL
-                  AND c.dispatch_generation BETWEEN c.issued_generation AND ?
+                  AND ((c.status='DISPATCH_AUTHORIZED' AND c.dispatch_authorized_at IS NOT NULL
+                        AND c.dispatch_generation BETWEEN c.issued_generation AND ?)
+                    OR (? AND o.status='EXPIRED' AND i.request_payload->>'reason'='LATE_CAPTURE'
+                        AND c.status='AUTHORIZED' AND c.dispatch_generation IS NULL AND c.dispatch_authorized_at IS NULL))
                   AND st.attempt_count>0 AND EXISTS (SELECT FROM saga_attempts send WHERE send.step_id=st.step_id
                       AND send.kind='SEND' AND send.sequence_no=st.attempt_count AND send.started_at=i.dispatch_authorized_at)
                   AND (SELECT count(*) FROM saga_obligations x WHERE x.type='PAYMENT_REFUND'
@@ -1186,7 +1192,8 @@ public class OrderStateRepository {
             var binding = new RefundBinding(rs.getObject("obligation_id", UUID.class), rs.getString("status"),
                     rs.getString("entity_id"), rs.getString("refund_id"), rs.getBoolean("refund_verified"));
             return rs.next() ? Optional.empty() : Optional.of(binding);
-        }, evidenceId, step, generation, order.orderId(), saga.id(), generation, generation);
+        }, evidenceId, step, generation, order.orderId(), saga.id(), generation, generation,
+                "LATE_REFUND".equals(saga.branch()));
     }
 
     private ObjectNode refundPayload(String orderId, String paymentId, String branch, UUID intentId, UUID commandId) {
@@ -1416,6 +1423,55 @@ public class OrderStateRepository {
             return Optional.of(CompensationDecision.inventory(CompensationAction.RELEASE, reservation, null));
         }
         return waitingDecision("RESERVATION_PROOF_REQUIRED", null);
+    }
+
+    // The caller owns the canonical aggregate lock. Never materialize a sibling Inventory operation.
+    boolean refundReady(SagaPersistenceRepository.LockedSaga saga, String orderId) {
+        return "COMPENSATING".equals(saga.status())
+                && evaluateCompensation(saga, facts(orderId)).action()==CompensationAction.REFUND;
+    }
+
+    void createRefund(SagaPersistenceRepository.LockedSaga saga, String orderId) {
+        var decision = evaluateCompensation(saga, facts(orderId));
+        if (decision.action()!=CompensationAction.REFUND
+                || !persistence.ensureOpenCompensationObligation(saga, orderId, "PAYMENT_REFUND",
+                        "payment-service", decision.resourceId())) throw new IllegalStateException("Refund changed");
+        persistence.insertIntent(saga, compensationIntent(orderId, saga.branch(), decision));
+    }
+
+    boolean refundFinal(SagaPersistenceRepository.LockedSaga saga, String id, UUID step, UUID proof,
+            boolean failed) {
+        var order = facts(id);
+        boolean late = "LATE_REFUND".equals(saga.branch()) && "EXPIRED".equals(order.status());
+        if ((!late && !compensationEvidenceBranch(saga, order)) || order.attempt()==null
+                || !order.attempt().equals(order.successfulAttempt())
+                || persistence.captureResolution(saga.id()).unresolved()
+                || captureProof(id, order, "SUCCEEDED", true).isEmpty()) return false;
+        var binding = refundBinding(saga, order, step, proof);
+        if (binding.isEmpty() || !"OPEN".equals(binding.get().obligationStatus())) return false;
+        if (failed) return refundDecision(order,saga).filter(d -> "REFUND_MANUAL".equals(d.reason())).isPresent();
+        return refundProof(id,order).filter(p -> proof.equals(p.evidenceId())).isPresent();
+    }
+
+    boolean progressRefund(SagaPersistenceRepository.LockedSaga saga, String id, UUID step, UUID proof,
+            boolean failed) {
+        if (!refundFinal(saga,id,step,proof,failed)) return false;
+        if (failed) {
+            requireOne(jdbc.update("""
+                    INSERT INTO saga_audit(audit_id,saga_id,order_id,actor_type,action,reason_code,
+                            evidence_ids,correlation_id,happened_at)
+                    SELECT gen_random_uuid(),?,order_id,'WORKER','REFUND_MANUAL','MANUAL_INTERVENTION',
+                            ARRAY[?::uuid],correlation_id,? FROM orders WHERE order_id=?
+                    """, saga.id(),proof,saga.now(),id));
+            return true;
+        }
+        var claim=saga.claim();
+        if ("LATE_REFUND".equals(saga.branch())) {
+            var binding=refundBinding(saga,facts(id),step,proof).orElseThrow();
+            return persistence.closeObligation(id,claim.token(),claim.generation(),binding.obligation(),proof)
+                    && completeLateRefund(id,claim.token(),claim.generation());
+        }
+        return applyLockedRefund(saga,id,claim.token(),claim.generation(),step,proof);
     }
 
     private Optional<CompensationDecision> refundDecision(Facts order, SagaPersistenceRepository.LockedSaga saga) {
