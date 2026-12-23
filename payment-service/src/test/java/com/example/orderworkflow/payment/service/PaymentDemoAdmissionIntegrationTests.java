@@ -441,13 +441,39 @@ class PaymentDemoAdmissionIntegrationTests {
 
     @Test
     void durableReaderRejectsHistoricalAndCorruptedProof() {
-        try (var database = new PostgreSQLContainer<>("postgres:16-alpine")) {
+        String dbName = "gate_payment_0123456789abcdef0123456789abcdef";
+
+        try (var database = new PostgreSQLContainer<>("postgres:16-alpine")
+                .withDatabaseName(dbName)
+                .withUsername("fixture_0123456789abcdef")) {
+
             database.start();
 
-            var ds = new DriverManagerDataSource(
+            var probe = new JdbcTemplate(new DriverManagerDataSource(
                     database.getJdbcUrl(),
                     database.getUsername(),
-                    database.getPassword());
+                    database.getPassword()));
+
+            probe.execute("REVOKE CONNECT ON DATABASE "
+                    + dbName + " FROM PUBLIC");
+
+            String cluster = probe.queryForObject(
+                    "SELECT system_identifier::text FROM pg_control_system()",
+                    String.class);
+
+            long databaseId = probe.queryForObject(
+                    "SELECT oid FROM pg_database WHERE datname=current_database()",
+                    Long.class);
+
+            long owner = probe.queryForObject(
+                    "SELECT oid FROM pg_roles WHERE rolname=current_user",
+                    Long.class);
+
+            var ds = new PaymentEvidenceSchedulerConfiguration.DynamicFixtureDatabase(
+                    database.getFirstMappedPort(),
+                    dbName, database.getUsername(), database.getPassword(),
+                    cluster, databaseId, owner,
+                    UUID.randomUUID(), "OWNER-1", 2);
 
             Flyway.configure().dataSource(ds).load().migrate();
 
@@ -484,8 +510,7 @@ class PaymentDemoAdmissionIntegrationTests {
             assertThat(count(jdbc, "payment_demo_capture_admissions"))
                     .isZero();
 
-            var demo = new PaymentDemoAdmissionCapability(
-                    UUID.randomUUID(), "OWNER-1", 2);
+            var demo = ds.capability();
 
             jdbc.update("""
                     INSERT INTO payment_demo_sessions
@@ -516,6 +541,30 @@ class PaymentDemoAdmissionIntegrationTests {
 
             org.mockito.Mockito.clearInvocations(gate);
 
+            // Real admitted Capture must pass startup queue validation.
+            ds.verifyQueue(effects);
+
+            // A historical Capture has a real proof but no demo admission.
+            try {
+                assertThat(jdbc.update("""
+                        INSERT INTO payment_evidence_delivery
+                            (delivery_id, journal_id, correlation_id, state,
+                             next_action, next_attempt_at)
+                        VALUES (?, ?, 'historical-negative',
+                                'PENDING', 'POST', clock_timestamp())
+                        """, historicalJournal, historicalJournal)).isOne();
+
+                assertThatThrownBy(() -> ds.verifyQueue(effects))
+                        .isInstanceOf(IllegalStateException.class);
+            } finally {
+                jdbc.update("""
+                        DELETE FROM payment_evidence_delivery
+                        WHERE journal_id = ?
+                        """, historicalJournal);
+            }
+
+            ds.verifyQueue(effects);
+
             for (String mutation : java.util.List.of(
                     "evidence_hash = repeat('0', 64)",
                     "result = jsonb_set(result, '{paymentId}', to_jsonb('WRONG-PAYMENT'::text))")) {
@@ -539,10 +588,14 @@ class PaymentDemoAdmissionIntegrationTests {
                             journal, demo.sessionId(),
                             demo.principalId(), demo.maxAttempts()))
                             .isFalse();
+
+                    assertThatThrownBy(() -> ds.verifyQueue(effects))
+                            .isInstanceOf(IllegalStateException.class);
                 });
 
                 // The original proof and triggers must be restored.
                 assertDurableAdmission(effects, jdbc, demo);
+                ds.verifyQueue(effects);
             }
 
             assertThatThrownBy(() -> tx.executeWithoutResult(status ->

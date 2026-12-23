@@ -121,12 +121,25 @@ class PaymentEvidenceSchedulerConfiguration {
     // Validate the actual graph, not just the primary pool. Reject routing proxies and dynamic targets.
     static void verifyWiring(PaymentEvidenceSender sender, JdbcTemplate jdbc,
             PlatformTransactionManager manager, DataSource db) {
-        require(db instanceof FixtureDatabase && jdbc.getClass() == JdbcTemplate.class && jdbc.getDataSource() == db);
-        require(manager.getClass() == JdbcTransactionManager.class && ((JdbcTransactionManager) manager).getDataSource() == db);
+        require(db instanceof FixtureDatabase
+                || db instanceof DynamicFixtureDatabase);
+        require(jdbc.getClass() == JdbcTemplate.class
+                && jdbc.getDataSource() == db);
+        require(manager.getClass() == JdbcTransactionManager.class
+                && ((JdbcTransactionManager) manager).getDataSource() == db);
         require(sender.getClass() == PaymentEvidenceSender.class);
-        verifyRepository(field(sender, "claims"), PaymentEvidenceDeliveryClaims.class, jdbc);
-        Object proofs = verifyRepository(field(sender, "proofs"), PaymentEffectRepository.class, jdbc);
-        require(((FixtureDatabase) db).cohort.equals(field(proofs, "captureDeliveryCohort")));
+        verifyRepository(field(sender, "claims"),
+                PaymentEvidenceDeliveryClaims.class, jdbc);
+        Object proofs = verifyRepository(field(sender, "proofs"),
+                PaymentEffectRepository.class, jdbc);
+
+        Object configuredCohort = field(proofs, "captureDeliveryCohort");
+
+        if (db instanceof FixtureDatabase fixture) {
+            require(fixture.cohort.equals(configuredCohort));
+        } else {
+            require(java.util.Set.of().equals(configuredCohort));
+        }
     }
 
     private static Object verifyRepository(Object proxy, Class<?> type, JdbcTemplate jdbc) {
@@ -334,6 +347,45 @@ class PaymentEvidenceSchedulerConfiguration {
             validateDynamic(env);
             verifyDatabaseTarget(env);
             verifySession();
+        }
+
+        void verifyQueue(PaymentEffectRepository proofs) {
+            verifySession();
+
+            try (var connection = getConnection();
+                 var query = connection.createStatement()) {
+
+                query.setQueryTimeout(2);
+
+                try (var rows = query.executeQuery("""
+                        SELECT d.journal_id,
+                               d.closure_original_intent_id,
+                               d.closure_resource_version,
+                               j.operation
+                        FROM payment_evidence_delivery d
+                        LEFT JOIN operation_journal j
+                          ON j.journal_id = d.journal_id
+                        ORDER BY d.delivery_id
+                        """)) {
+
+                    while (rows.next()) {
+                        UUID journalId = rows.getObject(1, UUID.class);
+
+                        require(journalId != null);
+                        require(rows.getObject(2) == null);
+                        require(rows.getObject(3) == null);
+                        require("CAPTURE".equals(rows.getString(4)));
+
+                        require(proofs.hasValidatedDemoCaptureAdmission(
+                                journalId,
+                                capability.sessionId(),
+                                capability.principalId(),
+                                capability.maxAttempts()));
+                    }
+                }
+            } catch (SQLException failure) {
+                throw invalid();
+            }
         }
 
         void verifySession() {

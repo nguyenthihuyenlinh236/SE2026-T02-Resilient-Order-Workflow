@@ -199,6 +199,15 @@ class PaymentEvidenceSchedulerIntegrationTests {
 
             var jdbc = new JdbcTemplate(valid);
 
+            var queueProofs = org.mockito.Mockito.mock(
+                    com.example.orderworkflow.payment.repository
+                            .PaymentEffectRepository.class);
+
+            assertThatThrownBy(() -> valid.verifyQueue(queueProofs))
+                    .isInstanceOf(IllegalStateException.class);
+
+            org.mockito.Mockito.verifyNoInteractions(queueProofs);
+
             // Database identity alone must not authorize a demo session.
             assertThatThrownBy(valid::verifySession)
                     .isInstanceOf(IllegalStateException.class);
@@ -218,6 +227,11 @@ class PaymentEvidenceSchedulerIntegrationTests {
             assertThat(valid.capability().sessionId()).isEqualTo(session);
             assertThat(valid.capability().principalId()).isEqualTo(principal);
             assertThat(valid.capability().maxAttempts()).isEqualTo(cap);
+
+            // A valid persisted session permits an empty delivery queue.
+            valid.verifyQueue(queueProofs);
+
+            org.mockito.Mockito.verifyNoInteractions(queueProofs);
 
             // Independently reject each mismatched session attribute.
             for (var wrong : java.util.List.of(
