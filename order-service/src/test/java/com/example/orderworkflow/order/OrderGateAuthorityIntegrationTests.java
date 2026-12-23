@@ -160,6 +160,7 @@ class OrderGateAuthorityIntegrationTests {
     @Autowired com.example.orderworkflow.order.service.OwnerJournalProofClient ownerProofClient;
     @Autowired com.example.orderworkflow.order.service.OwnerJournalProofProperties proofProperties;
     @Autowired OrderStateMachine machine;
+    @Autowired com.example.orderworkflow.order.service.CompensationIntentCoordinator compensation;
     @Autowired PlatformTransactionManager transactions;
     @Autowired ObjectMapper json;
     @LocalServerPort int port;
@@ -445,11 +446,14 @@ class OrderGateAuthorityIntegrationTests {
         jdbc.update("UPDATE orders SET expire_at=clock_timestamp() WHERE order_id=?", f.orderId());
         var expiry = machine.claimExpired(f.orderId(), f.claim().token(), f.claim().generation());
         assertThat(expiry).isNotNull();
-        var draft = canonicalIntent(f, "REFUND", Map.of("paymentId", paymentId, "reason", "ORDER_EXPIRED"));
-        var refund = new Intent(draft.id(), draft.operation(), draft.commandId(),
-                "payment:refund:" + f.orderId() + ":" + paymentId + ":v1",
-                draft.payload(), draft.hash(), draft.hashVersion());
-        assertThat(persistence.insertIntent(f.orderId(), expiry.token(), expiry.generation(), refund)).isTrue();
+        var refund = compensation.materialize(f.orderId(), expiry.token(), expiry.generation()).createdIntent();
+        assertThat(refund).isNotNull();
+        assertThat(refund.operation()).isEqualTo("REFUND");
+        assertThat(refund.key()).isEqualTo("payment:refund:" + f.orderId() + ":" + paymentId + ":v1");
+        assertThat(jdbc.queryForObject("""
+                SELECT count(*) FROM saga_obligations WHERE order_id=? AND type='PAYMENT_REFUND'
+                    AND status='OPEN' AND owner_service='payment-service' AND related_entity_id=?
+                """, Integer.class, f.orderId(), paymentId)).isOne();
         assertThat(jdbc.queryForObject("SELECT payment_attempt_id FROM saga_intents WHERE intent_id=?",
                 UUID.class, refund.id())).isEqualTo(capture.attempt());
 
