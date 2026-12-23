@@ -140,7 +140,7 @@ class PaymentEvidenceDeliveryMigrationTests {
     void upgradeToSharedNamespacePreservesLegacyProofAndPendingDelivery() {
         migrations().target("009").load().migrate();
         UUID journal = seedProof("UPGRADE");
-        insertPending(journal, "upgrade-b0");
+        insertLegacy(journal, "upgrade-b0");
         String snapshot = """
                 SELECT to_jsonb(j)::text AS journal,to_jsonb(p)::text AS proof,to_jsonb(d)::text AS delivery
                 FROM operation_journal j JOIN payment_journal_proof_history p USING(journal_id)
@@ -216,7 +216,66 @@ class PaymentEvidenceDeliveryMigrationTests {
         return journal;
     }
 
+    @Test
+    void upgradePreservesAllFourLifecycleStatesExactly() {
+        migrations().target("011").load().migrate();
+        for (String state : new String[]{"PENDING","IN_FLIGHT","DELIVERED","HELD"}) {
+            UUID journal = seedProof(state);
+            insertLegacy(journal, state);
+            if ("PENDING".equals(state)) continue;
+            String transition = "state='" + state + "',next_attempt_at=NULL,attempt_count=3,last_attempt_at=clock_timestamp()";
+            update(journal, transition + switch (state) {
+                case "IN_FLIGHT" -> ",claim_token=gen_random_uuid(),lease_until=clock_timestamp()";
+                case "DELIVERED" -> ",next_action=NULL,completed_at=clock_timestamp(),confirmation_source='POST',"
+                        + "receipt_received_at=clock_timestamp(),receipt_disposition='ACCEPTED'";
+                default -> ",last_failure_code='POST_CONFLICT'";
+            });
+        }
+        var before = jdbc.queryForList("SELECT to_jsonb(d)::text FROM payment_evidence_delivery d ORDER BY journal_id", String.class);
+        migrations().load().migrate();
+        assertThat(jdbc.queryForList("""
+                SELECT (to_jsonb(d)-'delivery_id'-'closure_original_intent_id'-'closure_resource_version')::text
+                FROM payment_evidence_delivery d WHERE delivery_id=journal_id ORDER BY journal_id
+                """, String.class)).isEqualTo(before);
+    }
+
+    @Test
+    void onlyOneCompleteImmutableProofReferenceIsAllowed() {
+        migrations().target("011").load().migrate();
+        UUID original = UUID.randomUUID();
+        jdbc.update("""
+                INSERT INTO payment_closure_proof_history(intent_id,command_id,attempt_id,resource_version,evidence_id,snapshot)
+                VALUES (?,gen_random_uuid(),gen_random_uuid(),1,'migration-test','{}'::jsonb)
+                """, original);
+        migrations().load().migrate();
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM payment_evidence_delivery", Integer.class)).isZero();
+        String insert = """
+                INSERT INTO payment_evidence_delivery(delivery_id,journal_id,closure_original_intent_id,
+                    closure_resource_version,correlation_id,state,next_action,next_attempt_at)
+                VALUES (?,?,?,?, 'trace','PENDING','POST',clock_timestamp())
+                """;
+        UUID delivery = UUID.randomUUID();
+        jdbc.update(insert, delivery, null, original, 1);
+        assertSqlState("23505", () -> jdbc.update(insert, UUID.randomUUID(), null, original, 1));
+        assertSqlState("23503", () -> jdbc.update(insert, UUID.randomUUID(), null, original, 2));
+        assertSqlState("23514", () -> jdbc.update(insert, UUID.randomUUID(), null, original, null));
+        assertSqlState("23514", () -> jdbc.update(insert, UUID.randomUUID(), null, null, 1));
+        assertSqlState("23514", () -> jdbc.update(insert, UUID.randomUUID(), null, null, null));
+        UUID journal = seedProof("BOTH");
+        assertSqlState("23514", () -> jdbc.update(insert, journal, journal, original, 1));
+        for (String mutation : new String[]{"delivery_id=gen_random_uuid()", "closure_resource_version=2",
+                "closure_original_intent_id=gen_random_uuid()"}) {
+            assertSqlState("55000", () -> jdbc.update("UPDATE payment_evidence_delivery SET " + mutation));
+        }
+    }
     private void insertPending(UUID journal, String correlation) {
+        jdbc.update("""
+                INSERT INTO payment_evidence_delivery(delivery_id,journal_id,correlation_id,state,next_action,next_attempt_at)
+                VALUES (?, ?, ?, 'PENDING', 'POST', clock_timestamp())
+                """, journal, journal, correlation);
+    }
+
+    private void insertLegacy(UUID journal, String correlation) {
         jdbc.update("""
                 INSERT INTO payment_evidence_delivery(journal_id, correlation_id, state, next_action, next_attempt_at)
                 VALUES (?, ?, 'PENDING', 'POST', clock_timestamp())

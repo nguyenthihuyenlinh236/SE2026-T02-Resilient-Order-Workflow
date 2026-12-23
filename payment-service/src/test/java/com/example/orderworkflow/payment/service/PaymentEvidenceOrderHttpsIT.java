@@ -86,7 +86,7 @@ class PaymentEvidenceOrderHttpsIT {
     void measureHttpsOutsideTransactions() throws Exception {
         doAnswer(call -> {
             var claim = call.<Claim>getArgument(0);
-            leaseByOperation.put(claim.journalId(), claim.leaseUntil());
+            leaseByOperation.put(claim.deliveryId(), claim.leaseUntil());
             assertThat(TransactionSynchronizationManager.isActualTransactionActive()).isFalse();
             assertThat(TransactionSynchronizationManager.hasResource(pool)).isFalse();
             int concurrent = inFlight.incrementAndGet();

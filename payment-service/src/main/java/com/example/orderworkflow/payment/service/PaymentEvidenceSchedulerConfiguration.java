@@ -78,7 +78,7 @@ class PaymentEvidenceSchedulerConfiguration {
             verifyWiring(sender, jdbc, manager, db);
             FixtureDatabase fixture = (FixtureDatabase) db;
             fixture.verifyTarget(env);
-            fixture.verifyQueue();
+            fixture.verifyQueue((PaymentEffectRepository) field(sender, "proofs"));
         });
     }
 
@@ -182,16 +182,35 @@ class PaymentEvidenceSchedulerConfiguration {
             require(validate(env).equals(cohort));
         }
 
-        void verifyQueue() {
+        void verifyQueue(PaymentEffectRepository proofs) {
             try (var connection = getConnection(); var query = connection.createStatement()) {
                 query.setQueryTimeout(2);
                 try (var rows = query.executeQuery("""
-                        SELECT j.response_snapshot->>'orderId', j.response_snapshot->>'attemptId'
+                        SELECT CASE WHEN d.journal_id IS NOT NULL THEN j.response_snapshot->>'orderId'
+                                    ELSE b.order_id END,
+                               CASE WHEN d.journal_id IS NOT NULL THEN j.response_snapshot->>'attemptId'
+                                    ELSE b.attempt_id::text END, d.closure_original_intent_id, d.closure_resource_version, p.command_id
                         FROM payment_evidence_delivery d LEFT JOIN operation_journal j
                           ON j.journal_id=d.journal_id AND j.operation='CAPTURE'
+                        LEFT JOIN payment_closure_proof_history p ON p.intent_id=d.closure_original_intent_id
+                          AND p.resource_version=d.closure_resource_version
+                        LEFT JOIN payment_closure_decisions c ON c.original_intent_id=p.intent_id
+                          AND c.resource_version=p.resource_version
+                        LEFT JOIN payment_closure_bindings b ON b.closure_id=c.closure_id
+                          AND b.original_intent_id=p.intent_id AND b.original_command_id=p.command_id
+                          AND b.order_id=p.snapshot->>'orderId' AND b.attempt_id=p.attempt_id
+                          AND b.attempt_id::text=p.snapshot->>'attemptId'
+                          AND p.snapshot->>'status' IN ('NO_EFFECT','EFFECT_FOUND')
+                          AND b.original_hash=p.snapshot->>'commandPayloadHash'
+                          AND b.closure_hash=p.snapshot->'closure'->>'closureRequestHash'
                         """)) {
                     while (rows.next()) {
                         require(rows.getString(1) != null && cohort.contains(rows.getString(1) + ":" + rows.getString(2)));
+                        UUID intent = rows.getObject(3, UUID.class);
+                        if (intent != null) {
+                            require(proofs.findClosureDeliveryEnvelope(intent, rows.getBigDecimal(4).toBigIntegerExact(),
+                                    rows.getObject(5, UUID.class)).isPresent());
+                        }
                     }
                 }
             } catch (SQLException failure) {
