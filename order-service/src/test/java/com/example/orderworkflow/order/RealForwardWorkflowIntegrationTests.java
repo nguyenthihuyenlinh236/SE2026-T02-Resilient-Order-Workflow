@@ -134,9 +134,12 @@ class RealForwardWorkflowIntegrationTests {
         env.put("MANAGEMENT_HEALTH_RABBIT_ENABLED", "false");
         env.put("SERVER_ADDRESS", "127.0.0.1");
         env.put("SERVER_PORT", "0");
-        try (var pg = new PostgreSQLContainer<>("postgres:16-alpine").withPassword(token());
-                var inventory = new PostgreSQLContainer<>("postgres:16-alpine").withPassword(token());
-                var payment = new PostgreSQLContainer<>("postgres:16-alpine").withPassword(token())) {
+        boolean hp2 = autonomous && !fault && Boolean.getBoolean("test.h08.internal");
+        if (hp2) env.put("H08_INTERNAL", "true");
+        var image = hp2 ? Hp2Runtime.image() : org.testcontainers.utility.DockerImageName.parse("postgres:16-alpine");
+        try (var pg = new PostgreSQLContainer<>(image).withPassword(token());
+                var inventory = new PostgreSQLContainer<>(image).withPassword(token());
+                var payment = new PostgreSQLContainer<>(image).withPassword(token())) {
             if (autonomous) {
                 provision(pg, "order", env);
                 provision(inventory, "inventory", env);
@@ -181,6 +184,10 @@ class RealForwardWorkflowIntegrationTests {
                     lines.filter(line -> line.startsWith("forward45 ")).forEach(System.out::println);
                 }
                 assertThat(process.exitValue()).as("forward fixture exit, logs at %s", temp).isZero();
+            }
+            // Only after the original xmin, replay and restart proofs. All three DBs are still live.
+            if (hp2) {
+                Hp2Runtime.run(root, temp, env, image);
             }
         }
     }
@@ -611,6 +618,16 @@ class RealForwardWorkflowIntegrationTests {
                             assertThat(ordersBefore.equals(snapshot(reopened, orderTables))).as("Order stable").isTrue();
                             assertThat(inventoryBefore.equals(snapshot(inventory, inventoryTables))).as("Stock stable").isTrue();
                             assertThat(paymentBefore.equals(snapshot(payment, paymentTables))).as("Debit stable").isTrue();
+                            if (env.containsKey("H08_INTERNAL")) {
+                                json.writeValue(artifacts.resolve("admission.json").toFile(), Map.of(
+                                        "accepted", reopened.queryForObject("SELECT response_code FROM order_idempotency", Integer.class),
+                                        "initial", accepted.path("status"), "order_id", accepted.path("orderId"),
+                                        "correlation_id", accepted.path("correlationId"), "attempt_id", attempt.attemptId(),
+                                        "owner_poll", terminal.path("orderId").asText().equals(orderId),
+                                        "replay_unchanged", replay.equals(accepted), "status", terminal.path("status"),
+                                        "debits", debits(payment), "commits", inventory.queryForObject(
+                                                "SELECT count(*) FROM inventory_operations WHERE operation='COMMIT'", Integer.class)));
+                            }
                             System.out.println("forward45 autonomous Order restart unchanged across business tables");
                         }
                     }
