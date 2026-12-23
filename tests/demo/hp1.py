@@ -29,6 +29,8 @@ IMAGES = ("postgres:16-alpine", "testcontainers/ryuk:0.12.0")
 SERVICES = ("order-service", "inventory-service", "payment-service")
 TEST = "RealForwardWorkflowIntegrationTests#autonomousThreeServices"
 REAPER_WAIT = 30
+WITH_HP2 = False
+HP2_BROKER = "rabbitmq@sha256:096d7dbf919aa460f19c26ae553e2fd970cc3f468710402a4a980a8944de6173"
 
 
 def run(*cmd, cwd=ROOT, timeout=30, show=False):
@@ -71,6 +73,11 @@ def inventory():
         require(len(matches) == 1 and not matches[0].is_symlink(), "Cần đúng một JAR " + service)
         jar = matches[0]
         jars[str(jar.relative_to(ROOT))] = hashlib.sha256(jar.read_bytes()).hexdigest()
+    if WITH_HP2:
+        probe = ROOT / "notification-service/target/test-classes/h08/Hp2Probe.class"
+        require(probe.is_file() and not probe.is_symlink(),
+                "Missing Notification HP2 probe")
+        jars[str(probe.relative_to(ROOT))] = hashlib.sha256(probe.read_bytes()).hexdigest()
     return dict(**revision(), tools=tools(), jars=jars, images=images,
                 frontend=tree_sha(FRONT / "dist"),
                 lock=hashlib.sha256((FRONT / "package-lock.json").read_bytes()).hexdigest())
@@ -168,6 +175,67 @@ def progress(folder):
                 print(line)
 
 
+def hp2_evidence(output, lines, order):
+    raw, = [line.removeprefix("h08 scoped ")
+            for line in output.splitlines()
+            if line.startswith("h08 scoped ")]
+    data = json.loads(raw)
+    hp1 = data["hp1"]
+    event = hp1["event_id"]
+    trace = hp1["correlation_id"]
+
+    if not (
+        hp1["source"] == "cross-service-runtime"
+        and hp1["order_id"] == order
+        and hp1["status"] == "CONFIRMED"
+        and hp1["replay_unchanged"] is True
+        and all(type(hp1[k]) is int and hp1[k] == 1
+                for k in ("debits", "commits", "outbox_count"))
+        and sum(s.startswith(f"forward45 event={event} ")
+                for s in lines) == 1
+        and sum(s.startswith(
+            f"forward45 CONFIRMED trace={trace} order={order} ")
+                for s in lines) == 1
+    ):
+        raise ValueError("HP2 Order identity mismatch")
+
+    delivery, commit, ack = (
+        data[k] for k in ("delivery", "intake_commit", "ack"))
+    channel = data["channel"]
+
+    if not (
+        data["confirm_ack"] is True
+        and data["returned"] is False
+        and delivery["event_id"] == event
+        and all(delivery[k] == commit[k] == ack[k]
+                for k in ("event_id", "channel_session", "tag"))
+        and delivery["channel_session"] == channel["session"]
+        and all(type(p[k]) is int and p[k] > 0
+                for p in (delivery, commit, ack)
+                for k in ("tag", "seq"))
+        and delivery["seq"] < commit["seq"] < ack["seq"]
+        and ack["multiple"] is False
+        and all(type(channel[k]) is int and channel[k] == 1
+                for k in ("ack", "deliver"))
+    ):
+        raise ValueError("HP2 internal ACK mismatch")
+
+    if not (
+        data["states"] == ["PENDING", "UNKNOWN", "SENT"]
+        and [a["outcome"] for a in data["history"]]
+            == ["UNKNOWN", "SENT"]
+        and isinstance(data["receipt"], dict)
+        and data["receipt"]
+        and data["receipt"]["notification_id"]
+            == data["notification_id"]
+    ):
+        raise ValueError("HP2 recovery mismatch")
+
+    return (f"HP2 internal-only order={order} event={event} "
+            "publisher_confirm=true commit_before_ack=true "
+            "PENDING -> UNKNOWN -> SENT receipt=true")
+
+
 def business(folder, code):
     output = (folder / "maven.log").read_text(errors="replace")
     lines = [line for line in output.splitlines() if line.startswith("forward45 ")
@@ -178,6 +246,8 @@ def business(folder, code):
               and "Tests run: 1, Failures: 0, Errors: 0, Skipped: 0" in output
               and any("CONFIRMED trace=" in s and f"order={order} " in s for s in lines)
               and any("autonomous Order restart unchanged" in s for s in lines))
+    if passed and WITH_HP2:
+        lines.append(hp2_evidence(output, lines, order))
     if passed:
         created = datetime.fromisoformat(info["createdAt"])
         event = next(line for line in lines if line.startswith("forward45 event="))
@@ -291,7 +361,10 @@ def start():
     work = tempfile.mkdtemp(dir=folder, prefix="private-")
     facts = execute(folder, ["mvn", "-o", "-B", "-ntp", "-pl", "order-service",
         "-Dtest=" + TEST, "-Dtest.real.forward.workflow=true", "-Dtest.browser.checkout=true",
-        "-Dcheckout.node=" + str(launcher), f'-DargLine="-Djava.io.tmpdir={work}"', "test"], engine)
+        *(["-Dtest.h08.internal=true", "-Dtest.h08.scope=internal-only"]
+          if WITH_HP2 else []),
+        "-Dcheckout.node=" + str(launcher), f'-DargLine="-Djava.io.tmpdir={work}"', "test"],
+        engine, runtime=480 if WITH_HP2 else 320)
     if facts["cleanup"] == "PASS":
         shutil.rmtree(work)
     finish(folder, facts)
@@ -323,11 +396,18 @@ def reset():
 
 
 def main():
+    global WITH_HP2, SERVICES, IMAGES, MANIFEST
     parser = argparse.ArgumentParser()
     actions = dict(prepare=prepare, verify=verify, start=start, status=status, stop=stop, reset=reset)
     parser.add_argument("action", choices=actions)
     parser.add_argument("--confirm", action="store_true")
+    parser.add_argument("--with-hp2", action="store_true")
     args = parser.parse_args()
+    WITH_HP2 = args.with_hp2
+    if WITH_HP2:
+        SERVICES = (*SERVICES, "notification-service")
+        IMAGES = (*IMAGES, HP2_BROKER)
+        MANIFEST = STATE / "manifest-hp2.json"
     os.umask(0o077)
     STATE.mkdir(parents=True, exist_ok=True)
     require(STATE.is_absolute() and not STATE.is_symlink() and STATE.stat().st_uid == os.getuid()
