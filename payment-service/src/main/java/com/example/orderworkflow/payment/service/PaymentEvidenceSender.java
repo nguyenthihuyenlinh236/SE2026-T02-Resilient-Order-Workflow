@@ -70,9 +70,9 @@ public class PaymentEvidenceSender {
                 deliver(active);
             } catch (DataAccessException | TransactionException uncertain) {
                 // A failed commit can still have persisted the transition. Recovery uses the durable row.
-                var state = claims.findState(active.journalId());
-                LOG.warn("Payment Evidence delivery journalId={} reconciledState={}",
-                        active.journalId(), state.orElse("MISSING"));
+                var state = claims.findState(active.deliveryId());
+                LOG.warn("Payment Evidence delivery deliveryId={} reconciledState={}",
+                        active.deliveryId(), state.orElse("MISSING"));
             }
             return true;
         } finally {
@@ -131,7 +131,7 @@ public class PaymentEvidenceSender {
                     var disposition = PostDisposition.valueOf(receipt.path("disposition").asText());
                     var received = receivedAt(receipt);
                     if (claims.completePost(claim, disposition, received) && disposition == PostDisposition.STALE) {
-                        LOG.warn("Payment Evidence delivery journalId={} disposition=STALE", claim.journalId());
+                        LOG.warn("Payment Evidence delivery deliveryId={} disposition=STALE", claim.deliveryId());
                     }
                     return;
                 }
@@ -155,7 +155,8 @@ public class PaymentEvidenceSender {
         if (reply.status() == 200) {
             try {
                 var stored = decode(reply.body());
-                if (stored.size() == 2 && evidence.equals(stored.get("evidence"))) {
+                var expected = JSON.readTree(evidence.toString());
+                if (stored.size() == 2 && expected.equals(stored.get("evidence"))) {
                     claims.completeGet(claim, receivedAt(stored));
                     return;
                 }
@@ -178,7 +179,7 @@ public class PaymentEvidenceSender {
 
     private void hold(Claim claim, Failure failure) {
         if (claims.hold(claim, failure)) {
-            LOG.warn("Payment Evidence delivery journalId={} state=HELD code={}", claim.journalId(), failure);
+            LOG.warn("Payment Evidence delivery deliveryId={} state=HELD code={}", claim.deliveryId(), failure);
         }
     }
 
