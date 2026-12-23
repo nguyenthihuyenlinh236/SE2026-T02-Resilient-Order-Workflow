@@ -332,20 +332,9 @@ public class PaymentEffectRepository {
         UUID journalId = (UUID) journal.get("journal_id");
         String evidenceId = UUID.randomUUID().toString();
         var observedAt = (java.sql.Timestamp) journal.get("completed_at");
-        var prior = captureJdbc().queryForList("""
-                SELECT intent_id, command_id, attempt_id, resource_version FROM payment_proof_versions
-                WHERE intent_id = ? OR attempt_id = ?
-                ORDER BY resource_version DESC
-                """, command.intentId(), command.attemptId());
-        for (var row : prior) {
-            if (!command.intentId().equals(row.get("intent_id"))
-                    || !command.commandId().equals(row.get("command_id"))
-                    || !command.attemptId().equals(row.get("attempt_id"))) {
-                throw new IllegalStateException("Capture proof stream identity mismatch");
-            }
-        }
-        var version = prior.isEmpty() ? BigInteger.ONE
-                : ((java.math.BigDecimal) prior.get(0).get("resource_version")).toBigIntegerExact().add(BigInteger.ONE);
+        var version = PaymentProofVersionAllocator.next(
+                captureJdbc(), command.intentId(), command.commandId(),
+                command.attemptId(), "Capture proof stream identity mismatch");
         var fields = captureEvidenceFields(journal, command.intentId(), command.commandId(), command.attemptId(),
                 evidenceId, version, observedAt, command.payloadHash());
         var result = PROOF_JSON.createObjectNode()
