@@ -103,15 +103,19 @@ public class ClosureRuntime {
                 WHERE st.step_id=?
                 """,UUID.class,slot.stepId());
         if (ids.size()!=1) return Optional.empty();
-        return retries.consume(slot,owner).map(start -> {
-            var b=new ClosureHistory(jdbc,json).load(ids.get(0),false,false);
-            ObjectNode wire=json.valueToTree(b.original());
-            wire.put("claimToken",owner.token().toString()).put("generation",owner.generation());
-            String correlation=jdbc.queryForObject("SELECT correlation_id FROM orders WHERE order_id=?",
-                    String.class,b.original().orderId());
-            int status=client.closure(b.destination(),correlation,b.closureIntentId(),b.closureCommandId(),
-                    b.closureRequestHash(),b.closureKey(),wire,start.action().name().equals("SEND"));
-            return new Observation(start.attemptId(),status);
-        });
+        return retries.consume(slot,owner).map(start -> transmit(ids.get(0), owner, start));
+    }
+
+    @Transactional(propagation=Propagation.NEVER)
+    Observation transmit(UUID closure, Owner owner, DurableRetryRepository.Started start) {
+        if (!closure.equals(start.intentId())) throw ClosureHistory.invalid();
+        var b=new ClosureHistory(jdbc,json).load(closure,false,false);
+        ObjectNode wire=json.valueToTree(b.original());
+        wire.put("claimToken",owner.token().toString()).put("generation",owner.generation());
+        String correlation=jdbc.queryForObject("SELECT correlation_id FROM orders WHERE order_id=?",
+                String.class,b.original().orderId());
+        int status=client.closure(b.destination(),correlation,b.closureIntentId(),b.closureCommandId(),
+                b.closureRequestHash(),b.closureKey(),wire,start.action().name().equals("SEND"));
+        return new Observation(start.attemptId(),status);
     }
 }
