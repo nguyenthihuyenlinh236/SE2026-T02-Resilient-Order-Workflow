@@ -50,6 +50,69 @@ def revision():
     return dict(commit=run("git", "rev-parse", "HEAD"), tree=run("git", "rev-parse", "HEAD^{tree}"))
 
 
+DRIVER = "order-service/src/test/java/com/example/orderworkflow/order/RealForwardWorkflowIntegrationTests.java"
+
+D01_COMMIT = "18c4e9ac7f8666795dfcf0e3d4a7d0f76aae400b"
+
+def interactive_provenance():
+    require(INTERACTIVE and not WITH_HP2,
+            "Invalid interactive profile")
+
+    current = revision()
+
+    commit = current["commit"]
+    tree = current["tree"]
+
+    expected_commit = os.environ.get("ROW_INTERACTIVE_COMMIT", "")
+    expected_tree = os.environ.get("ROW_INTERACTIVE_TREE", "")
+    expected_driver = os.environ.get("ROW_INTERACTIVE_DRIVER_SHA256", "")
+    expected_d01_tree = os.environ.get("ROW_D01_TREE", "")
+
+    require(re.fullmatch(r"[0-9a-f]{40}", expected_commit)
+            and commit == expected_commit,
+            "Interactive commit mismatch")
+
+    require(re.fullmatch(r"[0-9a-f]{40}", expected_tree)
+            and tree == expected_tree,
+            "Interactive tree mismatch")
+
+    driver = ROOT / DRIVER
+
+    require(driver.is_file() and not driver.is_symlink(),
+            "Invalid interactive driver")
+
+    digest = hashlib.sha256(driver.read_bytes()).hexdigest()
+
+    require(re.fullmatch(r"[0-9a-f]{64}", expected_driver)
+            and digest == expected_driver,
+            "Interactive driver checksum mismatch")
+
+    d01_tree = run("git", "rev-parse", D01_COMMIT + "^{tree}")
+
+    require(re.fullmatch(r"[0-9a-f]{40}", expected_d01_tree)
+            and d01_tree == expected_d01_tree,
+            "D01 tree mismatch")
+
+    run("git", "merge-base", "--is-ancestor", D01_COMMIT, commit)
+
+    require(not run("git", "diff", "--name-only",
+                    D01_COMMIT, commit, "--", "payment-service"),
+            "Payment D01 source mismatch")
+
+    require(not run("git", "diff", "--name-only",
+                    "origin/dev", commit, "--", "frontend"),
+            "Interactive frontend differs from origin/dev")
+
+    return dict(
+        profile="interactive-d01",
+        integration_commit=commit,
+        integration_tree=tree,
+        driver_sha256=digest,
+        payment_commit=D01_COMMIT,
+        payment_tree=d01_tree
+    )
+
+
 def tools():
     for name in ("mvn", "java", "javac", "keytool", "node", "npm", "openssl", "certutil", "docker", "chromium"):
         require(shutil.which(name), "Thiếu " + name)
@@ -79,13 +142,18 @@ def inventory():
         require(probe.is_file() and not probe.is_symlink(),
                 "Missing Notification HP2 probe")
         jars[str(probe.relative_to(ROOT))] = hashlib.sha256(probe.read_bytes()).hexdigest()
-    return dict(**revision(), tools=tools(), jars=jars, images=images,
+    provenance = interactive_provenance() if INTERACTIVE else {}
+
+    return dict(**revision(), **provenance,
+                tools=tools(), jars=jars, images=images,
                 frontend=tree_sha(FRONT / "dist"),
                 lock=hashlib.sha256((FRONT / "package-lock.json").read_bytes()).hexdigest())
 
 
 def prepare():
     revision()
+    if INTERACTIVE:
+        interactive_provenance()
     tools()
     MANIFEST.unlink(missing_ok=True)
     for name in IMAGES:
@@ -108,16 +176,31 @@ def prepare():
 
 def verify():
     require(MANIFEST.is_file(), "Thiếu manifest. Chạy prepare khi có mạng.")
+    require(not MANIFEST.is_symlink(), "Invalid manifest")
     expected = json.loads(MANIFEST.read_text())
+    require(isinstance(expected, dict), "Invalid manifest content")
     actual = inventory()
+
+    if INTERACTIVE:
+        require(expected.get("profile") == "interactive-d01",
+                "Interactive manifest profile mismatch")
+        require(expected == actual,
+                "Interactive manifest stale or modified")
+    else:
+        require("profile" not in expected,
+                "Unexpected interactive manifest")
+
     changed = [k for k in actual if actual[k] != expected.get(k)]
     require(not changed, "Sai lệch " + ", ".join(changed) + ". Đối soát rồi prepare lại.")
     print("Đã kiểm lại SHA, JAR, dist, lock, images và toolchain", actual["commit"])
     require((FRONT / "e2e/hp1.mjs").is_file() and (FRONT / "dist/src/checkout/real.js").is_file(),
             "BLOCKED: thiếu checkout thật #249. Không chạy mock.")
     driver = "order-service/src/test/java/com/example/orderworkflow/order/RealForwardWorkflowIntegrationTests.java"
-    require(not run("git", "diff", "--name-only", "origin/dev", "HEAD", "--", "frontend", driver),
-            "BLOCKED: checkout hoặc driver chưa khớp origin/dev")
+    if INTERACTIVE:
+        interactive_provenance()
+    else:
+        require(not run("git", "diff", "--name-only", "origin/dev", "HEAD", "--", "frontend", driver),
+                "BLOCKED: checkout hoặc driver chưa khớp origin/dev")
     require("test.browser.checkout" in (ROOT / driver).read_text(), "Thiếu adapter H08/#249")
 
 
