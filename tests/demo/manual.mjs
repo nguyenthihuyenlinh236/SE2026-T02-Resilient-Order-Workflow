@@ -1,3 +1,4 @@
+import { interactiveContext } from './interactive-context.mjs';
 // Local presenter only. Observe Chromium over private pipes, never drive form inputs.
 import { connect, observer, picture } from './observer.mjs';
 import assert from 'node:assert/strict';
@@ -10,6 +11,7 @@ import { resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 
+const interactive = process.argv[2] === '--interactive';
 const dir = process.env.ROW_RUN;
 const privateLogin = resolve(dir, 'login.json');
 const save = (file, data) => {
@@ -69,20 +71,62 @@ async function present(credentials, probe = false) {
     '--user-data-dir=' + resolve('profile'), 'about:blank'],
   { stdio: ['ignore', 'ignore', 'ignore', 'pipe', 'pipe'] });
   const outcome = Promise.withResolvers();
-  let session, watcher;
+  let session, watcher, isolated;
+  let round = 0;
   const { command, close } = connect(browser, msg => {
-    if (session && msg.sessionId === session) watcher?.accept(msg);
+    if (session && msg.sessionId === session) {
+      isolated?.accept(msg);
+      watcher?.accept(msg);
+    }
   }, outcome.reject);
   const tab = (method, params) => command(method, params, session);
+  if (interactive && !probe) {
+    isolated = interactiveContext(tab, origin);
+  }
+
   if (!probe) watcher = observer({
-    origin, tab, record, outcome,
+    origin, tab, outcome,
+    interactive,
+    orderLimit: 3,
+    takeCart: interactive ? () => isolated.takeCart() : undefined,
+    record: (phase, data = {}) => {
+      if (interactive && phase === 'PENDING') round++;
+
+      const details = interactive
+        ? { ...data, round }
+        : data;
+
+      record(phase, details);
+
+      if (interactive && phase === 'GET/UI CONFIRMED') {
+        save('order-' + round + '.json', JSON.stringify({
+          phase,
+          round,
+          orderId: data.orderId,
+          createdAt: data.createdAt,
+          pendingShot: data.pendingShot,
+          confirmedShot: data.confirmedShot,
+          time: Date.now()
+        }));
+      }
+    },
     loggedIn: () => rmSync(privateLogin, { force: true }),
     admit: data => process.stdout.write(JSON.stringify(data) + '\n'),
-    capture: (...args) => picture(tab, save, ...args),
+    capture: (...args) => {
+      const index = round;
+
+      const target = interactive
+        ? (file, data) => save('order-' + index + '-' + file, data)
+        : save;
+
+      return picture(tab, target, ...args);
+    },
   });
   async function open() {
     const { targetId } = await command('Target.createTarget', { url: 'about:blank' });
     session = (await command('Target.attachToTarget', { targetId, flatten: true })).sessionId;
+    if (isolated) await isolated.install();
+
     await tab('Network.enable', { maxPostDataSize: 65536 });
     if (!probe) {
       save('login.json', JSON.stringify(credentials));
@@ -105,7 +149,10 @@ async function present(credentials, probe = false) {
       throw Error('Page not loaded');
     }
   }
-  const deadline = setTimeout(() => outcome.reject(Error('Checkout timeout')), 240000);
+  const deadline = setTimeout(
+    () => outcome.reject(Error('Checkout timeout')),
+    interactive ? 720000 : 240000
+  );
   try {
     open().catch(outcome.reject);
     await outcome.promise;
