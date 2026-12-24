@@ -129,6 +129,7 @@ class RealForwardWorkflowIntegrationTests {
                 }
 
                 env.put("DEMO_INTERACTIVE", "true");
+                if (Boolean.getBoolean("test.demo.balance")) env.put("DEMO_BALANCE", "true");
             }
         }
         if (autonomous) {
@@ -1162,9 +1163,52 @@ class RealForwardWorkflowIntegrationTests {
             isolate(launcher, artifacts, Map.of("HOME", artifacts.toString(), "PATH", "/usr/bin:/bin",
                     "ORDER_UPSTREAM", origin.toString()));
             checkout = launcher.redirectError(artifacts.resolve("checkout.log").toFile()).start();
+            if ("true".equals(env.get("DEMO_BALANCE"))) {
+                writeDemoLine(json, Map.of("username", OWNER, "password", password));
+                return;
+            }
             try (var input = checkout.getOutputStream()) {
                 json.writeValue(input, Map.of("username", OWNER, "password", password));
             }
+        }
+
+        private void writeDemoLine(ObjectMapper json, Object value) throws Exception {
+            var input = checkout.getOutputStream();
+            var line = json.writer().without(com.fasterxml.jackson.databind.SerializationFeature.INDENT_OUTPUT)
+                    .writeValueAsString(value);
+            input.write((line + "\n").getBytes(StandardCharsets.UTF_8));
+            input.flush();
+        }
+
+        // Only the isolated Node observer writes this pipe. No principal or SQL from Chromium.
+        private java.io.BufferedReader demoPipe(ObjectMapper json, JdbcTemplate payment,
+                InteractivePaymentSession demo) throws Exception {
+            var raw = checkout.inputReader(StandardCharsets.UTF_8);
+            if (!"true".equals(env.get("DEMO_BALANCE"))) return raw;
+            var reader = new java.io.PipedReader(65536);
+            var writer = new java.io.PipedWriter(reader);
+            var worker = new Thread(() -> {
+                try (raw; writer) {
+                    String line;
+                    while ((line = raw.readLine()) != null) {
+                        if (!line.equals("BALANCE_VERIFIED_OWNER")) {
+                            writer.write(line + "\n");
+                            writer.flush();
+                            continue;
+                        }
+                        var value = DemoBalanceReader.read(true, payment, demo,
+                                () -> checkout.isAlive() && OWNER.equals(demo.principalId()));
+                        writeDemoLine(json, value.map(b -> Map.of(
+                                "amount", b.amount().toPlainString(), "currency", b.currency()))
+                                .orElseGet(Map::of));
+                    }
+                } catch (Exception unavailable) {
+                    System.out.println("forward45 D01 demo observer pipe closed");
+                }
+            }, "demo-balance-pipe");
+            worker.setDaemon(true);
+            worker.start();
+            return new java.io.BufferedReader(reader);
         }
 
         private void browserCreate(
@@ -1381,7 +1425,7 @@ class RealForwardWorkflowIntegrationTests {
 
             startCheckoutBrowser(orderOrigin, json, password);
 
-            var browserOutput = checkout.inputReader();
+            var browserOutput = demoPipe(json, payment, demo);
 
             var confirmed = new ArrayList<
                     InteractiveDemoOracle.ConfirmedOrder>();

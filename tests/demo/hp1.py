@@ -31,6 +31,7 @@ TEST = "RealForwardWorkflowIntegrationTests#autonomousThreeServices"
 REAPER_WAIT = 30
 WITH_HP2 = False
 INTERACTIVE = False
+SHOW_BALANCE = False
 HP2_BROKER = "rabbitmq@sha256:096d7dbf919aa460f19c26ae553e2fd970cc3f468710402a4a980a8944de6173"
 
 
@@ -105,6 +106,7 @@ def interactive_provenance():
 
     return dict(
         profile="interactive-d01",
+        show_balance=SHOW_BALANCE,
         integration_commit=commit,
         integration_tree=tree,
         driver_sha256=digest,
@@ -552,6 +554,8 @@ def start():
             shutil.which("node"), str(ROOT / "tests/demo/manual.mjs")]
     if INTERACTIVE:
         argv.append("--interactive")
+        if SHOW_BALANCE:
+            argv.append("--show-balance")
     launcher.write_text("#!/bin/sh\nexec " + shlex.join(argv) + "\n")
     launcher.chmod(0o700)
     life.atomic(STATE / "current", folder.name)
@@ -559,6 +563,7 @@ def start():
     work = tempfile.mkdtemp(dir=folder, prefix="private-")
     facts = execute(folder, ["mvn", "-o", "-B", "-ntp", "-pl", "order-service",
         "-Dtest=" + TEST, "-Dtest.real.forward.workflow=true", "-Dtest.browser.checkout=true",
+        *(["-Dtest.demo.balance=true"] if SHOW_BALANCE else []),
         *(["-Dtest.demo.interactive=true"] if INTERACTIVE else []),
         *(["-Dtest.h08.internal=true", "-Dtest.h08.scope=internal-only"]
           if WITH_HP2 else []),
@@ -595,14 +600,18 @@ def reset():
 
 
 def main():
-    global WITH_HP2, INTERACTIVE, SERVICES, IMAGES, MANIFEST
+    global WITH_HP2, INTERACTIVE, SHOW_BALANCE, SERVICES, IMAGES, MANIFEST
     parser = argparse.ArgumentParser()
     actions = dict(prepare=prepare, verify=verify, start=start, status=status, stop=stop, reset=reset)
     parser.add_argument("action", choices=actions)
     parser.add_argument("--confirm", action="store_true")
     parser.add_argument("--with-hp2", action="store_true")
     parser.add_argument("--interactive", action="store_true")
+    parser.add_argument("--show-balance", action="store_true")
     args = parser.parse_args()
+    SHOW_BALANCE = args.show_balance
+    if SHOW_BALANCE and not args.interactive:
+        parser.error("--show-balance requires --interactive")
     WITH_HP2 = args.with_hp2
     INTERACTIVE = args.interactive
 

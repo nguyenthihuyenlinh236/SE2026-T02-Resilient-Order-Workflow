@@ -1,3 +1,4 @@
+import { openInput, watchBalance } from './balance-pipe.mjs';
 import { interactiveContext } from './interactive-context.mjs';
 // Local presenter only. Observe Chromium over private pipes, never drive form inputs.
 import { connect, observer, picture } from './observer.mjs';
@@ -64,7 +65,7 @@ async function frontend() {
 }
 
 // No debugging port. Only observe the freshly opened, isolated tab.
-async function present(credentials, probe = false) {
+async function present(credentials, probe = false, input = null) {
   record('CHROMIUM');
   browser = spawn('/usr/bin/chromium', [...(probe ? ['--headless'] : []), '--remote-debugging-pipe', '--no-first-run',
     '--disable-background-networking', '--disable-sync', '--disable-default-apps',
@@ -76,6 +77,7 @@ async function present(credentials, probe = false) {
   const { command, close } = connect(browser, msg => {
     if (session && msg.sessionId === session) {
       isolated?.accept(msg);
+      wallet?.accept(msg);
       watcher?.accept(msg);
     }
   }, outcome.reject);
@@ -84,12 +86,14 @@ async function present(credentials, probe = false) {
     isolated = interactiveContext(tab, origin);
   }
 
+  const wallet = input && watchBalance(tab, isolated, input, origin);
   if (!probe) watcher = observer({
     origin, tab, outcome,
     interactive,
     orderLimit: 3,
     takeCart: interactive ? () => isolated.takeCart() : undefined,
     record: (phase, data = {}) => {
+      if (phase === 'CUSTOMER') wallet?.activate();
       if (interactive && phase === 'PENDING') round++;
 
       const details = interactive
@@ -112,13 +116,14 @@ async function present(credentials, probe = false) {
     },
     loggedIn: () => rmSync(privateLogin, { force: true }),
     admit: data => process.stdout.write(JSON.stringify(data) + '\n'),
-    capture: (...args) => {
+    capture: async (...args) => {
       const index = round;
 
       const target = interactive
         ? (file, data) => save('order-' + index + '-' + file, data)
         : save;
 
+      if (wallet) await wallet.capture(args[1]);
       return picture(tab, target, ...args);
     },
   });
@@ -159,6 +164,7 @@ async function present(credentials, probe = false) {
     if (!probe) await delay(5000);
   } finally {
     clearTimeout(deadline);
+    wallet?.stop();
     close();
     await watcher?.stop();
   }
@@ -178,7 +184,13 @@ try {
     record('HTTPS 200 / ORDER 502');
     if (process.argv[3] === '--browser') await present(null, true);
   } else {
-    await present(JSON.parse(readFileSync(0, 'utf8')));
+    if (interactive && process.argv[3] === '--show-balance') {
+      const input = openInput(process.stdin, process.stdout);
+      try { await present(await input.login(), false, input); }
+      finally { input.close(); }
+    } else {
+      await present(JSON.parse(readFileSync(0, 'utf8')));
+    }
   }
 } catch (error) {
   const message = String(error?.message ?? '');
