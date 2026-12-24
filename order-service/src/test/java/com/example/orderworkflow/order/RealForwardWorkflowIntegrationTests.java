@@ -1116,7 +1116,13 @@ class RealForwardWorkflowIntegrationTests {
         }
 
         // Send only disposable login credentials over stdin. No DB, Gate or session secrets in Node.
-        private void browserCreate(URI origin, ObjectMapper json, String password) throws Exception {
+        private void startCheckoutBrowser(
+                URI origin, ObjectMapper json, String password) throws Exception {
+
+            if (checkout != null) {
+                throw new IllegalStateException("Checkout browser already started");
+            }
+
             var launcher = new ProcessBuilder(env.get("CHECKOUT_NODE"), env.get("CHECKOUT_SCRIPT"));
             isolate(launcher, artifacts, Map.of("HOME", artifacts.toString(), "PATH", "/usr/bin:/bin",
                     "ORDER_UPSTREAM", origin.toString()));
@@ -1124,6 +1130,13 @@ class RealForwardWorkflowIntegrationTests {
             try (var input = checkout.getOutputStream()) {
                 json.writeValue(input, Map.of("username", OWNER, "password", password));
             }
+        }
+
+        private void browserCreate(
+                URI origin, ObjectMapper json, String password) throws Exception {
+
+            startCheckoutBrowser(origin, json, password);
+
             try (var output = checkout.inputReader()) {
                 var line = output.readLine();
                 assertThat(line).as("browser admission, see checkout.log").isNotNull();
@@ -1200,6 +1213,85 @@ class RealForwardWorkflowIntegrationTests {
                 System.out.printf("forward45 admission order=%s trace=%s GET=PENDING%n", id, trace);
             }
             System.out.println("forward45 Order HTTPS CSRF=200 login=204 Create=202");
+            return id;
+        }
+
+        private String receiveInteractiveOrder(
+                java.io.BufferedReader output,
+                JdbcTemplate db,
+                ObjectMapper json,
+                int expectedQuantity) throws Exception {
+
+            if (expectedQuantity <= 0) {
+                throw new IllegalArgumentException("Invalid expected quantity");
+            }
+
+            String line = output.readLine();
+
+            assertThat(line)
+                    .as("Interactive browser admission")
+                    .isNotNull();
+
+            var submission = json.readTree(line);
+
+            assertThat(submission.path("status").isIntegralNumber()).isTrue();
+            assertThat(submission.path("status").asInt()).isEqualTo(202);
+
+            trace = submission.path("trace").asText();
+            createKey = submission.path("key").asText();
+
+            assertThat(trace).matches(
+                    "[A-Za-z0-9][A-Za-z0-9_-]{0,127}");
+
+            assertThat(!createKey.isBlank() && createKey.length() <= 512)
+                    .as("Valid checkout identity").isTrue();
+
+            createPayload = submission.path("payload").asText();
+
+            var expectedPayload = json.readTree("""
+                    {"storeId":"STORE-001",
+                     "items":[{"sku":"SKU-001","quantity":%d}],
+                     "paymentMethod":"MOCK_BALANCE",
+                     "paymentConsent":true}
+                    """.formatted(expectedQuantity));
+
+            assertThat(json.readTree(createPayload))
+                    .isEqualTo(expectedPayload);
+
+            accepted = submission.path("admission");
+
+            String id = accepted.path("orderId").asText();
+
+            assertThat(id).matches(
+                    "ORD-[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}");
+
+            assertThat(accepted.path("status").asText())
+                    .isEqualTo("PENDING");
+
+            assertThat(accepted.path("correlationId").asText())
+                    .isEqualTo(trace);
+
+            assertThat(db.queryForObject("""
+                    SELECT count(*)
+                    FROM orders o
+                    JOIN order_idempotency i
+                      USING(order_id,owner_principal_id)
+                    JOIN sagas s USING(order_id)
+                    WHERE o.order_id=?
+                      AND o.owner_principal_id=?
+                      AND o.consent_status='VERIFIED'
+                      AND o.correlation_id=?
+                      AND i.idempotency_key=?
+                      AND i.response_code=202
+                      AND i.response_payload=?::jsonb
+                      AND i.completed_at IS NOT NULL
+                    """, Integer.class, id, OWNER, trace,
+                    createKey, accepted.toString())).isOne();
+
+            System.out.printf(
+                    "forward45 D01 UI CREATE order=%s quantity=%d trace=%s%n",
+                    id, expectedQuantity, trace);
+
             return id;
         }
 
