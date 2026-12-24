@@ -56,6 +56,14 @@ public class PaymentEvidenceSender {
 
     /** Processes at most one claim and makes at most one HTTPS request. */
     public boolean runOnce() {
+        return runOnce(null);
+    }
+
+    boolean runDemoOnce(PaymentDemoAdmissionCapability demo) {
+        return runOnce(java.util.Objects.requireNonNull(demo));
+    }
+
+    private boolean runOnce(PaymentDemoAdmissionCapability demo) {
         if (TransactionSynchronizationManager.isSynchronizationActive()
                 || TransactionSynchronizationManager.isActualTransactionActive()) {
             throw new IllegalStateException("Evidence sender must run outside a Payment transaction");
@@ -67,7 +75,7 @@ public class PaymentEvidenceSender {
             if (claim.isEmpty()) return false;
             Claim active = claim.orElseThrow();
             try {
-                deliver(active);
+                deliver(active, demo);
             } catch (DataAccessException | TransactionException uncertain) {
                 // A failed commit can still have persisted the transition. Recovery uses the durable row.
                 var state = claims.findState(active.deliveryId());
@@ -80,10 +88,15 @@ public class PaymentEvidenceSender {
         }
     }
 
-    private void deliver(Claim claim) {
+    private void deliver(
+            Claim claim, PaymentDemoAdmissionCapability demo) {
         long deadline = System.nanoTime() + Duration.ofSeconds(1).toNanos();
         var envelope = CaptureSqlDeadline.within(() -> proofTimeRemaining(deadline),
-                () -> proofs.findDeliveryEnvelope(claim));
+                () -> demo == null
+                        ? proofs.findDeliveryEnvelope(claim)
+                        : proofs.findDemoDeliveryEnvelope(
+                                claim, demo.sessionId(),
+                                demo.principalId(), demo.maxAttempts()));
         // In particular, a result whose read-only commit returned late cannot start HTTPS.
         proofTimeRemaining(deadline);
         if (envelope.isEmpty()) {
