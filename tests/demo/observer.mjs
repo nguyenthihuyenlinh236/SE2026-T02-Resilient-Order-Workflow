@@ -1,3 +1,5 @@
+import { interactiveSession } from './interactive-session.mjs';
+import { acceptCheckout } from './interactive-browser.mjs';
 import assert from 'node:assert/strict';
 import { setTimeout as delay } from 'node:timers/promises';
 
@@ -76,13 +78,23 @@ const me = '/api/v1/auth/me';
 const expected = { storeId: 'STORE-001', items: [{ sku: 'SKU-001', quantity: 2 }],
   paymentMethod: 'MOCK_BALANCE', paymentConsent: true };
 
-export function observer({ origin, tab, record, admit, capture, loggedIn, outcome, expectedQuantity = 2 }) {
+export function observer({ origin, tab, record, admit, capture, loggedIn, outcome, expectedQuantity = 2,
+    interactive = false, takeCart, orderLimit = 3 }) {
   assert.ok(Number.isInteger(expectedQuantity)
     && expectedQuantity >= 1 && expectedQuantity <= 2147483647);
   const expectedCart = {
     ...expected,
     items: [{ ...expected.items[0], quantity: expectedQuantity }],
   };
+  if (interactive) {
+    assert.equal(typeof takeCart, 'function');
+    assert.ok(Number.isInteger(orderLimit)
+      && orderLimit >= 1 && orderLimit <= 3);
+  }
+
+  const multi = interactive ? interactiveSession() : null;
+  let completedOrders = 0;
+
   const requests = new Map(), finished = new Set(), earlyReads = [];
   let queue = Promise.resolve(), authenticated = false, customer = false, post, admission;
   let pending, finalCapture, confirmed = false, closed = false;
@@ -96,6 +108,7 @@ export function observer({ origin, tab, record, admit, capture, loggedIn, outcom
     if (body.status === 'PENDING') return;
     assert.ok(body.status === 'CONFIRMED');
     if (confirmed) return;
+    if (multi) multi.observe(body);
     confirmed = true;
     finalCapture = complete(body).catch(() => {
       closed = true;
@@ -106,8 +119,32 @@ export function observer({ origin, tab, record, admit, capture, loggedIn, outcom
     const shot = await capture(body.orderId, 'CONFIRMED', () => !closed, post.ipc.key);
     const pendingShot = await pending;
     if (closed) return;
+    if (multi) {
+      assert.ok(pendingShot && shot, 'Missing interactive screenshot');
+    }
+
     record('GET/UI CONFIRMED', { orderId: body.orderId, createdAt: admission.createdAt,
       pendingShot, confirmedShot: shot });
+
+    if (multi) {
+      completedOrders++;
+
+      if (completedOrders < orderLimit) {
+        post = undefined;
+        admission = undefined;
+        pending = undefined;
+        confirmed = false;
+        earlyReads.length = 0;
+
+        record('READY FOR NEXT ORDER', {
+          completedOrders,
+          orderId: body.orderId
+        });
+
+        return;
+      }
+    }
+
     closed = true;
     outcome.resolve();
   }
@@ -126,12 +163,23 @@ export function observer({ origin, tab, record, admit, capture, loggedIn, outcom
       if (path === login) {
         assert.ok(!authenticated && verb === 'POST');
       } else if (path === orders) {
+        if (multi && confirmed && finalCapture) {
+          await finalCapture;
+          if (closed) return;
+        }
         assert.ok(customer && !post && verb === 'POST');
         const values = new Headers(headers);
         const key = values.get('idempotency-key'), trace = values.get('x-correlation-id');
         assert.ok(key && /^[!-~]{1,512}$/.test(key) && trace && /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/.test(trace));
-        assert.deepEqual(JSON.parse(postData), expectedCart);
         req.ipc = { key, trace, payload: postData };
+
+        if (multi) {
+          assert.ok(completedOrders < orderLimit);
+          const snapshot = await takeCart();
+          acceptCheckout(multi, snapshot, req.ipc);
+        } else {
+          assert.deepEqual(JSON.parse(postData), expectedCart);
+        }
         post = req;
       } else {
         assert.ok(verb === 'GET' && (path === me || (customer && post?.status === 202)));
@@ -179,6 +227,9 @@ export function observer({ origin, tab, record, admit, capture, loggedIn, outcom
         && /^ORD-[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(body.orderId)
         && Number.isFinite(Date.parse(body.createdAt)));
       admission = body;
+
+      if (multi) multi.admit(req.status, body);
+
       admit({ ...req.ipc, status: req.status, admission });
       record('PENDING', { orderId: body.orderId, createdAt: body.createdAt });
       pending = capture(body.orderId, 'PENDING', () => !closed && !confirmed, req.ipc.key).catch(() => false);
