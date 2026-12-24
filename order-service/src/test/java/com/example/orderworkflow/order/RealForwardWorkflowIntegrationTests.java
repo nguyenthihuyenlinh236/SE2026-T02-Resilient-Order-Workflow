@@ -1188,8 +1188,8 @@ class RealForwardWorkflowIntegrationTests {
                 ObjectMapper json, PasswordEncoder encoder) throws Exception {
             String password = token();
             db.update("""
-                    INSERT INTO users(principal_id,username,password_hash,status,roles)
-                    VALUES (?, ?, ?, 'ACTIVE', ARRAY['CUSTOMER'])
+                    INSERT INTO users(principal_id,username,password_hash,status,roles,display_name)
+                    VALUES (?, ?, ?, 'ACTIVE', ARRAY['CUSTOMER'], 'Fixture')
                     """, OWNER, OWNER, encoder.encode(password));
             db.update("""
                     INSERT INTO product_catalog(store_id,sku,product_name,unit_price,currency,active)

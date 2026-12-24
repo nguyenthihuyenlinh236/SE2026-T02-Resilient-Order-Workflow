@@ -192,7 +192,13 @@ export function observer({ origin, tab, record, admit, capture, loggedIn, outcom
     if (method === 'Network.responseReceived') {
       const { url, status, fromDiskCache, fromServiceWorker } = p.response;
       if (authenticated && url.startsWith(origin + '/api/') && [401, 403].includes(status)) {
-        throw Error('Invalid session');
+        const endpoint = new URL(url).pathname;
+        const category =
+          endpoint === '/api/v1/catalog/items' ? 'CATALOG' :
+          endpoint === me ? 'ME' :
+          endpoint === orders ? 'CREATE' : 'OTHER';
+
+        throw Error('SESSION_' + category + '_' + status);
       }
       if (!req) return;
       assert.ok(url === req.url && !fromDiskCache && !fromServiceWorker);
@@ -245,9 +251,29 @@ export function observer({ origin, tab, record, admit, capture, loggedIn, outcom
   return {
     accept(msg) {
       if (msg.method.startsWith('Network.')) {
-        queue = queue.then(() => event(msg)).catch(() => {
+        queue = queue.then(() => event(msg)).catch(error => {
           closed = true;
-          outcome.reject(Error('Invalid checkout observation'));
+
+          const known = [
+            'Session ended',
+            'Network failure',
+            'Missing or ambiguous cart context',
+            'Missing or ambiguous cart observation',
+            'Cart snapshot failed',
+            'CDP command failed'
+          ];
+
+          const reason = known.includes(error?.message)
+            || /^SESSION_(CATALOG|ME|CREATE|OTHER)_(401|403)$/.test(error?.message)
+            ? error.message
+            : 'CHECKOUT_ASSERTION';
+
+          const location = String(error?.stack ?? '')
+            .match(/observer\.mjs:(\d+):\d+/);
+
+          outcome.reject(Error(
+            reason + '_L' + (location?.[1] ?? 'unknown')
+          ));
         });
       }
       return queue;

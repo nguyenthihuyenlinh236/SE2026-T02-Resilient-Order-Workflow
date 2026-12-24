@@ -180,8 +180,18 @@ try {
   } else {
     await present(JSON.parse(readFileSync(0, 'utf8')));
   }
-} catch {
-  record('FAIL: ' + stage);
+} catch (error) {
+  const message = String(error?.message ?? '');
+
+  const reason =
+    /^(SESSION_(CATALOG|ME|CREATE|OTHER)_(401|403)|CHECKOUT_ASSERTION|Session ended|Network failure|Missing or ambiguous cart context|Missing or ambiguous cart observation|Cart snapshot failed|CDP command failed)_L(\d+|unknown)$/.test(message)
+      ? message
+      : ['CDP disconnected', 'CDP closed', 'Checkout timeout',
+         'Order not rendered', 'Page not loaded'].includes(message)
+        ? message
+        : 'UNCLASSIFIED';
+
+  record('FAIL: ' + stage, { reason });
   process.exitCode = 1;
 } finally {
   rmSync(privateLogin, { force: true });
