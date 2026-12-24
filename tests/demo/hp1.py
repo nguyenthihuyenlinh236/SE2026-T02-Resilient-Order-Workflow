@@ -30,6 +30,7 @@ SERVICES = ("order-service", "inventory-service", "payment-service")
 TEST = "RealForwardWorkflowIntegrationTests#autonomousThreeServices"
 REAPER_WAIT = 30
 WITH_HP2 = False
+INTERACTIVE = False
 HP2_BROKER = "rabbitmq@sha256:096d7dbf919aa460f19c26ae553e2fd970cc3f468710402a4a980a8944de6173"
 
 
@@ -237,7 +238,116 @@ def hp2_evidence(output, lines, order):
             "PENDING -> UNKNOWN -> SENT receipt=true")
 
 
+def interactive_business(folder, code):
+    output = (folder / "maven.log").read_text(errors="replace")
+
+    if code != 0:
+        return False
+
+    if "BUILD SUCCESS" not in output:
+        return False
+
+    if "Tests run: 1, Failures: 0, Errors: 0, Skipped: 0" not in output:
+        return False
+
+    lines = output.splitlines()
+
+    terminal = [
+        line for line in lines
+        if line == "forward45 D01 UI SESSION PASS orders=3"
+    ]
+
+    if len(terminal) != 1:
+        return False
+
+    pattern = re.compile(
+        r"forward45 D01 MULTI PASS round=(\d+) "
+        r"order=(ORD-[a-f0-9-]{36}) "
+        r"quantity=(\d+) balance=(\d+\.\d{2}) "
+        r"sold=(\d+) debits=(\d+) "
+        r"admissions=(\d+) outbox=(\d+)"
+    )
+
+    rows = [
+        match for line in lines
+        if (match := pattern.fullmatch(line))
+    ]
+
+    if len(rows) != 3:
+        return False
+
+    from decimal import Decimal
+
+    identities = set()
+    sold = 0
+    evidence = []
+
+    for n, row in enumerate(rows, 1):
+        number, order, quantity, balance, stock, debit, admission, outbox = row.groups()
+
+        if int(number) != n or order in identities:
+            return False
+
+        identities.add(order)
+
+        quantity = int(quantity)
+
+        if quantity <= 0:
+            return False
+
+        sold += quantity
+
+        if sold > 10 or int(stock) != sold:
+            return False
+
+        expected = Decimal("1000.00") - Decimal("100.00") * sold
+
+        if Decimal(balance) != expected:
+            return False
+
+        if any(int(x) != n for x in (debit, admission, outbox)):
+            return False
+
+        path = folder / f"order-{n}.json"
+
+        if not path.is_file() or path.is_symlink():
+            return False
+
+        info = json.loads(path.read_text())
+
+        if not (
+            info["phase"] == "GET/UI CONFIRMED"
+            and type(info["round"]) is int
+            and info["round"] == n
+            and info["orderId"] == order
+            and info["pendingShot"] is True
+            and info["confirmedShot"] is True
+        ):
+            return False
+
+        for phase in ("PENDING", "CONFIRMED"):
+            image = folder / f"order-{n}-{phase}.png"
+
+            if not image.is_file() or image.is_symlink():
+                return False
+
+            if not image.read_bytes().startswith(b"\x89PNG\r\n\x1a\n"):
+                return False
+
+        evidence.append(row.group(0))
+
+    evidence.extend(terminal)
+
+    (folder / "evidence.txt").write_text(
+        "\n".join(evidence) + "\n"
+    )
+
+    return True
+
+
 def business(folder, code):
+    if INTERACTIVE:
+        return interactive_business(folder, code)
     output = (folder / "maven.log").read_text(errors="replace")
     lines = [line for line in output.splitlines() if line.startswith("forward45 ")
              and not line.startswith("forward45 browser ")]
@@ -328,7 +438,9 @@ def finish(folder, facts):
             facts["error"] = "Incomplete oracle"
     if facts["cleanup"] == "PASS":
         label = "STOPPED" if facts["lifecycle"] in ("STOP_REQUESTED", "INTERRUPTED") else "FAIL"
-        if facts["business"] == "PASS":
+        if facts["business"] == "PASS" and INTERACTIVE:
+            label = "PASS"
+        elif facts["business"] == "PASS":
             info = screen(folder)
             if all(info.get(flag) is True and (folder / name).is_file()
                    and not (folder / name).is_symlink() and (folder / name).stat().st_size
@@ -355,6 +467,8 @@ def start():
     auth = os.environ.get("XAUTHORITY", str(Path.home() / ".Xauthority"))
     argv = ["env", f"DISPLAY={os.environ['DISPLAY']}", f"XAUTHORITY={auth}", f"ROW_RUN={folder}",
             shutil.which("node"), str(ROOT / "tests/demo/manual.mjs")]
+    if INTERACTIVE:
+        argv.append("--interactive")
     launcher.write_text("#!/bin/sh\nexec " + shlex.join(argv) + "\n")
     launcher.chmod(0o700)
     life.atomic(STATE / "current", folder.name)
@@ -362,10 +476,11 @@ def start():
     work = tempfile.mkdtemp(dir=folder, prefix="private-")
     facts = execute(folder, ["mvn", "-o", "-B", "-ntp", "-pl", "order-service",
         "-Dtest=" + TEST, "-Dtest.real.forward.workflow=true", "-Dtest.browser.checkout=true",
+        *(["-Dtest.demo.interactive=true"] if INTERACTIVE else []),
         *(["-Dtest.h08.internal=true", "-Dtest.h08.scope=internal-only"]
           if WITH_HP2 else []),
         "-Dcheckout.node=" + str(launcher), f'-DargLine="-Djava.io.tmpdir={work}"', "test"],
-        engine, runtime=480 if WITH_HP2 else 320)
+        engine, runtime=900 if INTERACTIVE else (480 if WITH_HP2 else 320))
     if facts["cleanup"] == "PASS":
         shutil.rmtree(work)
     finish(folder, facts)
@@ -397,14 +512,23 @@ def reset():
 
 
 def main():
-    global WITH_HP2, SERVICES, IMAGES, MANIFEST
+    global WITH_HP2, INTERACTIVE, SERVICES, IMAGES, MANIFEST
     parser = argparse.ArgumentParser()
     actions = dict(prepare=prepare, verify=verify, start=start, status=status, stop=stop, reset=reset)
     parser.add_argument("action", choices=actions)
     parser.add_argument("--confirm", action="store_true")
     parser.add_argument("--with-hp2", action="store_true")
+    parser.add_argument("--interactive", action="store_true")
     args = parser.parse_args()
     WITH_HP2 = args.with_hp2
+    INTERACTIVE = args.interactive
+
+    if INTERACTIVE and WITH_HP2:
+        parser.error("Interactive D01 and HP2 must run separately")
+
+    if INTERACTIVE:
+        MANIFEST = STATE / "manifest-interactive.json"
+
     if WITH_HP2:
         SERVICES = (*SERVICES, "notification-service")
         IMAGES = (*IMAGES, HP2_BROKER)

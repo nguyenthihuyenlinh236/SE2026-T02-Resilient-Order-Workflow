@@ -176,7 +176,9 @@ export function observer({ origin, tab, record, admit, capture, loggedIn, outcom
         if (multi) {
           assert.ok(completedOrders < orderLimit);
           const snapshot = await takeCart();
-          acceptCheckout(multi, snapshot, req.ipc);
+          const cart = acceptCheckout(multi, snapshot, req.ipc);
+          req.ipc.observedQuantity = cart.quantity;
+          req.ipc.observedAmount = cart.amount;
         } else {
           assert.deepEqual(JSON.parse(postData), expectedCart);
         }
