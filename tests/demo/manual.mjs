@@ -1,3 +1,7 @@
+import {recovery} from './recovery-ui.mjs';
+import { panelBridge } from './order-panel.mjs';
+import { openInput, watchBalance } from './balance-pipe.mjs';
+import { interactiveContext } from './interactive-context.mjs';
 // Local presenter only. Observe Chromium over private pipes, never drive form inputs.
 import { connect, observer, picture } from './observer.mjs';
 import assert from 'node:assert/strict';
@@ -10,6 +14,7 @@ import { resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 
+const interactive = process.argv[2] === '--interactive';
 const dir = process.env.ROW_RUN;
 const privateLogin = resolve(dir, 'login.json');
 const save = (file, data) => {
@@ -62,28 +67,81 @@ async function frontend() {
 }
 
 // No debugging port. Only observe the freshly opened, isolated tab.
-async function present(credentials, probe = false) {
+async function present(credentials, probe = false, input = null) {
   record('CHROMIUM');
   browser = spawn('/usr/bin/chromium', [...(probe ? ['--headless'] : []), '--remote-debugging-pipe', '--no-first-run',
     '--disable-background-networking', '--disable-sync', '--disable-default-apps',
     '--user-data-dir=' + resolve('profile'), 'about:blank'],
   { stdio: ['ignore', 'ignore', 'ignore', 'pipe', 'pipe'] });
   const outcome = Promise.withResolvers();
-  let session, watcher;
+  let session, watcher, isolated;
+  let round = 0;
   const { command, close } = connect(browser, msg => {
-    if (session && msg.sessionId === session) watcher?.accept(msg);
+    if (session && msg.sessionId === session) {
+      isolated?.accept(msg);
+      wallet?.accept(msg);
+      watcher?.accept(msg);
+    }
   }, outcome.reject);
   const tab = (method, params) => command(method, params, session);
+  if (interactive && !probe) {
+    isolated = interactiveContext(tab, origin);
+  }
+
+  const wallet = input && watchBalance(tab, isolated, input, origin);
+  const panel = wallet && process.argv[4] === '--unified'
+    ? panelBridge(tab, isolated, save) : null;
   if (!probe) watcher = observer({
-    origin, tab, record, outcome,
+    panel,
+    origin, tab, outcome,
+    interactive,
+    orderLimit: 3,
+    takeCart: interactive ? () => isolated.takeCart() : undefined,
+    record: (phase, data = {}) => {
+      if (phase === 'CUSTOMER') wallet?.activate();
+      if (interactive && phase === 'PENDING') round++;
+
+      const details = interactive
+        ? { ...data, round }
+        : data;
+
+      record(phase, details);
+
+      if (interactive && phase === 'GET/UI CONFIRMED') {
+        save('order-' + round + '.json', JSON.stringify({
+          phase,
+          round,
+          orderId: data.orderId,
+          createdAt: data.createdAt,
+          pendingShot: data.pendingShot,
+          confirmedShot: data.confirmedShot,
+          time: Date.now()
+        }));
+      }
+    },
     loggedIn: () => rmSync(privateLogin, { force: true }),
     admit: data => process.stdout.write(JSON.stringify(data) + '\n'),
-    capture: (...args) => picture(tab, save, ...args),
+    capture: async (...args) => {
+      const index = round;
+
+      const target = interactive
+        ? (file, data) => save('order-' + index + '-' + file, data)
+        : save;
+
+      if (wallet) await wallet.capture(args[1]);
+      if (panel && args[1] === 'CONFIRMED') await panel.confirmed(args[0], index);
+      return picture(tab, target, ...args);
+    },
   });
   async function open() {
     const { targetId } = await command('Target.createTarget', { url: 'about:blank' });
     session = (await command('Target.attachToTarget', { targetId, flatten: true })).sessionId;
+    if (isolated) await isolated.install();
+
     await tab('Network.enable', { maxPostDataSize: 65536 });
+    if (panel) await tab('Fetch.enable', {patterns:[
+      {urlPattern: origin + '/api/v1/orders', requestStage: 'Response'}
+    ]});
     if (!probe) {
       save('login.json', JSON.stringify(credentials));
       record('LOGIN');
@@ -105,13 +163,24 @@ async function present(credentials, probe = false) {
       throw Error('Page not loaded');
     }
   }
-  const deadline = setTimeout(() => outcome.reject(Error('Checkout timeout')), 240000);
+  const deadline = setTimeout(
+    () => outcome.reject(Error('Checkout timeout')),
+    interactive ? 720000 : 240000
+  );
   try {
     open().catch(outcome.reject);
     await outcome.promise;
-    if (!probe) await delay(5000);
+    if (panel) {
+      await delay(3000);
+      wallet.stop();
+      await tab('Fetch.disable', {});
+      record('RECOVERY');
+      await recovery(tab,isolated,dir,save);
+    } else if (!probe) await delay(5000);
   } finally {
     clearTimeout(deadline);
+    panel?.stop();
+    wallet?.stop();
     close();
     await watcher?.stop();
   }
@@ -131,10 +200,26 @@ try {
     record('HTTPS 200 / ORDER 502');
     if (process.argv[3] === '--browser') await present(null, true);
   } else {
-    await present(JSON.parse(readFileSync(0, 'utf8')));
+    if (interactive && process.argv[3] === '--show-balance') {
+      const input = openInput(process.stdin, process.stdout);
+      try { await present(await input.login(), false, input); }
+      finally { input.close(); }
+    } else {
+      await present(JSON.parse(readFileSync(0, 'utf8')));
+    }
   }
-} catch {
-  record('FAIL: ' + stage);
+} catch (error) {
+  const message = String(error?.message ?? '');
+
+  const reason =
+    /^(SESSION_(CATALOG|ME|CREATE|OTHER)_(401|403)|CHECKOUT_ASSERTION|Session ended|Network failure|Missing or ambiguous cart context|Missing or ambiguous cart observation|Cart snapshot failed|CDP command failed)_L(\d+|unknown)$/.test(message)
+      ? message
+      : ['CDP disconnected', 'CDP closed', 'Checkout timeout',
+         'Order not rendered', 'Page not loaded'].includes(message)
+        ? message
+        : 'UNCLASSIFIED';
+
+  record('FAIL: ' + stage, { reason });
   process.exitCode = 1;
 } finally {
   rmSync(privateLogin, { force: true });

@@ -1,3 +1,5 @@
+import { interactiveSession } from './interactive-session.mjs';
+import { acceptCheckout } from './interactive-browser.mjs';
 import assert from 'node:assert/strict';
 import { setTimeout as delay } from 'node:timers/promises';
 
@@ -76,13 +78,23 @@ const me = '/api/v1/auth/me';
 const expected = { storeId: 'STORE-001', items: [{ sku: 'SKU-001', quantity: 2 }],
   paymentMethod: 'MOCK_BALANCE', paymentConsent: true };
 
-export function observer({ origin, tab, record, admit, capture, loggedIn, outcome, expectedQuantity = 2 }) {
+export function observer({ origin, tab, record, admit, capture, loggedIn, outcome, expectedQuantity = 2,
+    interactive = false, takeCart, orderLimit = 3, panel = null }) {
   assert.ok(Number.isInteger(expectedQuantity)
     && expectedQuantity >= 1 && expectedQuantity <= 2147483647);
   const expectedCart = {
     ...expected,
     items: [{ ...expected.items[0], quantity: expectedQuantity }],
   };
+  if (interactive) {
+    assert.equal(typeof takeCart, 'function');
+    assert.ok(Number.isInteger(orderLimit)
+      && orderLimit >= 1 && orderLimit <= 3);
+  }
+
+  const multi = interactive ? interactiveSession() : null;
+  let completedOrders = 0;
+
   const requests = new Map(), finished = new Set(), earlyReads = [];
   let queue = Promise.resolve(), authenticated = false, customer = false, post, admission;
   let pending, finalCapture, confirmed = false, closed = false;
@@ -96,6 +108,7 @@ export function observer({ origin, tab, record, admit, capture, loggedIn, outcom
     if (body.status === 'PENDING') return;
     assert.ok(body.status === 'CONFIRMED');
     if (confirmed) return;
+    if (multi) multi.observe(body);
     confirmed = true;
     finalCapture = complete(body).catch(() => {
       closed = true;
@@ -106,13 +119,49 @@ export function observer({ origin, tab, record, admit, capture, loggedIn, outcom
     const shot = await capture(body.orderId, 'CONFIRMED', () => !closed, post.ipc.key);
     const pendingShot = await pending;
     if (closed) return;
+    if (multi) {
+      assert.ok(pendingShot && shot, 'Missing interactive screenshot');
+    }
+
     record('GET/UI CONFIRMED', { orderId: body.orderId, createdAt: admission.createdAt,
       pendingShot, confirmedShot: shot });
+
+    if (multi) {
+      completedOrders++;
+
+      if (completedOrders < orderLimit) {
+        post = undefined;
+        admission = undefined;
+        pending = undefined;
+        confirmed = false;
+        earlyReads.length = 0;
+
+        record('READY FOR NEXT ORDER', {
+          completedOrders,
+          orderId: body.orderId
+        });
+
+        return;
+      }
+    }
+
     closed = true;
     outcome.resolve();
   }
   async function event({ method, params: p }) {
     if (closed) return;
+    if (method === 'Fetch.requestPaused' && panel) {
+      assert.ok(multi && p.request.url === origin + orders && p.request.method === 'POST');
+      const req = requests.get(p.networkId);
+      assert.ok(req && req === post && !req.paused);
+      req.paused = true;
+      if (req.armed && !req.lost) {
+        req.lost = await panel.drop(p, req, completedOrders + 1);
+      } else {
+        await tab('Fetch.continueRequest', { requestId: p.requestId });
+      }
+      return;
+    }
     const id = p.requestId;
     if (method === 'Network.requestWillBeSent') {
       const { url, method: verb, headers, postData } = p.request;
@@ -126,12 +175,34 @@ export function observer({ origin, tab, record, admit, capture, loggedIn, outcom
       if (path === login) {
         assert.ok(!authenticated && verb === 'POST');
       } else if (path === orders) {
-        assert.ok(customer && !post && verb === 'POST');
+        if (multi && confirmed && finalCapture) {
+          await finalCapture;
+          if (closed) return;
+        }
+        const retry = !!(panel && multi && post?.retryReady);
+        assert.ok(customer && (!post || retry) && verb === 'POST');
         const values = new Headers(headers);
         const key = values.get('idempotency-key'), trace = values.get('x-correlation-id');
         assert.ok(key && /^[!-~]{1,512}$/.test(key) && trace && /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/.test(trace));
-        assert.deepEqual(JSON.parse(postData), expectedCart);
         req.ipc = { key, trace, payload: postData };
+
+        if (retry) {
+          assert.equal(key, post.ipc.key);
+          assert.equal(trace, post.ipc.trace);
+          assert.equal(postData, post.ipc.payload);
+          req.ipc = post.ipc;
+          req.lost = post.lost;
+          req.retried = true;
+        } else if (multi) {
+          assert.ok(completedOrders < orderLimit);
+          const snapshot = await takeCart();
+          const cart = acceptCheckout(multi, snapshot, req.ipc);
+          req.ipc.observedQuantity = cart.quantity;
+          req.ipc.observedAmount = cart.amount;
+          if (panel) req.armed = await panel.take();
+        } else {
+          assert.deepEqual(JSON.parse(postData), expectedCart);
+        }
         post = req;
       } else {
         assert.ok(verb === 'GET' && (path === me || (customer && post?.status === 202)));
@@ -142,7 +213,13 @@ export function observer({ origin, tab, record, admit, capture, loggedIn, outcom
     if (method === 'Network.responseReceived') {
       const { url, status, fromDiskCache, fromServiceWorker } = p.response;
       if (authenticated && url.startsWith(origin + '/api/') && [401, 403].includes(status)) {
-        throw Error('Invalid session');
+        const endpoint = new URL(url).pathname;
+        const category =
+          endpoint === '/api/v1/catalog/items' ? 'CATALOG' :
+          endpoint === me ? 'ME' :
+          endpoint === orders ? 'CREATE' : 'OTHER';
+
+        throw Error('SESSION_' + category + '_' + status);
       }
       if (!req) return;
       assert.ok(url === req.url && !fromDiskCache && !fromServiceWorker);
@@ -158,6 +235,14 @@ export function observer({ origin, tab, record, admit, capture, loggedIn, outcom
     if (!req) return;
     // Chromium may abort the empty login body after delivering HTTP 204.
     // The subsequent authenticated /me must still establish CUSTOMER before Create.
+    if (method === 'Network.loadingFailed' && panel && req === post && req.armed && req.lost
+        && !req.retried && p.errorText === 'net::ERR_FAILED') {
+      requests.delete(id);
+      finished.add(id);
+      await panel.lost(req, completedOrders + 1);
+      req.retryReady = true;
+      return;
+    }
     if (method === 'Network.loadingFailed') {
       if (req.path !== login || req.status !== 204 || p.errorText !== 'net::ERR_ABORTED') {
         throw Error('Network failure');
@@ -172,13 +257,22 @@ export function observer({ origin, tab, record, admit, capture, loggedIn, outcom
     if (req.path === me) {
       assert.ok(body.principalId === 'forward-fixture-owner');
       assert.deepEqual(body.roles, ['CUSTOMER']);
+      if (!customer && panel) await panel.start();
       if (!customer) record('CUSTOMER');
       customer = true;
     } else if (req === post) {
       assert.ok(body.status === 'PENDING' && body.correlationId === req.ipc.trace
         && /^ORD-[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(body.orderId)
         && Number.isFinite(Date.parse(body.createdAt)));
+      if (panel) {
+        assert.ok(req.paused && !req.armed);
+        if (req.retried) assert.deepEqual(body, req.lost);
+        await panel.pending(req,body,completedOrders + 1);
+      }
       admission = body;
+
+      if (multi) multi.admit(req.status, body);
+
       admit({ ...req.ipc, status: req.status, admission });
       record('PENDING', { orderId: body.orderId, createdAt: body.createdAt });
       pending = capture(body.orderId, 'PENDING', () => !closed && !confirmed, req.ipc.key).catch(() => false);
@@ -191,10 +285,30 @@ export function observer({ origin, tab, record, admit, capture, loggedIn, outcom
   }
   return {
     accept(msg) {
-      if (msg.method.startsWith('Network.')) {
-        queue = queue.then(() => event(msg)).catch(() => {
+      if (msg.method.startsWith('Network.') || (panel && msg.method === 'Fetch.requestPaused')) {
+        queue = queue.then(() => event(msg)).catch(error => {
           closed = true;
-          outcome.reject(Error('Invalid checkout observation'));
+
+          const known = [
+            'Session ended',
+            'Network failure',
+            'Missing or ambiguous cart context',
+            'Missing or ambiguous cart observation',
+            'Cart snapshot failed',
+            'CDP command failed'
+          ];
+
+          const reason = known.includes(error?.message)
+            || /^SESSION_(CATALOG|ME|CREATE|OTHER)_(401|403)$/.test(error?.message)
+            ? error.message
+            : 'CHECKOUT_ASSERTION';
+
+          const location = String(error?.stack ?? '')
+            .match(/observer\.mjs:(\d+):\d+/);
+
+          outcome.reject(Error(
+            reason + '_L' + (location?.[1] ?? 'unknown')
+          ));
         });
       }
       return queue;

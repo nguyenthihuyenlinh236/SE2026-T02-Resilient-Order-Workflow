@@ -35,7 +35,7 @@ export function interactiveContext(tab, origin) {
     }
   }
 
-  async function takeCart() {
+  async function contextId() {
     const { frameTree } = await tab('Page.getFrameTree', {});
     const frame = frameTree.frame;
 
@@ -47,8 +47,12 @@ export function interactiveContext(tab, origin) {
 
     assert.equal(matches.length, 1, 'Missing or ambiguous cart context');
 
+    return matches[0].id;
+  }
+
+  async function takeCart() {
     const reply = await tab('Runtime.evaluate', {
-      contextId: matches[0].id,
+      contextId: await contextId(),
       expression: 'window.__demoTakeCart()',
       returnByValue: true
     });
@@ -57,5 +61,5 @@ export function interactiveContext(tab, origin) {
     return reply.result.value;
   }
 
-  return { install, accept, takeCart };
+  return { install, accept, takeCart, contextId };
 }

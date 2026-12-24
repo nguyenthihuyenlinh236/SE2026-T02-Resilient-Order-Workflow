@@ -30,6 +30,9 @@ SERVICES = ("order-service", "inventory-service", "payment-service")
 TEST = "RealForwardWorkflowIntegrationTests#autonomousThreeServices"
 REAPER_WAIT = 30
 WITH_HP2 = False
+INTERACTIVE = False
+SHOW_BALANCE = False
+UNIFIED = False
 HP2_BROKER = "rabbitmq@sha256:096d7dbf919aa460f19c26ae553e2fd970cc3f468710402a4a980a8944de6173"
 
 
@@ -47,6 +50,71 @@ def require(condition, reason):
 def revision():
     require(not run("git", "status", "--porcelain"), "Checkout chưa sạch. Đối soát git status trước.")
     return dict(commit=run("git", "rev-parse", "HEAD"), tree=run("git", "rev-parse", "HEAD^{tree}"))
+
+
+DRIVER = "order-service/src/test/java/com/example/orderworkflow/order/RealForwardWorkflowIntegrationTests.java"
+
+D01_COMMIT = "18c4e9ac7f8666795dfcf0e3d4a7d0f76aae400b"
+
+def interactive_provenance():
+    require(INTERACTIVE and not WITH_HP2,
+            "Invalid interactive profile")
+
+    current = revision()
+
+    commit = current["commit"]
+    tree = current["tree"]
+
+    expected_commit = os.environ.get("ROW_INTERACTIVE_COMMIT", "")
+    expected_tree = os.environ.get("ROW_INTERACTIVE_TREE", "")
+    expected_driver = os.environ.get("ROW_INTERACTIVE_DRIVER_SHA256", "")
+    expected_d01_tree = os.environ.get("ROW_D01_TREE", "")
+
+    require(re.fullmatch(r"[0-9a-f]{40}", expected_commit)
+            and commit == expected_commit,
+            "Interactive commit mismatch")
+
+    require(re.fullmatch(r"[0-9a-f]{40}", expected_tree)
+            and tree == expected_tree,
+            "Interactive tree mismatch")
+
+    driver = ROOT / DRIVER
+
+    require(driver.is_file() and not driver.is_symlink(),
+            "Invalid interactive driver")
+
+    digest = hashlib.sha256(driver.read_bytes()).hexdigest()
+
+    require(re.fullmatch(r"[0-9a-f]{64}", expected_driver)
+            and digest == expected_driver,
+            "Interactive driver checksum mismatch")
+
+    d01_tree = run("git", "rev-parse", D01_COMMIT + "^{tree}")
+
+    require(re.fullmatch(r"[0-9a-f]{40}", expected_d01_tree)
+            and d01_tree == expected_d01_tree,
+            "D01 tree mismatch")
+
+    run("git", "merge-base", "--is-ancestor", D01_COMMIT, commit)
+
+    require(not run("git", "diff", "--name-only",
+                    D01_COMMIT, commit, "--", "payment-service"),
+            "Payment D01 source mismatch")
+
+    require(not run("git", "diff", "--name-only",
+                    "origin/dev", commit, "--", "frontend"),
+            "Interactive frontend differs from origin/dev")
+
+    return dict(
+        profile="interactive-d01",
+        show_balance=SHOW_BALANCE,
+        **({"unified": True} if UNIFIED else {}),
+        integration_commit=commit,
+        integration_tree=tree,
+        driver_sha256=digest,
+        payment_commit=D01_COMMIT,
+        payment_tree=d01_tree
+    )
 
 
 def tools():
@@ -78,13 +146,26 @@ def inventory():
         require(probe.is_file() and not probe.is_symlink(),
                 "Missing Notification HP2 probe")
         jars[str(probe.relative_to(ROOT))] = hashlib.sha256(probe.read_bytes()).hexdigest()
-    return dict(**revision(), tools=tools(), jars=jars, images=images,
+    provenance = interactive_provenance() if INTERACTIVE else {}
+    if UNIFIED:
+        worker = ROOT / "tests/demo/recovery.cjs"
+        require(worker.is_file() and not worker.is_symlink(), "Missing recovery worker")
+        run("git", "cat-file", "-e", "c9b90e73bd835b2e22e8d4639d972ac557ef5138^{commit}")
+        provenance["recovery_sha256"] = hashlib.sha256(worker.read_bytes()).hexdigest()
+        provenance["payment_subtree"] = run("git", "rev-parse", "HEAD:payment-service")
+        require(provenance["payment_subtree"] == "2e176d74227c4d86097643a2eb357db673336728",
+                "Unexpected Payment subtree")
+
+    return dict(**revision(), **provenance,
+                tools=tools(), jars=jars, images=images,
                 frontend=tree_sha(FRONT / "dist"),
                 lock=hashlib.sha256((FRONT / "package-lock.json").read_bytes()).hexdigest())
 
 
 def prepare():
     revision()
+    if INTERACTIVE:
+        interactive_provenance()
     tools()
     MANIFEST.unlink(missing_ok=True)
     for name in IMAGES:
@@ -107,16 +188,31 @@ def prepare():
 
 def verify():
     require(MANIFEST.is_file(), "Thiếu manifest. Chạy prepare khi có mạng.")
+    require(not MANIFEST.is_symlink(), "Invalid manifest")
     expected = json.loads(MANIFEST.read_text())
+    require(isinstance(expected, dict), "Invalid manifest content")
     actual = inventory()
+
+    if INTERACTIVE:
+        require(expected.get("profile") == "interactive-d01",
+                "Interactive manifest profile mismatch")
+        require(expected == actual,
+                "Interactive manifest stale or modified")
+    else:
+        require("profile" not in expected,
+                "Unexpected interactive manifest")
+
     changed = [k for k in actual if actual[k] != expected.get(k)]
     require(not changed, "Sai lệch " + ", ".join(changed) + ". Đối soát rồi prepare lại.")
     print("Đã kiểm lại SHA, JAR, dist, lock, images và toolchain", actual["commit"])
     require((FRONT / "e2e/hp1.mjs").is_file() and (FRONT / "dist/src/checkout/real.js").is_file(),
             "BLOCKED: thiếu checkout thật #249. Không chạy mock.")
     driver = "order-service/src/test/java/com/example/orderworkflow/order/RealForwardWorkflowIntegrationTests.java"
-    require(not run("git", "diff", "--name-only", "origin/dev", "HEAD", "--", "frontend", driver),
-            "BLOCKED: checkout hoặc driver chưa khớp origin/dev")
+    if INTERACTIVE:
+        interactive_provenance()
+    else:
+        require(not run("git", "diff", "--name-only", "origin/dev", "HEAD", "--", "frontend", driver),
+                "BLOCKED: checkout hoặc driver chưa khớp origin/dev")
     require("test.browser.checkout" in (ROOT / driver).read_text(), "Thiếu adapter H08/#249")
 
 
@@ -237,7 +333,166 @@ def hp2_evidence(output, lines, order):
             "PENDING -> UNKNOWN -> SENT receipt=true")
 
 
+def interactive_business(folder, code):
+    output = (folder / "maven.log").read_text(errors="replace")
+
+    if code != 0:
+        return False
+
+    if "BUILD SUCCESS" not in output:
+        return False
+
+    if "Tests run: 1, Failures: 0, Errors: 0, Skipped: 0" not in output:
+        return False
+
+    lines = output.splitlines()
+
+    terminal = [
+        line for line in lines
+        if line == "forward45 D01 UI SESSION PASS orders=3"
+    ]
+
+    if len(terminal) != 1:
+        return False
+
+    pattern = re.compile(
+        r"forward45 D01 MULTI PASS round=(\d+) "
+        r"order=(ORD-[a-f0-9-]{36}) "
+        r"quantity=(\d+) balance=(\d+\.\d{2}) "
+        r"sold=(\d+) debits=(\d+) "
+        r"admissions=(\d+) outbox=(\d+)"
+    )
+
+    rows = [
+        match for line in lines
+        if (match := pattern.fullmatch(line))
+    ]
+
+    if len(rows) != 3:
+        return False
+
+    from decimal import Decimal
+
+    identities = set()
+    sold = 0
+    evidence = []
+
+    for n, row in enumerate(rows, 1):
+        number, order, quantity, balance, stock, debit, admission, outbox = row.groups()
+
+        if int(number) != n or order in identities:
+            return False
+
+        identities.add(order)
+
+        quantity = int(quantity)
+
+        if quantity <= 0:
+            return False
+
+        sold += quantity
+
+        if sold > 10 or int(stock) != sold:
+            return False
+
+        expected = Decimal("1000.00") - Decimal("100.00") * sold
+
+        if Decimal(balance) != expected:
+            return False
+
+        if any(int(x) != n for x in (debit, admission, outbox)):
+            return False
+
+        path = folder / f"order-{n}.json"
+
+        if not path.is_file() or path.is_symlink():
+            return False
+
+        info = json.loads(path.read_text())
+
+        if not (
+            info["phase"] == "GET/UI CONFIRMED"
+            and type(info["round"]) is int
+            and info["round"] == n
+            and info["orderId"] == order
+            and info["pendingShot"] is True
+            and info["confirmedShot"] is True
+        ):
+            return False
+
+        for phase in ("PENDING", "CONFIRMED"):
+            image = folder / f"order-{n}-{phase}.png"
+
+            if not image.is_file() or image.is_symlink():
+                return False
+
+            if not image.read_bytes().startswith(b"\x89PNG\r\n\x1a\n"):
+                return False
+
+        evidence.append(row.group(0))
+
+    if UNIFIED:
+        losses = 0
+        event_ids = set()
+        for n, row in enumerate(rows, 1):
+            proof = json.loads((folder / f"order-{n}-proof.json").read_text())
+            if not (proof["orderId"] == row.group(2) and proof["round"] == n
+                    and proof["quantity"] == int(row.group(3))
+                    and proof["balance"] == row.group(4)
+                    and proof["sold"] == int(row.group(5))
+                    and proof["debits"] == proof["outbox"] == n
+                    and proof["eventId"] not in event_ids
+                    and proof["visibleBalance"]
+                    and type(proof["replayedAfterLoss"]) is bool):
+                return False
+            event_ids.add(proof["eventId"])
+            if proof["replayedAfterLoss"] != (n == 2):
+                return False
+            if proof["replayedAfterLoss"]:
+                for phase in ("BEFORE-LOSS", "LOST-202"):
+                    if not (folder / f"order-{n}-{phase}.png").read_bytes().startswith(b"\x89PNG\r\n\x1a\n"):
+                        return False
+                losses += 1
+                evidence.append(f"Unified replay order={row.group(2)} event={proof['eventId']} trace={proof['trace']}")
+        if not (folder / "queue.json").is_file():
+            return False
+        if (folder / "queue.json").is_file():
+            queue = json.loads((folder / "queue.json").read_text())
+            if queue != [2, 3, 4, 0, 1, 5]:
+                return False
+            results = json.loads((folder / "batch.json").read_text())
+            if (folder / "worker-exit.txt").read_text() != "0" or not results or len(results) != len(queue):
+                return False
+            for k, item in zip(queue, results):
+                if item["result"] != "PASS" or item["screens"] != "OK" or not re.fullmatch("run-[a-zA-Z0-9_-]+",item["run"]):
+                    return False
+                path = folder / "recovery" / item["run"]
+                if hashlib.sha256((path/"SHA256SUMS").read_bytes()).hexdigest() != item["checksum"]:
+                    return False
+                meta = json.loads((path/"run.json").read_text())
+                manifest = json.loads((folder / "manifest.json").read_text())
+                if (meta.get("screens") != "OK" or meta["commit"] != manifest["commit"]
+                        or meta["tree"] != manifest["tree"] or meta["script"] != manifest["recovery_sha256"]
+                        or not (path / "final.png").read_bytes().startswith(b"\x89PNG\r\n\x1a\n")):
+                    return False
+                if meta["id"] != k or meta["result"] != "PASS" or meta["exit"] != 0:
+                    return False
+                evidence.append(item["scenario"] + " PASS " + item["run"])
+        if losses == 0:
+            return False
+
+    evidence.extend(terminal)
+
+    (folder / "evidence.txt").write_text(
+        "\n".join(evidence) + "\n"
+    )
+
+    return True
+
+
 def business(folder, code):
+    if INTERACTIVE:
+        return interactive_business(folder, code)
     output = (folder / "maven.log").read_text(errors="replace")
     lines = [line for line in output.splitlines() if line.startswith("forward45 ")
              and not line.startswith("forward45 browser ")]
@@ -262,6 +517,8 @@ def business(folder, code):
 def monitor(folder, proc, engine, facts, bootstrap=100, runtime=320):
     before = time.monotonic()
     phase = None
+    worker = None
+    done = False
     while proc.poll() is None:
         if (folder / "stop").exists():
             return "STOP_REQUESTED"
@@ -269,7 +526,17 @@ def monitor(folder, proc, engine, facts, bootstrap=100, runtime=320):
         info = screen(folder)
         if info.get("phase") != phase:
             phase = info.get("phase")
+            if UNIFIED and str(phase).startswith("FAIL:"):
+                print("reason",info.get("reason","UNKNOWN"),flush=True)
             print(f"{age:.1f}s", phase, info.get("origin", ""), info.get("orderId", ""), flush=True)
+        if UNIFIED and not done and (folder / "queue.json").is_file():
+            if worker is None:
+                with (folder / "recovery.log").open("w") as log:
+                    worker = subprocess.Popen(["node", str(ROOT / "tests/demo/recovery.cjs"), str(folder)],
+                        cwd=ROOT, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
+            if worker.poll() is not None:
+                life.atomic(folder / "worker-exit.txt", str(worker.returncode))
+                done = True
         if age > runtime:
             return "RUNTIME_TIMEOUT"
         if not phase and age > bootstrap:
@@ -328,7 +595,9 @@ def finish(folder, facts):
             facts["error"] = "Incomplete oracle"
     if facts["cleanup"] == "PASS":
         label = "STOPPED" if facts["lifecycle"] in ("STOP_REQUESTED", "INTERRUPTED") else "FAIL"
-        if facts["business"] == "PASS":
+        if facts["business"] == "PASS" and INTERACTIVE:
+            label = "PASS"
+        elif facts["business"] == "PASS":
             info = screen(folder)
             if all(info.get(flag) is True and (folder / name).is_file()
                    and not (folder / name).is_symlink() and (folder / name).stat().st_size
@@ -355,6 +624,12 @@ def start():
     auth = os.environ.get("XAUTHORITY", str(Path.home() / ".Xauthority"))
     argv = ["env", f"DISPLAY={os.environ['DISPLAY']}", f"XAUTHORITY={auth}", f"ROW_RUN={folder}",
             shutil.which("node"), str(ROOT / "tests/demo/manual.mjs")]
+    if INTERACTIVE:
+        argv.append("--interactive")
+        if SHOW_BALANCE:
+            argv.append("--show-balance")
+            if UNIFIED:
+                argv.append("--unified")
     launcher.write_text("#!/bin/sh\nexec " + shlex.join(argv) + "\n")
     launcher.chmod(0o700)
     life.atomic(STATE / "current", folder.name)
@@ -362,10 +637,13 @@ def start():
     work = tempfile.mkdtemp(dir=folder, prefix="private-")
     facts = execute(folder, ["mvn", "-o", "-B", "-ntp", "-pl", "order-service",
         "-Dtest=" + TEST, "-Dtest.real.forward.workflow=true", "-Dtest.browser.checkout=true",
+        *(["-Dtest.demo.unified=true"] if UNIFIED else []),
+        *(["-Dtest.demo.balance=true"] if SHOW_BALANCE else []),
+        *(["-Dtest.demo.interactive=true"] if INTERACTIVE else []),
         *(["-Dtest.h08.internal=true", "-Dtest.h08.scope=internal-only"]
           if WITH_HP2 else []),
         "-Dcheckout.node=" + str(launcher), f'-DargLine="-Djava.io.tmpdir={work}"', "test"],
-        engine, runtime=480 if WITH_HP2 else 320)
+        engine, runtime=4600 if UNIFIED else 900 if INTERACTIVE else (480 if WITH_HP2 else 320))
     if facts["cleanup"] == "PASS":
         shutil.rmtree(work)
     finish(folder, facts)
@@ -397,14 +675,33 @@ def reset():
 
 
 def main():
-    global WITH_HP2, SERVICES, IMAGES, MANIFEST
+    global WITH_HP2, INTERACTIVE, SHOW_BALANCE, UNIFIED, SERVICES, IMAGES, MANIFEST
     parser = argparse.ArgumentParser()
     actions = dict(prepare=prepare, verify=verify, start=start, status=status, stop=stop, reset=reset)
     parser.add_argument("action", choices=actions)
     parser.add_argument("--confirm", action="store_true")
     parser.add_argument("--with-hp2", action="store_true")
+    parser.add_argument("--interactive", action="store_true")
+    parser.add_argument("--show-balance", action="store_true")
+    parser.add_argument("--unified", action="store_true")
     args = parser.parse_args()
+    UNIFIED = args.unified
+    if UNIFIED:
+        require(args.interactive and args.show_balance, "Cần --interactive --show-balance")
+    SHOW_BALANCE = args.show_balance
+    if SHOW_BALANCE and not args.interactive:
+        parser.error("--show-balance requires --interactive")
     WITH_HP2 = args.with_hp2
+    INTERACTIVE = args.interactive
+
+    if INTERACTIVE and WITH_HP2:
+        parser.error("Interactive D01 and HP2 must run separately")
+
+    if INTERACTIVE:
+        MANIFEST = STATE / ("manifest-unified.json" if UNIFIED else "manifest-interactive.json")
+
+    if UNIFIED:
+        IMAGES = (*IMAGES, HP2_BROKER)
     if WITH_HP2:
         SERVICES = (*SERVICES, "notification-service")
         IMAGES = (*IMAGES, HP2_BROKER)
