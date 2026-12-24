@@ -1135,7 +1135,9 @@ class RealForwardWorkflowIntegrationTests {
             }
         }
 
-        private String create(URI origin, JdbcTemplate db, ObjectMapper json, PasswordEncoder encoder) throws Exception {
+        private String initializeInteractiveOwner(
+                URI origin, JdbcTemplate db,
+                ObjectMapper json, PasswordEncoder encoder) throws Exception {
             String password = token();
             db.update("""
                     INSERT INTO users(principal_id,username,password_hash,status,roles)
@@ -1147,6 +1149,11 @@ class RealForwardWorkflowIntegrationTests {
                     """);
             ownerBrowser = login(origin, json, OWNER, password);
             ownerCsrf = csrf(ownerBrowser, origin, json);
+            return password;
+        }
+
+        private String create(URI origin, JdbcTemplate db, ObjectMapper json, PasswordEncoder encoder) throws Exception {
+            String password = initializeInteractiveOwner(origin, db, json, encoder);
             createKey = "create-" + UUID.randomUUID();
             createPayload = """
                     {"storeId":"STORE-001","items":[{"sku":"SKU-001","quantity":2}],
@@ -1196,7 +1203,64 @@ class RealForwardWorkflowIntegrationTests {
             return id;
         }
 
+        private String createInteractiveOrder(
+                URI origin, JdbcTemplate db,
+                ObjectMapper json, int quantity) throws Exception {
+
+            if (quantity <= 0) {
+                throw new IllegalArgumentException("Invalid quantity");
+            }
+
+            trace = UUID.randomUUID().toString();
+            createKey = "create-" + UUID.randomUUID();
+
+            createPayload = """
+                    {"storeId":"STORE-001","items":[{"sku":"SKU-001","quantity":%d}],
+                     "paymentMethod":"MOCK_BALANCE","paymentConsent":true}
+                    """.formatted(quantity);
+
+            accepted = request(ownerBrowser, origin, json, "",
+                    createPayload, ownerCsrf, 202, null);
+
+            String id = accepted.path("orderId").asText();
+
+            assertThat(id).isNotBlank();
+            assertThat(accepted.path("status").asText())
+                    .isEqualTo("PENDING");
+            assertThat(accepted.path("correlationId").asText())
+                    .isEqualTo(trace);
+
+            assertThat(db.queryForObject("""
+                    SELECT count(*)
+                    FROM orders o
+                    JOIN order_idempotency i
+                      USING(order_id,owner_principal_id)
+                    JOIN sagas s USING(order_id)
+                    WHERE o.order_id=?
+                      AND o.owner_principal_id=?
+                      AND o.consent_status='VERIFIED'
+                      AND o.correlation_id=?
+                      AND i.idempotency_key=?
+                      AND i.response_code=202
+                      AND i.response_payload=?::jsonb
+                      AND i.completed_at IS NOT NULL
+                    """, Integer.class, id, OWNER, trace,
+                    createKey, accepted.toString())).isOne();
+
+            System.out.printf(
+                    "forward45 D01 CREATE order=%s quantity=%d trace=%s%n",
+                    id, quantity, trace);
+
+            return id;
+        }
+
         private JsonNode readOrder(URI origin, ObjectMapper json, String id) throws Exception {
+            return readOrder(origin, json, id, 2);
+        }
+
+        private JsonNode readOrder(
+                URI origin, ObjectMapper json,
+                String id, int quantity) throws Exception {
             var view = request(ownerBrowser, origin, json, "/" + id, null, null, 200, null);
             for (String field : List.of("orderId", "correlationId", "createdAt", "expireAt")) {
                 assertThat(view.path(field)).isEqualTo(accepted.path(field));
@@ -1204,8 +1268,13 @@ class RealForwardWorkflowIntegrationTests {
             assertThat(view.path("storeId").asText()).isEqualTo("STORE-001");
             assertThat(view.path("items").size()).isOne();
             assertThat(view.at("/items/0/sku").asText()).isEqualTo("SKU-001");
-            assertThat(view.at("/items/0/quantity").asInt()).isEqualTo(2);
-            assertThat(view.path("totalAmount").asText()).isEqualTo("200.00");
+            assertThat(view.at("/items/0/quantity").asInt())
+                    .isEqualTo(quantity);
+
+            assertThat(view.path("totalAmount").asText())
+                    .isEqualTo(new BigDecimal("100.00")
+                            .multiply(BigDecimal.valueOf(quantity))
+                            .toPlainString());
             assertThat(view.path("currency").asText()).isEqualTo("VND");
             return view;
         }
