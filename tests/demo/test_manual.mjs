@@ -23,6 +23,7 @@ function fixture(capture = async () => true, expectedQuantity = 2,
     ...interactiveOptions, loggedIn() {},
     record: (phase, data) => phases.push({ phase, data }), admit: line => ipc.push(line),
     tab: async (method, { requestId }) => {
+      if (method === 'Fetch.continueRequest') return {};
       assert.equal(method, 'Network.getResponseBody');
       return { body: JSON.stringify(await bodies.get(requestId)) };
     } });
@@ -35,6 +36,7 @@ function fixture(capture = async () => true, expectedQuantity = 2,
     bodies.set(id, body);
     send(id, 'requestWillBeSent', { request: { url, method, headers,
       postData: JSON.stringify(payload), ...options.request } });
+    if(options.paused) watcher.accept({method:'Fetch.requestPaused',params:{networkId:id,requestId:'p'+id,request:{url,method},responseStatusCode:status}});
     const response = send(id, 'responseReceived', { response: { url, status } });
     return options.defer ? response : finish(id);
   }
@@ -403,4 +405,36 @@ test('interactive observer rejects invalid order cap', () => {
       orderLimit
     }));
   }
+});
+
+import {verifyProof} from './order-panel.mjs';
+for(const variant of ['same','key','trace','payload','differentOrder']){
+  test('unified lost 202 '+variant,async()=>{
+    let reads=0, drops=0;
+    const f=fixture(undefined,2,{interactive:true,orderLimit:1,
+      takeCart(){reads++;return interactiveCart(2)},
+      panel:{start(){},take(){return true},drop(){drops++;return pending},lost(){},pending(){}}});
+    await f.login();
+    const request={url:origin+orders,method:'POST',headers,postData:JSON.stringify(payload)};
+    await f.send('first','requestWillBeSent',{request});
+    await f.watcher.accept({method:'Fetch.requestPaused',params:{networkId:'first',requestId:'p',request,responseStatusCode:202}});
+    await f.send('first','loadingFailed',{errorText:'net::ERR_FAILED'});
+    assert.equal(f.ipc.length,0);
+    const h={...headers};
+    if(variant==='key') h['Idempotency-Key']='another';
+    if(variant==='trace') h['X-Correlation-Id']='another';
+    await f.exchange('retry','POST',orders,202,variant==='differentOrder'?{...pending,orderId:orderId.replace('123','456')}:pending,
+      {paused:true,request:{headers:h,postData:request.postData+(variant==='payload'?' ':'')}});
+    if(variant==='same') await confirmInteractive(f,1,pending,2);
+    assert.equal(await f.result,variant==='same'?'ok':'failed');
+    assert.equal(f.ipc.length,variant==='same'?1:0);
+    assert.equal(reads,1);assert.equal(drops,1);
+  });
+}
+test('unified checks DB proof against order and totals',()=>{
+ const x={round:1,orderId,trace:'trace',eventId:orderId.slice(4),quantity:2,onHand:10,reserved:0,sold:2,debits:1,outbox:1,balance:'800.00'};
+ verifyProof(x,pending,1);
+ for(const diff of [{orderId:'bad'},{trace:'wrong'},{debits:2},{balance:'900.00'},{reserved:1},{outbox:2}]){
+   assert.throws(()=>verifyProof({...x,...diff},pending,1));
+ }
 });

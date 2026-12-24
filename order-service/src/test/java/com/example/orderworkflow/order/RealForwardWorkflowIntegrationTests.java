@@ -130,6 +130,8 @@ class RealForwardWorkflowIntegrationTests {
 
                 env.put("DEMO_INTERACTIVE", "true");
                 if (Boolean.getBoolean("test.demo.balance")) env.put("DEMO_BALANCE", "true");
+                if (Boolean.getBoolean("test.demo.unified") && env.containsKey("DEMO_BALANCE"))
+                    env.put("DEMO_UNIFIED", "true");
             }
         }
         if (autonomous) {
@@ -226,7 +228,7 @@ class RealForwardWorkflowIntegrationTests {
             try (AutoCloseable cleanup = () -> stop(process)) {
                 // Closure includes the real 180s lease, owner restart and receipt checks.
                 long timeoutSeconds = env.containsKey("DEMO_INTERACTIVE")
-                        ? 840 : (fault || closure ? 360 : 240);
+                        ? (env.containsKey("DEMO_UNIFIED") ? 4500 : 840) : (fault || closure ? 360 : 240);
 
                 if (!process.waitFor(timeoutSeconds, TimeUnit.SECONDS)) {
                     throw new AssertionError("Forward fixture exceeded deadline, logs at " + temp);
@@ -1604,6 +1606,24 @@ class RealForwardWorkflowIntegrationTests {
                         "payment_demo_capture_admissions"))
                         .isEqualTo(n);
 
+                if ("true".equals(env.get("DEMO_UNIFIED"))) {
+                    String eventId = db.queryForObject("""
+                            SELECT event_id::text FROM outbox_events
+                            WHERE order_id=? AND correlation_id=? AND event_type='OrderConfirmed'
+                            """, String.class, id, trace);
+                    var report = Map.ofEntries(
+                            Map.entry("round", n), Map.entry("orderId", id),
+                            Map.entry("trace", trace), Map.entry("eventId", eventId),
+                            Map.entry("quantity", quantity), Map.entry("balance", balance.toPlainString()),
+                            Map.entry("debits", debits(payment)), Map.entry("outbox", count(db,"outbox_events")),
+                            Map.entry("sold", snapshot.sold()), Map.entry("reserved", stock.get("reserved_quantity")),
+                            Map.entry("onHand", stock.get("on_hand_quantity")));
+                    var draft = artifacts.resolve("panel-" + n + ".tmp");
+                    Files.writeString(draft, json.writeValueAsString(report));
+                    Files.move(draft, artifacts.resolve("panel-" + n + ".json"),
+                            java.nio.file.StandardCopyOption.ATOMIC_MOVE);
+                }
+
                 System.out.printf(
                         "forward45 D01 MULTI PASS round=%d order=%s "
                         + "quantity=%d balance=%s sold=%d "
@@ -1614,7 +1634,7 @@ class RealForwardWorkflowIntegrationTests {
 
             assertThat(confirmed).hasSize(demo.maxAttempts());
 
-            assertThat(checkout.waitFor(40, TimeUnit.SECONDS))
+            assertThat(checkout.waitFor(env.containsKey("DEMO_UNIFIED") ? 3600 : 40, TimeUnit.SECONDS))
                     .as("Interactive browser terminal").isTrue();
 
             assertThat(checkout.exitValue()).isZero();

@@ -32,6 +32,7 @@ REAPER_WAIT = 30
 WITH_HP2 = False
 INTERACTIVE = False
 SHOW_BALANCE = False
+UNIFIED = False
 HP2_BROKER = "rabbitmq@sha256:096d7dbf919aa460f19c26ae553e2fd970cc3f468710402a4a980a8944de6173"
 
 
@@ -107,6 +108,7 @@ def interactive_provenance():
     return dict(
         profile="interactive-d01",
         show_balance=SHOW_BALANCE,
+        **({"unified": True} if UNIFIED else {}),
         integration_commit=commit,
         integration_tree=tree,
         driver_sha256=digest,
@@ -421,6 +423,45 @@ def interactive_business(folder, code):
 
         evidence.append(row.group(0))
 
+    if UNIFIED:
+        losses = 0
+        event_ids = set()
+        for n, row in enumerate(rows, 1):
+            proof = json.loads((folder / f"order-{n}-proof.json").read_text())
+            if not (proof["orderId"] == row.group(2) and proof["round"] == n
+                    and proof["quantity"] == int(row.group(3))
+                    and proof["balance"] == row.group(4)
+                    and proof["sold"] == int(row.group(5))
+                    and proof["debits"] == proof["outbox"] == n
+                    and proof["eventId"] not in event_ids
+                    and proof["visibleBalance"]
+                    and type(proof["replayedAfterLoss"]) is bool):
+                return False
+            event_ids.add(proof["eventId"])
+            if proof["replayedAfterLoss"]:
+                for phase in ("BEFORE-LOSS", "LOST-202"):
+                    if not (folder / f"order-{n}-{phase}.png").read_bytes().startswith(b"\x89PNG\r\n\x1a\n"):
+                        return False
+                losses += 1
+                evidence.append(f"Unified replay order={row.group(2)} event={proof['eventId']} trace={proof['trace']}")
+        if (folder / "queue.json").is_file():
+            queue = json.loads((folder / "queue.json").read_text())
+            results = json.loads((folder / "batch.json").read_text())
+            if (folder / "worker-exit.txt").read_text() != "0" or not results or len(results) != len(queue):
+                return False
+            for k, item in zip(queue, results):
+                if item["result"] != "PASS" or item["screens"] != "OK" or not re.fullmatch("run-[a-zA-Z0-9_-]+",item["run"]):
+                    return False
+                path = ROOT.parent / "evidence/66/dashboard-v2" / item["run"]
+                if hashlib.sha256((path/"SHA256SUMS").read_bytes()).hexdigest() != item["checksum"]:
+                    return False
+                meta = json.loads((path/"run.json").read_text())
+                if meta["id"] != k or meta["result"] != "PASS" or meta["exit"] != 0:
+                    return False
+                evidence.append(item["scenario"] + " PASS " + item["run"])
+        if losses == 0:
+            return False
+
     evidence.extend(terminal)
 
     (folder / "evidence.txt").write_text(
@@ -457,6 +498,8 @@ def business(folder, code):
 def monitor(folder, proc, engine, facts, bootstrap=100, runtime=320):
     before = time.monotonic()
     phase = None
+    worker = None
+    done = False
     while proc.poll() is None:
         if (folder / "stop").exists():
             return "STOP_REQUESTED"
@@ -464,7 +507,17 @@ def monitor(folder, proc, engine, facts, bootstrap=100, runtime=320):
         info = screen(folder)
         if info.get("phase") != phase:
             phase = info.get("phase")
+            if UNIFIED and str(phase).startswith("FAIL:"):
+                print("reason",info.get("reason","UNKNOWN"),flush=True)
             print(f"{age:.1f}s", phase, info.get("origin", ""), info.get("orderId", ""), flush=True)
+        if UNIFIED and not done and (folder / "queue.json").is_file():
+            if worker is None:
+                with (folder / "recovery.log").open("w") as log:
+                    worker = subprocess.Popen(["node", str(ROOT / "tests/demo/recovery.cjs"), str(folder)],
+                        cwd=ROOT.parent / "source", stdout=log, stderr=subprocess.STDOUT)
+            if worker.poll() is not None:
+                life.atomic(folder / "worker-exit.txt", str(worker.returncode))
+                done = True
         if age > runtime:
             return "RUNTIME_TIMEOUT"
         if not phase and age > bootstrap:
@@ -556,6 +609,8 @@ def start():
         argv.append("--interactive")
         if SHOW_BALANCE:
             argv.append("--show-balance")
+            if UNIFIED:
+                argv.append("--unified")
     launcher.write_text("#!/bin/sh\nexec " + shlex.join(argv) + "\n")
     launcher.chmod(0o700)
     life.atomic(STATE / "current", folder.name)
@@ -563,12 +618,13 @@ def start():
     work = tempfile.mkdtemp(dir=folder, prefix="private-")
     facts = execute(folder, ["mvn", "-o", "-B", "-ntp", "-pl", "order-service",
         "-Dtest=" + TEST, "-Dtest.real.forward.workflow=true", "-Dtest.browser.checkout=true",
+        *(["-Dtest.demo.unified=true"] if UNIFIED else []),
         *(["-Dtest.demo.balance=true"] if SHOW_BALANCE else []),
         *(["-Dtest.demo.interactive=true"] if INTERACTIVE else []),
         *(["-Dtest.h08.internal=true", "-Dtest.h08.scope=internal-only"]
           if WITH_HP2 else []),
         "-Dcheckout.node=" + str(launcher), f'-DargLine="-Djava.io.tmpdir={work}"', "test"],
-        engine, runtime=900 if INTERACTIVE else (480 if WITH_HP2 else 320))
+        engine, runtime=4600 if UNIFIED else 900 if INTERACTIVE else (480 if WITH_HP2 else 320))
     if facts["cleanup"] == "PASS":
         shutil.rmtree(work)
     finish(folder, facts)
@@ -600,7 +656,7 @@ def reset():
 
 
 def main():
-    global WITH_HP2, INTERACTIVE, SHOW_BALANCE, SERVICES, IMAGES, MANIFEST
+    global WITH_HP2, INTERACTIVE, SHOW_BALANCE, UNIFIED, SERVICES, IMAGES, MANIFEST
     parser = argparse.ArgumentParser()
     actions = dict(prepare=prepare, verify=verify, start=start, status=status, stop=stop, reset=reset)
     parser.add_argument("action", choices=actions)
@@ -608,7 +664,11 @@ def main():
     parser.add_argument("--with-hp2", action="store_true")
     parser.add_argument("--interactive", action="store_true")
     parser.add_argument("--show-balance", action="store_true")
+    parser.add_argument("--unified", action="store_true")
     args = parser.parse_args()
+    UNIFIED = args.unified
+    if UNIFIED:
+        require(args.interactive and args.show_balance, "Cần --interactive --show-balance")
     SHOW_BALANCE = args.show_balance
     if SHOW_BALANCE and not args.interactive:
         parser.error("--show-balance requires --interactive")
@@ -619,7 +679,7 @@ def main():
         parser.error("Interactive D01 and HP2 must run separately")
 
     if INTERACTIVE:
-        MANIFEST = STATE / "manifest-interactive.json"
+        MANIFEST = STATE / ("manifest-unified.json" if UNIFIED else "manifest-interactive.json")
 
     if WITH_HP2:
         SERVICES = (*SERVICES, "notification-service")

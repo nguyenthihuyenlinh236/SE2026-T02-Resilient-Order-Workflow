@@ -1,3 +1,5 @@
+import {recovery} from './recovery-ui.mjs';
+import { panelBridge } from './order-panel.mjs';
 import { openInput, watchBalance } from './balance-pipe.mjs';
 import { interactiveContext } from './interactive-context.mjs';
 // Local presenter only. Observe Chromium over private pipes, never drive form inputs.
@@ -87,7 +89,10 @@ async function present(credentials, probe = false, input = null) {
   }
 
   const wallet = input && watchBalance(tab, isolated, input, origin);
+  const panel = wallet && process.argv[4] === '--unified'
+    ? panelBridge(tab, isolated, save) : null;
   if (!probe) watcher = observer({
+    panel,
     origin, tab, outcome,
     interactive,
     orderLimit: 3,
@@ -124,6 +129,7 @@ async function present(credentials, probe = false, input = null) {
         : save;
 
       if (wallet) await wallet.capture(args[1]);
+      if (panel && args[1] === 'CONFIRMED') await panel.confirmed(args[0], index);
       return picture(tab, target, ...args);
     },
   });
@@ -133,6 +139,9 @@ async function present(credentials, probe = false, input = null) {
     if (isolated) await isolated.install();
 
     await tab('Network.enable', { maxPostDataSize: 65536 });
+    if (panel) await tab('Fetch.enable', {patterns:[
+      {urlPattern: origin + '/api/v1/orders', requestStage: 'Response'}
+    ]});
     if (!probe) {
       save('login.json', JSON.stringify(credentials));
       record('LOGIN');
@@ -161,9 +170,16 @@ async function present(credentials, probe = false, input = null) {
   try {
     open().catch(outcome.reject);
     await outcome.promise;
-    if (!probe) await delay(5000);
+    if (panel) {
+      await delay(3000);
+      wallet.stop();
+      await tab('Fetch.disable', {});
+      record('RECOVERY');
+      await recovery(tab,isolated,dir,save);
+    } else if (!probe) await delay(5000);
   } finally {
     clearTimeout(deadline);
+    panel?.stop();
     wallet?.stop();
     close();
     await watcher?.stop();
