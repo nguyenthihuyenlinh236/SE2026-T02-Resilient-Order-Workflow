@@ -74,4 +74,40 @@ class InteractivePaymentSessionTests {
                         UUID.randomUUID(),
                         InteractivePaymentSession.OWNER, 100));
     }
+
+    @Test
+    void restartPreservesSession() {
+        var session = InteractivePaymentSession.fresh();
+
+        assertEquals("NEW",
+                session.options().get("ROW_DEMO_PAYMENT_MODE"));
+
+        assertEquals("RESUME",
+                session.options(true).get("ROW_DEMO_PAYMENT_MODE"));
+
+        assertEquals(session,
+                InteractivePaymentSession.read(session.options(true)));
+    }
+
+    @Test
+    void rejectsMissingLifecycle() {
+        var env = new HashMap<>(
+                InteractivePaymentSession.fresh().options());
+
+        env.remove("ROW_DEMO_PAYMENT_MODE");
+
+        assertThrows(IllegalArgumentException.class,
+                () -> InteractivePaymentSession.read(env));
+    }
+
+    @Test
+    void rejectsUnknownLifecycle() {
+        var env = new HashMap<>(
+                InteractivePaymentSession.fresh().options());
+
+        env.put("ROW_DEMO_PAYMENT_MODE", "RESET");
+
+        assertThrows(IllegalArgumentException.class,
+                () -> InteractivePaymentSession.read(env));
+    }
 }

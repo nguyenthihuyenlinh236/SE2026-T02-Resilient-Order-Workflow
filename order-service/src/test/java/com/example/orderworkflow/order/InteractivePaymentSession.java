@@ -26,7 +26,12 @@ record InteractivePaymentSession(
     }
 
     Map<String, String> options() {
+        return options(false);
+    }
+
+    Map<String, String> options(boolean resume) {
         return Map.of(
+                "ROW_DEMO_PAYMENT_MODE", resume ? "RESUME" : "NEW",
                 "ROW_DEMO_PAYMENT_SESSION", sessionId.toString(),
                 "PAYMENT_CAPTURE_HTTP_DEMO_ADMISSION_ENABLED", "true",
                 "PAYMENT_CAPTURE_HTTP_FIXTURE_COHORT", "",
@@ -36,6 +41,13 @@ record InteractivePaymentSession(
 
     static InteractivePaymentSession read(Map<String, String> env) {
         String value = env.get("ROW_DEMO_PAYMENT_SESSION");
+
+        String mode = env.get("ROW_DEMO_PAYMENT_MODE");
+
+        if (!"NEW".equals(mode) && !"RESUME".equals(mode)) {
+            throw new IllegalArgumentException(
+                    "Invalid interactive Payment lifecycle");
+        }
 
         if (value == null
                 || !"true".equals(env.get(

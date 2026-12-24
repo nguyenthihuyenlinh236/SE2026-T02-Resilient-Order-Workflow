@@ -187,7 +187,8 @@ class RealForwardWorkflowIntegrationTests {
             // Never expose unrelated @Configuration classes to the Boot application scan.
             Path loader = temp.resolve("loader");
             for (Class<?> type : List.of(RealForwardWorkflowIntegrationTests.class, Driver.class,
-                    OwnerDriver.class, AutonomousForwardFixture.class, ForwardFaultServer.class)) {
+                    OwnerDriver.class, AutonomousForwardFixture.class, ForwardFaultServer.class,
+                    InteractivePaymentSession.class)) {
                 String resource = type.getName().replace('.', '/') + ".class";
                 Path target = loader.resolve(resource);
                 Files.createDirectories(target.getParent());
