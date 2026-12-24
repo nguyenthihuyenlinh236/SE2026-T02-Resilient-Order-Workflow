@@ -1,5 +1,5 @@
 const fs=require('node:fs'), cp=require('node:child_process'), path=require('node:path'), crypto=require('node:crypto'), assert=require('node:assert/strict');
-const root=process.cwd(), sha='7bee1e150fa21bc4ad3c6363755a6798adda729d', check=process.argv.includes('--check'), offline=true;
+const root=process.cwd(), offline=true;
 process.umask(0o077);
 const run=(c,...a)=>cp.execFileSync(c,a,{encoding:'utf8'}).trim(), hash=f=>crypto.createHash('sha256').update(fs.readFileSync(f)).digest('hex');
 const names=['RabbitOutboxIntegrationTests#brokerOutageAndRestartRecoverSameEvent','RealForwardWorkflowIntegrationTests#autonomousLostReceiptAndCrash'];
@@ -98,9 +98,30 @@ function valid(k,s,rows){
  return rows.length===6;
 }
 async function main(){
- function verify(){assert.equal(run('git','rev-parse','HEAD'),sha,'Cần commit 7bee1e15');assert.equal(run('git','status','--porcelain'),'','Checkout chưa sạch');run('docker','info','--format','{{.ID}}')}
- verify();
  const folder=path.resolve(process.argv[2]);
+ const manifest=JSON.parse(fs.readFileSync(path.join(folder,'manifest.json'),'utf8'));
+ const sha=manifest.integration_commit;
+ function verify(){
+   assert.equal(manifest.unified,true);
+   assert.equal(manifest.profile,'interactive-d01');
+   assert.equal(manifest.commit,sha);
+   assert.equal(run('git','rev-parse','HEAD'),sha);
+   assert.equal(run('git','rev-parse','HEAD^{tree}'),manifest.integration_tree);
+   assert.equal(manifest.tree,manifest.integration_tree);
+   assert.equal(run('git','status','--porcelain'),'','Checkout chưa sạch');
+   assert.equal(hash(__filename),manifest.recovery_sha256);
+   assert.equal(run('git','rev-parse','HEAD:payment-service'),manifest.payment_subtree);
+   run('git','merge-base','--is-ancestor',manifest.payment_commit,sha);
+   run('git','cat-file','-e',pin+'^{commit}');
+   for(const mod of ['inventory','payment']){
+     const jars=fs.globSync(mod+'-service/target/*-SNAPSHOT.jar');
+     assert.equal(jars.length,1);
+     assert(!fs.lstatSync(jars[0]).isSymbolicLink());
+     assert.equal(hash(jars[0]),manifest.jars[jars[0]]);
+   }
+   run('docker','info','--format','{{.ID}}');
+ }
+ verify();
  let seq=0;
  function send(name,data){
   const f=path.join(folder,name);
@@ -111,7 +132,7 @@ async function main(){
  async function one(k){
  idx=k;rows=[];state='CHUẨN BỊ';statuses[k]='…';info='Đang kiểm tra phiên bản';await show();
  verify();
- const base=path.resolve(root,'../evidence/66/dashboard-v2');mk(base);
+ const base=path.join(folder,'recovery');mk(base);
  const dir=fs.mkdtempSync(base+'/run-'),tmp=dir+'/private',stream=dir+'/markers.txt',log=dir+'/maven.log';
  console.log(titles[k],'EVIDENCE_DIR='+dir);
  info=path.basename(dir)+' · '+(offline?'Maven -o':'Maven');await show();
@@ -125,6 +146,7 @@ async function main(){
    for(let i=0;i<100;i++){
      const ack=path.join(folder,'ack-'+n);
      if(fs.existsSync(ack)){
+       assert.equal(fs.readFileSync(ack,'utf8'),'OK');
        const image=fs.readFileSync(path.join(folder,'recovery-'+n+'.png'));
        assert(image.subarray(0,8).equals(Buffer.from('89504e470d0a1a0a','hex')));
        fs.writeFileSync(dir+'/'+name+'.png',image);
@@ -188,7 +210,10 @@ async function main(){
  }
  ok=ok&&valid(k,text,rows)&&!missed;
  }catch(e){console.error(e.message);ok=false}
- state=ok?'PASS':'FAIL';statuses[k]=state;await show();await shot('final');
+ state=ok?'Đang xác nhận ảnh cuối':'FAIL';
+ await shot('final');
+ ok=ok&&!missed;
+ state=ok?'PASS':'FAIL';statuses[k]=state;await show();
  meta.result=state;meta.ended=new Date().toISOString();meta.steps=rows;meta.screens=missed?'INCOMPLETE':'OK';meta.logSha256=hash(log);save();
  fs.writeFileSync(dir+'/SHA256SUMS',fs.readdirSync(dir).filter(x=>/^(run\.json|markers\.txt|.*\.png)$/.test(x)).sort().map(x=>hash(dir+'/'+x)+'  '+x+'\n').join(''));
  batch.push({scenario:titles[k],run:path.basename(dir),result:meta.result,screens:meta.screens,checksum:hash(dir+'/SHA256SUMS')});
@@ -203,6 +228,7 @@ async function main(){
  for(const [i,k] of queue.entries()){
    pos=(i+1)+'/'+queue.length;
    await one(k);
+   if(batch.at(-1).screens!=='OK')throw Error('Missing screenshot acknowledgement');
  }
  busy=false;await show();
  send('batch.json',batch);

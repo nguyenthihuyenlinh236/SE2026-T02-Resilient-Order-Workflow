@@ -147,6 +147,14 @@ def inventory():
                 "Missing Notification HP2 probe")
         jars[str(probe.relative_to(ROOT))] = hashlib.sha256(probe.read_bytes()).hexdigest()
     provenance = interactive_provenance() if INTERACTIVE else {}
+    if UNIFIED:
+        worker = ROOT / "tests/demo/recovery.cjs"
+        require(worker.is_file() and not worker.is_symlink(), "Missing recovery worker")
+        run("git", "cat-file", "-e", "c9b90e73bd835b2e22e8d4639d972ac557ef5138^{commit}")
+        provenance["recovery_sha256"] = hashlib.sha256(worker.read_bytes()).hexdigest()
+        provenance["payment_subtree"] = run("git", "rev-parse", "HEAD:payment-service")
+        require(provenance["payment_subtree"] == "2e176d74227c4d86097643a2eb357db673336728",
+                "Unexpected Payment subtree")
 
     return dict(**revision(), **provenance,
                 tools=tools(), jars=jars, images=images,
@@ -438,24 +446,35 @@ def interactive_business(folder, code):
                     and type(proof["replayedAfterLoss"]) is bool):
                 return False
             event_ids.add(proof["eventId"])
+            if proof["replayedAfterLoss"] != (n == 2):
+                return False
             if proof["replayedAfterLoss"]:
                 for phase in ("BEFORE-LOSS", "LOST-202"):
                     if not (folder / f"order-{n}-{phase}.png").read_bytes().startswith(b"\x89PNG\r\n\x1a\n"):
                         return False
                 losses += 1
                 evidence.append(f"Unified replay order={row.group(2)} event={proof['eventId']} trace={proof['trace']}")
+        if not (folder / "queue.json").is_file():
+            return False
         if (folder / "queue.json").is_file():
             queue = json.loads((folder / "queue.json").read_text())
+            if queue != [2, 3, 4, 0, 1, 5]:
+                return False
             results = json.loads((folder / "batch.json").read_text())
             if (folder / "worker-exit.txt").read_text() != "0" or not results or len(results) != len(queue):
                 return False
             for k, item in zip(queue, results):
                 if item["result"] != "PASS" or item["screens"] != "OK" or not re.fullmatch("run-[a-zA-Z0-9_-]+",item["run"]):
                     return False
-                path = ROOT.parent / "evidence/66/dashboard-v2" / item["run"]
+                path = folder / "recovery" / item["run"]
                 if hashlib.sha256((path/"SHA256SUMS").read_bytes()).hexdigest() != item["checksum"]:
                     return False
                 meta = json.loads((path/"run.json").read_text())
+                manifest = json.loads((folder / "manifest.json").read_text())
+                if (meta.get("screens") != "OK" or meta["commit"] != manifest["commit"]
+                        or meta["tree"] != manifest["tree"] or meta["script"] != manifest["recovery_sha256"]
+                        or not (path / "final.png").read_bytes().startswith(b"\x89PNG\r\n\x1a\n")):
+                    return False
                 if meta["id"] != k or meta["result"] != "PASS" or meta["exit"] != 0:
                     return False
                 evidence.append(item["scenario"] + " PASS " + item["run"])
@@ -514,7 +533,7 @@ def monitor(folder, proc, engine, facts, bootstrap=100, runtime=320):
             if worker is None:
                 with (folder / "recovery.log").open("w") as log:
                     worker = subprocess.Popen(["node", str(ROOT / "tests/demo/recovery.cjs"), str(folder)],
-                        cwd=ROOT.parent / "source", stdout=log, stderr=subprocess.STDOUT)
+                        cwd=ROOT, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
             if worker.poll() is not None:
                 life.atomic(folder / "worker-exit.txt", str(worker.returncode))
                 done = True
@@ -681,6 +700,8 @@ def main():
     if INTERACTIVE:
         MANIFEST = STATE / ("manifest-unified.json" if UNIFIED else "manifest-interactive.json")
 
+    if UNIFIED:
+        IMAGES = (*IMAGES, HP2_BROKER)
     if WITH_HP2:
         SERVICES = (*SERVICES, "notification-service")
         IMAGES = (*IMAGES, HP2_BROKER)
