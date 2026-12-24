@@ -93,3 +93,108 @@ Cần PASS sau khi Maven thoát 0, đúng một test chạy, không skip, ảnh 
 | Dữ liệu cũ hoặc run bị ngắt | Không sử dụng lại tab cũ. Stop, kiểm tra tiến trình và container theo run, giữ evidence. Nếu không xác nhận được cleanup thì dừng để đối soát, không xóa volume hay dùng prune |
 
 **Fallback:** Nếu live lỗi, nói rõ đang xem bằng chứng đã ghi. Dùng ảnh của run đã đạt, hoặc [handoff lịch sử #249](https://github.com/nguyenthihuyenlinh236/SE2026-T02-Resilient-Order-Workflow/pull/249#issuecomment-7948884786) ở bdd1b85. Giải thích 202, ba bước có Gate, GET và một debit. Nêu điểm dừng của live. Không gắn ảnh lịch sử cho SHA mới.
+
+## HP1 và HP2 internal-only · Refs #66
+
+Chế độ `--with-hp2` mở rộng lượt HP1 trên Chromium bằng
+harness H08 internal-only. Dùng chính Order được tạo từ giao diện,
+cùng correlation ID và OrderConfirmed event ID cho Notification.
+Khi không truyền flag, giữ chế độ HP1 mặc định.
+
+### Chuẩn bị
+
+Dùng checkout sạch, cùng tài khoản và cùng XDG_STATE_HOME
+trong cả hai terminal. Chuẩn bị khi còn mạng.
+
+```bash
+python3 -B tests/demo/hp1.py prepare --with-hp2
+python3 -B tests/demo/hp1.py verify --with-hp2
+```
+
+Manifest riêng `manifest-hp2.json` bao gồm bốn service,
+Notification Hp2Probe và RabbitMQ pin theo digest.
+Chuẩn bị lại khi thay đổi revision hoặc artifact.
+
+### Diễn tập offline
+
+Ngắt kết nối Internet, giữ Docker và loopback.
+Terminal A chạy lệnh sau.
+
+```bash
+python3 -B tests/demo/hp1.py start --with-hp2
+```
+
+Terminal B theo dõi bằng lệnh sau.
+
+```bash
+python3 -B tests/demo/hp1.py status --with-hp2
+```
+
+1. Đăng nhập riêng tư theo hướng dẫn HP1.
+2. Chọn STORE-001, SKU-001, số lượng 2 và tổng 200 VND.
+3. Xác nhận MOCK_BALANCE và đặt hàng đúng một lần.
+4. Theo dõi PENDING và GET/UI CONFIRMED cùng Order ID.
+5. Sau khi Chromium tự đóng, tiếp tục chờ harness hoàn thành
+   replay, restart và kiểm tra Notification.
+6. Kiểm tra result.txt, evidence.txt, hai ảnh và cleanup.json
+   của đúng run.
+
+HP2 chạy ở backend. Không có màn hình Notification riêng trong
+checkpoint này. Phần recovery mô phỏng mất phản hồi sau khi mock
+provider đã ghi receipt và kiểm tra worker phục hồi tới SENT.
+
+Chỉ reset sau khi đã xác minh cleanup và lưu evidence.
+
+```bash
+python3 -B tests/demo/hp1.py reset --confirm
+```
+
+Nếu cleanup UNKNOWN, giữ nguyên run để đối soát.
+Không sửa current hoặc cleanup.json bằng tay.
+
+### Điều kiện kiểm tra bổ sung
+
+- HP1 CONFIRMED, một debit, một Commit, một terminal Outbox
+  và replay không thay đổi dữ liệu.
+- Publisher confirm thành công, không có returned message.
+- Delivery, intake commit và ACK nội bộ cùng event, channel
+  session và delivery tag, đúng thứ tự, multiple=false.
+- Notification PENDING → UNKNOWN → SENT.
+- Receipt gắn với notification ID của chính OrderConfirmed event.
+- Một integration test thực thi thành công, không skip,
+  có đủ evidence UI và cleanup PASS.
+
+### Checkpoint rehearsal trên laptop
+
+OWNER_REPORTED ngày 24/12/2026 ICT, WSL2 + WSLg,
+Docker 29.9.3 và Google Chrome for Testing 161.0.8219.4
+qua launcher Chromium cục bộ.
+
+| Thuộc tính | Kết quả |
+|---|---|
+| Runtime SHA | `3099b4ab1a49f191653e101eda81a9b85ada7afd` |
+| Run ID | `run-d8449fa19aae4f69b21b84a70a1c59e7` |
+| Order ID | `ORD-d98a2745-0702-431c-b88d-58cdb462ce41` |
+| Event ID | `8af8fa9c-d40a-4ad0-9596-2b1b8cd718fb` |
+| Create → DB CONFIRMED | 105.29s |
+| Create → UI CONFIRMED | 105.46s |
+| Tổng thời gian start | 264.3s |
+| HP1 và HP2 internal-only | 1/1 PASS |
+| Notification | UNKNOWN → SENT, receipt quan sát được |
+| Cleanup | PASS |
+| Kiểm tra checksum archive local | 9/9 OK |
+
+Correction `1bfc7258` bổ sung ràng buộc receipt với event gốc.
+Validator đã kiểm lại log của lượt trên và đạt 7/7 regression
+test riêng. Runtime mới trên correction chưa được chạy.
+
+Đây là một lượt rehearsal tích hợp với số lượng cố định.
+Chưa đủ hai lượt độc lập của chế độ tích hợp trên cùng revision.
+Không cộng với các lượt HP1 hoặc HP2 độc lập trước đó.
+
+Chưa xác nhận multi-order E2E, external ACK/admission,
+HP2 aggregate, H09 tổng hoặc release candidate.
+Giữ nguyên các HOLD và production OFF.
+
+Giữ log thô, login.json, browser profile và thông tin xác thực
+ngoài Git. Chỉ chia sẻ evidence đã lọc theo checklist.
