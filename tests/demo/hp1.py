@@ -33,6 +33,14 @@ WITH_HP2 = False
 INTERACTIVE = False
 SHOW_BALANCE = False
 UNIFIED = False
+FAST = False
+
+
+def dispatch_config(fast, unified, mode):
+    require(mode == ("fast" if fast else "default"), "Dispatcher mode mismatch")
+    require(not fast or unified, "Fast requires unified checkout")
+    return {"dispatch_mode": mode, "dispatch_seconds": 2 if fast else 20}
+
 HP2_BROKER = "rabbitmq@sha256:096d7dbf919aa460f19c26ae553e2fd970cc3f468710402a4a980a8944de6173"
 
 
@@ -151,6 +159,7 @@ def inventory():
         worker = ROOT / "tests/demo/recovery.cjs"
         require(worker.is_file() and not worker.is_symlink(), "Missing recovery worker")
         run("git", "cat-file", "-e", "c9b90e73bd835b2e22e8d4639d972ac557ef5138^{commit}")
+        provenance.update(dispatch_config(FAST, UNIFIED, os.getenv("ROW_DEMO_MODE", "default")))
         provenance["recovery_sha256"] = hashlib.sha256(worker.read_bytes()).hexdigest()
         provenance["payment_subtree"] = run("git", "rev-parse", "HEAD:payment-service")
         require(provenance["payment_subtree"] == "2e176d74227c4d86097643a2eb357db673336728",
@@ -346,6 +355,10 @@ def interactive_business(folder, code):
         return False
 
     lines = output.splitlines()
+    if UNIFIED:
+        modes = [line for line in lines if line.startswith("forward45 D01 DISPATCH_SECONDS=")]
+        if modes != [f"forward45 D01 DISPATCH_SECONDS={2 if FAST else 20}"]:
+            return False
 
     terminal = [
         line for line in lines
@@ -637,7 +650,8 @@ def start():
     work = tempfile.mkdtemp(dir=folder, prefix="private-")
     facts = execute(folder, ["mvn", "-o", "-B", "-ntp", "-pl", "order-service",
         "-Dtest=" + TEST, "-Dtest.real.forward.workflow=true", "-Dtest.browser.checkout=true",
-        *(["-Dtest.demo.unified=true"] if UNIFIED else []),
+        *(["-Dtest.demo.unified=true", "-Dtest.demo.dispatch=" + ("fast" if FAST else "default")]
+          if UNIFIED else []),
         *(["-Dtest.demo.balance=true"] if SHOW_BALANCE else []),
         *(["-Dtest.demo.interactive=true"] if INTERACTIVE else []),
         *(["-Dtest.h08.internal=true", "-Dtest.h08.scope=internal-only"]
@@ -676,7 +690,8 @@ def reset():
 
 def main():
     global WITH_HP2, INTERACTIVE, SHOW_BALANCE, UNIFIED, SERVICES, IMAGES, MANIFEST
-    parser = argparse.ArgumentParser()
+    global FAST
+    parser = argparse.ArgumentParser(allow_abbrev=False)
     actions = dict(prepare=prepare, verify=verify, start=start, status=status, stop=stop, reset=reset)
     parser.add_argument("action", choices=actions)
     parser.add_argument("--confirm", action="store_true")
@@ -684,7 +699,10 @@ def main():
     parser.add_argument("--interactive", action="store_true")
     parser.add_argument("--show-balance", action="store_true")
     parser.add_argument("--unified", action="store_true")
+    parser.add_argument("--fast", action="store_true")
     args = parser.parse_args()
+    FAST = args.fast
+    dispatch_config(FAST, args.unified, os.getenv("ROW_DEMO_MODE", "default"))
     UNIFIED = args.unified
     if UNIFIED:
         require(args.interactive and args.show_balance, "Cần --interactive --show-balance")

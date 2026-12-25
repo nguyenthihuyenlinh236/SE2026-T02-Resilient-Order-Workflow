@@ -95,3 +95,24 @@ python3 -B -m unittest discover -s tests/demo -p 'test_unified_lifecycle.py'
 ```
 
 Các test vòng đời dùng mock, không thay bằng chứng chạy thật. Phiên local 5d6bbe1d ngày 24/12/2026 mất 1.202,2 giây, gồm khoảng 462 giây đến màn hình recovery. Không dự kiến chạy trọn phiên trong 10 phút.
+
+## Tùy chọn Fast cho checkout tương tác
+
+Chỉ áp dụng khi chủ động thêm `--fast` sau tên lệnh. Không truyền cờ thì chu kỳ vẫn là 20 giây. Không truyền cờ này vào HP1/HP2 hay Maven của các fixture phục hồi. Thời gian dưới đây là chu kỳ dispatcher, không phải timeout hoặc SLA. Không thay đổi lease, retry, Gate, TTL hay khóa DB.
+
+Sau khi đối chiếu SHA/tree và export hai biến ở phần chuẩn bị, dùng cùng checkout và XDG_STATE_HOME cho cả hai terminal.
+
+```bash
+# Terminal 1
+bash tests/demo/unified.sh prepare --fast &&
+bash tests/demo/unified.sh verify --fast &&
+bash tests/demo/unified.sh start --fast
+# Terminal 2 riêng, khi thấy LOGIN
+bash tests/demo/unified.sh login
+```
+
+Để đối chiếu benchmark 1 → 5 → 2, số dư phải lần lượt là 900, 400 và 200 VND. Đơn 2 gửi lại cùng yêu cầu sau khi mất 202. Tổng sold 8 và 3 debit, admission, Outbox. Bấm chạy sáu bài độc lập và kết thúc như bình thường. Không giảm điều kiện PASS. Ảnh chụp và ZIP thuộc đúng phiên vừa chạy.
+
+Manifest lưu dispatch_mode và dispatch_seconds. Log phải có đúng một dòng forward45 D01 DISPATCH_SECONDS=2 với Fast hoặc =20 với mặc định. Chuyển mode hoặc đổi commit cần prepare lại sau cleanup. Kiểm tra âm bằng verify thiếu --fast sau prepare --fast, phải bị từ chối. Khi cần xuất lại dùng export --fast. Giữ checkout ổn định riêng để dự phòng.
+
+So sánh createdAt → confirmed_at → thời điểm ghi nhận UI cùng orderId. Tách startup, thao tác người dùng và replay khỏi kết luận về DB. Chu kỳ ngắn hơn có thể tăng tần suất dò DB, tranh chấp và thay đổi timing. Đo trước khi kết luận, không suy diễn tải production từ một phiên local.
