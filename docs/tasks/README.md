@@ -1,18 +1,18 @@
-# APP-08 · Phân công và theo dõi nhiệm vụ
-Rà soát ngày 25/12/2026 dựa trên [baseline dev](https://github.com/nguyenthihuyenlinh236/SE2026-T02-Resilient-Order-Workflow/tree/72e744787e22754f83a0c9ed9c53d01c96fb82a1).
+# APP-08 · Công việc đã thực hiện
+Tài liệu tổng hợp kết quả của nhóm SE2026-T02 cho bài cuối kỳ môn Công nghệ phần mềm, hạn nộp 26/12/2026.
 
-Nhóm SE2026-T02 (Ba chấm) xây dựng quy trình đặt hàng chịu lỗi. Hạn bàn giao theo yêu cầu là 26/12/2026.
+Rà soát ngày 25/12/2026 trên [baseline dev](https://github.com/nguyenthihuyenlinh236/SE2026-T02-Resilient-Order-Workflow/tree/72e744787e22754f83a0c9ed9c53d01c96fb82a1) và snapshot GitHub cùng ngày. Bảng WBS chỉ ghi sản phẩm có bằng chứng; [tiến độ](progress-summary.md) dùng trạng thái issue để mô tả toàn bộ backlog.
 
-- [Phân công và chuyển giao](team-allocation.md)
-- [WBS và trạng thái từng issue](task-breakdown.md)
-- [Phụ thuộc và checkpoint](task-dependencies.md)
-- [Truy vết yêu cầu và bằng chứng](task-traceability.md)
-- [Tổng hợp tiến độ](progress-summary.md)
+## Cách đọc
 
-## Thành viên
+1. [Phân công nhóm](team-allocation.md) xác định phạm vi trách nhiệm và bàn giao.
+2. [WBS](task-breakdown.md) liệt kê các lát cắt đã làm theo issue và PR.
+3. [Phụ thuộc](task-dependencies.md) và [truy vết](task-traceability.md) giải thích cách các kết quả liên kết với nhau và giới hạn bằng chứng.
+
+## Hồ sơ thành viên
 
 - [Nguyễn Thị Huyền Linh](members/nguyen-thi-huyen-linh.md) · `nguyenthihuyenlinh236`
-- [Nguyễn Lan Anh](members/nguyen-lan-anh.md) · `nguyenlananh290605-sudo`
+- [Lan Anh](members/nguyen-lan-anh.md) · `nguyenlananh290605-sudo`
 - [Vũ Thị Hà](members/vu-thi-ha.md) · `vuha410`
 
 ## Giai đoạn
@@ -23,6 +23,4 @@ Nhóm SE2026-T02 (Ba chấm) xây dựng quy trình đặt hàng chịu lỗi. H
 - [Tích hợp và kiểm thử](phases/04-integration-testing.md)
 - [Bàn giao và demo](phases/05-delivery-demo.md)
 
-## Quy ước
-
-Status trong WBS lấy từ GitHub. Issue đóng, PR merged, thay đổi tích hợp và kết quả nghiệm thu là các mốc riêng. PR liên quan lấy theo tham chiếu issue trong tiêu đề hoặc nội dung; danh sách này không xác lập người triển khai và không bảo đảm bao phủ PR thiếu tham chiếu tường minh.
+PR đã tích hợp chỉ xác nhận thay đổi có mặt trên baseline. Kết quả kiểm thử do tác giả báo cáo được giữ nguyên phạm vi, môi trường và thời điểm ghi nhận. Truy vết tách báo cáo runtime, review và CI.

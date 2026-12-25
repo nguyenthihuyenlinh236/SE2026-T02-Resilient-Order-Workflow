@@ -1,11 +1,7 @@
 # Phân tích yêu cầu
 
-Đầu vào là các quyết định nghiệp vụ và failure scenarios. Kết quả dùng để rà soát BR, FR, UC, NFR, AC và bàn giao sang thiết kế.
+Hà cập nhật các quyết định nghiệp vụ, NFR và use case, đối chiếu State Machine với tiêu chí chấp nhận và bổ sung bản nháp API/Event Contract. Nhóm có bộ đầu vào để đồng bộ kiến trúc. Bằng chứng là các tệp BA/kiến trúc trong #14, giới hạn ở các mục tài liệu tương ứng.
 
-[Nguồn dự án](https://github.com/nguyenthihuyenlinh236/SE2026-T02-Resilient-Order-Workflow/tree/72e744787e22754f83a0c9ed9c53d01c96fb82a1/docs/requirements) · [WBS](../task-breakdown.md)
+**Kết quả chi tiết trong WBS**
 
-- [#3](https://github.com/nguyenthihuyenlinh236/SE2026-T02-Resilient-Order-Workflow/issues/3) · Hà · [ba] Review and Finalize Open Business Decisions · đóng.
-- [#4](https://github.com/nguyenthihuyenlinh236/SE2026-T02-Resilient-Order-Workflow/issues/4) · Hà · [ba] Validate Non-Functional Requirements · đóng.
-- [#5](https://github.com/nguyenthihuyenlinh236/SE2026-T02-Resilient-Order-Workflow/issues/5) · Hà · [ba] Review Documentation Consistency · đóng.
-- [#6](https://github.com/nguyenthihuyenlinh236/SE2026-T02-Resilient-Order-Workflow/issues/6) · Hà · [ba] Draft API and Event Contracts · đóng.
-- [#7](https://github.com/nguyenthihuyenlinh236/SE2026-T02-Resilient-Order-Workflow/issues/7) · Hà · [ba] Finalize Acceptance Criteria and BA Handover · đóng.
+[#3](../task-breakdown.md#issue-3).
