@@ -67,6 +67,22 @@ bash tests/demo/unified.sh login
 
 </details>
 
+### Maven CI của bản release
+
+**1.587 đạt, 22 bỏ qua, 0 thất bại, 0 lỗi** trong 1.609 test được báo cáo. Số liệu lấy từ log Maven của merge candidate #275, với source candidate `6e6ee8284822ba35ab59a87c584edf3870dd94e8`. CI kiểm build và test; demo nghiệp vụ có minh chứng runtime riêng. [Log Maven CI](https://github.com/nguyenthihuyenlinh236/SE2026-T02-Resilient-Order-Workflow/actions/runs/51825985802/job/160223550458) · [PR #275](https://github.com/nguyenthihuyenlinh236/SE2026-T02-Resilient-Order-Workflow/pull/275)
+
+<details>
+<summary>Kết quả theo module</summary>
+
+| Module | Tổng | Đạt | Bỏ qua | Thất bại |
+|---|---:|---:|---:|---:|
+| Order | 781 | 759 | 22 | 0 |
+| Inventory | 344 | 344 | 0 | 0 |
+| Payment | 413 | 413 | 0 | 0 |
+| Notification | 71 | 71 | 0 | 0 |
+
+</details>
+
 ## Thành phần
 
 - `order-service` — cổng mặc định `8081`, database `order_db`.
