@@ -83,6 +83,28 @@ bash tests/demo/unified.sh login
 
 </details>
 
+### Kết quả demo có minh chứng
+
+**OWNER_REPORTED:** 3/3 đơn checkout thành công. Đơn thứ hai mất HTTP 202 và gửi lại cùng yêu cầu, không lặp hiệu ứng trong ca kiểm tra. Tổng cộng 3 debit, 3 admission, 3 bản ghi Outbox, bán 8 sản phẩm, số dư cuối 200 VND. Sáu fixture phục hồi và cleanup đều PASS. Xem [PR #272](https://github.com/nguyenthihuyenlinh236/SE2026-T02-Resilient-Order-Workflow/pull/272), [Evidence Index](docs/demo/evidence-index.md) và [ZIP minh chứng](https://github.com/user-attachments/files/36841306/66-FAST-EVIDENCE.zip).
+
+**Benchmark local:** dispatcher mặc định 20 giây, Fast opt-in 2 giây. Trung bình giảm từ **108,116 xuống 13,396 giây/đơn (87,61%)**, với ba đơn mỗi lượt đo. Baseline không chủ động tạo Lost HTTP 202; lượt Fast có replay đơn thứ hai. Số liệu thuộc harness tương tác, giữ nguyên production defaults và không xác lập SLA.
+
+<details>
+<summary>Phạm vi sáu bài phục hồi và định danh lượt chạy</summary>
+
+Sáu fixture dùng dữ liệu độc lập với ba đơn checkout. HEAD đã chạy `94b00225a8f8982a951272c951b40faddd0a59d0`, run `run-566248f338b74b3083b1d71b59edd0bc`. Toàn phiên mất 943,8 giây, gồm khởi động, checkout, tương tác, recovery và cleanup.
+
+| Bài | Phạm vi đã chạy |
+|---|---|
+| P0-02 Payment response loss | Mất phản hồi giao dịch với Gate fixture; kiểm replay không ghi nợ thêm. |
+| P0-05 Expiry và compensation | Fixture expiry của Order và Inventory Undo chạy riêng. |
+| P0-06 Refund | Payment tích hợp với revision Order đã ghim trong fixture. |
+| P0-04 RabbitMQ outage | Dừng broker, khôi phục topology và phát lại đúng event. |
+| P0-03 Order restart | Dừng sau COMMIT, khởi động lại và đối chiếu receipt cùng hiệu ứng. |
+| HP2 Notification UNKNOWN → SENT | Backend thông báo nội bộ và receipt cùng event. |
+
+</details>
+
 ## Thành phần
 
 - `order-service` — cổng mặc định `8081`, database `order_db`.
