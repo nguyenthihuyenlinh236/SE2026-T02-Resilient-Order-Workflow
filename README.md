@@ -1,6 +1,6 @@
 # APP-08 – Resilient Order Workflow
 
-APP-08 mô phỏng xử lý đơn hàng phân tán bằng Java 17, Spring Boot, PostgreSQL và RabbitMQ. Order điều phối Saga qua HTTP, theo thứ tự Reserve (Inventory), Capture (Payment), Commit (Inventory), rồi xác nhận đơn. Khi luồng gặp lỗi, trạng thái Saga lưu tiến độ để thử lại, đối soát hoặc bù trừ theo bằng chứng và quy tắc nghiệp vụ. Idempotency bảo vệ thao tác gửi lại.
+APP-08 mô phỏng xử lý đơn hàng phân tán bằng Java 17, Spring Boot, PostgreSQL và RabbitMQ. Order điều phối Saga qua HTTP, theo thứ tự Reserve (Inventory), Capture (Payment), Commit (Inventory), rồi xác nhận đơn. Saga lưu tiến độ để thử lại và đối soát theo bằng chứng. Idempotency bảo vệ thao tác gửi lại; khả năng bù trừ tự động phụ thuộc từng nhánh nghiệp vụ và cấu hình.
 
 Order ghi sự kiện kết thúc cùng giao dịch vào Transactional Outbox. RabbitMQ chuyển sự kiện tới Notification; Inbox và Task lưu nhận sự kiện và tiến độ xử lý. Xem [kiến trúc](docs/architecture/README.md), [sơ đồ tuần tự](docs/architecture/11-sequence-diagrams.md) và [runbook vận hành](docs/operations/local-runbook.md).
 
@@ -9,6 +9,101 @@ Nhóm SE2026-T02 gồm Nguyễn Thị Huyền Linh, Lan Anh và Vũ Thị Hà. X
 - **Khởi động và health check** · [Chạy hạ tầng và ứng dụng](#chạy-hạ-tầng-và-kiểm-tra-health).
 - **Demo và phục hồi** · [Hướng dẫn chạy nghiệp vụ](docs/demo/unified-66.md).
 - **Kết quả và tệp minh chứng** · [Evidence Index](docs/demo/evidence-index.md).
+
+## Chạy thử nghiệp vụ và kết quả kiểm thử
+
+**Môi trường demo.** Dùng Ubuntu WSL2/WSLg, Docker Desktop, JDK 17, Maven 3.9.x, Node.js 24+, npm, Python 3.12, Git, Chromium, openssl và certutil. Yêu cầu riêng cho demo chặt hơn [khởi động và kiểm tra health](#chạy-hạ-tầng-và-kiểm-tra-health).
+
+**Phiên demo.** Ứng dụng Spring Boot chạy với PostgreSQL, HTTPS và Chromium thật trong môi trường cô lập. JUnit harness dựng môi trường, điều phối phiên và kiểm chứng kết quả nghiệp vụ. Xem [hướng dẫn chi tiết](docs/demo/unified-66.md).
+
+<details>
+<summary>Lấy bản bàn giao và chạy Fast Demo trong Bash WSL</summary>
+
+Clone `main` với lịch sử đầy đủ để giữ các commit fixture. Nếu đã có checkout, mở Bash ở thư mục gốc của checkout sạch và bỏ qua hai dòng clone, cd. Bản release 26/12/2026 đã được merge. [PR #275](https://github.com/nguyenthihuyenlinh236/SE2026-T02-Resilient-Order-Workflow/pull/275)
+
+```bash
+git clone --branch main https://github.com/nguyenthihuyenlinh236/SE2026-T02-Resilient-Order-Workflow.git
+cd SE2026-T02-Resilient-Order-Workflow
+```
+
+Chạy khi còn kết nối mạng. Đối chiếu SHA và tree được in với revision do nhóm xác nhận cho lượt chạy rồi nhập cả hai. Khối lệnh dừng nếu bất kỳ điều kiện nào không đạt.
+
+```bash
+(
+  set -euo pipefail
+  git fetch origin
+  test "$(git rev-parse --is-shallow-repository)" = false
+  test -z "$(git status --porcelain)"
+  git log -1 --format='%H %T'
+  git merge-base --is-ancestor origin/dev HEAD
+  git merge-base --is-ancestor 18c4e9ac HEAD
+  git cat-file -e 'c9b90e73^{commit}'
+  git diff --exit-code 18c4e9ac HEAD -- payment-service
+  test "$(git rev-parse HEAD:payment-service)" = 2e176d74227c4d86097643a2eb357db673336728
+
+  read -rp 'SHA đã đối chiếu: ' ROW_INTERACTIVE_COMMIT
+  read -rp 'Tree đã đối chiếu: ' ROW_INTERACTIVE_TREE
+  test "$ROW_INTERACTIVE_COMMIT" = "$(git rev-parse HEAD)"
+  test "$ROW_INTERACTIVE_TREE" = "$(git rev-parse 'HEAD^{tree}')"
+  export ROW_INTERACTIVE_COMMIT ROW_INTERACTIVE_TREE
+
+  bash tests/demo/unified.sh prepare --fast &&
+  bash tests/demo/unified.sh verify --fast &&
+  bash tests/demo/unified.sh start --fast
+)
+```
+
+Nếu ancestry không đạt, dừng và lấy checkout tích hợp tương thích do nhóm xác nhận. Giữ nguyên ref và verifier. Prepare/verify kiểm driver và manifest theo revision, artifact và mode; verify chưa bảo đảm đủ mọi dependency khi offline. Prepare lại nếu đổi HEAD hoặc mode.
+
+Khi thấy LOGIN, dùng terminal riêng tư trong cùng checkout và cùng `XDG_STATE_HOME`:
+
+```bash
+bash tests/demo/unified.sh login
+```
+
+Đăng nhập một lần. Chọn STORE-001 / SKU-001, giá 100 VND, số dư đầu 1.000 VND, tồn kho 10. Đặt lần lượt **1 → 5 → 2**. Ở đơn thứ hai, sau khi mất HTTP 202, gửi lại cùng yêu cầu. Theo dõi số dư **900 → 400 → 200 VND**. Sau đó chạy sáu bài phục hồi, kết thúc phiên, xác minh cleanup và lưu ZIP/checksum ngoài repo. Chỉ reset sau khi kiểm tra cleanup.
+
+Để dùng chế độ mặc định 20 giây, xác nhận phiên trước đã cleanup rồi bỏ `--fast` ở cả prepare, verify và start.
+
+</details>
+
+### Maven CI của bản release
+
+**1.587 đạt, 22 bỏ qua, 0 thất bại, 0 lỗi** trong 1.609 test được báo cáo. Số liệu lấy từ log Maven của merge candidate #275, với source candidate `6e6ee8284822ba35ab59a87c584edf3870dd94e8`. CI kiểm build và test; demo nghiệp vụ có minh chứng runtime riêng. [Log Maven CI](https://github.com/nguyenthihuyenlinh236/SE2026-T02-Resilient-Order-Workflow/actions/runs/51825985802/job/160223550458) · [PR #275](https://github.com/nguyenthihuyenlinh236/SE2026-T02-Resilient-Order-Workflow/pull/275)
+
+<details>
+<summary>Kết quả theo module</summary>
+
+| Module | Tổng | Đạt | Bỏ qua | Thất bại |
+|---|---:|---:|---:|---:|
+| Order | 781 | 759 | 22 | 0 |
+| Inventory | 344 | 344 | 0 | 0 |
+| Payment | 413 | 413 | 0 | 0 |
+| Notification | 71 | 71 | 0 | 0 |
+
+</details>
+
+### Kết quả demo có minh chứng
+
+**OWNER_REPORTED:** 3/3 đơn checkout thành công. Đơn thứ hai mất HTTP 202 và gửi lại cùng yêu cầu, không lặp hiệu ứng trong ca kiểm tra. Tổng cộng 3 debit, 3 admission, 3 bản ghi Outbox, bán 8 sản phẩm, số dư cuối 200 VND. Sáu fixture phục hồi và cleanup đều PASS. Xem [PR #272](https://github.com/nguyenthihuyenlinh236/SE2026-T02-Resilient-Order-Workflow/pull/272), [Evidence Index](docs/demo/evidence-index.md) và [ZIP minh chứng](https://github.com/user-attachments/files/36841306/66-FAST-EVIDENCE.zip).
+
+**Benchmark local:** dispatcher mặc định 20 giây, Fast opt-in 2 giây. Trung bình giảm từ **108,116 xuống 13,396 giây/đơn (87,61%)**, với ba đơn mỗi lượt đo. Baseline không chủ động tạo Lost HTTP 202; lượt Fast có replay đơn thứ hai. Số liệu thuộc harness tương tác, giữ nguyên production defaults và không xác lập SLA.
+
+<details>
+<summary>Phạm vi sáu bài phục hồi và định danh lượt chạy</summary>
+
+Sáu fixture dùng dữ liệu độc lập với ba đơn checkout. HEAD đã chạy `94b00225a8f8982a951272c951b40faddd0a59d0`, run `run-566248f338b74b3083b1d71b59edd0bc`. Toàn phiên mất 943,8 giây, gồm khởi động, checkout, tương tác, recovery và cleanup.
+
+| Bài | Phạm vi đã chạy |
+|---|---|
+| P0-02 Payment response loss | Mất phản hồi giao dịch với Gate fixture; kiểm replay không ghi nợ thêm. |
+| P0-05 Expiry và compensation | Fixture expiry của Order và Inventory Undo chạy riêng. |
+| P0-06 Refund | Payment tích hợp với revision Order đã ghim trong fixture. |
+| P0-04 RabbitMQ outage | Dừng broker, khôi phục topology và phát lại đúng event. |
+| P0-03 Order restart | Dừng sau COMMIT, khởi động lại và đối chiếu receipt cùng hiệu ứng. |
+| HP2 Notification UNKNOWN → SENT | Backend thông báo nội bộ và receipt cùng event. |
+
+</details>
 
 ## Thành phần
 
@@ -43,7 +138,7 @@ docker info
 
 ## Lấy mã nguồn và mở đúng nhánh
 
-Sau khi PR release được merge, lấy bản nộp từ `main`. Trước mốc đó, `dev` là nhánh tích hợp dùng để chuẩn bị và kiểm tra. Demo cần lịch sử Git đầy đủ để truy cập các commit fixture đã ghim.
+Bản bàn giao ngày 26/12/2026 đã được merge vào `main`. `dev` là nhánh tích hợp. [Release PR #275](https://github.com/nguyenthihuyenlinh236/SE2026-T02-Resilient-Order-Workflow/pull/275). Demo cần lịch sử Git đầy đủ để truy cập các commit fixture đã ghim.
 
 Nếu chưa có repository trên máy:
 
@@ -147,43 +242,7 @@ Compose đọc các biến trong `.env`. Khi chạy service bằng Maven, đặt
 
 ## Demo nghiệp vụ và phục hồi
 
-Dùng Ubuntu WSL2, Docker Desktop, WSLg và Chromium. Kiểm tra công cụ và chuẩn bị image, JAR, frontend và Maven cache trước khi offline theo [hướng dẫn demo](docs/demo/unified-66.md#chuẩn-bị). Chạy từ thư mục gốc của một checkout sạch.
-
-Harness yêu cầu `origin/dev` là tổ tiên của HEAD tại lúc chạy. Có thể dùng `main` sau release nếu kiểm tra này đạt và các điều kiện về commit fixture, Payment subtree và driver vẫn khớp. Nếu `dev` đã tiến sau release, dùng checkout tích hợp được nhóm xác nhận tương thích theo hướng dẫn demo. Không sửa verifier hay trỏ lại ref để vượt kiểm tra. SHA lịch sử trong Evidence Index dùng để truy vết run cũ.
-
-Trong Bash, kiểm tra revision và nhập SHA/tree đã được nhóm xác nhận cho lượt chạy. Dùng cùng checkout và `XDG_STATE_HOME` ở cả hai terminal.
-
-```bash
-git fetch origin
-git status --short
-git log -1 --format='%H %T'
-git merge-base --is-ancestor origin/dev HEAD
-git cat-file -e 'c9b90e73^{commit}'
-git merge-base --is-ancestor 18c4e9ac HEAD
-git diff --exit-code 18c4e9ac HEAD -- payment-service
-git rev-parse HEAD:payment-service
-```
-
-Chỉ tiếp tục khi checkout sạch, các kiểm tra đạt và Payment subtree là `2e176d74227c4d86097643a2eb357db673336728`. Prepare và verify dùng cùng mode với start.
-
-```bash
-read -rp 'Commit tích hợp đã đối chiếu (40 ký tự): ' ROW_INTERACTIVE_COMMIT
-read -rp 'Tree tích hợp đã đối chiếu (40 ký tự): ' ROW_INTERACTIVE_TREE
-export ROW_INTERACTIVE_COMMIT ROW_INTERACTIVE_TREE
-bash tests/demo/unified.sh prepare --fast &&
-bash tests/demo/unified.sh verify --fast &&
-bash tests/demo/unified.sh start --fast
-```
-
-Khi thấy LOGIN, chạy lệnh sau từ terminal riêng tư ngoài màn hình trình chiếu.
-
-```bash
-bash tests/demo/unified.sh login
-```
-
-Đăng nhập một lần và đặt ba đơn theo kịch bản demo. Ở đơn thứ hai, gửi lại cùng yêu cầu sau khi mất HTTP 202. Sau checkout, chạy sáu bài phục hồi từ giao diện kiểm thử rồi chọn kết thúc. Đợi xác nhận cleanup, kiểm tra ZIP đã xuất và lưu ngoài repo. Chỉ reset sau khi đã xác nhận cleanup và lưu evidence. Xem [lệnh status, export và reset](docs/demo/unified-66.md#kiểm-tra-dừng-và-chạy-lại).
-
-Nếu dùng fallback 20 giây, xác nhận phiên cũ đã cleanup rồi bỏ `--fast` ở cả prepare, verify và start để tạo lại manifest đúng mode. Fast Demo dùng dispatcher 2 giây riêng cho harness tương tác.
+Xem [các lệnh chuẩn bị, chạy và kiểm tra](#chạy-thử-nghiệp-vụ-và-kết-quả-kiểm-thử) ở đầu trang. [Hướng dẫn demo](docs/demo/unified-66.md) mô tả điều kiện chuẩn bị offline và [quy trình status, export, reset](docs/demo/unified-66.md#kiểm-tra-dừng-và-chạy-lại).
 
 ## Kiểm thử và tài liệu kỹ thuật
 
@@ -196,7 +255,11 @@ Nếu dùng fallback 20 giây, xác nhận phiên cũ đã cleanup rồi bỏ `-
 | Vận hành và demo | [Runbook](docs/operations/local-runbook.md), [Demo](docs/demo/unified-66.md), [Evidence Index](docs/demo/evidence-index.md) |
 | Bàn giao | [Phân công và kết quả](docs/tasks/README.md) |
 
-Kết quả checkout/recovery thuộc revision, môi trường và fixture nêu trong Evidence Index. Ma trận aggregate còn 46 AC và 16 MQ ở trạng thái BLOCKED; các kết quả FAIL lịch sử vẫn được giữ. External Notification, alert và restore chưa được nghiệm thu. Bản demo local không xác lập SLA hoặc trạng thái triển khai production. Canonical CANCEL trong Draft #267 nằm ngoài phạm vi bản bàn giao.
+**Giới hạn nghiệm thu.** Quy trình khởi động thông thường kiểm tra hạ tầng và health; luồng demo dùng cấu hình cô lập bật riêng. Phiên bản này chưa có chế độ standalone all-in-one độc lập với JUnit. Các năng lực demo bật theo cấu hình opt-in; production và các cờ tương ứng giữ mặc định OFF.
+
+RELEASE transport và continuation có mã và kiểm thử, phần nối vào runtime tự động chưa đầy đủ. UNDO_COMMIT chưa có bằng chứng tích hợp tự động; Refund được kiểm chứng trong fixture opt-in. Quan sát hiện có gồm mã tương quan, log và health, chưa có Prometheus hoặc distributed tracing xuyên service.
+
+Maven CI kiểm tra build và các test theo cấu hình. [Ma trận nghiệm thu](tests/resilience/matrix.json) đánh giá kịch bản tổng hợp riêng, còn 46 AC và 16 MQ BLOCKED. Kết quả FAIL lịch sử được giữ nguyên. External HP2, alert và restore chưa được nghiệm thu. Canonical CANCEL trong Draft #267 nằm ngoài bản bàn giao.
 
 ## Xử lý lỗi thường gặp
 
@@ -296,6 +359,6 @@ Maven CI chạy build và test của reactor, gồm các ca tích hợp dùng Do
 
 PR cần được review và đáp ứng các quy tắc bảo vệ nhánh trước khi merge vào `dev`.
 
-Sau khi CI hoạt động ổn định, quản trị viên cấu hình ruleset yêu cầu status check **Maven build and test** thành công trước khi merge. Việc thêm workflow không tự bật quy tắc này.
+Ruleset của `main` yêu cầu status check **Maven build and test** thành công trước khi merge.
 
 Kết quả CI hỗ trợ review, không thay thế việc kiểm tra mã nguồn và đối chiếu yêu cầu của issue.
