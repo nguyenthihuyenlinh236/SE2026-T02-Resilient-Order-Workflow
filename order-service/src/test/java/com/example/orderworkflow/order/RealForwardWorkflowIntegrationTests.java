@@ -45,6 +45,17 @@ import org.testcontainers.containers.PostgreSQLContainer;
 @EnabledIfSystemProperty(named = "test.real.forward.workflow", matches = "true")
 class RealForwardWorkflowIntegrationTests {
     private static final Duration DISPATCH_INTERVAL = Duration.ofSeconds(20);
+    static Duration demoInterval(Map<String, String> flags) {
+        String mode = flags.getOrDefault("DEMO_DISPATCH_MODE", "default");
+        if ("default".equals(mode)) return DISPATCH_INTERVAL;
+        if (!"fast".equals(mode) || !"true".equals(flags.get("DEMO_INTERACTIVE"))
+                || !"true".equals(flags.get("DEMO_UNIFIED"))
+                || !"true".equals(flags.get("DEMO_BALANCE"))) {
+            throw new IllegalArgumentException("Invalid fast demo profile");
+        }
+        return Duration.ofSeconds(2);
+    }
+
     private static final Duration HTTP = Duration.ofSeconds(5);
     private static final String OWNER = "forward-fixture-owner";
     private static final String JAR = "-service/target/";
@@ -121,7 +132,21 @@ class RealForwardWorkflowIntegrationTests {
         if (!closure && autonomous && !fault && Boolean.getBoolean("test.browser.checkout")) {
             env.put("CHECKOUT_SCRIPT", root.resolve("frontend/e2e/hp1.mjs").toString());
             env.put("CHECKOUT_NODE", System.getProperty("checkout.node", "/usr/bin/node"));
+
+            if (Boolean.getBoolean("test.demo.interactive")) {
+                if (restart || Boolean.getBoolean("test.h08.internal")) {
+                    throw new IllegalStateException(
+                            "Interactive D01 requires isolated browser mode");
+                }
+
+                env.put("DEMO_INTERACTIVE", "true");
+                if (Boolean.getBoolean("test.demo.balance")) env.put("DEMO_BALANCE", "true");
+                if (Boolean.getBoolean("test.demo.unified") && env.containsKey("DEMO_BALANCE"))
+                    env.put("DEMO_UNIFIED", "true");
+            }
         }
+        env.put("DEMO_DISPATCH_MODE", System.getProperty("test.demo.dispatch", "default"));
+        demoInterval(env);
         if (autonomous) {
             var store = temp.resolve("loopback.p12");
             var tool = new ProcessBuilder(Path.of(System.getProperty("java.home"), "bin", "keytool").toString(),
@@ -187,7 +212,13 @@ class RealForwardWorkflowIntegrationTests {
             // Never expose unrelated @Configuration classes to the Boot application scan.
             Path loader = temp.resolve("loader");
             for (Class<?> type : List.of(RealForwardWorkflowIntegrationTests.class, Driver.class,
-                    OwnerDriver.class, AutonomousForwardFixture.class, ForwardFaultServer.class)) {
+                    OwnerDriver.class, AutonomousForwardFixture.class, ForwardFaultServer.class,
+                    InteractivePaymentSession.class,
+                    InteractiveDemoOracle.class,
+                    InteractiveDemoOracle.ConfirmedOrder.class,
+                    InteractiveDemoOracle.Snapshot.class,
+                    DemoBalanceReader.class,
+                    DemoBalanceReader.Balance.class)) {
                 String resource = type.getName().replace('.', '/') + ".class";
                 Path target = loader.resolve(resource);
                 Files.createDirectories(target.getParent());
@@ -209,7 +240,10 @@ class RealForwardWorkflowIntegrationTests {
             var process = launcher.redirectErrorStream(true).redirectOutput(log.toFile()).start();
             try (AutoCloseable cleanup = () -> stop(process)) {
                 // Closure includes the real 180s lease, owner restart and receipt checks.
-                if (!process.waitFor(fault || closure ? 360 : 240, TimeUnit.SECONDS)) {
+                long timeoutSeconds = env.containsKey("DEMO_INTERACTIVE")
+                        ? (env.containsKey("DEMO_UNIFIED") ? 4500 : 840) : (fault || closure ? 360 : 240);
+
+                if (!process.waitFor(timeoutSeconds, TimeUnit.SECONDS)) {
                     throw new AssertionError("Forward fixture exceeded deadline, logs at " + temp);
                 }
                 // Emit only our allowlisted observations; service logs stay in the fixture directory.
@@ -435,6 +469,20 @@ class RealForwardWorkflowIntegrationTests {
                         INSERT INTO inventory(product_id,sku,store_id,product_name,on_hand_quantity)
                         VALUES (?, 'SKU-001', 'STORE-001', 'Fixture', 10)
                         """, UUID.randomUUID());
+                if ("true".equals(env.get("DEMO_INTERACTIVE"))) {
+                    if (!autonomous || restart || closure || fault) {
+                        throw new IllegalStateException(
+                                "Invalid interactive demo mode");
+                    }
+
+                    runInteractiveThreeOrders(
+                            orderOrigin, inventoryOrigin, paymentOrigin,
+                            db, inventory, sagas, json,
+                            context.getBean(PasswordEncoder.class));
+
+                    return;
+                }
+
                 if (restart) {
                     orderId = abandoned.orderId();
                 } else {
@@ -894,7 +942,7 @@ class RealForwardWorkflowIntegrationTests {
                     "--order.forward-runner.payment-origin=" + paymentOrigin,
                     "--order.forward-runner.http-timeout=5s",
                     "--order.forward-dispatcher.enabled=true",
-                    "--order.forward-dispatcher.interval=" + DISPATCH_INTERVAL,
+                    "--order.forward-dispatcher.interval=" + demoInterval(env),
                     "--order.forward-dispatcher.lease=180s",
                     "--order.forward-dispatcher.drain=15s",
                     "--order.forward-dispatcher.capacity=2",
@@ -1115,14 +1163,74 @@ class RealForwardWorkflowIntegrationTests {
         }
 
         // Send only disposable login credentials over stdin. No DB, Gate or session secrets in Node.
-        private void browserCreate(URI origin, ObjectMapper json, String password) throws Exception {
+        private void startCheckoutBrowser(
+                URI origin, ObjectMapper json, String password) throws Exception {
+
+            if (checkout != null) {
+                throw new IllegalStateException("Checkout browser already started");
+            }
+
             var launcher = new ProcessBuilder(env.get("CHECKOUT_NODE"), env.get("CHECKOUT_SCRIPT"));
+
+            if ("true".equals(env.get("DEMO_INTERACTIVE"))) {
+                launcher.command().add("--interactive");
+            }
             isolate(launcher, artifacts, Map.of("HOME", artifacts.toString(), "PATH", "/usr/bin:/bin",
                     "ORDER_UPSTREAM", origin.toString()));
             checkout = launcher.redirectError(artifacts.resolve("checkout.log").toFile()).start();
+            if ("true".equals(env.get("DEMO_BALANCE"))) {
+                writeDemoLine(json, Map.of("username", OWNER, "password", password));
+                return;
+            }
             try (var input = checkout.getOutputStream()) {
                 json.writeValue(input, Map.of("username", OWNER, "password", password));
             }
+        }
+
+        private void writeDemoLine(ObjectMapper json, Object value) throws Exception {
+            var input = checkout.getOutputStream();
+            var line = json.writer().without(com.fasterxml.jackson.databind.SerializationFeature.INDENT_OUTPUT)
+                    .writeValueAsString(value);
+            input.write((line + "\n").getBytes(StandardCharsets.UTF_8));
+            input.flush();
+        }
+
+        // Only the isolated Node observer writes this pipe. No principal or SQL from Chromium.
+        private java.io.BufferedReader demoPipe(ObjectMapper json, JdbcTemplate payment,
+                InteractivePaymentSession demo) throws Exception {
+            var raw = checkout.inputReader(StandardCharsets.UTF_8);
+            if (!"true".equals(env.get("DEMO_BALANCE"))) return raw;
+            var reader = new java.io.PipedReader(65536);
+            var writer = new java.io.PipedWriter(reader);
+            var worker = new Thread(() -> {
+                try (raw; writer) {
+                    String line;
+                    while ((line = raw.readLine()) != null) {
+                        if (!line.equals("BALANCE_VERIFIED_OWNER")) {
+                            writer.write(line + "\n");
+                            writer.flush();
+                            continue;
+                        }
+                        var value = DemoBalanceReader.read(true, payment, demo,
+                                () -> checkout.isAlive() && OWNER.equals(demo.principalId()));
+                        writeDemoLine(json, value.map(b -> Map.of(
+                                "amount", b.amount().toPlainString(), "currency", b.currency()))
+                                .orElseGet(Map::of));
+                    }
+                } catch (Exception unavailable) {
+                    System.out.println("forward45 D01 demo observer pipe closed");
+                }
+            }, "demo-balance-pipe");
+            worker.setDaemon(true);
+            worker.start();
+            return new java.io.BufferedReader(reader);
+        }
+
+        private void browserCreate(
+                URI origin, ObjectMapper json, String password) throws Exception {
+
+            startCheckoutBrowser(origin, json, password);
+
             try (var output = checkout.inputReader()) {
                 var line = output.readLine();
                 assertThat(line).as("browser admission, see checkout.log").isNotNull();
@@ -1134,11 +1242,13 @@ class RealForwardWorkflowIntegrationTests {
             }
         }
 
-        private String create(URI origin, JdbcTemplate db, ObjectMapper json, PasswordEncoder encoder) throws Exception {
+        private String initializeInteractiveOwner(
+                URI origin, JdbcTemplate db,
+                ObjectMapper json, PasswordEncoder encoder) throws Exception {
             String password = token();
             db.update("""
-                    INSERT INTO users(principal_id,username,password_hash,status,roles)
-                    VALUES (?, ?, ?, 'ACTIVE', ARRAY['CUSTOMER'])
+                    INSERT INTO users(principal_id,username,password_hash,status,roles,display_name)
+                    VALUES (?, ?, ?, 'ACTIVE', ARRAY['CUSTOMER'], 'Fixture')
                     """, OWNER, OWNER, encoder.encode(password));
             db.update("""
                     INSERT INTO product_catalog(store_id,sku,product_name,unit_price,currency,active)
@@ -1146,6 +1256,11 @@ class RealForwardWorkflowIntegrationTests {
                     """);
             ownerBrowser = login(origin, json, OWNER, password);
             ownerCsrf = csrf(ownerBrowser, origin, json);
+            return password;
+        }
+
+        private String create(URI origin, JdbcTemplate db, ObjectMapper json, PasswordEncoder encoder) throws Exception {
+            String password = initializeInteractiveOwner(origin, db, json, encoder);
             createKey = "create-" + UUID.randomUUID();
             createPayload = """
                     {"storeId":"STORE-001","items":[{"sku":"SKU-001","quantity":2}],
@@ -1195,7 +1310,412 @@ class RealForwardWorkflowIntegrationTests {
             return id;
         }
 
+        private int receiveInteractiveOrder(
+                java.io.BufferedReader output,
+                JdbcTemplate db,
+                ObjectMapper json) throws Exception {
+
+            String line = output.readLine();
+
+            assertThat(line)
+                    .as("Interactive browser admission")
+                    .isNotNull();
+
+            var submission = json.readTree(line);
+
+            var observed = submission.path("observedQuantity");
+
+            assertThat(observed.isIntegralNumber()).isTrue();
+            assertThat(observed.canConvertToInt()).isTrue();
+
+            int expectedQuantity = observed.intValue();
+
+            assertThat(expectedQuantity).isPositive();
+
+            var expectedAmount =
+                    InteractiveDemoOracle.expectedAmount(expectedQuantity);
+
+            assertThat(submission.path("observedAmount").asText())
+                    .isEqualTo(expectedAmount.toPlainString());
+
+            assertThat(submission.path("status").isIntegralNumber()).isTrue();
+            assertThat(submission.path("status").asInt()).isEqualTo(202);
+
+            trace = submission.path("trace").asText();
+            createKey = submission.path("key").asText();
+
+            assertThat(trace).matches(
+                    "[A-Za-z0-9][A-Za-z0-9_-]{0,127}");
+
+            assertThat(!createKey.isBlank() && createKey.length() <= 512)
+                    .as("Valid checkout identity").isTrue();
+
+            createPayload = submission.path("payload").asText();
+
+            var expectedPayload = json.readTree("""
+                    {"storeId":"STORE-001",
+                     "items":[{"sku":"SKU-001","quantity":%d}],
+                     "paymentMethod":"MOCK_BALANCE",
+                     "paymentConsent":true}
+                    """.formatted(expectedQuantity));
+
+            assertThat(json.readTree(createPayload))
+                    .isEqualTo(expectedPayload);
+
+            accepted = submission.path("admission");
+
+            String id = accepted.path("orderId").asText();
+
+            assertThat(id).matches(
+                    "ORD-[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}");
+
+            assertThat(accepted.path("status").asText())
+                    .isEqualTo("PENDING");
+
+            assertThat(accepted.path("correlationId").asText())
+                    .isEqualTo(trace);
+
+            assertThat(db.queryForObject("""
+                    SELECT count(*)
+                    FROM orders o
+                    JOIN order_idempotency i
+                      USING(order_id,owner_principal_id)
+                    JOIN sagas s USING(order_id)
+                    WHERE o.order_id=?
+                      AND o.owner_principal_id=?
+                      AND o.consent_status='VERIFIED'
+                      AND o.correlation_id=?
+                      AND i.idempotency_key=?
+                      AND i.response_code=202
+                      AND i.response_payload=?::jsonb
+                      AND i.completed_at IS NOT NULL
+                    """, Integer.class, id, OWNER, trace,
+                    createKey, accepted.toString())).isOne();
+
+            System.out.printf(
+                    "forward45 D01 UI CREATE order=%s quantity=%d trace=%s%n",
+                    id, expectedQuantity, trace);
+
+            return expectedQuantity;
+        }
+
+        private void runInteractiveThreeOrders(
+                URI orderOrigin,
+                URI inventoryOrigin,
+                URI paymentOrigin,
+                JdbcTemplate db,
+                JdbcTemplate inventory,
+                SagaRepository sagas,
+                ObjectMapper json,
+                PasswordEncoder encoder) throws Exception {
+
+            var demo = InteractivePaymentSession.fresh();
+
+            var options = new java.util.HashMap<String, String>(
+                    demo.options());
+
+            options.put("PAYMENT_ORDER_GATE_ORIGIN",
+                    orderOrigin.toString());
+
+            options.put("PAYMENT_CAPTURE_HTTP_AUTHORITY_ORIGIN",
+                    orderOrigin.toString());
+
+            options.put("SPRING_DATASOURCE_HIKARI_CONNECTION_TIMEOUT",
+                    "250");
+
+            var payment = launch(
+                    "payment", "forward_payment",
+                    paymentOrigin, options);
+
+            assertThat(count(payment, "payment_demo_sessions")).isOne();
+            assertThat(count(payment, "payment_demo_capture_admissions")).isZero();
+            assertThat(debits(payment)).isZero();
+
+            assertThat(payment.queryForObject(
+                    "SELECT balance FROM mock_accounts",
+                    BigDecimal.class)).isEqualByComparingTo("1000.00");
+
+            String password = initializeInteractiveOwner(
+                    orderOrigin, db, json, encoder);
+
+            startCheckoutBrowser(orderOrigin, json, password);
+
+            var browserOutput = demoPipe(json, payment, demo);
+
+            var confirmed = new ArrayList<
+                    InteractiveDemoOracle.ConfirmedOrder>();
+
+            var traces = new java.util.HashSet<String>();
+            var keys = new java.util.HashSet<String>();
+
+            System.out.println("forward45 D01 DISPATCH_SECONDS=" + demoInterval(env).toSeconds());
+            System.out.println(
+                    "forward45 D01 MULTI START balance=1000.00 stock=10 cap=3");
+
+            for (int round = 1; round <= demo.maxAttempts(); round++) {
+
+                int n = confirmed.size() + 1;
+
+                int quantity = receiveInteractiveOrder(
+                        browserOutput, db, json);
+
+                String id = accepted.path("orderId").asText();
+
+                assertThat(id).isNotBlank();
+
+                assertThat(traces.add(trace)).isTrue();
+                assertThat(keys.add(createKey)).isTrue();
+
+                long deadline = System.nanoTime()
+                        + Duration.ofSeconds(180).toNanos();
+
+                JsonNode terminal;
+
+                while (true) {
+                    terminal = readOrder(
+                            orderOrigin, json, id, quantity);
+
+                    String status = terminal.path("status").asText();
+
+                    if ("CONFIRMED".equals(status)) break;
+
+                    assertThat(status).isEqualTo("PENDING");
+
+                    if (System.nanoTime() >= deadline) {
+                        throw new AssertionError(
+                                "D01 confirmation timeout order=" + id);
+                    }
+
+                    Thread.sleep(500);
+                }
+
+                var reserve = step(sagas, id, "RESERVE");
+                var capture = step(sagas, id, "CAPTURE");
+                var commit = step(sagas, id, "COMMIT");
+
+                for (var currentStep : List.of(reserve, capture, commit)) {
+                    observed(db, currentStep, 1L);
+                    assertThat(gateCount(db, currentStep)).isOne();
+                }
+
+                evidence(json, db, inventory,
+                        orderOrigin, inventoryOrigin,
+                        reserve, "inventory", "RESERVED");
+
+                evidence(json, db, payment,
+                        orderOrigin, paymentOrigin,
+                        capture, "payment", "SUCCEEDED");
+
+                evidence(json, db, inventory,
+                        orderOrigin, inventoryOrigin,
+                        commit, "inventory", "COMMITTED");
+
+                verifyEvent(db, json, id);
+
+                var amount = InteractiveDemoOracle.expectedAmount(quantity);
+
+                int debitCount = payment.queryForObject("""
+                        SELECT count(*)
+                        FROM payment_ledger l
+                        JOIN payment_demo_capture_admissions a
+                          ON a.attempt_id=l.attempt_id
+                         AND a.obligation_id=l.obligation_id
+                        WHERE a.order_id=?
+                          AND a.session_id=?
+                          AND a.principal_id=?
+                          AND a.command_id=?
+                          AND l.direction='DEBIT'
+                          AND l.account_id='ACCT-1'
+                          AND l.amount=?
+                          AND l.currency='VND'
+                          AND l.status='POSTED'
+                        """, Integer.class,
+                        id, demo.sessionId(), OWNER,
+                        capture.commandId(), amount);
+
+                int commitCount = inventory.queryForObject("""
+                        SELECT count(*)
+                        FROM inventory_journal_proof_history
+                        WHERE command_id=?
+                          AND operation='COMMIT'
+                        """, Integer.class, commit.commandId());
+
+                int outboxes = db.queryForObject("""
+                        SELECT count(*) FROM outbox_events
+                        WHERE order_id=?
+                          AND correlation_id=?
+                          AND event_type='OrderConfirmed'
+                        """, Integer.class, id, trace);
+
+                confirmed.add(new InteractiveDemoOracle.ConfirmedOrder(
+                        id, quantity,
+                        new BigDecimal(terminal.path("totalAmount").asText()),
+                        debitCount, commitCount, outboxes));
+
+                var balance = payment.queryForObject(
+                        "SELECT balance FROM mock_accounts WHERE account_id='ACCT-1'",
+                        BigDecimal.class);
+
+                var stock = inventory.queryForMap("""
+                        SELECT on_hand_quantity,
+                               reserved_quantity,
+                               sold_quantity
+                        FROM inventory
+                        WHERE sku='SKU-001'
+                          AND store_id='STORE-001'
+                        """);
+
+                var snapshot = new InteractiveDemoOracle.Snapshot(
+                        balance,
+                        ((Number) stock.get("on_hand_quantity")).intValue(),
+                        ((Number) stock.get("reserved_quantity")).intValue(),
+                        ((Number) stock.get("sold_quantity")).intValue());
+
+                InteractiveDemoOracle.verifyConfirmed(
+                        confirmed, snapshot);
+
+                assertThat(count(db, "orders")).isEqualTo(n);
+                assertThat(count(db, "sagas")).isEqualTo(n);
+                assertThat(count(db, "outbox_events")).isEqualTo(n);
+
+                assertThat(count(db, "verified_evidence"))
+                        .isEqualTo(3 * n);
+
+                assertThat(count(db, "gate_invocations"))
+                        .isEqualTo(3 * n);
+
+                assertThat(count(payment, "payment_demo_sessions"))
+                        .isOne();
+
+                assertThat(count(payment,
+                        "payment_demo_capture_admissions"))
+                        .isEqualTo(n);
+
+                assertThat(debits(payment)).isEqualTo(n);
+
+                assertThat(count(inventory, "inventory_operations"))
+                        .isEqualTo(2 * n);
+
+                assertThat(count(inventory,
+                        "inventory_evidence_delivery"))
+                        .isEqualTo(2 * n);
+
+                assertThat(count(payment,
+                        "payment_evidence_delivery"))
+                        .isEqualTo(n);
+
+                assertThat(owners.stream().allMatch(Process::isAlive))
+                        .isTrue();
+
+                var replay = request(ownerBrowser, orderOrigin,
+                        json, "", createPayload, ownerCsrf, 202, null);
+
+                assertThat(replay).isEqualTo(accepted);
+
+                assertThat(debits(payment)).isEqualTo(n);
+
+                assertThat(count(db, "outbox_events")).isEqualTo(n);
+
+                assertThat(count(payment,
+                        "payment_demo_capture_admissions"))
+                        .isEqualTo(n);
+
+                if ("true".equals(env.get("DEMO_UNIFIED"))) {
+                    String eventId = db.queryForObject("""
+                            SELECT event_id::text FROM outbox_events
+                            WHERE order_id=? AND correlation_id=? AND event_type='OrderConfirmed'
+                            """, String.class, id, trace);
+                    var report = Map.ofEntries(
+                            Map.entry("round", n), Map.entry("orderId", id),
+                            Map.entry("trace", trace), Map.entry("eventId", eventId),
+                            Map.entry("quantity", quantity), Map.entry("balance", balance.toPlainString()),
+                            Map.entry("debits", debits(payment)), Map.entry("outbox", count(db,"outbox_events")),
+                            Map.entry("sold", snapshot.sold()), Map.entry("reserved", stock.get("reserved_quantity")),
+                            Map.entry("onHand", stock.get("on_hand_quantity")));
+                    var draft = artifacts.resolve("panel-" + n + ".tmp");
+                    Files.writeString(draft, json.writeValueAsString(report));
+                    Files.move(draft, artifacts.resolve("panel-" + n + ".json"),
+                            java.nio.file.StandardCopyOption.ATOMIC_MOVE);
+                }
+
+                System.out.printf(
+                        "forward45 D01 MULTI PASS round=%d order=%s "
+                        + "quantity=%d balance=%s sold=%d "
+                        + "debits=%d admissions=%d outbox=%d%n",
+                        n, id, quantity, balance.toPlainString(),
+                        snapshot.sold(), n, n, n);
+            }
+
+            assertThat(confirmed).hasSize(demo.maxAttempts());
+
+            assertThat(checkout.waitFor(env.containsKey("DEMO_UNIFIED") ? 3600 : 40, TimeUnit.SECONDS))
+                    .as("Interactive browser terminal").isTrue();
+
+            assertThat(checkout.exitValue()).isZero();
+
+            System.out.printf(
+                    "forward45 D01 UI SESSION PASS orders=%d%n",
+                    confirmed.size());
+        }
+
+        private String createInteractiveOrder(
+                URI origin, JdbcTemplate db,
+                ObjectMapper json, int quantity) throws Exception {
+
+            if (quantity <= 0) {
+                throw new IllegalArgumentException("Invalid quantity");
+            }
+
+            trace = UUID.randomUUID().toString();
+            createKey = "create-" + UUID.randomUUID();
+
+            createPayload = """
+                    {"storeId":"STORE-001","items":[{"sku":"SKU-001","quantity":%d}],
+                     "paymentMethod":"MOCK_BALANCE","paymentConsent":true}
+                    """.formatted(quantity);
+
+            accepted = request(ownerBrowser, origin, json, "",
+                    createPayload, ownerCsrf, 202, null);
+
+            String id = accepted.path("orderId").asText();
+
+            assertThat(id).isNotBlank();
+            assertThat(accepted.path("status").asText())
+                    .isEqualTo("PENDING");
+            assertThat(accepted.path("correlationId").asText())
+                    .isEqualTo(trace);
+
+            assertThat(db.queryForObject("""
+                    SELECT count(*)
+                    FROM orders o
+                    JOIN order_idempotency i
+                      USING(order_id,owner_principal_id)
+                    JOIN sagas s USING(order_id)
+                    WHERE o.order_id=?
+                      AND o.owner_principal_id=?
+                      AND o.consent_status='VERIFIED'
+                      AND o.correlation_id=?
+                      AND i.idempotency_key=?
+                      AND i.response_code=202
+                      AND i.response_payload=?::jsonb
+                      AND i.completed_at IS NOT NULL
+                    """, Integer.class, id, OWNER, trace,
+                    createKey, accepted.toString())).isOne();
+
+            System.out.printf(
+                    "forward45 D01 CREATE order=%s quantity=%d trace=%s%n",
+                    id, quantity, trace);
+
+            return id;
+        }
+
         private JsonNode readOrder(URI origin, ObjectMapper json, String id) throws Exception {
+            return readOrder(origin, json, id, 2);
+        }
+
+        private JsonNode readOrder(
+                URI origin, ObjectMapper json,
+                String id, int quantity) throws Exception {
             var view = request(ownerBrowser, origin, json, "/" + id, null, null, 200, null);
             for (String field : List.of("orderId", "correlationId", "createdAt", "expireAt")) {
                 assertThat(view.path(field)).isEqualTo(accepted.path(field));
@@ -1203,8 +1723,13 @@ class RealForwardWorkflowIntegrationTests {
             assertThat(view.path("storeId").asText()).isEqualTo("STORE-001");
             assertThat(view.path("items").size()).isOne();
             assertThat(view.at("/items/0/sku").asText()).isEqualTo("SKU-001");
-            assertThat(view.at("/items/0/quantity").asInt()).isEqualTo(2);
-            assertThat(view.path("totalAmount").asText()).isEqualTo("200.00");
+            assertThat(view.at("/items/0/quantity").asInt())
+                    .isEqualTo(quantity);
+
+            assertThat(view.path("totalAmount").asText())
+                    .isEqualTo(new BigDecimal("100.00")
+                            .multiply(BigDecimal.valueOf(quantity))
+                            .toPlainString());
             assertThat(view.path("currency").asText()).isEqualTo("VND");
             return view;
         }
@@ -1310,18 +1835,41 @@ class RealForwardWorkflowIntegrationTests {
                 sender.getOutputStream().write("deliver\n".getBytes(StandardCharsets.US_ASCII));
                 sender.getOutputStream().flush();
             }
-            String table = owner.equals("payment") ? "payment_evidence_delivery" : "inventory_evidence_delivery";
-            int expectedDelivered = step.operation().equals("COMMIT") ? 2 : 1;
-            long deadline = System.nanoTime() + Duration.ofSeconds(8).toNanos();
-            int delivered;
-            do {
-                assertThat(sender.isAlive()).as(owner + " sender process").isTrue();
-                delivered = ownerDb.queryForObject("SELECT count(*) FROM " + table + " WHERE state='DELIVERED'",
-                        Integer.class);
-                if (delivered == expectedDelivered) break;
-                Thread.sleep(50);
-            } while (System.nanoTime() < deadline);
-            assertThat(delivered).as(owner + " actual sender receipts").isEqualTo(expectedDelivered);
+            if ("true".equals(env.get("DEMO_INTERACTIVE"))) {
+                String table = owner.equals("payment") ? "payment_evidence_delivery" : "inventory_evidence_delivery";
+                int expectedDelivered = 1;
+                String identityColumn = owner.equals("payment")
+                        ? "journal_id" : "operation_id";
+                long deadline = System.nanoTime() + Duration.ofSeconds(8).toNanos();
+                int delivered;
+                do {
+                    assertThat(sender.isAlive()).as(owner + " sender process").isTrue();
+                    delivered = ownerDb.queryForObject(
+                            "SELECT count(*) FROM " + table + " d JOIN "
+                            + owner + "_journal_proof_history p USING("
+                            + identityColumn + ") WHERE d.state='DELIVERED'"
+                            + " AND p.intent_id=? AND p.command_id=?"
+                            + " AND p.operation=? AND d.correlation_id=?",
+                            Integer.class, UUID.fromString(intent),
+                            step.commandId(), step.operation(), trace);
+                    if (delivered == expectedDelivered) break;
+                    Thread.sleep(50);
+                } while (System.nanoTime() < deadline);
+                assertThat(delivered).as(owner + " actual sender receipts").isEqualTo(expectedDelivered);
+            } else {
+                String table = owner.equals("payment") ? "payment_evidence_delivery" : "inventory_evidence_delivery";
+                int expectedDelivered = step.operation().equals("COMMIT") ? 2 : 1;
+                long deadline = System.nanoTime() + Duration.ofSeconds(8).toNanos();
+                int delivered;
+                do {
+                    assertThat(sender.isAlive()).as(owner + " sender process").isTrue();
+                    delivered = ownerDb.queryForObject("SELECT count(*) FROM " + table + " WHERE state='DELIVERED'",
+                            Integer.class);
+                    if (delivered == expectedDelivered) break;
+                    Thread.sleep(50);
+                } while (System.nanoTime() < deadline);
+                assertThat(delivered).as(owner + " actual sender receipts").isEqualTo(expectedDelivered);
+            }
             String evidenceId = body.path("evidenceId").asText();
             var stored = send(HttpRequest.newBuilder(orderOrigin.resolve("/internal/v1/saga/evidence/" + evidenceId))
                     .timeout(HTTP).header("X-Correlation-Id", trace)

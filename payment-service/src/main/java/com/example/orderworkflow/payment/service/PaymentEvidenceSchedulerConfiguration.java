@@ -38,19 +38,73 @@ class PaymentEvidenceSchedulerConfiguration {
         public boolean matches(ConditionContext context, AnnotatedTypeMetadata metadata) {
             return switch (context.getEnvironment().getProperty(PREFIX + "scheduler.enabled", "false")) {
                 case "true" -> {
-                    validate(context.getEnvironment());
-                    // Require an out-of-band capability before Flyway or any application bean starts.
+                    var env = context.getEnvironment();
                     var factory = context.getBeanFactory();
-                    require(factory != null && factory.getSingleton("dataSource") instanceof FixtureDatabase);
+                    require(factory != null);
+
+                    Object db = factory.getSingleton("dataSource");
+
+                    if (dynamicEnabled(env)) {
+                        validateDynamic(env);
+                        require(db instanceof DynamicFixtureDatabase);
+                        ((DynamicFixtureDatabase) db).verifyTarget(env);
+                    } else {
+                        validate(env);
+                        require(db instanceof FixtureDatabase);
+                    }
+
                     yield true;
                 }
-                case "false" -> false;
+                case "false" -> {
+                    require(!dynamicEnabled(context.getEnvironment()));
+                    var factory = context.getBeanFactory();
+                    require(factory == null || !(factory.getSingleton("dataSource")
+                            instanceof DynamicFixtureDatabase));
+                    yield false;
+                }
                 default -> throw invalid();
             };
         }
     }
 
     static Set<String> validate(Environment env) {
+        require(!dynamicEnabled(env));
+        validateCommon(env);
+        return parse(env.getProperty(PREFIX + "fixture-capture-cohort", ""));
+    }
+
+    static boolean dynamicEnabled(Environment env) {
+        return switch (env.getProperty(
+                "payment.capture.http.demo-admission-enabled", "false")) {
+            case "true" -> true;
+            case "false" -> false;
+            default -> throw invalid();
+        };
+    }
+
+    static void validateDynamic(Environment env) {
+        require(dynamicEnabled(env));
+        validateCommon(env);
+
+        require("true".equals(env.getProperty(
+                PREFIX + "scheduler.enabled")));
+
+        require(env.getProperty(
+                PREFIX + "fixture-capture-cohort", "").isBlank());
+
+        require(env.getProperty(
+                "payment.capture.http.fixture-cohort", "").isBlank());
+
+        String authority = env.getProperty(
+                "payment.capture.http.authority-origin", "");
+
+        require(authority.matches(
+                "https://(127[.]0[.]0[.]1|localhost):[1-9][0-9]{0,4}/?"));
+
+        require(java.net.URI.create(authority).getPort() <= 65535);
+    }
+
+    private static void validateCommon(Environment env) {
         require(java.util.Arrays.equals(env.getActiveProfiles(), new String[]{"payment-evidence-it"}));
         require("true".equals(env.getProperty(PREFIX + "fixture-sender-enabled")));
         require("true".equals(env.getProperty(PREFIX + "fixture-enqueue-enabled")));
@@ -65,32 +119,82 @@ class PaymentEvidenceSchedulerConfiguration {
         require("never".equals(env.getProperty("spring.sql.init.mode")));
         require(!env.containsProperty(PREFIX + "scheduler.fixture-id"));
         require(!env.containsProperty(PREFIX + "scheduler.database"));
-        return parse(env.getProperty(PREFIX + "fixture-capture-cohort", ""));
     }
 
     @Bean
     PaymentEvidenceScheduler paymentEvidenceScheduler(Environment env, ConfigurableListableBeanFactory beans,
             PaymentEvidenceSender sender, DataSource db, JdbcTemplate jdbc, PlatformTransactionManager manager) {
+        PaymentDemoAdmissionCapability demo =
+                db instanceof DynamicFixtureDatabase dynamic
+                        ? dynamic.capability() : null;
+
         return new PaymentEvidenceScheduler(sender, () -> {
-            require(beans.getBeansOfType(DataSource.class).size() == 1 && db instanceof FixtureDatabase);
+            require(beans.getBeansOfType(DataSource.class).size() == 1);
             require(beans.getBeansOfType(PlatformTransactionManager.class).size() == 1);
             require(beans.getSingleton("dataSource") == db);
             verifyWiring(sender, jdbc, manager, db);
-            FixtureDatabase fixture = (FixtureDatabase) db;
-            fixture.verifyTarget(env);
-            fixture.verifyQueue((PaymentEffectRepository) field(sender, "proofs"));
-        });
+
+            var proofs = (PaymentEffectRepository) field(sender, "proofs");
+
+            if (db instanceof DynamicFixtureDatabase dynamic) {
+                dynamic.verifyTarget(env);
+                dynamic.verifyQueue(proofs);
+            } else {
+                require(db instanceof FixtureDatabase);
+                FixtureDatabase fixture = (FixtureDatabase) db;
+                fixture.verifyTarget(env);
+                fixture.verifyQueue(proofs);
+            }
+        }, demo);
     }
 
     // Validate the actual graph, not just the primary pool. Reject routing proxies and dynamic targets.
     static void verifyWiring(PaymentEvidenceSender sender, JdbcTemplate jdbc,
             PlatformTransactionManager manager, DataSource db) {
-        require(db instanceof FixtureDatabase && jdbc.getClass() == JdbcTemplate.class && jdbc.getDataSource() == db);
-        require(manager.getClass() == JdbcTransactionManager.class && ((JdbcTransactionManager) manager).getDataSource() == db);
+        require(db instanceof FixtureDatabase
+                || db instanceof DynamicFixtureDatabase);
+        require(jdbc.getClass() == JdbcTemplate.class
+                && jdbc.getDataSource() == db);
+        require(manager.getClass() == JdbcTransactionManager.class
+                && ((JdbcTransactionManager) manager).getDataSource() == db);
         require(sender.getClass() == PaymentEvidenceSender.class);
-        verifyRepository(field(sender, "claims"), PaymentEvidenceDeliveryClaims.class, jdbc);
-        Object proofs = verifyRepository(field(sender, "proofs"), PaymentEffectRepository.class, jdbc);
-        require(((FixtureDatabase) db).cohort.equals(field(proofs, "captureDeliveryCohort")));
+        verifyRepository(field(sender, "claims"),
+                PaymentEvidenceDeliveryClaims.class, jdbc);
+        Object proofs = verifyRepository(field(sender, "proofs"),
+                PaymentEffectRepository.class, jdbc);
+
+        Object configuredCohort = field(proofs, "captureDeliveryCohort");
+
+        if (db instanceof FixtureDatabase fixture) {
+            require(fixture.cohort.equals(configuredCohort));
+        } else {
+            require(java.util.Set.of().equals(configuredCohort));
+        }
+    }
+
+    static void verifyCaptureWiring(
+            CanonicalCaptureService capture,
+            com.example.orderworkflow.payment.repository.CanonicalCaptureReplayRepository replay,
+            PaymentEvidenceSender sender, JdbcTemplate jdbc) {
+
+        Object target = AopProxyUtils.getSingletonTarget(capture);
+        require(target != null
+                && target.getClass() == CanonicalCaptureService.class);
+
+        require(field(target, "journal") == replay);
+
+        verifyRepository(replay,
+                com.example.orderworkflow.payment.repository.CanonicalCaptureReplayRepository.class,
+                jdbc);
+
+        Object effects = field(target, "effects");
+        Object proofs = verifyRepository(
+                effects, PaymentEffectRepository.class, jdbc);
+
+        require(sender.getClass() == PaymentEvidenceSender.class);
+        require(field(sender, "proofs") == effects);
+        require(java.util.Set.of().equals(
+                field(proofs, "captureDeliveryCohort")));
     }
 
     private static Object verifyRepository(Object proxy, Class<?> type, JdbcTemplate jdbc) {
@@ -123,15 +227,14 @@ class PaymentEvidenceSchedulerConfiguration {
 
     /** Installed only by the isolated test launcher, never bound from application properties.
      * No mutable pool, alternate credentials, URL parameters or routing delegate. */
-    static final class FixtureDatabase extends AbstractDataSource {
+    abstract static class PinnedDatabase extends AbstractDataSource {
         private final String url;
         private final String login;
         private final String password;
         private final String identity;
-        private final Set<String> cohort;
 
-        FixtureDatabase(int port, String database, String login, String password,
-                        String systemId, long databaseOid, long roleOid, String rawCohort) {
+        private PinnedDatabase(int port, String database, String login, String password,
+                               String systemId, long databaseOid, long roleOid) {
             require(port > 0 && port <= 65535 && database.matches("gate_payment_[0-9a-f]{32}"));
             require(login.matches("fixture_[a-f0-9]{16}") && !password.isBlank());
             this.url = "jdbc:postgresql://127.0.0.1:" + port + "/" + database;
@@ -139,7 +242,7 @@ class PaymentEvidenceSchedulerConfiguration {
             this.password = password;
             this.identity = String.join("|", systemId, database, Long.toString(databaseOid),
                     login, Long.toString(roleOid));
-            this.cohort = parse(rawCohort);
+
         }
 
         @Override
@@ -176,9 +279,23 @@ class PaymentEvidenceSchedulerConfiguration {
             }
         }
 
-        void verifyTarget(Environment env) {
+        final void verifyDatabaseTarget(Environment env) {
             require(url.equals(env.getProperty("spring.datasource.url")));
             require(login.equals(env.getProperty("spring.datasource.username")));
+        }
+    }
+
+    static final class FixtureDatabase extends PinnedDatabase {
+        private final Set<String> cohort;
+
+        FixtureDatabase(int port, String database, String login, String password,
+                        String systemId, long databaseOid, long roleOid, String rawCohort) {
+            super(port, database, login, password, systemId, databaseOid, roleOid);
+            this.cohort = parse(rawCohort);
+        }
+
+        void verifyTarget(Environment env) {
+            verifyDatabaseTarget(env);
             require(validate(env).equals(cohort));
         }
 
@@ -232,6 +349,121 @@ class PaymentEvidenceSchedulerConfiguration {
                 }
             } catch (SQLException failure) {
                 throw new IllegalStateException("Payment Evidence database verification failed");
+            }
+        }
+    }
+
+    /**
+     * Out-of-band demo capability bound to an exact pinned datasource.
+     * This checkpoint does not authorize Capture or Evidence delivery.
+     */
+    record DemoDatabase(
+            PinnedDatabase database,
+            PaymentDemoAdmissionCapability capability) {
+
+        DemoDatabase {
+            require(database != null && capability != null);
+        }
+
+        void verifyIdentity(DataSource actual) {
+            require(actual == database);
+            try (var connection = database.getConnection()) {
+                require(connection.isValid(2));
+            } catch (SQLException failure) {
+                throw invalid();
+            }
+        }
+    }
+
+    /**
+     * Separate out-of-band database capability for dynamic Capture.
+     * No static cohort and no property-based capability construction.
+     */
+    static final class DynamicFixtureDatabase extends PinnedDatabase {
+        private final PaymentDemoAdmissionCapability capability;
+
+        DynamicFixtureDatabase(int port, String database, String login,
+                               String password, String systemId,
+                               long databaseOid, long roleOid,
+                               UUID sessionId, String principalId,
+                               int maxAttempts) {
+            super(port, database, login, password,
+                    systemId, databaseOid, roleOid);
+
+            this.capability = new PaymentDemoAdmissionCapability(
+                    sessionId, principalId, maxAttempts);
+        }
+
+        PaymentDemoAdmissionCapability capability() {
+            return capability;
+        }
+
+        void verifyTarget(Environment env) {
+            validateDynamic(env);
+            verifyDatabaseTarget(env);
+            verifySession();
+        }
+
+        void verifyQueue(PaymentEffectRepository proofs) {
+            verifySession();
+
+            try (var connection = getConnection();
+                 var query = connection.createStatement()) {
+
+                query.setQueryTimeout(2);
+
+                try (var rows = query.executeQuery("""
+                        SELECT d.journal_id,
+                               d.closure_original_intent_id,
+                               d.closure_resource_version,
+                               j.operation
+                        FROM payment_evidence_delivery d
+                        LEFT JOIN operation_journal j
+                          ON j.journal_id = d.journal_id
+                        ORDER BY d.delivery_id
+                        """)) {
+
+                    while (rows.next()) {
+                        UUID journalId = rows.getObject(1, UUID.class);
+
+                        require(journalId != null);
+                        require(rows.getObject(2) == null);
+                        require(rows.getObject(3) == null);
+                        require("CAPTURE".equals(rows.getString(4)));
+
+                        require(proofs.hasValidatedDemoCaptureAdmission(
+                                journalId,
+                                capability.sessionId(),
+                                capability.principalId(),
+                                capability.maxAttempts()));
+                    }
+                }
+            } catch (SQLException failure) {
+                throw invalid();
+            }
+        }
+
+        void verifySession() {
+            try (var connection = getConnection();
+                 var query = connection.prepareStatement("""
+                         SELECT session_id, principal_id, max_attempts
+                         FROM payment_demo_sessions
+                         WHERE singleton = TRUE
+                         """)) {
+
+                query.setQueryTimeout(2);
+
+                try (var row = query.executeQuery()) {
+                    require(row.next());
+                    require(capability.sessionId().equals(
+                            row.getObject(1, UUID.class)));
+                    require(capability.principalId().equals(
+                            row.getString(2)));
+                    require(capability.maxAttempts() == row.getInt(3));
+                    require(!row.next());
+                }
+            } catch (SQLException failure) {
+                throw invalid();
             }
         }
     }

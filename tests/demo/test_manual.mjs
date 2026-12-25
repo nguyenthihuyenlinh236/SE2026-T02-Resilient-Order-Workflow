@@ -14,13 +14,16 @@ const payload = { storeId: 'STORE-001', items: [{ sku: 'SKU-001', quantity: 2 }]
   paymentMethod: 'MOCK_BALANCE', paymentConsent: true };
 const headers = { 'Idempotency-Key': 'key', 'X-Correlation-Id': 'trace' };
 
-function fixture(capture = async () => true, expectedQuantity = 2) {
+function fixture(capture = async () => true, expectedQuantity = 2,
+    interactiveOptions = {}) {
   const phases = [], ipc = [], bodies = new Map();
   const outcome = Promise.withResolvers();
   const result = outcome.promise.then(() => 'ok', () => 'failed');
-  const watcher = observer({ origin, outcome, capture, expectedQuantity, loggedIn() {},
+  const watcher = observer({ origin, outcome, capture, expectedQuantity,
+    ...interactiveOptions, loggedIn() {},
     record: (phase, data) => phases.push({ phase, data }), admit: line => ipc.push(line),
     tab: async (method, { requestId }) => {
+      if (method === 'Fetch.continueRequest') return {};
       assert.equal(method, 'Network.getResponseBody');
       return { body: JSON.stringify(await bodies.get(requestId)) };
     } });
@@ -33,6 +36,7 @@ function fixture(capture = async () => true, expectedQuantity = 2) {
     bodies.set(id, body);
     send(id, 'requestWillBeSent', { request: { url, method, headers,
       postData: JSON.stringify(payload), ...options.request } });
+    if(options.paused) watcher.accept({method:'Fetch.requestPaused',params:{networkId:id,requestId:'p'+id,request:{url,method},responseStatusCode:status}});
     const response = send(id, 'responseReceived', { response: { url, status } });
     return options.defer ? response : finish(id);
   }
@@ -243,4 +247,194 @@ test('fixed regression still rejects unexpected quantity', async () => {
   });
   assert.equal(await f.result, 'failed');
   assert.equal(f.ipc.length, 0);
+});
+
+
+function interactiveCart(quantity) {
+  return {
+    store: 'Cửa hàng STORE-001',
+    sku: 'SKU SKU-001',
+    quantity: String(quantity),
+    unitPrice: '100,00 VND',
+    total: `Tổng tham khảo: ${quantity * 100},00 VND`,
+    consent: true
+  };
+}
+
+async function submitInteractive(f, index, quantity) {
+  const admission = {
+    ...pending,
+    orderId: `ORD-12345678-abcd-abcd-abcd-123456789ab${index}`,
+    correlationId: `trace-${index}`
+  };
+
+  const cart = structuredClone(payload);
+  cart.items[0].quantity = quantity;
+
+  await f.exchange(`post-${index}`, 'POST', orders, 202, admission, {
+    request: {
+      headers: {
+        'Idempotency-Key': `key-${index}`,
+        'X-Correlation-Id': `trace-${index}`
+      },
+      postData: JSON.stringify(cart)
+    }
+  });
+
+  return admission;
+}
+
+async function confirmInteractive(f, index, admission, quantity) {
+  await f.exchange(
+    `get-${index}`,
+    'GET',
+    orders + '/' + admission.orderId,
+    200,
+    {
+      ...admission,
+      status: 'CONFIRMED',
+      currency: 'VND',
+      totalAmount: `${quantity * 100}.00`
+    }
+  );
+
+  await new Promise(resolve => setImmediate(resolve));
+}
+
+test('interactive observer completes three orders', async () => {
+  const carts = [1, 2, 3];
+
+  const f = fixture(undefined, 2, {
+    interactive: true,
+    takeCart: async () => interactiveCart(carts.shift()),
+    orderLimit: 3
+  });
+
+  await f.login();
+
+  for (const q of [1, 2, 3]) {
+    const admission = await submitInteractive(f, q, q);
+
+    await confirmInteractive(f, q, admission, q);
+
+    assert.equal(f.ipc.length, q);
+
+    assert.equal(
+      f.phases.filter(x => x.phase === 'GET/UI CONFIRMED').length,
+      q
+    );
+
+    assert.equal(
+      f.phases.filter(x => x.phase === 'READY FOR NEXT ORDER').length,
+      Math.min(q, 2)
+    );
+  }
+
+  assert.equal(await f.result, 'ok');
+  assert.equal(carts.length, 0);
+
+  assert.equal(
+    new Set(f.ipc.map(x => x.key)).size,
+    3
+  );
+
+  assert.equal(
+    new Set(f.ipc.map(x => x.trace)).size,
+    3
+  );
+});
+
+test('interactive observer rejects mismatched cart', async () => {
+  const f = fixture(undefined, 2, {
+    interactive: true,
+    takeCart: async () => interactiveCart(1)
+  });
+
+  await f.login();
+  await submitInteractive(f, 1, 2);
+
+  assert.equal(await f.result, 'failed');
+  assert.equal(f.ipc.length, 0);
+});
+
+test('interactive observer rejects missing snapshot', async () => {
+  const f = fixture(undefined, 2, {
+    interactive: true,
+    takeCart: async () => null
+  });
+
+  await f.login();
+  await submitInteractive(f, 1, 1);
+
+  assert.equal(await f.result, 'failed');
+  assert.equal(f.ipc.length, 0);
+});
+
+test('interactive observer rejects concurrent checkout', async () => {
+  const f = fixture(undefined, 2, {
+    interactive: true,
+    takeCart: async () => interactiveCart(1)
+  });
+
+  await f.login();
+  await submitInteractive(f, 1, 1);
+  await submitInteractive(f, 2, 1);
+
+  assert.equal(await f.result, 'failed');
+  assert.equal(f.ipc.length, 1);
+});
+
+test('interactive observer rejects missing screenshots', async () => {
+  const f = fixture(async () => false, 2, {
+    interactive: true,
+    takeCart: async () => interactiveCart(1)
+  });
+
+  await f.login();
+  const admission = await submitInteractive(f, 1, 1);
+  await confirmInteractive(f, 1, admission, 1);
+
+  assert.equal(await f.result, 'failed');
+});
+
+test('interactive observer rejects invalid order cap', () => {
+  for (const orderLimit of [0, 4, -1, 1.5, true]) {
+    assert.throws(() => fixture(undefined, 2, {
+      interactive: true,
+      takeCart: async () => interactiveCart(1),
+      orderLimit
+    }));
+  }
+});
+
+import {verifyProof} from './order-panel.mjs';
+for(const variant of ['same','key','trace','payload','differentOrder']){
+  test('unified lost 202 '+variant,async()=>{
+    let reads=0, drops=0;
+    const f=fixture(undefined,2,{interactive:true,orderLimit:1,
+      takeCart(){reads++;return interactiveCart(2)},
+      panel:{start(){},take(){return true},drop(){drops++;return pending},lost(){},pending(){}}});
+    await f.login();
+    const request={url:origin+orders,method:'POST',headers,postData:JSON.stringify(payload)};
+    await f.send('first','requestWillBeSent',{request});
+    await f.watcher.accept({method:'Fetch.requestPaused',params:{networkId:'first',requestId:'p',request,responseStatusCode:202}});
+    await f.send('first','loadingFailed',{errorText:'net::ERR_FAILED'});
+    assert.equal(f.ipc.length,0);
+    const h={...headers};
+    if(variant==='key') h['Idempotency-Key']='another';
+    if(variant==='trace') h['X-Correlation-Id']='another';
+    await f.exchange('retry','POST',orders,202,variant==='differentOrder'?{...pending,orderId:orderId.replace('123','456')}:pending,
+      {paused:true,request:{headers:h,postData:request.postData+(variant==='payload'?' ':'')}});
+    if(variant==='same') await confirmInteractive(f,1,pending,2);
+    assert.equal(await f.result,variant==='same'?'ok':'failed');
+    assert.equal(f.ipc.length,variant==='same'?1:0);
+    assert.equal(reads,1);assert.equal(drops,1);
+  });
+}
+test('unified checks DB proof against order and totals',()=>{
+ const x={round:1,orderId,trace:'trace',eventId:orderId.slice(4),quantity:2,onHand:10,reserved:0,sold:2,debits:1,outbox:1,balance:'800.00'};
+ verifyProof(x,pending,1);
+ for(const diff of [{orderId:'bad'},{trace:'wrong'},{debits:2},{balance:'900.00'},{reserved:1},{outbox:2}]){
+   assert.throws(()=>verifyProof({...x,...diff},pending,1));
+ }
 });
