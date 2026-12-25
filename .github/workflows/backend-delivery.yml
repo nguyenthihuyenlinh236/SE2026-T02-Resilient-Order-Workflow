@@ -1,0 +1,32 @@
+name: Backend Delivery
+
+on:
+  pull_request:
+    branches: [dev]
+    paths:
+      - '**/src/**'
+      - '**/pom.xml'
+      - 'pom.xml'
+      - 'docker-compose.yml'
+      - 'infra/**'
+      - '.github/workflows/backend-delivery.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  pr-smoke:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+          cache: maven
+          cache-dependency-path: '**/pom.xml'
+      - name: Verify reactor, package tested JARs and check HTTP health
+        run: bash infra/cd/verify-backend.sh

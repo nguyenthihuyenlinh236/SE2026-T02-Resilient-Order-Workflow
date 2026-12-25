@@ -1,0 +1,40 @@
+server:
+  port: ${PAYMENT_SERVICE_PORT:8083}
+
+spring:
+  jackson:
+    deserialization:
+      fail-on-unknown-properties: true
+  application:
+    name: payment-service
+  datasource:
+    url: jdbc:postgresql://${POSTGRES_HOST:localhost}:${POSTGRES_PORT:5432}/payment_db
+    username: ${POSTGRES_USER:workflow}
+    password: ${POSTGRES_PASSWORD:workflow_local}
+  rabbitmq:
+    host: ${RABBITMQ_HOST:localhost}
+    port: ${RABBITMQ_PORT:5672}
+    username: ${RABBITMQ_USER:workflow}
+    password: ${RABBITMQ_PASSWORD:workflow_local}
+
+# Real canonical Capture HTTP remains replay-only unless a finite fixture cohort
+# and the trusted Order Attempt authority are explicitly configured. The
+# environment variables back distinct application properties; they must not
+# resolve themselves.
+payment:
+  mock:
+    outcome: ${PAYMENT_MOCK_OUTCOME:IN_PROGRESS}
+  capture:
+    http:
+      fixture-cohort: ${PAYMENT_CAPTURE_HTTP_FIXTURE_COHORT:}
+      authority-origin: ${PAYMENT_ATTEMPT_AUTHORITY_ORIGIN:}
+      authority-connect-timeout-ms: ${PAYMENT_ATTEMPT_AUTHORITY_CONNECT_TIMEOUT_MS:500}
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info
+  endpoint:
+    health:
+      show-details: never

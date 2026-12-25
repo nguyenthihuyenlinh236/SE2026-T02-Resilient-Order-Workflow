@@ -44,116 +44,49 @@ Xây dựng hệ thống mô phỏng quy trình đặt hàng trong môi trườn
 | Notification Service | Gửi thông báo từ sự kiện nghiệp vụ |
 | TTL Worker | Tìm các đơn quá hạn và kích hoạt luồng xử lý hết hạn; có thể nằm trong Order Service |
 
+Phạm vi demo bao gồm Commit Reservation và đối soát thủ công có cảnh báo, bằng chứng, Audit Log và Recovery Runbook. Giao hàng, đổi trả, quản trị kho đầy đủ, quản trị tài chính và tích hợp nhà cung cấp thông báo thật nằm ngoài phạm vi.
+
 ## 5. Luồng nghiệp vụ tổng quát
+
+1. Khách chọn sản phẩm và phương thức thanh toán, đăng nhập và đồng ý thanh toán khi đặt hàng. Hệ thống tiếp nhận bất đồng bộ và cung cấp Order ID và thời hạn.
+2. Sau khi xác minh giữ hàng và kiểm tra điều kiện, hệ thống tự kích hoạt lần thanh toán đầu. Nếu xác minh không thu tiền và lỗi cho phép thử lại, giữ đơn và hàng đến hạn để khách đủ quyền chủ động thử lại. Khi kết quả chưa rõ hoặc đang xử lý, hệ thống thông báo đang xử lý và chặn lần mới.
+3. Đơn chỉ được xác nhận khi hàng được bảo vệ cho đơn, đã xác minh thu tiền và còn hạn tại thời điểm quyết định. Hàng mua thành công phải được cam kết bán. Thời điểm thu tiền riêng lẻ không thay thế điều kiện này.
+4. Khi đơn không thể tiếp tục, hệ thống xác minh các nghĩa vụ liên quan, bảo vệ tồn kho và hoàn toàn bộ khoản đã thu nếu phải hủy. Chỉ chốt FAILED hoặc EXPIRED sau khi giải quyết các nghĩa vụ bù trừ. Saga của đơn thành công vẫn phải theo dõi Commit cho đến khi xác minh hoàn tất. Kết quả thanh toán chưa rõ phải được đối soát và cảnh báo khi kéo dài.
+5. Hệ thống thông báo nội bộ hoặc giả lập từ kết quả đã lưu bền vững. Lỗi gửi thông báo không làm thay đổi kết quả đơn.
 
 ```mermaid
 flowchart TD
-    A([Bắt đầu]) --> B[Khách hàng gửi yêu cầu đặt hàng]
-    B --> C[Order Service tạo đơn PENDING<br/>Lưu createdAt và expireAt]
-    C --> D[Inventory Service kiểm tra tồn kho<br/>và giữ hàng]
-
-    D --> E{Giữ hàng thành công?}
-
-    E -- Không --> F[Order Service ghi nhận FAILED]
-    F --> O1[Ghi sự kiện kết quả vào Outbox]
-    O1 --> N1[Notification Service gửi<br/>thông báo thất bại]
-    N1 --> Z([Kết thúc])
-
-    E -- Có --> G[Payment Service xử lý<br/>thanh toán giả lập]
-    G --> H{Kết quả payment<br/>đã xác minh?}
-
-    H -- UNKNOWN --> U[Đối soát payment<br/>giữ nguyên khóa idempotency]
-    U --> U1{Kết quả đối soát?}
-    U1 -- UNKNOWN --> U2[Tiếp tục đối soát<br/>không release hoặc refund]
-    U2 --> U
-    U1 -- SUCCEEDED --> I{Order còn PENDING<br/>và đủ điều kiện xác nhận?}
-    U1 -- FAILED --> J[Order Service khởi tạo<br/>Saga Compensation]
-
-    H -- SUCCEEDED --> I
-    H -- FAILED --> J
-
-    I -- Có --> I1[Conditional update<br/>PENDING sang CONFIRMED]
-    I1 --> O2[Ghi OrderConfirmed vào Outbox]
-    O2 --> N2[Notification Service gửi<br/>thông báo thành công]
-    N2 --> Z
-
-    I -- Không --> K[Không mở lại Order đã<br/>vào nhánh hết hạn/thất bại]
-    K --> L{Payment đã thu tiền?}
-    L -- Có --> R[Payment Service thực hiện<br/>refund idempotent]
-    L -- Không --> J
-
-    R --> R1{Refund đã xác minh<br/>thành công?}
-    R1 -- Không --> R2[Lưu tác vụ refund chưa hoàn tất<br/>và retry/đối soát]
-    R2 --> R
-    R1 -- Có --> J
-
-    J --> M{Reservation đang RESERVED?}
-    M -- Có --> M1[Inventory Service giải phóng<br/>reservation của đúng Order]
-    M1 --> M2{Release đã xác minh<br/>thành công?}
-    M2 -- Không --> M3[Lưu compensation chưa hoàn tất<br/>và retry]
-    M3 --> M1
-    M2 -- Có --> P[Chốt FAILED hoặc EXPIRED<br/>khi mọi điều kiện đã đáp ứng]
-
-    M -- Không --> P
-    P --> O3[Ghi sự kiện kết quả vào Outbox]
-    O3 --> N3[Notification Service gửi<br/>thông báo kết quả]
-    N3 --> Z
-
-    T{{TTL đã đến hạn<br/>currentTime >= expireAt}} -.-> T1[TTL Worker kiểm tra Order<br/>và trạng thái payment]
-    T1 -.-> T2{Payment có UNKNOWN?}
-    T2 -- Có --> U
-    T2 -- Không --> T3[Conditional update<br/>PENDING sang EXPIRING]
-    T3 -.-> J
-
-    X{{Payment thành công đến muộn<br/>sau EXPIRED}} -.-> Y[Không mở lại Order<br/>đối soát và refund nếu đã thu tiền]
-    Y -.-> R
+    A["Đăng nhập, chọn phương thức và đồng ý khi đặt hàng"] --> B["Tiếp nhận Order bất đồng bộ và giữ hàng"]
+    B --> C["Reserve đã xác minh và còn đủ điều kiện: tự kích hoạt Attempt đầu"]
+    B --> T["DB clock đến hạn: xét quyền claim nhánh hết hạn"]
+    C --> P{"Kết quả Capture"}
+    P --> R["FAILED có thể thử lại, xác minh không thu: giữ PENDING và hàng khi còn hạn"]
+    R --> S["Khách chủ động thử lại: kiểm quyền và TTL"]
+    S --> P
+    R --> T
+    S -->|Đến hạn| T
+    P --> U["UNKNOWN hoặc IN_PROGRESS: đối soát và chặn Attempt mới"]
+    U -->|Có kết quả xác minh| P
+    U --> T
+    P -->|SUCCEEDED còn hạn| K["Confirm và Commit theo phương án sẽ chọn ở Phase 2"]
+    P -->|SUCCEEDED xác minh sau hạn| T
+    P -->|FAILED không thể tiếp tục| F["Xét quyền claim nhánh thất bại"]
+    T -->|UNKNOWN chặn claim| U
+    T -->|Đủ guard claim| G["EXPIRING: xác minh Capture/Commit trước bù trừ"]
+    F --> H["COMPENSATING: xác minh Capture/Commit trước bù trừ"]
+    G -->|Còn nghĩa vụ chưa rõ| J["Giữ nhánh và tiếp tục đối soát"]
+    H -->|Còn nghĩa vụ chưa rõ| J
+    G -->|Đã xử lý đủ nghĩa vụ| E["EXPIRED"]
+    H -->|Đã xử lý đủ nghĩa vụ| L["FAILED"]
+    K --> M["CONFIRMED và theo dõi Commit đến khi xác minh"]
+    M --> N["Terminal event đã commit vào Outbox"]
+    E --> N
+    L --> N
+    N --> O["Notification độc lập: tiếp nhận bền vững, retry và phục hồi"]
 ```
 
-## 6. Ghi chú nghiệp vụ
+## 6. Phục hồi và hết hạn
 
-- `PENDING`: đơn hàng đã tạo và đang được xử lý.
-- `CONFIRMED`: chỉ dùng khi giữ hàng thành công, payment được xác minh thành công và Order thắng phép chuyển trạng thái có điều kiện từ `PENDING`.
-- `FAILED`: đơn thất bại do nguyên nhân nghiệp vụ đã xác định.
-- `EXPIRING`: trạng thái trung gian đề xuất để đánh dấu nhánh hết hạn đã claim quyền xử lý; không phải trạng thái cuối.
-- `EXPIRED`: đơn đã kết thúc theo chính sách hết hạn; đây là trạng thái nghiệp vụ, không phải lệnh xóa dữ liệu.
-- `COMPENSATING` và `COMPENSATION_FAILED`: thể hiện quá trình bù trừ đang diễn ra hoặc chưa hoàn tất; phải nhất quán với state machine được chốt ở W2.
-- `UNKNOWN` khác `FAILED`. Timeout không chứng minh rằng payment thất bại.
-- Nếu payment là `UNKNOWN`, hệ thống phải truy vấn/đối soát trước khi quyết định compensation. Không giải phóng reservation hoặc hoàn tiền khi payment còn `UNKNOWN`.
-- Nếu giải phóng reservation hoặc refund thất bại, lưu trạng thái chưa hoàn tất và retry; không tuyên bố compensation thành công khi chưa có xác nhận.
-- Nếu payment thành công đến muộn sau `EXPIRED`, không mở lại Order. Hệ thống đối soát và hoàn tiền nếu tiền đã được thu.
-- Không được để một Order vừa `CONFIRMED` vừa `EXPIRED`. Khi payment và TTL cạnh tranh, áp dụng quy tắc conditional update được chốt tại `06-design-decisions.md`.
-- Sự kiện cần phát phải được ghi vào Outbox cùng transaction cục bộ với thay đổi dữ liệu nghiệp vụ tương ứng. Consumer phải xử lý idempotent để tránh tác dụng phụ khi event được phát lại.
+Hệ thống phục hồi công việc còn dang dở sau gián đoạn và cung cấp bằng chứng để vận hành theo dõi các nghĩa vụ tồn kho, tiền và thông báo. Hết hạn là kết quả nghiệp vụ, không đồng nghĩa xóa dữ liệu. Thời hạn được xác định khi tạo đơn và không tự gia hạn vì retry hoặc đối soát. Đơn đã kết thúc giữ nguyên kết quả kể cả khi phát hiện khoản thu muộn cần hoàn lại.
 
-## 7. Order Expiration / TTL
-
-TTL mặc định đề xuất là 15 phút kể từ khi tạo đơn thành công.
-
-`expireAt = createdAt + TTL`
-
-TTL Worker định kỳ tìm các đơn chưa kết thúc mà `currentTime >= expireAt`. Chu kỳ quét, cơ chế claim, lease và phục hồi worker được quy định tại `06-design-decisions.md`.
-
-Trước khi claim nhánh hết hạn, Order Service phải kiểm tra trạng thái Order và kết quả payment. Nếu payment là `UNKNOWN`, hệ thống phải tiếp tục đối soát thay vì mặc định thất bại. Trong thời gian đó, không giải phóng reservation và không hoàn tiền.
-
-Khi payment đã được xác minh và đơn đủ điều kiện hết hạn, TTL Worker sử dụng conditional update để chuyển Order từ `PENDING` sang `EXPIRING`. Chỉ một worker được phép claim thành công. Worker còn lại phải đọc lại trạng thái và không được ghi đè kết quả.
-
-Nếu reservation tồn tại và cần hủy, hệ thống phải giải phóng reservation bằng lệnh idempotent. Nếu payment đã thu tiền nhưng Order không thể được xác nhận, hệ thống phải hoàn tiền bằng lệnh idempotent sau khi payment được xác minh thành công.
-
-Chỉ chốt `EXPIRED` khi các điều kiện kết thúc nghiệp vụ đã đáp ứng. Nếu compensation hoặc refund chưa hoàn tất, tiếp tục theo dõi và retry; không xóa Order và không che giấu tác vụ còn dang dở.
-
-## 8. Định hướng kiến trúc
-
-- **Saga:** điều phối các giao dịch cục bộ và compensation.
-- **Outbox:** ghi thay đổi dữ liệu và sự kiện cần phát trong cùng transaction cục bộ của service phát.
-- **Idempotency:** bảo vệ tác dụng nghiệp vụ trước retry/message duplicate.
-- **Eventual consistency:** trạng thái giữa service có thể tạm thời khác nhau nhưng phải hội tụ hoặc được đánh dấu cần can thiệp.
-- **TTL Worker:** phát hiện đơn quá hạn và khởi động luồng hết hạn có khả năng phục hồi.
-- **Conditional update:** phân xử cạnh tranh giữa xác nhận Order và nhánh hết hạn; không cho phép hai nhánh cùng thắng.
-
-## 9. Giả định cần xác nhận
-
-- TTL mặc định là 15 phút.
-- Quy tắc phân xử payment và TTL được đề xuất tại `06-design-decisions.md`: dùng conditional update nguyên tử từ `PENDING`; nhánh cập nhật thành công trước thắng.
-- Payment đến muộn sau khi Order đã `EXPIRED` phải được đối soát; nếu tiền đã được thu, hoàn tiền theo chính sách idempotent.
-- Lịch retry, backoff, đối soát payment `UNKNOWN` và giới hạn retry được đề xuất tại `06-design-decisions.md`; cần Người 2 và Người 3 review.
-- TTL Worker cần cơ chế claim nguyên tử và phục hồi sau crash.
-- Các trạng thái trung gian như `EXPIRING` và `RECONCILIATION_REQUIRED` là đề xuất thiết kế W2; cần được đồng bộ trong state machine, Saga workflow, API/event contract và acceptance criteria.
+[Quy tắc nghiệp vụ](03-business-rules.md) xác định điều kiện chốt từng nhánh. [Decision register](06-design-decisions.md#3-decision-register) ghi nhận các điểm còn mở, gồm thứ tự Confirm/Commit và các chi tiết thiết kế hoặc ngưỡng kiểm chứng.

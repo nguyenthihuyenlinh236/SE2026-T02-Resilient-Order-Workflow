@@ -1,0 +1,72 @@
+{
+  "kind": "fixture",
+  "baseline": "d47e2e2385b3e8625ffdc2d135e34a0e796d9e08",
+  "candidate": {
+    "sha": "d47e2e2385b3e8625ffdc2d135e34a0e796d9e08",
+    "source": null
+  },
+  "build_mode": "prebuilt",
+  "frontend_mode": "REAL",
+  "artifacts": {
+    "order": {
+      "path": null,
+      "sha256": null,
+      "revision": null,
+      "source": null
+    },
+    "inventory": {
+      "path": null,
+      "sha256": null,
+      "revision": null,
+      "source": null
+    },
+    "payment": {
+      "path": null,
+      "sha256": null,
+      "revision": null,
+      "source": null
+    },
+    "frontend": {
+      "path": null,
+      "sha256": null,
+      "revision": null,
+      "source": null
+    },
+    "frontend-lockfile": {
+      "path": null,
+      "sha256": null,
+      "revision": null,
+      "source": null
+    }
+  },
+  "images": {
+    "postgres": {
+      "reference": "postgres:16",
+      "digest": null,
+      "platform": "linux/amd64"
+    },
+    "rabbitmq": {
+      "reference": "rabbitmq:4.4.1-management@sha256:096d7dbf919aa460f19c26ae553e2fd970cc3f468710402a4a980a8944de6173",
+      "digest": "sha256:096d7dbf919aa460f19c26ae553e2fd970cc3f468710402a4a980a8944de6173",
+      "platform": "linux/amd64"
+    },
+    "rabbitmq-bootstrap": {
+      "reference": "python:3.13-alpine@sha256:2d9aefe2fef018a7eb2c13064c89c71929800fd2e5dccdbf52ea5da5bb8d929a",
+      "digest": "sha256:2d9aefe2fef018a7eb2c13064c89c71929800fd2e5dccdbf52ea5da5bb8d929a",
+      "platform": "linux/amd64"
+    }
+  },
+  "local": {
+    "config": null,
+    "tls-certificate": null,
+    "tls-ca": null,
+    "tls-key": null,
+    "seed": null
+  },
+  "project": null,
+  "endpoint": null,
+  "cache": {
+    "maven": null,
+    "npm": null
+  }
+}
