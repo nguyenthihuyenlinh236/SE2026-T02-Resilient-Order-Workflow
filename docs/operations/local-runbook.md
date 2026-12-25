@@ -297,3 +297,24 @@ Trên Windows với source `399d8e5`, lệnh Maven ở mục ba ca diễn tập 
 Ngày 14/12/2026, kiểm hạ tầng từ source commit `da257d9` trên Windows với Docker Engine 29.9.2 và Compose v5.6.1. Sau khi xuất source giữ LF, `docker compose up -d --wait` báo cả bốn container healthy. Truy vấn `pg_database` trả `order_db`, `inventory_db`, `payment_db` và `notification_db`. Project kiểm thử dùng cổng và credentials riêng, rồi chạy `docker compose down`. Kiểm frontend bằng `npm --prefix frontend run lint` và `npm --prefix frontend run build`, cả hai đạt trên Node 24.16.0.
 
 Ở revision `e790c82`, build ba JAR bằng `mvn -o -B -pl order-service,inventory-service,payment-service -am -DskipTests package` rồi chạy với `java -jar` và Compose cô lập. Log Flyway ghi Order V013, Inventory V009 và Payment V008. Cả ba endpoint `/actuator/health` trên các cổng thử 28081–28083 trả HTTP 200 và `UP` khi kiểm trực tiếp qua loopback bằng `curl.exe --noproxy "*"`. Đã dừng ba tiến trình và hạ project thử sau khi kiểm.
+
+### Checkpoint checkout nhiều đơn và Fast Demo ngày 25/12/2026
+
+Theo [#268](https://github.com/nguyenthihuyenlinh236/SE2026-T02-Resilient-Order-Workflow/pull/268), D01 đã tích hợp cơ chế admission giới hạn cho dữ liệu demo. Dòng chờ tích hợp ở checkpoint 24/12 phản ánh thời điểm của #269. Các lần chạy [#271](https://github.com/nguyenthihuyenlinh236/SE2026-T02-Resilient-Order-Workflow/pull/271) và [#272](https://github.com/nguyenthihuyenlinh236/SE2026-T02-Resilient-Order-Workflow/pull/272) bổ sung kết quả tích hợp D01 trong phạm vi demo cô lập. Các giới hạn nghiệp vụ của Payment và trạng thái nghiệm thu chung tiếp tục áp dụng.
+
+Trong run Fast Demo, khách hàng đăng nhập Chromium một lần, xem số dư Payment và tạo ba đơn khác nhau với số lượng 1, 5 và 2. Ở đơn thứ hai, harness ngắt phản hồi Create HTTP 202. Thao tác gửi lại cùng yêu cầu giữ định danh đơn và correlation, không tăng debit, admission hoặc Outbox ngoài kết quả dự kiến. Số dư cuối 200 VND, sold 8, mỗi bộ đếm debit/admission/Outbox bằng 3. Các kết quả runtime là OWNER_REPORTED. Xem [dữ liệu từng đơn và replay](../demo/evidence-index.md#checkout-và-replay).
+
+Sau checkout, chuyển sang chế độ kiểm thử phục hồi. Sáu bài dùng fixture riêng với bằng chứng theo run, tách khỏi ba đơn vừa đặt.
+
+| Bài | Thao tác và kết quả quan sát theo báo cáo | Phạm vi |
+|---|---|---|
+| P0-02 Payment | Làm mất phản hồi giao dịch, replay và đối chiếu ledger không ghi nợ thêm; có ca thiếu số dư. | Gate giả lập trong fixture. |
+| P0-05 Expiry | Chạy fixture expiry của Order và Inventory Undo riêng, đối chiếu kết quả bù trừ. | Không chờ TTL hay thực hiện Undo trực tiếp trên đơn checkout. |
+| P0-06 Refund | Dùng Order ghim revision và Payment tích hợp để kiểm tra Refund thành công và thất bại dự kiến trong hai ca độc lập. | Authority và dữ liệu được chuẩn bị cho fixture; chưa chứng minh Refund động toàn luồng. |
+| P0-04 RabbitMQ | Dừng broker, quan sát lỗi gửi, khôi phục topology và kiểm tra phát lại đúng event. | Broker và dữ liệu của fixture. |
+| P0-03 Order restart | Dừng sau COMMIT, khởi động lại, phục hồi receipt và so sánh hiệu ứng. | Chỉ cutpoint đã chạy. |
+| HP2 Notification | Kích hoạt lỗi trên backend nội bộ, kiểm tra PENDING → UNKNOWN → SENT và receipt cùng event. | Internal-only; chưa nghiệm thu external HP2. |
+
+Tested HEAD `94b00225a8f8982a951272c951b40faddd0a59d0`, tree `126b828c206c6f357bf1b9e03fed32217720cc2a`, run `run-566248f338b74b3083b1d71b59edd0bc`. Xem [run ID và checksum](../demo/evidence-index.md#sáu-kịch-bản-phục-hồi) và [cách chuẩn bị](../demo/unified-66.md). [Phân công bàn giao](../tasks/README.md) được lưu riêng.
+
+Fast Demo chỉ đặt dispatcher của interactive checkout harness thành 2 giây khi bật `--fast`; mặc định 20 giây. Benchmark local 108,116 → 13,396 giây/đơn. Gate, retry, TTL, lease và transaction giữ nguyên. Kết quả này không dùng làm SLA production. Giữ kết quả FAIL lịch sử, aggregate BLOCKED, các HOLD/FROZEN nêu trên và production/default OFF. Alert và restore chưa được nghiệm thu. Không đổi AC11.6 hoặc NFR-04.
