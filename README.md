@@ -63,6 +63,8 @@ git pull --ff-only origin main
 
 Nếu có thay đổi chưa commit hoặc Git báo không thể chuyển/cập nhật nhánh, hãy lưu và xử lý các thay đổi trước; không dùng reset/clean để xóa chúng. Trong VS Code, chọn **File → Open Folder** để mở thư mục gốc có `pom.xml` và `docker-compose.yml`.
 
+<a id="chạy-và-kiểm-tra"></a>
+
 ## Chạy hạ tầng và kiểm tra health
 
 Các bước này kiểm tra khả năng khởi động và endpoint health. Kiểm chứng đặt hàng và phục hồi dùng quy trình demo riêng bên dưới.
