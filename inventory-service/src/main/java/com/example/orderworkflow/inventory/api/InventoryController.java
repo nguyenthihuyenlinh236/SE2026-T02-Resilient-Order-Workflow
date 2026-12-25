@@ -2,7 +2,6 @@ package com.example.orderworkflow.inventory.api;
 
 import java.util.UUID;
 
-import jakarta.validation.Valid;
 import jakarta.servlet.http.HttpServletRequest;
 import org.springframework.web.bind.annotation.*;
 
@@ -20,12 +19,6 @@ public class InventoryController {
     public InventoryController(InventoryService service, InventoryLifecycleService lifecycle) {
         this.service = service;
         this.lifecycle = lifecycle;
-    }
-
-    @PostMapping("/orders/{orderId}/cancel")
-    public CancelResult cancel(@PathVariable String orderId, @Valid @RequestBody CancelRequest request,
-            @RequestHeader("Idempotency-Key") String key) {
-        return lifecycle.replayCancel(orderId, request, key);
     }
 
     @GetMapping("/operations")

@@ -160,7 +160,48 @@ public final class ForwardInventoryEnvelope {
         }
     }
 
+    public record Cancel(CommandIdentity identity, String reason, Fence fence) {}
+
+    public static JsonNode cancelBody(byte[] body) {
+        try {
+            var node = WIRE_JSON.readTree(StandardCharsets.UTF_8.newDecoder().decode(ByteBuffer.wrap(body)).toString());
+            if (node == null || !node.isObject()) throw invalid("Expected Cancel object");
+            return node;
+        } catch (IOException e) {
+            throw invalid("Malformed Cancel command");
+        }
+    }
+
+    public static Cancel validateCancel(JsonNode request, String command, String correlation, String key, String path) {
+        if (request.size() != 8 || request.has("reservationId")) throw invalid("Invalid Cancel fields");
+        String intent = validateFence(request, command, correlation);
+        String order = identifier(request, "orderId");
+        String reason = text(request, "reason", 255);
+        if (!order.equals(path) || !("inventory:cancel:" + order + ":v1").equals(key)) {
+            throw invalid("Cancel path or key mismatch");
+        }
+        try {
+            byte[] bytes = WIRE_JSON.writer().without(JsonWriteFeature.WRITE_HEX_UPPER_CASE)
+                    .writeValueAsString(java.util.List.of("CANCEL", order, reason, intent, command))
+                    .getBytes(StandardCharsets.UTF_8);
+            String hash = HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(bytes));
+            if (!hash.equals(request.path("payloadHash").textValue())) {
+                throw new InventoryException(400, "INVALID_PAYLOAD_HASH", "Invalid Cancel hash");
+            }
+            return new Cancel(new CommandIdentity("CANCEL", order, null, command, intent, key, hash, "canonical-v1"),
+                    reason, fence(request, correlation));
+        } catch (IOException | NoSuchAlgorithmException e) {
+            throw new IllegalStateException("Cannot hash Cancel command", e);
+        }
+    }
+
     private static TreeMap<String, Object> common(JsonNode request, String command, String correlation, String operation) {
+        String intent = validateFence(request, command, correlation);
+        return new TreeMap<>(Map.of("operation", operation, "orderId", identifier(request, "orderId"),
+                "reservationId", identifier(request, "reservationId"), "intentId", intent));
+    }
+
+    private static String validateFence(JsonNode request, String command, String correlation) {
         String commandId = text(request, "commandId", 128);
         String correlationId = text(request, "correlationId", 128);
         if (!commandId.equals(command) || !correlationId.equals(correlation)) {
@@ -178,8 +219,7 @@ public final class ForwardInventoryEnvelope {
         if (!generation.isIntegralNumber() || !generation.canConvertToLong() || generation.longValue() < 1) {
             throw invalid("generation must be a positive integer");
         }
-        return new TreeMap<>(Map.of("operation", operation, "orderId", identifier(request, "orderId"),
-                "reservationId", identifier(request, "reservationId"), "intentId", intent));
+        return intent;
     }
 
     private static String identifier(JsonNode request, String field) {

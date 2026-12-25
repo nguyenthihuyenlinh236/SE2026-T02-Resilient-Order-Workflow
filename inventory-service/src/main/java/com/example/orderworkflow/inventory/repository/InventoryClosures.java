@@ -42,7 +42,8 @@ public class InventoryClosures {
             if (generation <= rs.getLong(3)) {
                 throw new InventoryException(409, "STALE_GENERATION", "Inventory command generation is closed");
             }
-        }, command.orderId(), command.operation(), command.commandId(), command.reservationId());
+        }, command.orderId(), command.operation(), command.commandId(),
+                "CANCEL".equals(command.operation()) ? command.orderId() : command.reservationId());
     }
 
     /** An unresolved observation is queryable, but never a final replay or a grant. */
