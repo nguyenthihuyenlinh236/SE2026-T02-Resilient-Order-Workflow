@@ -10,6 +10,63 @@ Nhóm SE2026-T02 gồm Nguyễn Thị Huyền Linh, Lan Anh và Vũ Thị Hà. X
 - **Demo và phục hồi** · [Hướng dẫn chạy nghiệp vụ](docs/demo/unified-66.md).
 - **Kết quả và tệp minh chứng** · [Evidence Index](docs/demo/evidence-index.md).
 
+## Chạy thử nghiệp vụ và kết quả kiểm thử
+
+**Môi trường demo.** Dùng Ubuntu WSL2/WSLg, Docker Desktop, JDK 17, Maven 3.9.x, Node.js 24+, npm, Python 3.12, Git, Chromium, openssl và certutil. Yêu cầu riêng cho demo chặt hơn [khởi động và kiểm tra health](#chạy-hạ-tầng-và-kiểm-tra-health).
+
+**Phiên demo.** Ứng dụng Spring Boot chạy với PostgreSQL, HTTPS và Chromium thật trong môi trường cô lập. JUnit harness dựng môi trường, điều phối phiên và kiểm chứng kết quả nghiệp vụ. Xem [hướng dẫn chi tiết](docs/demo/unified-66.md).
+
+<details>
+<summary>Lấy bản bàn giao và chạy Fast Demo trong Bash WSL</summary>
+
+Clone `main` với lịch sử đầy đủ để giữ các commit fixture. Nếu đã có checkout, mở Bash ở thư mục gốc của checkout sạch và bỏ qua hai dòng clone, cd. Bản release 26/12/2026 đã được merge. [PR #275](https://github.com/nguyenthihuyenlinh236/SE2026-T02-Resilient-Order-Workflow/pull/275)
+
+```bash
+git clone --branch main https://github.com/nguyenthihuyenlinh236/SE2026-T02-Resilient-Order-Workflow.git
+cd SE2026-T02-Resilient-Order-Workflow
+```
+
+Chạy khi còn kết nối mạng. Đối chiếu SHA và tree được in với revision do nhóm xác nhận cho lượt chạy rồi nhập cả hai. Khối lệnh dừng nếu bất kỳ điều kiện nào không đạt.
+
+```bash
+(
+  set -euo pipefail
+  git fetch origin
+  test "$(git rev-parse --is-shallow-repository)" = false
+  test -z "$(git status --porcelain)"
+  git log -1 --format='%H %T'
+  git merge-base --is-ancestor origin/dev HEAD
+  git merge-base --is-ancestor 18c4e9ac HEAD
+  git cat-file -e 'c9b90e73^{commit}'
+  git diff --exit-code 18c4e9ac HEAD -- payment-service
+  test "$(git rev-parse HEAD:payment-service)" = 2e176d74227c4d86097643a2eb357db673336728
+
+  read -rp 'SHA đã đối chiếu: ' ROW_INTERACTIVE_COMMIT
+  read -rp 'Tree đã đối chiếu: ' ROW_INTERACTIVE_TREE
+  test "$ROW_INTERACTIVE_COMMIT" = "$(git rev-parse HEAD)"
+  test "$ROW_INTERACTIVE_TREE" = "$(git rev-parse 'HEAD^{tree}')"
+  export ROW_INTERACTIVE_COMMIT ROW_INTERACTIVE_TREE
+
+  bash tests/demo/unified.sh prepare --fast &&
+  bash tests/demo/unified.sh verify --fast &&
+  bash tests/demo/unified.sh start --fast
+)
+```
+
+Nếu ancestry không đạt, dừng và lấy checkout tích hợp tương thích do nhóm xác nhận. Giữ nguyên ref và verifier. Prepare/verify kiểm driver và manifest theo revision, artifact và mode; verify chưa bảo đảm đủ mọi dependency khi offline. Prepare lại nếu đổi HEAD hoặc mode.
+
+Khi thấy LOGIN, dùng terminal riêng tư trong cùng checkout và cùng `XDG_STATE_HOME`:
+
+```bash
+bash tests/demo/unified.sh login
+```
+
+Đăng nhập một lần. Chọn STORE-001 / SKU-001, giá 100 VND, số dư đầu 1.000 VND, tồn kho 10. Đặt lần lượt **1 → 5 → 2**. Ở đơn thứ hai, sau khi mất HTTP 202, gửi lại cùng yêu cầu. Theo dõi số dư **900 → 400 → 200 VND**. Sau đó chạy sáu bài phục hồi, kết thúc phiên, xác minh cleanup và lưu ZIP/checksum ngoài repo. Chỉ reset sau khi kiểm tra cleanup.
+
+Để dùng chế độ mặc định 20 giây, xác nhận phiên trước đã cleanup rồi bỏ `--fast` ở cả prepare, verify và start.
+
+</details>
+
 ## Thành phần
 
 - `order-service` — cổng mặc định `8081`, database `order_db`.
@@ -147,43 +204,7 @@ Compose đọc các biến trong `.env`. Khi chạy service bằng Maven, đặt
 
 ## Demo nghiệp vụ và phục hồi
 
-Dùng Ubuntu WSL2, Docker Desktop, WSLg và Chromium. Kiểm tra công cụ và chuẩn bị image, JAR, frontend và Maven cache trước khi offline theo [hướng dẫn demo](docs/demo/unified-66.md#chuẩn-bị). Chạy từ thư mục gốc của một checkout sạch.
-
-Harness yêu cầu `origin/dev` là tổ tiên của HEAD tại lúc chạy. Có thể dùng `main` sau release nếu kiểm tra này đạt và các điều kiện về commit fixture, Payment subtree và driver vẫn khớp. Nếu `dev` đã tiến sau release, dùng checkout tích hợp được nhóm xác nhận tương thích theo hướng dẫn demo. Không sửa verifier hay trỏ lại ref để vượt kiểm tra. SHA lịch sử trong Evidence Index dùng để truy vết run cũ.
-
-Trong Bash, kiểm tra revision và nhập SHA/tree đã được nhóm xác nhận cho lượt chạy. Dùng cùng checkout và `XDG_STATE_HOME` ở cả hai terminal.
-
-```bash
-git fetch origin
-git status --short
-git log -1 --format='%H %T'
-git merge-base --is-ancestor origin/dev HEAD
-git cat-file -e 'c9b90e73^{commit}'
-git merge-base --is-ancestor 18c4e9ac HEAD
-git diff --exit-code 18c4e9ac HEAD -- payment-service
-git rev-parse HEAD:payment-service
-```
-
-Chỉ tiếp tục khi checkout sạch, các kiểm tra đạt và Payment subtree là `2e176d74227c4d86097643a2eb357db673336728`. Prepare và verify dùng cùng mode với start.
-
-```bash
-read -rp 'Commit tích hợp đã đối chiếu (40 ký tự): ' ROW_INTERACTIVE_COMMIT
-read -rp 'Tree tích hợp đã đối chiếu (40 ký tự): ' ROW_INTERACTIVE_TREE
-export ROW_INTERACTIVE_COMMIT ROW_INTERACTIVE_TREE
-bash tests/demo/unified.sh prepare --fast &&
-bash tests/demo/unified.sh verify --fast &&
-bash tests/demo/unified.sh start --fast
-```
-
-Khi thấy LOGIN, chạy lệnh sau từ terminal riêng tư ngoài màn hình trình chiếu.
-
-```bash
-bash tests/demo/unified.sh login
-```
-
-Đăng nhập một lần và đặt ba đơn theo kịch bản demo. Ở đơn thứ hai, gửi lại cùng yêu cầu sau khi mất HTTP 202. Sau checkout, chạy sáu bài phục hồi từ giao diện kiểm thử rồi chọn kết thúc. Đợi xác nhận cleanup, kiểm tra ZIP đã xuất và lưu ngoài repo. Chỉ reset sau khi đã xác nhận cleanup và lưu evidence. Xem [lệnh status, export và reset](docs/demo/unified-66.md#kiểm-tra-dừng-và-chạy-lại).
-
-Nếu dùng fallback 20 giây, xác nhận phiên cũ đã cleanup rồi bỏ `--fast` ở cả prepare, verify và start để tạo lại manifest đúng mode. Fast Demo dùng dispatcher 2 giây riêng cho harness tương tác.
+Xem [các lệnh chuẩn bị, chạy và kiểm tra](#chạy-thử-nghiệp-vụ-và-kết-quả-kiểm-thử) ở đầu trang. [Hướng dẫn demo](docs/demo/unified-66.md) mô tả điều kiện chuẩn bị offline và [quy trình status, export, reset](docs/demo/unified-66.md#kiểm-tra-dừng-và-chạy-lại).
 
 ## Kiểm thử và tài liệu kỹ thuật
 
