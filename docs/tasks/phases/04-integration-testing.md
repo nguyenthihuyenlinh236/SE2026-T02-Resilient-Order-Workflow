@@ -1,6 +1,6 @@
 # Tích hợp và kiểm thử
 
-Checkpoints HP1 và HP2 của Hà đối chiếu cùng Order trong các lần chạy theo phạm vi. Linh chuẩn bị harness resilience; Hà tiếp quản đối chiếu evidence và Lan Anh bàn giao fixture, replay và kết quả component. Phạm vi này giữ nguyên giới hạn theo từng fixture và thời điểm chạy.
+Checkpoints HP1 và HP2 của Hà đối chiếu cùng Order trong các lần chạy theo phạm vi. Linh phụ trách chính thức O08 và chuẩn bị harness resilience; Hà là assignee GitHub và tiếp quản đối chiếu evidence và Lan Anh bàn giao fixture, replay và kết quả component. Phạm vi này giữ nguyên giới hạn theo từng fixture và thời điểm chạy.
 
 **Kết quả chi tiết trong WBS**
 
