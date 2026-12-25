@@ -45,6 +45,17 @@ import org.testcontainers.containers.PostgreSQLContainer;
 @EnabledIfSystemProperty(named = "test.real.forward.workflow", matches = "true")
 class RealForwardWorkflowIntegrationTests {
     private static final Duration DISPATCH_INTERVAL = Duration.ofSeconds(20);
+    static Duration demoInterval(Map<String, String> flags) {
+        String mode = flags.getOrDefault("DEMO_DISPATCH_MODE", "default");
+        if ("default".equals(mode)) return DISPATCH_INTERVAL;
+        if (!"fast".equals(mode) || !"true".equals(flags.get("DEMO_INTERACTIVE"))
+                || !"true".equals(flags.get("DEMO_UNIFIED"))
+                || !"true".equals(flags.get("DEMO_BALANCE"))) {
+            throw new IllegalArgumentException("Invalid fast demo profile");
+        }
+        return Duration.ofSeconds(2);
+    }
+
     private static final Duration HTTP = Duration.ofSeconds(5);
     private static final String OWNER = "forward-fixture-owner";
     private static final String JAR = "-service/target/";
@@ -134,6 +145,8 @@ class RealForwardWorkflowIntegrationTests {
                     env.put("DEMO_UNIFIED", "true");
             }
         }
+        env.put("DEMO_DISPATCH_MODE", System.getProperty("test.demo.dispatch", "default"));
+        demoInterval(env);
         if (autonomous) {
             var store = temp.resolve("loopback.p12");
             var tool = new ProcessBuilder(Path.of(System.getProperty("java.home"), "bin", "keytool").toString(),
@@ -929,7 +942,7 @@ class RealForwardWorkflowIntegrationTests {
                     "--order.forward-runner.payment-origin=" + paymentOrigin,
                     "--order.forward-runner.http-timeout=5s",
                     "--order.forward-dispatcher.enabled=true",
-                    "--order.forward-dispatcher.interval=" + DISPATCH_INTERVAL,
+                    "--order.forward-dispatcher.interval=" + demoInterval(env),
                     "--order.forward-dispatcher.lease=180s",
                     "--order.forward-dispatcher.drain=15s",
                     "--order.forward-dispatcher.capacity=2",
@@ -1435,6 +1448,7 @@ class RealForwardWorkflowIntegrationTests {
             var traces = new java.util.HashSet<String>();
             var keys = new java.util.HashSet<String>();
 
+            System.out.println("forward45 D01 DISPATCH_SECONDS=" + demoInterval(env).toSeconds());
             System.out.println(
                     "forward45 D01 MULTI START balance=1000.00 stock=10 cap=3");
 

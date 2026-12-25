@@ -35,6 +35,9 @@ def digest(data):
 manifest = json.loads(read(d / 'manifest.json'))
 check(manifest['commit'] == os.environ['ROW_INTERACTIVE_COMMIT'])
 check(manifest['tree'] == os.environ['ROW_INTERACTIVE_TREE'])
+mode = os.environ.get("ROW_DEMO_MODE", "default")
+for key, value in hp1.dispatch_config(mode == "fast", True, mode).items():
+    check(manifest.get(key) == value)
 batch = json.loads(read(d / 'batch.json'))
 check(len(batch) == 6 and json.loads(read(d / 'queue.json')) == [2, 3, 4, 0, 1, 5])
 files = {}
