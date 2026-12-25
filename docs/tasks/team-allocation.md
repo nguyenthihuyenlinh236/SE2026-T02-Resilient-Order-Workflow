@@ -1,9 +1,13 @@
 # Phân công nhóm
 
-- Linh phụ trách Order, Saga, State Machine, Gate/Evidence, TTL, recovery và đồng bộ Project [#79](https://github.com/nguyenthihuyenlinh236/SE2026-T02-Resilient-Order-Workflow/issues/79). Cung cấp bằng chứng Order/Saga cho O09.
-- Lan Anh phụ trách Inventory, Payment, contract/invariant tests, fault injection và tổng hợp Recovery Runbook O09.
-- Hà phụ trách BA theo #3–#7, UI/UX, frontend, RabbitMQ, outbox, notification, HP integration, E2E, demo, retention/replay và CI/CD O10.
+| Thành viên | Trách nhiệm và sản phẩm đã bàn giao |
+|---|---|
+| [Nguyễn Thị Huyền Linh](members/nguyen-thi-huyen-linh.md) | Điều phối nhóm; thiết kế và triển khai các lát cắt Order/Saga, Gate, TTL và recovery; bàn giao fixture kiểm chứng checkout. |
+| [Lan Anh](members/nguyen-lan-anh.md) | Thiết kế CSDL, Inventory/Payment, kiểm thử thành phần và tổng hợp bằng chứng vận hành; review checkout #249. |
+| [Vũ Thị Hà](members/vu-thi-ha.md) | Phân tích yêu cầu, wireframe, frontend, messaging, kiểm thử HP1/HP2, demo và tài liệu bàn giao delivery. |
 
-[PR #98](https://github.com/nguyenthihuyenlinh236/SE2026-T02-Resilient-Order-Workflow/pull/98) và [AGENTS.md](https://github.com/nguyenthihuyenlinh236/SE2026-T02-Resilient-Order-Workflow/blob/72e744787e22754f83a0c9ed9c53d01c96fb82a1/AGENTS.md#4-team-ownership) ghi chuyển O09 [#52](https://github.com/nguyenthihuyenlinh236/SE2026-T02-Resilient-Order-Workflow/issues/52) sang Lan Anh và O10 [#69](https://github.com/nguyenthihuyenlinh236/SE2026-T02-Resilient-Order-Workflow/issues/69) sang Hà. O10 dùng overlay, phối hợp với H04 về Compose và topology. Người phụ trách module cung cấp log, metric và bằng chứng cho O09; người review phải độc lập với người thực hiện.
+Nguồn phân công là [AGENTS.md](https://github.com/nguyenthihuyenlinh236/SE2026-T02-Resilient-Order-Workflow/blob/72e744787e22754f83a0c9ed9c53d01c96fb82a1/AGENTS.md) và [#98](https://github.com/nguyenthihuyenlinh236/SE2026-T02-Resilient-Order-Workflow/pull/98). O09 [#52](https://github.com/nguyenthihuyenlinh236/SE2026-T02-Resilient-Order-Workflow/issues/52) chuyển sang Lan Anh, O10 [#69](https://github.com/nguyenthihuyenlinh236/SE2026-T02-Resilient-Order-Workflow/issues/69) chuyển sang Hà. Phần backend delivery khởi đầu có đóng góp của Linh tại [#70](https://github.com/nguyenthihuyenlinh236/SE2026-T02-Resilient-Order-Workflow/pull/70); Hà bổ sung tài liệu và mẫu bàn giao tại [#123](https://github.com/nguyenthihuyenlinh236/SE2026-T02-Resilient-Order-Workflow/pull/123).
 
-O08 [#33](https://github.com/nguyenthihuyenlinh236/SE2026-T02-Resilient-Order-Workflow/issues/33) ghi Linh trong registry và Hà trong GitHub assignee tại thời điểm rà soát. Hai nguồn được giữ riêng trong WBS. Cần trưởng nhóm xác nhận phạm vi O08 hiện tại trước khi thay đổi owner hoặc ghi nhận kết quả cá nhân.
+O08 [#33](https://github.com/nguyenthihuyenlinh236/SE2026-T02-Resilient-Order-Workflow/issues/33) ghi Linh trong registry, Hà trong GitHub assignee. [#106](https://github.com/nguyenthihuyenlinh236/SE2026-T02-Resilient-Order-Workflow/pull/106) ghi phần harness của Linh và [#126](https://github.com/nguyenthihuyenlinh236/SE2026-T02-Resilient-Order-Workflow/pull/126) ghi hoạt động tiếp quản evidence của Hà. Hai nguồn xác nhận phần đóng góp riêng; kết luận owner chính thức còn cần nhóm xác nhận.
+
+H03 [#61](https://github.com/nguyenthihuyenlinh236/SE2026-T02-Resilient-Order-Workflow/issues/61) vẫn giao Hà trên GitHub. [#249](https://github.com/nguyenthihuyenlinh236/SE2026-T02-Resilient-Order-Workflow/pull/249) có triển khai và hiệu chỉnh checkout của Hà, fixture Chromium/HP1 của Linh, và [review độc lập của Lan Anh](https://github.com/nguyenthihuyenlinh236/SE2026-T02-Resilient-Order-Workflow/pull/249#pullrequestreview-6460909380).
