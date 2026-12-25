@@ -1,31 +1,10 @@
-# Phụ thuộc và checkpoint
+# Phụ thuộc giữa các kết quả đã thực hiện
 
-[Nguồn ma trận §6](https://github.com/nguyenthihuyenlinh236/SE2026-T02-Resilient-Order-Workflow/blob/72e744787e22754f83a0c9ed9c53d01c96fb82a1/AGENTS.md#6-complete-dependency-matrix) · [WBS](task-breakdown.md)
+[Sổ công việc](task-breakdown.md) · [Ma trận dependency trong AGENTS.md](../../AGENTS.md#6-complete-dependency-matrix)
 
-H chặn tích hợp; P là bàn giao từng phần; S hỗ trợ làm song song; A là điều kiện nghiệm thu. Đầu mối bàn giao là deliverable, schema, contract và bằng chứng tại SHA tương ứng.
-
-```mermaid
-flowchart TD
-    O03["O03 · schema Order / Outbox"] --> O04["O04 · Gate authority"]
-    O04 --> A02["A02 · Forward Inventory Gate"]
-    O04 --> A06["A06 · Forward Payment Gate"]
-    A01["A01 · Inventory domain"] --> A02
-    A03["A03 · Ledger / Obligation"] --> A06
-    A02 --> O05["O05 · HP1 thật"]
-    A06 --> O05
-    O05 --> H08["H08 · Tích hợp HP1 / HP2"]
-    O03 --> H05["H05 · Publisher"]
-    H04["H04 · Broker / topology"] --> H05
-    H05 --> H08
-    H06["H06 · Schema / Inbox"] --> H07["H07 · Durable Task Worker"]
-    H07 --> H08
-    H10["H10 · Policy checkpoint"] --> H06
-    H08 --> H09["H09 · E2E / demo"]
-    O09["O09 · Runbook có thể chạy"] --> H09
-    H09 --> Final["O09 · Tổng hợp bằng chứng"]
-```
-
-- H04 và H06 có thể chuẩn bị song song theo interface. H02/H03 có thể dựng UI với mock đã gắn nhãn, sau đó tích hợp backend thật.
-- A08 bàn giao fault hooks để O08 chạy kiểm thử. O08 trả evidence lại A08 và cung cấp kết quả cho O09/H09. Full Closure đi trước nghiệm thu resilience.
-- H10 bàn giao policy trước phần cleanup của H06/H07; thu thập bằng chứng triển khai sau. O10 checkpoint 1 dùng interface H04; checkpoint 2 chờ HP1, frontend, notification và bằng chứng bắt buộc.
-- Sơ đồ thể hiện chuỗi chặn kỹ thuật chính. Thiếu thời lượng checkpoint và lịch nguồn lực để tính critical path theo thời gian.
+| Kết quả sử dụng | Sản phẩm được sử dụng | Bằng chứng và phạm vi |
+|---|---|---|
+| Checkout và HP1 | API theo phiên và quyền sở hữu; Inventory Reserve/Commit; Payment Capture; Saga Gate | [#247](https://github.com/nguyenthihuyenlinh236/SE2026-T02-Resilient-Order-Workflow/pull/247) và [#249](https://github.com/nguyenthihuyenlinh236/SE2026-T02-Resilient-Order-Workflow/pull/249) đối chiếu luồng trong fixture đã ghi. |
+| HP2 cùng Order | Outbox, RabbitMQ, Notification Inbox/Task, worker và receipt nội bộ | [#260](https://github.com/nguyenthihuyenlinh236/SE2026-T02-Resilient-Order-Workflow/pull/260) theo dõi chuỗi xử lý cho cùng Order đến receipt nội bộ. |
+| Checkout demo nhiều đơn | Harness Chromium và admission giới hạn phía Payment | [#268](https://github.com/nguyenthihuyenlinh236/SE2026-T02-Resilient-Order-Workflow/pull/268) bổ sung admission; [#271](https://github.com/nguyenthihuyenlinh236/SE2026-T02-Resilient-Order-Workflow/pull/271) chạy rehearsal và quan sát số dư trên fixture. |
+| Đối chiếu runbook | Báo cáo recovery từng thành phần, chính sách đo #263 và rehearsal #269 | Bản tổng hợp tại [#270](https://github.com/nguyenthihuyenlinh236/SE2026-T02-Resilient-Order-Workflow/pull/270) đang review. |
