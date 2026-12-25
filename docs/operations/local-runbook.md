@@ -165,6 +165,24 @@ Nguồn review:
 [#255 final correction](https://github.com/nguyenthihuyenlinh236/SE2026-T02-Resilient-Order-Workflow/pull/255#issuecomment-7955290179),
 [#256 final merge gate](https://github.com/nguyenthihuyenlinh236/SE2026-T02-Resilient-Order-Workflow/pull/256#issuecomment-7962649334).
 
+### Evidence resilience bổ sung ngày 24/12/2026
+
+Đối chiếu trên dev `7a776286192f34c9b2f42b0aee10e23067d9c51f`.
+Giữ riêng revision đã chạy, revision tích hợp và phạm vi nghiệm thu.
+Các kết quả runtime dưới đây là OWNER_REPORTED, không chạy lại trong
+checkpoint tài liệu #52.
+
+| Checkpoint | Evidence và giới hạn |
+|---|---|
+| Inventory RELEASE replay [#262](https://github.com/nguyenthihuyenlinh236/SE2026-T02-Resilient-Order-Workflow/pull/262) | Tested SHA `93f8422a`, final HEAD `89bf99ba`. PG16/HTTPS replay 10/10 PASS; journal/proof 1/1, không thêm Gate request/decision, snapshot không đổi. Seeded compensation authority; chưa nghiệm thu autonomous expiry. |
+| Payment Refund B2 [#264](https://github.com/nguyenthihuyenlinh236/SE2026-T02-Resilient-Order-Workflow/pull/264) | Payment HEAD `a562991c`, HTTPS SUCCEEDED/FAILED 2/2 PASS. Ca S ghép Order `a9ca18de`: một DEBIT 100, một CREDIT 100, balance về 500 VND, Order/Outbox bất biến. Snapshot EXPIRED dựng trong DB test; tick do probe điều khiển. Không suy ra aggregate AC07. |
+| Payment Closure lost reply [#265](https://github.com/nguyenthihuyenlinh236/SE2026-T02-Resilient-Order-Workflow/pull/265) | Reported runtime SHA `3e755dda`, final HEAD `2a528dce`. Fixture `payment_closure_lost_reply_https.py`: POST thật, xác nhận commit qua kết nối PG độc lập trước khi đóng socket, dừng JVM và GET/replay trên JVM mới. Seeded authority, không thêm Gate/debit; ATT2 và autonomous dispatch chưa nghiệm thu. |
+| Inventory Undo [#244](https://github.com/nguyenthihuyenlinh236/SE2026-T02-Resilient-Order-Workflow/pull/244) | Reported test SHA `2c251474`, final HEAD `c3a5a6b3`. Component PG: focused 1/1, combined 3/3 PASS. Mất phản hồi mô phỏng, fresh service/repository instances; không chứng minh real HTTP disconnect hoặc JVM restart. Live Undo authority HOLD. |
+
+Chỉ tái sử dụng fixture khi đã đối chiếu source delta, dependency,
+profile và authority với candidate cần chạy. Không seed kết quả cuối
+để thay cho autonomous workflow, không sửa ledger/journal/proof thủ công.
+
 ### Hướng dẫn đối soát bổ sung
 
 - **Offline validator:** dùng hướng dẫn hiện hành tại
@@ -183,10 +201,35 @@ Nguồn review:
 
 Các checkpoint mới không thay đổi kết quả rehearsal `10cc682`.
 Không suy ra final RC, HP1/HP2 hoặc aggregate AC PASS từ evidence component.
-Refund runtime chưa nghiệm thu; QUERY B HOLD, CP4-B FROZEN.
+Refund B2 có scoped evidence tại #264; aggregate Refund runtime chưa nghiệm thu. QUERY B HOLD, CP4-B FROZEN.
 Giữ production/default OFF theo phạm vi đã duyệt.
 Alert thực tế và restore vẫn NOT_RUN; #69 publish/rollback runtime
 chưa verified.
+
+### Đo recovery theo AC11.6
+
+Áp dụng [CR-AC11.6/NFR-04](https://github.com/nguyenthihuyenlinh236/SE2026-T02-Resilient-Order-Workflow/issues/67#issuecomment-7957094755)
+và policy đã tích hợp tại [#263](https://github.com/nguyenthihuyenlinh236/SE2026-T02-Resilient-Order-Workflow/pull/263).
+Xem thêm [hướng dẫn resilience](../../tests/resilience/README.md).
+
+| Trường hợp | Mốc bắt đầu | Điều kiện đo |
+|---|---|---|
+| Công việc đủ điều kiện, không bị live lease chặn | Restart | Durable committed action trong 30 giây |
+| Crash giữ claim, lease chưa hết hạn | max(restart, persisted lease expiry) | Durable committed action trong 30 giây |
+| Demo takeover | Restart | Mục tiêu takeover trong 45 giây |
+
+Ghi riêng thời điểm restart, persisted lease expiry và thời điểm
+durable action đã commit; báo thời gian restart-to-action,
+thời gian chờ lease và expiry-to-action nếu áp dụng.
+Không đặt lại mốc tại readiness. Claim hoặc log đơn lẻ chưa đủ.
+
+Đối chiếu cùng intent/event, generation, identity và trạng thái
+bền vững qua nguồn đọc được cấp quyền. Dừng nếu thiếu authority,
+clock provenance hoặc bằng chứng commit.
+
+Policy đã tích hợp; runtime AC11.6 trên candidate tích hợp
+chưa được nghiệm thu tại checkpoint tài liệu này.
+Không thay ngưỡng alert, uptime, MTTR hoặc production SLA.
 
 ## Kết quả kiểm tra runbook
 
@@ -207,6 +250,45 @@ chưa verified.
 - **NOT_VERIFIED** — cài mới trên máy trống, checksum ngay lúc cold-start, override từng JVM, DB role/MQ sau restart, kiểm kê volume sau cleanup và SHA phát hành cuối.
 - **Runtime queue capacity · NOT_VERIFIED.** Preflight ban đầu ghi `EMPTY` cho `RABBITMQ_QUEUE_MAX_LENGTH_BYTES`. Giá trị `RABBITMQ_QUEUE_MAX_LENGTH_BYTES=1048576` chỉ được duyệt cho isolated rehearsal. Chưa có bằng chứng runtime độc lập xác nhận dung lượng queue thực tế.
 - **NOT_RUN** — Checkout, Payment, Order Status, Wait, Retry, Expiry, UNKNOWN, session expiry, owner verification, HP2, alert thực tế và restore. Lượt này chưa đủ nghiệm thu toàn bộ #52.
+
+### Rehearsal tích hợp HP1 -> HP2 ngày 24/12/2026 (UTC+7)
+
+Nguồn: [#269](https://github.com/nguyenthihuyenlinh236/SE2026-T02-Resilient-Order-Workflow/pull/269).
+Tested SHA `5a57c7b7210e478776946fdd129d8196802b9f22`,
+merge dev `7a776286192f34c9b2f42b0aee10e23067d9c51f`.
+Maven CI 51402448187 SUCCESS.
+
+Hà báo OWNER_REPORTED PASS 2/2 trên laptop demo, WSL2/WSLg,
+Docker Desktop 29.9.3, Chrome for Testing 161.0.8219.4.
+Profile `--with-hp2`, internal-only, fixed quantity 2.
+
+| Observation | Run 1 | Run 2 |
+|---|---|---|
+| Start -> LOGIN | 28.1s | 27.2s |
+| Create -> DB CONFIRMED | 108.86s | 106.43s |
+| Create -> UI CONFIRMED | 109.48s | 107.46s |
+| Total duration | 261.7s | 261.6s |
+| RESERVE/CAPTURE/COMMIT | PASS | PASS |
+| Debit/Commit/Outbox | 1/1/1 | 1/1/1 |
+| Balance | 300 VND | 300 VND |
+| Stock on-hand/reserved/sold | 10/0/2 | 10/0/2 |
+| Replay/restart invariants | PASS | PASS |
+| Publisher confirm | PASS | PASS |
+| Intake commit before internal ACK | PASS | PASS |
+| Notification UNKNOWN -> SENT | PASS | PASS |
+| Receipt và cleanup | PASS | PASS |
+| Archive checksum | 9/9 | 9/9 |
+
+Hai lượt dùng Order/event riêng biệt; HP2 dùng đúng Order/event
+của HP1 trong từng lượt. Run identity và log fingerprints xem #269.
+Raw archive và network isolation chưa được xác minh độc lập.
+
+Kết quả này không thay evidence lịch sử `10cc682` hoặc `29249311`.
+Không dùng thời gian LOGIN/CONFIRMED làm số đo recovery AC11.6.
+D01 multi-order #268 vẫn chờ integrated acceptance.
+External ACK/admission, T03/T17 và QUERY B giữ HOLD;
+CP4-B FROZEN, production/default OFF.
+Không kết luận HP1/HP2 aggregate, final RC hoặc alert/restore PASS.
 
 ### Kiểm tra riêng trên máy phát triển
 
