@@ -1,6 +1,6 @@
 # APP-08 – Resilient Order Workflow
 
-APP-08 mô phỏng xử lý đơn hàng phân tán bằng Java 17, Spring Boot, PostgreSQL và RabbitMQ. Order điều phối Saga qua HTTP, theo thứ tự Reserve (Inventory), Capture (Payment), Commit (Inventory), rồi xác nhận đơn. Khi luồng gặp lỗi, trạng thái Saga lưu tiến độ để thử lại, đối soát hoặc bù trừ theo bằng chứng và quy tắc nghiệp vụ. Idempotency bảo vệ thao tác gửi lại.
+APP-08 mô phỏng xử lý đơn hàng phân tán bằng Java 17, Spring Boot, PostgreSQL và RabbitMQ. Order điều phối Saga qua HTTP, theo thứ tự Reserve (Inventory), Capture (Payment), Commit (Inventory), rồi xác nhận đơn. Saga lưu tiến độ để thử lại và đối soát theo bằng chứng. Idempotency bảo vệ thao tác gửi lại; khả năng bù trừ tự động phụ thuộc từng nhánh nghiệp vụ và cấu hình.
 
 Order ghi sự kiện kết thúc cùng giao dịch vào Transactional Outbox. RabbitMQ chuyển sự kiện tới Notification; Inbox và Task lưu nhận sự kiện và tiến độ xử lý. Xem [kiến trúc](docs/architecture/README.md), [sơ đồ tuần tự](docs/architecture/11-sequence-diagrams.md) và [runbook vận hành](docs/operations/local-runbook.md).
 
@@ -43,7 +43,7 @@ docker info
 
 ## Lấy mã nguồn và mở đúng nhánh
 
-Sau khi PR release được merge, lấy bản nộp từ `main`. Trước mốc đó, `dev` là nhánh tích hợp dùng để chuẩn bị và kiểm tra. Demo cần lịch sử Git đầy đủ để truy cập các commit fixture đã ghim.
+Bản bàn giao ngày 26/12/2026 đã được merge vào `main`. `dev` là nhánh tích hợp. [Release PR #275](https://github.com/nguyenthihuyenlinh236/SE2026-T02-Resilient-Order-Workflow/pull/275). Demo cần lịch sử Git đầy đủ để truy cập các commit fixture đã ghim.
 
 Nếu chưa có repository trên máy:
 
@@ -196,7 +196,11 @@ Nếu dùng fallback 20 giây, xác nhận phiên cũ đã cleanup rồi bỏ `-
 | Vận hành và demo | [Runbook](docs/operations/local-runbook.md), [Demo](docs/demo/unified-66.md), [Evidence Index](docs/demo/evidence-index.md) |
 | Bàn giao | [Phân công và kết quả](docs/tasks/README.md) |
 
-Kết quả checkout/recovery thuộc revision, môi trường và fixture nêu trong Evidence Index. Ma trận aggregate còn 46 AC và 16 MQ ở trạng thái BLOCKED; các kết quả FAIL lịch sử vẫn được giữ. External Notification, alert và restore chưa được nghiệm thu. Bản demo local không xác lập SLA hoặc trạng thái triển khai production. Canonical CANCEL trong Draft #267 nằm ngoài phạm vi bản bàn giao.
+**Giới hạn nghiệm thu.** Quy trình khởi động thông thường kiểm tra hạ tầng và health; luồng demo dùng cấu hình cô lập bật riêng. Phiên bản này chưa có chế độ standalone all-in-one độc lập với JUnit. Các năng lực demo bật theo cấu hình opt-in; production và các cờ tương ứng giữ mặc định OFF.
+
+RELEASE transport và continuation có mã và kiểm thử, phần nối vào runtime tự động chưa đầy đủ. UNDO_COMMIT chưa có bằng chứng tích hợp tự động; Refund được kiểm chứng trong fixture opt-in. Quan sát hiện có gồm mã tương quan, log và health, chưa có Prometheus hoặc distributed tracing xuyên service.
+
+Maven CI kiểm tra build và các test theo cấu hình. [Ma trận nghiệm thu](tests/resilience/matrix.json) đánh giá kịch bản tổng hợp riêng, còn 46 AC và 16 MQ BLOCKED. Kết quả FAIL lịch sử được giữ nguyên. External HP2, alert và restore chưa được nghiệm thu. Canonical CANCEL trong Draft #267 nằm ngoài bản bàn giao.
 
 ## Xử lý lỗi thường gặp
 
@@ -296,6 +300,6 @@ Maven CI chạy build và test của reactor, gồm các ca tích hợp dùng Do
 
 PR cần được review và đáp ứng các quy tắc bảo vệ nhánh trước khi merge vào `dev`.
 
-Sau khi CI hoạt động ổn định, quản trị viên cấu hình ruleset yêu cầu status check **Maven build and test** thành công trước khi merge. Việc thêm workflow không tự bật quy tắc này.
+Ruleset của `main` yêu cầu status check **Maven build and test** thành công trước khi merge.
 
 Kết quả CI hỗ trợ review, không thay thế việc kiểm tra mã nguồn và đối chiếu yêu cầu của issue.
