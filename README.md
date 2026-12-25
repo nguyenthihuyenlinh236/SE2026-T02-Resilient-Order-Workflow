@@ -1,6 +1,14 @@
-# Resilient Order Workflow
+# APP-08 – Resilient Order Workflow
 
-APP-08 minh họa quy trình đặt hàng phân tán với Java 17, Spring Boot, PostgreSQL và RabbitMQ. Xem [runbook local](docs/operations/local-runbook.md) để biết cách kiểm tra hạ tầng, thu bằng chứng và xử lý lỗi.
+APP-08 mô phỏng xử lý đơn hàng phân tán bằng Java 17, Spring Boot, PostgreSQL và RabbitMQ. Order điều phối Saga qua HTTP, theo thứ tự Reserve (Inventory), Capture (Payment), Commit (Inventory), rồi xác nhận đơn. Khi luồng gặp lỗi, trạng thái Saga lưu tiến độ để thử lại, đối soát hoặc bù trừ theo bằng chứng và quy tắc nghiệp vụ. Idempotency bảo vệ thao tác gửi lại.
+
+Order ghi sự kiện kết thúc cùng giao dịch vào Transactional Outbox. RabbitMQ chuyển sự kiện tới Notification; Inbox và Task lưu nhận sự kiện và tiến độ xử lý. Xem [kiến trúc](docs/architecture/README.md), [sơ đồ tuần tự](docs/architecture/11-sequence-diagrams.md) và [runbook vận hành](docs/operations/local-runbook.md).
+
+Nhóm SE2026-T02 gồm Nguyễn Thị Huyền Linh, Lan Anh và Vũ Thị Hà. Xem [phân công và sản phẩm bàn giao](docs/tasks/README.md).
+
+- **Khởi động và health check** · [Chạy hạ tầng và ứng dụng](#chạy-hạ-tầng-và-kiểm-tra-health).
+- **Demo và phục hồi** · [Hướng dẫn chạy nghiệp vụ](docs/demo/unified-66.md).
+- **Kết quả và tệp minh chứng** · [Evidence Index](docs/demo/evidence-index.md).
 
 ## Thành phần
 
@@ -10,7 +18,7 @@ APP-08 minh họa quy trình đặt hàng phân tán với Java 17, Spring Boot,
 - PostgreSQL — cổng `5432`; script `infra/postgres/init-databases.sql` tạo ba database.
 - RabbitMQ — cổng AMQP `5672`, giao diện quản trị `15672`.
 - `notification-service` — module xử lý thông báo với database `notification_db`.
-- `frontend/` — giao diện Auth/Catalog/Cart và checkout mô phỏng. Xem [hướng dẫn frontend](frontend/README.md).
+- `frontend/` — giao diện đăng nhập, danh mục, giỏ hàng và checkout. Xem [hướng dẫn frontend](frontend/README.md).
 
 ## Yêu cầu
 
@@ -35,10 +43,12 @@ docker info
 
 ## Lấy mã nguồn và mở đúng nhánh
 
+Sau khi PR release được merge, lấy bản nộp từ `main`. Trước mốc đó, `dev` là nhánh tích hợp dùng để chuẩn bị và kiểm tra. Demo cần lịch sử Git đầy đủ để truy cập các commit fixture đã ghim.
+
 Nếu chưa có repository trên máy:
 
 ```powershell
-git clone -c core.autocrlf=false --branch dev https://github.com/nguyenthihuyenlinh236/SE2026-T02-Resilient-Order-Workflow.git
+git clone -c core.autocrlf=false --branch main https://github.com/nguyenthihuyenlinh236/SE2026-T02-Resilient-Order-Workflow.git
 cd SE2026-T02-Resilient-Order-Workflow
 ```
 
@@ -47,13 +57,17 @@ Nếu đã có repository, mở terminal tại thư mục đó:
 ```powershell
 git status
 git fetch origin
-git switch dev
-git pull --ff-only origin dev
+git switch main
+git pull --ff-only origin main
 ```
 
 Nếu có thay đổi chưa commit hoặc Git báo không thể chuyển/cập nhật nhánh, hãy lưu và xử lý các thay đổi trước; không dùng reset/clean để xóa chúng. Trong VS Code, chọn **File → Open Folder** để mở thư mục gốc có `pom.xml` và `docker-compose.yml`.
 
-## Chạy và kiểm tra
+<a id="chạy-và-kiểm-tra"></a>
+
+## Chạy hạ tầng và kiểm tra health
+
+Các bước này kiểm tra khả năng khởi động và endpoint health. Kiểm chứng đặt hàng và phục hồi dùng quy trình demo riêng bên dưới.
 
 Tại thư mục gốc repository, khai báo credentials cho môi trường cục bộ rồi khởi động PostgreSQL, bootstrap DB/role Notification, RabbitMQ và topology provisioner:
 
@@ -130,6 +144,59 @@ Script tạo ba database backend chỉ chạy khi PostgreSQL khởi tạo volume
 ## Cấu hình
 
 Compose đọc các biến trong `.env`. Khi chạy service bằng Maven, đặt biến kết nối trong môi trường của terminal nếu cần ghi đè giá trị mặc định. Danh sách biến và cổng nằm trong `.env.example`.
+
+## Demo nghiệp vụ và phục hồi
+
+Dùng Ubuntu WSL2, Docker Desktop, WSLg và Chromium. Kiểm tra công cụ và chuẩn bị image, JAR, frontend và Maven cache trước khi offline theo [hướng dẫn demo](docs/demo/unified-66.md#chuẩn-bị). Chạy từ thư mục gốc của một checkout sạch.
+
+Harness yêu cầu `origin/dev` là tổ tiên của HEAD tại lúc chạy. Có thể dùng `main` sau release nếu kiểm tra này đạt và các điều kiện về commit fixture, Payment subtree và driver vẫn khớp. Nếu `dev` đã tiến sau release, dùng checkout tích hợp được nhóm xác nhận tương thích theo hướng dẫn demo. Không sửa verifier hay trỏ lại ref để vượt kiểm tra. SHA lịch sử trong Evidence Index dùng để truy vết run cũ.
+
+Trong Bash, kiểm tra revision và nhập SHA/tree đã được nhóm xác nhận cho lượt chạy. Dùng cùng checkout và `XDG_STATE_HOME` ở cả hai terminal.
+
+```bash
+git fetch origin
+git status --short
+git log -1 --format='%H %T'
+git merge-base --is-ancestor origin/dev HEAD
+git cat-file -e 'c9b90e73^{commit}'
+git merge-base --is-ancestor 18c4e9ac HEAD
+git diff --exit-code 18c4e9ac HEAD -- payment-service
+git rev-parse HEAD:payment-service
+```
+
+Chỉ tiếp tục khi checkout sạch, các kiểm tra đạt và Payment subtree là `2e176d74227c4d86097643a2eb357db673336728`. Prepare và verify dùng cùng mode với start.
+
+```bash
+read -rp 'Commit tích hợp đã đối chiếu (40 ký tự): ' ROW_INTERACTIVE_COMMIT
+read -rp 'Tree tích hợp đã đối chiếu (40 ký tự): ' ROW_INTERACTIVE_TREE
+export ROW_INTERACTIVE_COMMIT ROW_INTERACTIVE_TREE
+bash tests/demo/unified.sh prepare --fast &&
+bash tests/demo/unified.sh verify --fast &&
+bash tests/demo/unified.sh start --fast
+```
+
+Khi thấy LOGIN, chạy lệnh sau từ terminal riêng tư ngoài màn hình trình chiếu.
+
+```bash
+bash tests/demo/unified.sh login
+```
+
+Đăng nhập một lần và đặt ba đơn theo kịch bản demo. Ở đơn thứ hai, gửi lại cùng yêu cầu sau khi mất HTTP 202. Sau checkout, chạy sáu bài phục hồi từ giao diện kiểm thử rồi chọn kết thúc. Đợi xác nhận cleanup, kiểm tra ZIP đã xuất và lưu ngoài repo. Chỉ reset sau khi đã xác nhận cleanup và lưu evidence. Xem [lệnh status, export và reset](docs/demo/unified-66.md#kiểm-tra-dừng-và-chạy-lại).
+
+Nếu dùng fallback 20 giây, xác nhận phiên cũ đã cleanup rồi bỏ `--fast` ở cả prepare, verify và start để tạo lại manifest đúng mode. Fast Demo dùng dispatcher 2 giây riêng cho harness tương tác.
+
+## Kiểm thử và tài liệu kỹ thuật
+
+| Nội dung | Tài liệu |
+|---|---|
+| Yêu cầu | [Requirements](docs/requirements/README.md) |
+| Kiến trúc và luồng | [Architecture](docs/architecture/README.md), [State Machine](docs/architecture/09-state-machine.md), [Saga](docs/architecture/10-saga-workflow-and-compensation.md), [Sequence](docs/architecture/11-sequence-diagrams.md) |
+| Đặc tả triển khai | [API/Event Contract](docs/architecture/14-api-event-contract.md), [Cơ sở dữ liệu](docs/architecture/15-database-design.md), [RabbitMQ](docs/architecture/16-rabbitmq-design.md) |
+| Kiểm thử | [Acceptance Criteria](docs/architecture/12-acceptance-criteria.md), [Resilience](tests/resilience/README.md) |
+| Vận hành và demo | [Runbook](docs/operations/local-runbook.md), [Demo](docs/demo/unified-66.md), [Evidence Index](docs/demo/evidence-index.md) |
+| Bàn giao | [Phân công và kết quả](docs/tasks/README.md) |
+
+Kết quả checkout/recovery thuộc revision, môi trường và fixture nêu trong Evidence Index. Ma trận aggregate còn 46 AC và 16 MQ ở trạng thái BLOCKED; các kết quả FAIL lịch sử vẫn được giữ. External Notification, alert và restore chưa được nghiệm thu. Bản demo local không xác lập SLA hoặc trạng thái triển khai production. Canonical CANCEL trong Draft #267 nằm ngoài phạm vi bản bàn giao.
 
 ## Xử lý lỗi thường gặp
 
