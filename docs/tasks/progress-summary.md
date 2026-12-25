@@ -1,6 +1,8 @@
 # Tiến độ tại thời điểm rà soát
 
-Snapshot GitHub ngày 25/12/2026 gồm **42 issue** (21 mở, 21 đóng) và **228 PR** (218 merged, 3 mở, 7 đóng chưa merge). Đã loại mục PR khỏi kết quả truy vấn issue, rồi khử trùng lặp theo ID.
+Snapshot lưu lúc 14:09 UTC ngày 25/12/2026 gồm **42 issue** (21 mở, 21 đóng) và **228 PR** (218 merged, 3 mở, 7 đóng chưa merge). Số liệu issue đã loại các bản ghi PR và khử trùng lặp theo ID. Số liệu PR gồm mọi trạng thái của repository tại mốc này.
+
+Bản trích xuất lưu lúc 13:56 UTC cùng ngày có 227 PR. Khi đối chiếu theo số PR, bản 14:09 chỉ thêm [PR #273](https://github.com/nguyenthihuyenlinh236/SE2026-T02-Resilient-Order-Workflow/pull/273), được mở lúc 14:01:46 UTC. Báo cáo giữ mốc 14:09 làm snapshot lịch sử.
 
 | Assignee GitHub | Mở | Đóng |
 |---|---:|---:|
